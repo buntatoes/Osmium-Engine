@@ -1,0 +1,2871 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Stateful ECS world, entity registry, 2D/3D component store,
+# sprite animation UV & state machine, 3D parent-child hierarchy solver,
+# entity listing, and binary .oscene (v1-v5 2D/3D + additive cell) loader
+# in pure @[nogc] H.
+
+import "math_3d"
+
+extern "C" def osm_ecs_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_ecs_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_ecs_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def osm_ecs_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_ecs_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def osm_ecs_memset(dst: Ptr[U8], v: I32, n: Usize) -> Ptr[U8] = "memset"
+extern "C" def osm_ecs_memcmp(a: Ptr[U8], b: Ptr[U8], n: Usize) -> I32 = "memcmp"
+extern "C" def osm_ecs_strlen(s: Ptr[U8]) -> Usize = "strlen"
+extern "C" def osm_ecs_read_file_bytes(path_opt: Ptr[U8]?, out_buf: Ptr[Ptr[U8]?]?, out_len: Ptr[Usize]?) -> I32 = "osmium_h_read_file_bytes"
+
+# ── C-ABI 2D / 3D Component Mirror Structs ────────────────────────────────────
+
+@[repr(C)]
+struct OsmEcsVec2
+  x: F32
+  y: F32
+end
+static_assert(sizeof[OsmEcsVec2]() == 8, "OsmEcsVec2 ABI layout")
+
+@[repr(C)]
+struct OsmEcsRect
+  x: F32
+  y: F32
+  w: F32
+  h: F32
+end
+static_assert(sizeof[OsmEcsRect]() == 16, "OsmEcsRect ABI layout")
+
+@[repr(C)]
+struct OsmEcsTransform2D
+  position: OsmEcsVec2
+  scale: OsmEcsVec2
+  rotation_rad: F32
+  z_bias: F32
+end
+static_assert(sizeof[OsmEcsTransform2D]() == 24, "OsmEcsTransform2D ABI layout")
+
+@[repr(C)]
+struct OsmEcsSprite2D
+  uv_rect: OsmEcsRect
+  size: OsmEcsVec2
+  pivot: OsmEcsVec2
+  color: OsmiumColorRgba8
+  texture_id: U32
+  sort_order: I32
+  flip_x: U8
+  flip_y: U8
+  visible: U8
+  reserved: U8
+end
+static_assert(sizeof[OsmEcsSprite2D]() == 48, "OsmEcsSprite2D ABI layout")
+
+@[repr(C)]
+struct OsmEcsRigidBody2D
+  velocity: OsmEcsVec2
+  half_extents: OsmEcsVec2
+  restitution: F32
+  gravity_scale: F32
+  is_static: U8
+  is_trigger: U8
+  use_circle: U8
+  reserved: U8
+end
+static_assert(sizeof[OsmEcsRigidBody2D]() == 28, "OsmEcsRigidBody2D ABI layout")
+
+@[repr(C)]
+struct OsmEcsCamera2D
+  position: OsmEcsVec2
+  zoom: F32
+  rotation_rad: F32
+  clear_color: OsmiumColorRgba8
+end
+static_assert(sizeof[OsmEcsCamera2D]() == 20, "OsmEcsCamera2D ABI layout")
+
+@[repr(C)]
+struct OsmEcsEntityInfo
+  id: U64
+  name: StaticArray[U8, 64]
+  has_sprite: U8
+  has_rigidbody: U8
+  has_script: U8
+  active: U8
+  has_anim: U8
+  has_tilemap: U8
+  has_particles: U8
+  has_parallax: U8
+  transform: OsmEcsTransform2D
+end
+static_assert(sizeof[OsmEcsEntityInfo]() == 104, "OsmEcsEntityInfo ABI layout")
+
+@[repr(C)]
+struct OsmEcsSpriteAnim2D
+  frame_count: U32
+  current_frame: U32
+  cols: U32
+  rows: U32
+  fps: F32
+  timer: F32
+  playing: I32
+  reserved: U32
+end
+static_assert(sizeof[OsmEcsSpriteAnim2D]() == 32, "OsmEcsSpriteAnim2D ABI layout")
+
+@[repr(C)]
+struct OsmEcsTilemap2D
+  cols: U32
+  rows: U32
+  tile_size: F32
+  texture_id: U32
+  atlas_cols: U32
+  atlas_rows: U32
+  sort_order: I32
+  visible: U8
+  reserved: StaticArray[U8, 3]
+end
+static_assert(sizeof[OsmEcsTilemap2D]() == 32, "OsmEcsTilemap2D ABI layout")
+
+@[repr(C)]
+struct OsmEcsCameraFollow2D
+  target: U64
+  smooth_speed: F32
+  shake_intensity: F32
+  shake_decay: F32
+  offset: OsmEcsVec2
+  reserved: U32
+end
+static_assert(sizeof[OsmEcsCameraFollow2D]() == 32, "OsmEcsCameraFollow2D ABI layout")
+
+@[repr(C)]
+struct OsmEcsParallax2D
+  factor_x: F32
+  factor_y: F32
+end
+static_assert(sizeof[OsmEcsParallax2D]() == 8, "OsmEcsParallax2D ABI layout")
+
+@[repr(C)]
+struct OsmEcsParticleEmitter2D
+  rate: F32
+  lifetime: F32
+  speed_min: F32
+  speed_max: F32
+  angle_rad: F32
+  spread_rad: F32
+  size_start: F32
+  size_end: F32
+  gravity_y: F32
+  color_start: OsmiumColorRgba8
+  color_end: OsmiumColorRgba8
+  texture_id: U32
+  sort_order: I32
+  max_particles: U32
+  emitting: U8
+  reserved: StaticArray[U8, 3]
+end
+static_assert(sizeof[OsmEcsParticleEmitter2D]() == 60, "OsmEcsParticleEmitter2D ABI layout")
+
+@[repr(C)]
+struct OsmEcsAnimState2D
+  start_frame: U32
+  frame_count: U32
+  cols: U32
+  rows: U32
+  fps: F32
+  loop: U8
+  reserved: StaticArray[U8, 3]
+end
+static_assert(sizeof[OsmEcsAnimState2D]() == 24, "OsmEcsAnimState2D ABI layout")
+
+@[repr(C)]
+struct OsmEcsPointLight2D
+  color: OsmiumColorRgba8
+  intensity: F32
+  radius: F32
+  falloff: F32
+  offset: OsmEcsVec2
+  enabled: U8
+  reserved: StaticArray[U8, 3]
+end
+static_assert(sizeof[OsmEcsPointLight2D]() == 28, "OsmEcsPointLight2D ABI layout")
+
+@[repr(C)]
+struct OsmEcsLightingConfig2D
+  ambient_color: OsmiumColorRgba8
+  ambient_intensity: F32
+  bloom_threshold: F32
+  bloom_intensity: F32
+  lighting_enabled: U8
+  bloom_enabled: U8
+  reserved: StaticArray[U8, 2]
+end
+static_assert(sizeof[OsmEcsLightingConfig2D]() == 20, "OsmEcsLightingConfig2D ABI layout")
+
+@[repr(C)]
+struct OsmEcsPhysicsFilter2D
+  layer: U32
+  mask: U32
+  is_one_way: U8
+  reserved: StaticArray[U8, 3]
+end
+static_assert(sizeof[OsmEcsPhysicsFilter2D]() == 12, "OsmEcsPhysicsFilter2D ABI layout")
+
+@[repr(C)]
+struct OsmEcsMaterialPbr
+  base_color: OsmiumColorRgba8
+  emissive_color: OsmiumColorRgba8
+  metallic: F32
+  roughness: F32
+  emissive_intensity: F32
+  alpha_cutoff: F32
+  uv_scale_x: F32
+  uv_scale_y: F32
+  albedo_tex: U32
+  normal_tex: U32
+  metallic_roughness_tex: U32
+  emissive_tex: U32
+  surface_type: U8
+  double_sided: U8
+  alpha_mode: U8
+  reserved: U8
+end
+static_assert(sizeof[OsmEcsMaterialPbr]() == 52, "OsmEcsMaterialPbr ABI layout")
+
+@[repr(C)]
+struct OsmEcsMeshRenderer3D
+  mesh_id: U32
+  material: OsmEcsMaterialPbr
+  cast_shadows: U8
+  receive_shadows: U8
+  visible: U8
+  use_skinning: U8
+end
+static_assert(sizeof[OsmEcsMeshRenderer3D]() == 60, "OsmEcsMeshRenderer3D ABI layout")
+
+@[repr(C)]
+struct OsmEcsDirectionalLight3D
+  direction: OsmiumVec3
+  intensity: F32
+  color: OsmiumColorRgba8
+  ambient_color: OsmiumColorRgba8
+  ambient_intensity: F32
+  shadow_bias: F32
+  shadow_distance: F32
+  shadows_enabled: U8
+  cascade_count: U8
+  reserved: StaticArray[U8, 2]
+end
+static_assert(sizeof[OsmEcsDirectionalLight3D]() == 40, "OsmEcsDirectionalLight3D ABI layout")
+
+@[repr(C)]
+struct OsmEcsPointLight3D
+  offset: OsmiumVec3
+  color: OsmiumColorRgba8
+  intensity: F32
+  radius: F32
+  spot_inner_deg: F32
+  spot_outer_deg: F32
+  is_spot: U8
+  enabled: U8
+  cast_shadows: U8
+  reserved: U8
+end
+static_assert(sizeof[OsmEcsPointLight3D]() == 36, "OsmEcsPointLight3D ABI layout")
+
+@[repr(C)]
+struct OsmEcsRigidBody3D
+  shape: U8
+  motion_type: U8
+  is_trigger: U8
+  use_ccd: U8
+  lock_rot_x: U8
+  lock_rot_y: U8
+  lock_rot_z: U8
+  surface_type: U8
+  half_extents: OsmiumVec3
+  radius: F32
+  height: F32
+  mass: F32
+  friction: F32
+  restitution: F32
+  linear_damping: F32
+  angular_damping: F32
+  layer_mask: U32
+end
+static_assert(sizeof[OsmEcsRigidBody3D]() == 52, "OsmEcsRigidBody3D ABI layout")
+
+@[repr(C)]
+struct OsmEcsCharacter3D
+  radius: F32
+  height: F32
+  max_slope_deg: F32
+  step_up: F32
+  gravity_scale: F32
+  ground_normal: OsmiumVec3
+  velocity: OsmiumVec3
+  is_grounded: U8
+  is_crouching: U8
+  reserved: StaticArray[U8, 2]
+end
+static_assert(sizeof[OsmEcsCharacter3D]() == 48, "OsmEcsCharacter3D ABI layout")
+
+@[repr(C)]
+struct OsmEcsWaterVolume3D
+  surface_y: F64
+  half_extents: OsmiumVec3
+  buoyancy: F32
+  linear_drag: F32
+  angular_drag: F32
+  flow_velocity: OsmiumVec3
+  enabled: U32
+end
+static_assert(sizeof[OsmEcsWaterVolume3D]() == 48, "OsmEcsWaterVolume3D ABI layout")
+
+@[repr(C)]
+struct OsmEcsConstraint3DDesc
+  entity_a: U64
+  entity_b: U64
+  local_anchor_a: OsmiumVec3
+  local_anchor_b: OsmiumVec3
+  kind: U32
+  break_force: F32
+  break_torque: F32
+  flags: U32
+end
+static_assert(sizeof[OsmEcsConstraint3DDesc]() == 56, "OsmEcsConstraint3DDesc ABI layout")
+
+@[repr(C)]
+struct OsmEcsVehicleDesc3D
+  chassis_half_extents: OsmiumVec3
+  mass: F32
+  max_engine_torque: F32
+  max_rpm: F32
+  max_steer_deg: F32
+  suspension_min: F32
+  suspension_max: F32
+  suspension_freq: F32
+  suspension_damping: F32
+  wheel_radius: F32
+  wheel_width: F32
+  tire_grip: F32
+  wheelbase: F32
+  track_width: F32
+end
+static_assert(sizeof[OsmEcsVehicleDesc3D]() == 64, "OsmEcsVehicleDesc3D ABI layout")
+
+@[repr(C)]
+struct OsmEcsRagdollDesc3D
+  total_mass: F32
+  motor_stiffness: F32
+  motor_damping: F32
+  max_torque: F32
+  stumble_impulse_threshold: F32
+  get_up_delay_sec: F32
+end
+static_assert(sizeof[OsmEcsRagdollDesc3D]() == 24, "OsmEcsRagdollDesc3D ABI layout")
+
+@[repr(C)]
+struct OsmEcsEntityInfo3D
+  id: U64
+  parent_id: U64
+  transform: OsmiumTransform3D
+  name: StaticArray[U8, 64]
+  active: U8
+  has_mesh3d: U8
+  has_rigidbody3d: U8
+  has_character3d: U8
+  has_vehicle3d: U8
+  has_ragdoll3d: U8
+  has_light3d: U8
+  has_water3d: U8
+  has_terrain3d: U8
+  has_script: U8
+  reserved: StaticArray[U8, 6]
+end
+static_assert(sizeof[OsmEcsEntityInfo3D]() == 152, "OsmEcsEntityInfo3D ABI layout")
+
+@[repr(C)]
+struct OsmEcsGizmo3DState
+  mode: U32
+  hovered_axis: U32
+  active_axis: U32
+  snap_step: F32
+  draw_colliders: U8
+  draw_grid: U8
+  draw_ragdolls: U8
+  local_space: U8
+end
+static_assert(sizeof[OsmEcsGizmo3DState]() == 20, "OsmEcsGizmo3DState ABI layout")
+
+# Flat hierarchy node passed by propagate_hierarchy_3d (120 bytes)
+@[repr(C)]
+struct OsmiumEcsHierNode
+  parent_index: I32
+  resolved: U8
+  pad0: StaticArray[U8, 3]
+  local_pos: OsmiumVec3d
+  local_rot: OsmiumQuat
+  local_scale: OsmiumVec3
+  pad1: U32
+  world: OsmiumTransform3D
+end
+static_assert(sizeof[OsmiumEcsHierNode]() == 120, "OsmiumEcsHierNode ABI layout")
+
+# Flat C-ABI snapshot of all POD fields of an entity (952 bytes, zero hidden padding)
+@[repr(C)]
+struct OsmEcsEntityPod
+  id: U64
+  parent_id: U64
+  active: U8
+  has_sprite: U8
+  has_anim: U8
+  anim_loop: U8
+  has_rigidbody: U8
+  has_tilemap: U8
+  has_parallax: U8
+  has_particles: U8
+  has_script: U8
+  has_physics_filter: U8
+  has_point_light: U8
+  has_transform3d: U8
+  has_mesh3d: U8
+  has_terrain3d: U8
+  has_rigidbody3d: U8
+  has_character3d: U8
+  has_water3d: U8
+  has_point_light3d: U8
+  has_vehicle3d: U8
+  has_ragdoll3d: U8
+  pad_flags: StaticArray[U8, 4]
+  sprite_atlas_idx_plus_1: U32
+  anim_start_frame: U32
+  tilemap_atlas_idx_plus_1: U32
+  particle_atlas_idx_plus_1: U32
+  audio_idx_plus_1: U32
+  audio_clip_id: U32
+  lod1_mesh_id: U32
+  mesh_path_idx_plus_1: U32
+  mat_albedo_idx_plus_1: U32
+  mat_normal_idx_plus_1: U32
+  mat_mr_idx_plus_1: U32
+  mat_emissive_idx_plus_1: U32
+  terrain_splat_idx_plus_1: U32
+  pad_u32: U32
+  lod1_distance: F32
+  lod_max_draw_distance: F32
+  particle_emit_accum: F32
+  pad_f32: F32
+  terrain_layer_albedo_idx: StaticArray[U32, 4]
+  terrain_layer_normal_idx: StaticArray[U32, 4]
+  transform: OsmEcsTransform2D
+  sprite: OsmEcsSprite2D
+  anim_base_uv: OsmEcsRect
+  anim: OsmEcsSpriteAnim2D
+  rigidbody: OsmEcsRigidBody2D
+  physics_filter: OsmEcsPhysicsFilter2D
+  tilemap: OsmEcsTilemap2D
+  parallax: OsmEcsParallax2D
+  particle_emitter: OsmEcsParticleEmitter2D
+  point_light: OsmEcsPointLight2D
+  transform3d: OsmiumTransform3D
+  local_position3d: OsmiumVec3d
+  local_rotation3d: OsmiumQuat
+  local_scale3d: OsmiumVec3
+  pad_3d: U32
+  mesh3d: OsmEcsMeshRenderer3D
+  pad_mesh: U32
+  terrain3d: OsmiumTerrainChunk3D
+  rigidbody3d: OsmEcsRigidBody3D
+  point_light3d: OsmEcsPointLight3D
+  character3d: OsmEcsCharacter3D
+  water3d: OsmEcsWaterVolume3D
+  vehicle3d: OsmEcsVehicleDesc3D
+  ragdoll3d: OsmEcsRagdollDesc3D
+end
+static_assert(sizeof[OsmEcsEntityPod]() == 944, "OsmEcsEntityPod ABI layout")
+
+# ── Internal Dynamic Containers for Stateful OsmEcsWorld ──────────────────────
+
+@[repr(C)]
+struct OsmEcsStr
+  data: Ptr[U8]?
+  len: U32
+  pad0: U32
+end
+
+@[repr(C)]
+struct OsmEcsStrList
+  items: Ptr[OsmEcsStr]?
+  count: U32
+  cap: U32
+end
+
+@[repr(C)]
+struct OsmEcsAnimStateEntry
+  name: OsmEcsStr
+  state: OsmEcsAnimState2D
+end
+
+@[repr(C)]
+struct OsmEcsConstraintEntry
+  entity_a_name: OsmEcsStr
+  entity_b_name: OsmEcsStr
+  desc: OsmEcsConstraint3DDesc
+end
+
+@[repr(C)]
+struct OsmEcsConstraintList
+  items: Ptr[OsmEcsConstraintEntry]?
+  count: U32
+  cap: U32
+end
+
+@[repr(C)]
+struct OsmEcsEntity
+  pod: OsmEcsEntityPod
+  name: OsmEcsStr
+  sprite_region: OsmEcsStr
+  active_anim_state: OsmEcsStr
+  script_type: OsmEcsStr
+  pending_parent_name: OsmEcsStr
+  tilemap_tiles: Ptr[I32]?
+  tilemap_tile_count: U32
+  pad_tm: U32
+  terrain_heights: Ptr[F32]?
+  terrain_height_count: U32
+  pad_th: U32
+  anim_states: Ptr[OsmEcsAnimStateEntry]?
+  anim_state_count: U32
+  anim_state_cap: U32
+end
+
+@[repr(C)]
+struct OsmEcsIdSlot
+  key: U64
+  val: U32
+  occupied: U8
+  pad: StaticArray[U8, 3]
+end
+
+@[repr(C)]
+struct OsmEcsWorld
+  next_id: U64
+  entities: Ptr[OsmEcsEntity]?
+  entity_count: U32
+  entity_cap: U32
+  id_slots: Ptr[OsmEcsIdSlot]?
+  id_cap: U32
+  id_used: U32
+  scene_mode: U32
+  has_camera_follow: U8
+  editor_mode: U8
+  pad_w: StaticArray[U8, 2]
+  selected_entity: U64
+  camera: OsmEcsCamera2D
+  pad_c2d: U32
+  camera3d: OsmiumCamera3D
+  sun_light3d: OsmEcsDirectionalLight3D
+  gizmo3d: OsmEcsGizmo3DState
+  pad_giz: U32
+  camera_follow: OsmEcsCameraFollow2D
+  lighting: OsmEcsLightingConfig2D
+  pad_lgt: U32
+  scene_atlas_paths: OsmEcsStrList
+  scene_audio_paths: OsmEcsStrList
+  scene_3d_texture_paths: OsmEcsStrList
+  scene_3d_mesh_paths: OsmEcsStrList
+  scene_3d_constraints: OsmEcsConstraintList
+  batch_spawned: Ptr[U64]?
+  batch_spawned_count: U32
+  batch_spawned_cap: U32
+  batch_tex_paths: OsmEcsStrList
+  batch_mesh_paths: OsmEcsStrList
+  batch_audio_paths: OsmEcsStrList
+  batch_constraints: OsmEcsConstraintList
+  hier_nodes: Ptr[OsmiumEcsHierNode]?
+  hier_cap: U32
+  pad_h: U32
+end
+
+@[repr(C)]
+struct OsmEcsBufReader
+  data: Ptr[U8]
+  len: Usize
+  pos: Usize
+end
+
+# ── Existing Pure Math & Kernel Exports (Preserved) ───────────────────────────
+
+@[nogc]
+def osm_ecs_quat_conj(q: OsmiumQuat) -> OsmiumQuat
+  OsmiumQuat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+end
+
+@[nogc]
+@[export("osmium_h_ecs_sprite_anim_uv")]
+def osmium_h_ecs_sprite_anim_uv(
+  cols_in: U32,
+  rows_in: U32,
+  frame_count_in: U32,
+  start_frame: U32,
+  current_frame: U32,
+  base_x: F32,
+  base_y: F32,
+  base_w: F32,
+  base_h: F32,
+  out_uv: Ptr[F32]?
+) -> Void
+  if out_uv == nil return end
+  cols = cols_in
+  if cols < 1 cols = 1 end
+  rows = rows_in
+  if rows < 1 rows = 1 end
+  total = frame_count_in
+  if total < 1 total = 1 end
+
+  frame: U32 = 0
+  if start_frame == 0
+    frame = current_frame % total
+  else
+    local_f: U32 = 0
+    if current_frame >= start_frame
+      local_f = (current_frame - start_frame) % total
+    end
+    frame = start_frame + local_f
+  end
+
+  col = frame % cols
+  row = (frame / cols) % rows
+  bw = base_w
+  if bw <= 0.0.to_f32 bw = 1.0.to_f32 end
+  bh = base_h
+  if bh <= 0.0.to_f32 bh = 1.0.to_f32 end
+  cw = bw / cols.to_f32
+  ch = bh / rows.to_f32
+
+  o: Ptr[F32] = out_uv
+  o[0] = base_x + col.to_f32 * cw
+  o[1] = base_y + row.to_f32 * ch
+  o[2] = cw
+  o[3] = ch
+end
+
+@[nogc]
+@[export("osmium_h_ecs_compute_local_from_parent")]
+def osmium_h_ecs_compute_local_from_parent(
+  child_world: Ptr[OsmiumTransform3D]?,
+  parent_world: Ptr[OsmiumTransform3D]?,
+  out_local_pos: Ptr[OsmiumVec3d]?,
+  out_local_rot: Ptr[OsmiumQuat]?,
+  out_local_scale: Ptr[OsmiumVec3]?
+) -> Void
+  if child_world == nil or parent_world == nil return end
+  cw: Ptr[OsmiumTransform3D] = child_world
+  pw: Ptr[OsmiumTransform3D] = parent_world
+
+  if out_local_pos != nil
+    out_local_pos.* = OsmiumVec3d {
+      x: cw.world_position.x - pw.world_position.x,
+      y: cw.world_position.y - pw.world_position.y,
+      z: cw.world_position.z - pw.world_position.z
+    }
+  end
+  if out_local_rot != nil
+    inv_p = osm_ecs_quat_conj(osm_quat_normalize(pw.rotation))
+    out_local_rot.* = osm_quat_mul(inv_p, osm_quat_normalize(cw.rotation))
+  end
+  if out_local_scale != nil
+    eps: F32 = 0.0001.to_f32
+    sx = cw.scale.x
+    if osm_fabsf(pw.scale.x) > eps sx = cw.scale.x / pw.scale.x end
+    sy = cw.scale.y
+    if osm_fabsf(pw.scale.y) > eps sy = cw.scale.y / pw.scale.y end
+    sz = cw.scale.z
+    if osm_fabsf(pw.scale.z) > eps sz = cw.scale.z / pw.scale.z end
+    out_local_scale.* = OsmiumVec3 { x: sx, y: sy, z: sz }
+  end
+end
+
+@[nogc]
+def osm_ecs_resolve_node(nodes: Ptr[OsmiumEcsHierNode], count: U32, idx: U32, depth: I32) -> Void
+  iu = idx.to_usize
+  if nodes[iu].resolved != 0 or depth > 16
+    return
+  end
+  pidx = nodes[iu].parent_index
+  if pidx < 0 or pidx.to_u32 >= count
+    nodes[iu].resolved = 1
+    return
+  end
+  osm_ecs_resolve_node(nodes, count, pidx.to_u32, depth + 1)
+  pw = nodes[pidx.to_usize].world
+  scaled = OsmiumVec3 {
+    x: nodes[iu].local_pos.x.to_f32 * pw.scale.x,
+    y: nodes[iu].local_pos.y.to_f32 * pw.scale.y,
+    z: nodes[iu].local_pos.z.to_f32 * pw.scale.z
+  }
+  rotated = osm_quat_rotate_vec3(pw.rotation, scaled)
+  nodes[iu].world.world_position = OsmiumVec3d {
+    x: pw.world_position.x + rotated.x.to_f64,
+    y: pw.world_position.y + rotated.y.to_f64,
+    z: pw.world_position.z + rotated.z.to_f64
+  }
+  nodes[iu].world.rotation = osm_quat_normalize(osm_quat_mul(pw.rotation, nodes[iu].local_rot))
+  nodes[iu].world.scale = OsmiumVec3 {
+    x: pw.scale.x * nodes[iu].local_scale.x,
+    y: pw.scale.y * nodes[iu].local_scale.y,
+    z: pw.scale.z * nodes[iu].local_scale.z
+  }
+  nodes[iu].resolved = 1
+end
+
+@[nogc]
+@[export("osmium_h_ecs_propagate_hierarchy_3d")]
+def osmium_h_ecs_propagate_hierarchy_3d(nodes: Ptr[OsmiumEcsHierNode]?, count: U32) -> Void
+  if nodes == nil or count == 0 return end
+  ns: Ptr[OsmiumEcsHierNode] = nodes
+  i: U32 = 0
+  while i < count
+    if ns[i.to_usize].parent_index >= 0 and ns[i.to_usize].resolved == 0
+      osm_ecs_resolve_node(ns, count, i, 0)
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_ecs_reset_default_3d_camera")]
+def osmium_h_ecs_reset_default_3d_camera(out_cam: Ptr[OsmiumCamera3D]?) -> Void
+  if out_cam == nil return end
+  c = OsmiumCamera3D.zero()
+  c.position = OsmiumVec3d { x: 0.0, y: 4.5, z: 11.0 }
+  c.orbit_target = OsmiumVec3d { x: 0.0, y: 1.0, z: 0.0 }
+  c.yaw_rad = 0.0.to_f32
+  c.pitch_rad = -0.22.to_f32
+  c.fov_y_deg = 62.0.to_f32
+  c.near_z = 0.1.to_f32
+  c.far_z = 2500.0.to_f32
+  c.orbit_distance = 7.5.to_f32
+  c.exposure = 1.05.to_f32
+  c.fog_start = 95.0.to_f32
+  c.fog_density = 0.0022.to_f32
+  c.spring_arm_radius = 0.35.to_f32
+  c.mode = 0
+  c.sky_zenith = OsmiumColorRgba8 { r: 34, g: 86, b: 178, a: 255 }
+  c.sky_horizon = OsmiumColorRgba8 { r: 188, g: 214, b: 240, a: 255 }
+  c.fog_color = OsmiumColorRgba8 { r: 182, g: 206, b: 232, a: 255 }
+  out_cam.* = c
+end
+
+# ── Internal String, List, Hash Map & Error Helpers ───────────────────────────
+
+@[nogc]
+def osm_ecs_set_err(out_err: Ptr[U8]?, err_cap: Usize, msg: Ptr[U8]) -> Void
+  if out_err == nil or err_cap == 0 return end
+  dst: Ptr[U8] = out_err
+  n = osm_ecs_strlen(msg)
+  if n >= err_cap n = err_cap - 1 end
+  if n > 0
+    _ = osm_ecs_memcpy(dst, msg, n)
+  end
+  dst[n] = 0
+end
+
+@[nogc]
+def osm_ecs_set_err2(out_err: Ptr[U8]?, err_cap: Usize, a: Ptr[U8], b: Ptr[U8]) -> Void
+  if out_err == nil or err_cap == 0 return end
+  dst: Ptr[U8] = out_err
+  na = osm_ecs_strlen(a)
+  if na >= err_cap na = err_cap - 1 end
+  if na > 0 _ = osm_ecs_memcpy(dst, a, na) end
+  rem = (err_cap - 1) - na
+  nb = osm_ecs_strlen(b)
+  if nb > rem nb = rem end
+  if nb > 0 _ = osm_ecs_memcpy(&dst[na], b, nb) end
+  dst[na + nb] = 0
+end
+
+@[nogc]
+def osm_ecs_str_free(s: Ptr[OsmEcsStr]) -> Void
+  if s.data != nil
+    osm_ecs_free(s.data)
+    s.data = nil
+  end
+  s.len = 0
+end
+
+@[nogc]
+def osm_ecs_str_set_n(s: Ptr[OsmEcsStr], src_opt: Ptr[U8]?, len: U32) -> Void
+  osm_ecs_str_free(s)
+  if src_opt == nil or len == 0 return end
+  buf_opt = osm_ecs_malloc(len.to_usize + 1)
+  if buf_opt == nil return end
+  buf: Ptr[U8] = buf_opt
+  src: Ptr[U8] = src_opt
+  _ = osm_ecs_memcpy(buf, src, len.to_usize)
+  buf[len.to_usize] = 0
+  s.data = buf
+  s.len = len
+end
+
+@[nogc]
+def osm_ecs_str_set_cstr(s: Ptr[OsmEcsStr], cstr_opt: Ptr[U8]?) -> Void
+  if cstr_opt == nil
+    osm_ecs_str_free(s)
+    return
+  end
+  cstr: Ptr[U8] = cstr_opt
+  n = osm_ecs_strlen(cstr).to_u32
+  osm_ecs_str_set_n(s, cstr, n)
+end
+
+@[nogc]
+def osm_ecs_str_eq_cstr(s: OsmEcsStr, cstr: Ptr[U8], clen: U32) -> Bool
+  if s.len != clen return false end
+  if clen == 0 return true end
+  d_opt = s.data
+  if d_opt == nil return false end
+  d: Ptr[U8] = d_opt
+  osm_ecs_memcmp(d, cstr, clen.to_usize) == 0
+end
+
+@[nogc]
+def osm_ecs_str_eq_str(a: OsmEcsStr, b: OsmEcsStr) -> Bool
+  if a.len != b.len return false end
+  if a.len == 0 return true end
+  ad_opt = a.data
+  bd_opt = b.data
+  if ad_opt == nil or bd_opt == nil return false end
+  ad: Ptr[U8] = ad_opt
+  bd: Ptr[U8] = bd_opt
+  osm_ecs_memcmp(ad, bd, a.len.to_usize) == 0
+end
+
+@[nogc]
+def osm_ecs_str_set_entity_default_name(s: Ptr[OsmEcsStr], id: U64) -> Void
+  tmp = StaticArray[U8, 40].zero()
+  # "Entity_"
+  tmp[0] = 69; tmp[1] = 110; tmp[2] = 116; tmp[3] = 105; tmp[4] = 116; tmp[5] = 121; tmp[6] = 95
+  digits = StaticArray[U8, 24].zero()
+  dcnt: Usize = 0
+  v = id
+  if v == 0
+    digits[0] = 48
+    dcnt = 1
+  else
+    while v > 0
+      digits[dcnt] = (48 + (v % 10)).to_u8
+      v = v / 10
+      dcnt += 1
+    end
+  end
+  pos: Usize = 7
+  k = dcnt
+  while k > 0
+    k -= 1
+    tmp[pos] = digits[k]
+    pos += 1
+  end
+  tmp[pos] = 0
+  osm_ecs_str_set_n(s, &tmp[0], pos.to_u32)
+end
+
+@[nogc]
+def osm_ecs_strlist_clear(lst: Ptr[OsmEcsStrList]) -> Void
+  items_opt = lst.items
+  if items_opt != nil
+    items: Ptr[OsmEcsStr] = items_opt
+    i: U32 = 0
+    while i < lst.count
+      osm_ecs_str_free(&items[i.to_usize])
+      i += 1
+    end
+    osm_ecs_free(bitcast[Ptr[U8]?](items_opt))
+    lst.items = nil
+  end
+  lst.count = 0
+  lst.cap = 0
+end
+
+@[nogc]
+def osm_ecs_strlist_push_take(lst: Ptr[OsmEcsStrList], s: OsmEcsStr) -> Bool
+  if lst.count >= lst.cap
+    nc: U32 = 16
+    if lst.cap > 0 nc = lst.cap * 2 end
+    nb_opt = osm_ecs_realloc(bitcast[Ptr[U8]?](lst.items), nc.to_usize * sizeof[OsmEcsStr]())
+    if nb_opt == nil return false end
+    lst.items = bitcast[Ptr[OsmEcsStr]](nb_opt)
+    lst.cap = nc
+  end
+  items_opt = lst.items
+  if items_opt == nil return false end
+  items: Ptr[OsmEcsStr] = items_opt
+  items[lst.count.to_usize] = s
+  lst.count += 1
+  true
+end
+
+@[nogc]
+def osm_ecs_constraints_clear(lst: Ptr[OsmEcsConstraintList]) -> Void
+  items_opt = lst.items
+  if items_opt != nil
+    items: Ptr[OsmEcsConstraintEntry] = items_opt
+    i: U32 = 0
+    while i < lst.count
+      osm_ecs_str_free(&items[i.to_usize].entity_a_name)
+      osm_ecs_str_free(&items[i.to_usize].entity_b_name)
+      i += 1
+    end
+    osm_ecs_free(bitcast[Ptr[U8]?](items_opt))
+    lst.items = nil
+  end
+  lst.count = 0
+  lst.cap = 0
+end
+
+@[nogc]
+def osm_ecs_constraints_push_take(lst: Ptr[OsmEcsConstraintList], c: OsmEcsConstraintEntry) -> Bool
+  if lst.count >= lst.cap
+    nc: U32 = 16
+    if lst.cap > 0 nc = lst.cap * 2 end
+    nb_opt = osm_ecs_realloc(bitcast[Ptr[U8]?](lst.items), nc.to_usize * sizeof[OsmEcsConstraintEntry]())
+    if nb_opt == nil return false end
+    lst.items = bitcast[Ptr[OsmEcsConstraintEntry]](nb_opt)
+    lst.cap = nc
+  end
+  items_opt = lst.items
+  if items_opt == nil return false end
+  items: Ptr[OsmEcsConstraintEntry] = items_opt
+  items[lst.count.to_usize] = c
+  lst.count += 1
+  true
+end
+
+@[nogc]
+def osm_ecs_entity_free_heap(e: Ptr[OsmEcsEntity]) -> Void
+  osm_ecs_str_free(&e.name)
+  osm_ecs_str_free(&e.sprite_region)
+  osm_ecs_str_free(&e.active_anim_state)
+  osm_ecs_str_free(&e.script_type)
+  osm_ecs_str_free(&e.pending_parent_name)
+  if e.tilemap_tiles != nil
+    osm_ecs_free(bitcast[Ptr[U8]?](e.tilemap_tiles))
+    e.tilemap_tiles = nil
+  end
+  e.tilemap_tile_count = 0
+  if e.terrain_heights != nil
+    osm_ecs_free(bitcast[Ptr[U8]?](e.terrain_heights))
+    e.terrain_heights = nil
+  end
+  e.terrain_height_count = 0
+  as_opt = e.anim_states
+  if as_opt != nil
+    arr: Ptr[OsmEcsAnimStateEntry] = as_opt
+    i: U32 = 0
+    while i < e.anim_state_count
+      osm_ecs_str_free(&arr[i.to_usize].name)
+      i += 1
+    end
+    osm_ecs_free(bitcast[Ptr[U8]?](as_opt))
+    e.anim_states = nil
+  end
+  e.anim_state_count = 0
+  e.anim_state_cap = 0
+end
+
+@[nogc]
+def osm_ecs_entity_set_anim_state(e: Ptr[OsmEcsEntity], name_str: OsmEcsStr, st: OsmEcsAnimState2D) -> Void
+  if name_str.len == 0
+    s_tmp = name_str
+    osm_ecs_str_free(&s_tmp)
+    return
+  end
+  as_opt = e.anim_states
+  if as_opt != nil
+    arr: Ptr[OsmEcsAnimStateEntry] = as_opt
+    i: U32 = 0
+    while i < e.anim_state_count
+      if osm_ecs_str_eq_str(arr[i.to_usize].name, name_str)
+        arr[i.to_usize].state = st
+        s_tmp = name_str
+        osm_ecs_str_free(&s_tmp)
+        return
+      end
+      i += 1
+    end
+  end
+  if e.anim_state_count >= e.anim_state_cap
+    nc: U32 = 8
+    if e.anim_state_cap > 0 nc = e.anim_state_cap * 2 end
+    nb_opt = osm_ecs_realloc(bitcast[Ptr[U8]?](e.anim_states), nc.to_usize * sizeof[OsmEcsAnimStateEntry]())
+    if nb_opt == nil
+      s_tmp = name_str
+      osm_ecs_str_free(&s_tmp)
+      return
+    end
+    e.anim_states = bitcast[Ptr[OsmEcsAnimStateEntry]](nb_opt)
+    e.anim_state_cap = nc
+  end
+  as2_opt = e.anim_states
+  if as2_opt == nil return end
+  arr2: Ptr[OsmEcsAnimStateEntry] = as2_opt
+  arr2[e.anim_state_count.to_usize] = OsmEcsAnimStateEntry { name: name_str, state: st }
+  e.anim_state_count += 1
+end
+
+# ── Open-Addressing ID -> Dense Index Hash Map (Backward-Shift Delete) ────────
+
+@[nogc]
+def osm_ecs_hash_u64(k: U64) -> U64
+  h = (k ^ (k >> 30)) * 0xBF58476D1CE4E5B9
+  h = (h ^ (h >> 27)) * 0x94D049BB133111EB
+  h ^ (h >> 31)
+end
+
+@[nogc]
+def osm_ecs_map_rehash(w: Ptr[OsmEcsWorld], new_cap: U32) -> Bool
+  raw_opt = osm_ecs_calloc(new_cap.to_usize, sizeof[OsmEcsIdSlot]())
+  if raw_opt == nil return false end
+  nslots = bitcast[Ptr[OsmEcsIdSlot]](raw_opt)
+  mask = (new_cap - 1).to_u64
+
+  old_opt = w.id_slots
+  if old_opt != nil
+    old: Ptr[OsmEcsIdSlot] = old_opt
+    i: U32 = 0
+    while i < w.id_cap
+      if old[i.to_usize].occupied != 0
+        key = old[i.to_usize].key
+        pos = (osm_ecs_hash_u64(key) & mask).to_u32
+        while nslots[pos.to_usize].occupied != 0
+          pos = (pos + 1) & (new_cap - 1)
+        end
+        nslots[pos.to_usize] = old[i.to_usize]
+      end
+      i += 1
+    end
+    osm_ecs_free(bitcast[Ptr[U8]?](old_opt))
+  end
+  w.id_slots = nslots
+  w.id_cap = new_cap
+  true
+end
+
+@[nogc]
+def osm_ecs_map_set(w: Ptr[OsmEcsWorld], key: U64, val: U32) -> Void
+  if w.id_cap == 0 or (w.id_used + 1) * 10 >= w.id_cap * 7
+    nc: U32 = 64
+    if w.id_cap > 0 nc = w.id_cap * 2 end
+    if !osm_ecs_map_rehash(w, nc) return end
+  end
+  slots_opt = w.id_slots
+  if slots_opt == nil return end
+  slots: Ptr[OsmEcsIdSlot] = slots_opt
+  mask = w.id_cap - 1
+  pos = (osm_ecs_hash_u64(key) & mask.to_u64).to_u32
+  while slots[pos.to_usize].occupied != 0
+    if slots[pos.to_usize].key == key
+      slots[pos.to_usize].val = val
+      return
+    end
+    pos = (pos + 1) & mask
+  end
+  slots[pos.to_usize] = OsmEcsIdSlot { key: key, val: val, occupied: 1, pad: StaticArray[U8, 3].zero() }
+  w.id_used += 1
+end
+
+@[nogc]
+def osm_ecs_map_find(w: Ptr[OsmEcsWorld], key: U64) -> I32
+  if key == 0 or w.id_cap == 0 return -1 end
+  slots_opt = w.id_slots
+  if slots_opt == nil return -1 end
+  slots: Ptr[OsmEcsIdSlot] = slots_opt
+  mask = w.id_cap - 1
+  pos = (osm_ecs_hash_u64(key) & mask.to_u64).to_u32
+  while slots[pos.to_usize].occupied != 0
+    if slots[pos.to_usize].key == key
+      return slots[pos.to_usize].val.to_i32
+    end
+    pos = (pos + 1) & mask
+  end
+  -1
+end
+
+@[nogc]
+def osm_ecs_map_remove(w: Ptr[OsmEcsWorld], key: U64) -> Void
+  if key == 0 or w.id_cap == 0 return end
+  slots_opt = w.id_slots
+  if slots_opt == nil return end
+  slots: Ptr[OsmEcsIdSlot] = slots_opt
+  mask = w.id_cap - 1
+  pos = (osm_ecs_hash_u64(key) & mask.to_u64).to_u32
+  found = false
+  while slots[pos.to_usize].occupied != 0
+    if slots[pos.to_usize].key == key
+      found = true
+      break
+    end
+    pos = (pos + 1) & mask
+  end
+  if !found return end
+
+  # Backward-shift deletion to preserve probe chains without tombstones
+  hole = pos
+  cur = (hole + 1) & mask
+  while slots[cur.to_usize].occupied != 0
+    home = (osm_ecs_hash_u64(slots[cur.to_usize].key) & mask.to_u64).to_u32
+    # Check if hole lies cyclically in [home, cur)
+    dist_cur = (cur - home) & mask
+    dist_hole = (hole - home) & mask
+    if dist_hole < dist_cur
+      slots[hole.to_usize] = slots[cur.to_usize]
+      hole = cur
+    end
+    cur = (cur + 1) & mask
+  end
+  slots[hole.to_usize].occupied = 0
+  slots[hole.to_usize].key = 0
+  slots[hole.to_usize].val = 0
+  if w.id_used > 0 w.id_used -= 1 end
+end
+
+@[nogc]
+def osm_ecs_map_clear(w: Ptr[OsmEcsWorld]) -> Void
+  slots_opt = w.id_slots
+  if slots_opt != nil and w.id_cap > 0
+    _ = osm_ecs_memset(bitcast[Ptr[U8]](slots_opt), 0, w.id_cap.to_usize * sizeof[OsmEcsIdSlot]())
+  end
+  w.id_used = 0
+end
+
+# ── World Defaults & Lifecycle ────────────────────────────────────────────────
+
+@[nogc]
+def osm_ecs_reset_default_3d_state(w: Ptr[OsmEcsWorld]) -> Void
+  osmium_h_ecs_reset_default_3d_camera(&w.camera3d)
+
+  sun = OsmEcsDirectionalLight3D.zero()
+  sun.direction = osm_vec3_normalize(
+    OsmiumVec3 { x: -0.45.to_f32, y: -0.82.to_f32, z: -0.35.to_f32 },
+    OsmiumVec3 { x: 0.0.to_f32, y: -1.0.to_f32, z: 0.0.to_f32 }
+  )
+  sun.intensity = 3.2.to_f32
+  sun.color = OsmiumColorRgba8 { r: 255, g: 246, b: 230, a: 255 }
+  sun.ambient_color = OsmiumColorRgba8 { r: 135, g: 165, b: 210, a: 255 }
+  sun.ambient_intensity = 0.42.to_f32
+  sun.shadow_bias = 0.0012.to_f32
+  sun.shadow_distance = 300.0.to_f32
+  sun.shadows_enabled = 1
+  sun.cascade_count = 3
+  w.sun_light3d = sun
+
+  giz = OsmEcsGizmo3DState.zero()
+  giz.mode = 1
+  giz.snap_step = 0.25.to_f32
+  giz.draw_colliders = 0
+  giz.draw_grid = 1
+  giz.draw_ragdolls = 0
+  giz.local_space = 0
+  w.gizmo3d = giz
+end
+
+@[nogc]
+def osm_ecs_reset_default_lighting(w: Ptr[OsmEcsWorld]) -> Void
+  w.lighting = OsmEcsLightingConfig2D {
+    ambient_color: OsmiumColorRgba8 { r: 255, g: 255, b: 255, a: 255 },
+    ambient_intensity: 1.0.to_f32,
+    bloom_threshold: 0.85.to_f32,
+    bloom_intensity: 0.45.to_f32,
+    lighting_enabled: 0,
+    bloom_enabled: 0,
+    reserved: StaticArray[U8, 2].zero()
+  }
+end
+
+@[export("osmium_h_ecs_create")]
+@[nogc]
+def osmium_h_ecs_create() -> Ptr[Void]?
+  raw_opt = osm_ecs_calloc(1, sizeof[OsmEcsWorld]())
+  if raw_opt == nil return nil end
+  w = bitcast[Ptr[OsmEcsWorld]](raw_opt)
+  w.next_id = 1
+  w.camera = OsmEcsCamera2D {
+    position: OsmEcsVec2 { x: 0.0.to_f32, y: 0.0.to_f32 },
+    zoom: 1.0.to_f32,
+    rotation_rad: 0.0.to_f32,
+    clear_color: OsmiumColorRgba8 { r: 18, g: 22, b: 31, a: 255 }
+  }
+  osm_ecs_reset_default_lighting(w)
+  osm_ecs_reset_default_3d_state(w)
+  bitcast[Ptr[Void]?](w)
+end
+
+@[export("osmium_h_ecs_clear")]
+@[nogc]
+def osmium_h_ecs_clear(w_opt: Ptr[Void]?) -> Void
+  if w_opt == nil return end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  ents_opt = w.entities
+  if ents_opt != nil
+    ents: Ptr[OsmEcsEntity] = ents_opt
+    i: U32 = 0
+    while i < w.entity_count
+      osm_ecs_entity_free_heap(&ents[i.to_usize])
+      i += 1
+    end
+  end
+  w.entity_count = 0
+  osm_ecs_map_clear(w)
+  w.selected_entity = 0
+  w.has_camera_follow = 0
+  w.camera_follow = OsmEcsCameraFollow2D.zero()
+  osm_ecs_reset_default_lighting(w)
+  osm_ecs_strlist_clear(&w.scene_atlas_paths)
+  osm_ecs_strlist_clear(&w.scene_audio_paths)
+  osm_ecs_strlist_clear(&w.scene_3d_texture_paths)
+  osm_ecs_strlist_clear(&w.scene_3d_mesh_paths)
+  osm_ecs_constraints_clear(&w.scene_3d_constraints)
+  osm_ecs_reset_default_3d_state(w)
+end
+
+@[export("osmium_h_ecs_destroy_world")]
+@[nogc]
+def osmium_h_ecs_destroy_world(w_opt: Ptr[Void]?) -> Void
+  if w_opt == nil return end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  osmium_h_ecs_clear(w_opt)
+  if w.entities != nil
+    osm_ecs_free(bitcast[Ptr[U8]?](w.entities))
+    w.entities = nil
+  end
+  if w.id_slots != nil
+    osm_ecs_free(bitcast[Ptr[U8]?](w.id_slots))
+    w.id_slots = nil
+  end
+  if w.batch_spawned != nil
+    osm_ecs_free(bitcast[Ptr[U8]?](w.batch_spawned))
+    w.batch_spawned = nil
+  end
+  osm_ecs_strlist_clear(&w.batch_tex_paths)
+  osm_ecs_strlist_clear(&w.batch_mesh_paths)
+  osm_ecs_strlist_clear(&w.batch_audio_paths)
+  osm_ecs_constraints_clear(&w.batch_constraints)
+  if w.hier_nodes != nil
+    osm_ecs_free(bitcast[Ptr[U8]?](w.hier_nodes))
+    w.hier_nodes = nil
+  end
+  osm_ecs_free(bitcast[Ptr[U8]?](w))
+end
+
+# ── Direct World State Accessors ──────────────────────────────────────────────
+
+@[export("osmium_h_ecs_camera2d_ptr")]
+@[nogc]
+def osmium_h_ecs_camera2d_ptr(w_opt: Ptr[Void]?) -> Ptr[OsmEcsCamera2D]?
+  if w_opt == nil return nil end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  &w.camera
+end
+
+@[export("osmium_h_ecs_camera3d_ptr")]
+@[nogc]
+def osmium_h_ecs_camera3d_ptr(w_opt: Ptr[Void]?) -> Ptr[OsmiumCamera3D]?
+  if w_opt == nil return nil end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  &w.camera3d
+end
+
+@[export("osmium_h_ecs_sun_light3d_ptr")]
+@[nogc]
+def osmium_h_ecs_sun_light3d_ptr(w_opt: Ptr[Void]?) -> Ptr[OsmEcsDirectionalLight3D]?
+  if w_opt == nil return nil end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  &w.sun_light3d
+end
+
+@[export("osmium_h_ecs_gizmo3d_ptr")]
+@[nogc]
+def osmium_h_ecs_gizmo3d_ptr(w_opt: Ptr[Void]?) -> Ptr[OsmEcsGizmo3DState]?
+  if w_opt == nil return nil end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  &w.gizmo3d
+end
+
+@[export("osmium_h_ecs_camera_follow_ptr")]
+@[nogc]
+def osmium_h_ecs_camera_follow_ptr(w_opt: Ptr[Void]?) -> Ptr[OsmEcsCameraFollow2D]?
+  if w_opt == nil return nil end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  &w.camera_follow
+end
+
+@[export("osmium_h_ecs_lighting_ptr")]
+@[nogc]
+def osmium_h_ecs_lighting_ptr(w_opt: Ptr[Void]?) -> Ptr[OsmEcsLightingConfig2D]?
+  if w_opt == nil return nil end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  &w.lighting
+end
+
+@[export("osmium_h_ecs_get_scene_mode")]
+@[nogc]
+def osmium_h_ecs_get_scene_mode(w_opt: Ptr[Void]?) -> U32
+  if w_opt == nil return 0 end
+  bitcast[Ptr[OsmEcsWorld]](w_opt).scene_mode
+end
+
+@[export("osmium_h_ecs_set_scene_mode")]
+@[nogc]
+def osmium_h_ecs_set_scene_mode(w_opt: Ptr[Void]?, mode: U32) -> Void
+  if w_opt == nil return end
+  bitcast[Ptr[OsmEcsWorld]](w_opt).scene_mode = mode
+end
+
+@[export("osmium_h_ecs_get_has_camera_follow")]
+@[nogc]
+def osmium_h_ecs_get_has_camera_follow(w_opt: Ptr[Void]?) -> U8
+  if w_opt == nil return 0 end
+  bitcast[Ptr[OsmEcsWorld]](w_opt).has_camera_follow
+end
+
+@[export("osmium_h_ecs_set_has_camera_follow")]
+@[nogc]
+def osmium_h_ecs_set_has_camera_follow(w_opt: Ptr[Void]?, enabled: U8) -> Void
+  if w_opt == nil return end
+  bitcast[Ptr[OsmEcsWorld]](w_opt).has_camera_follow = enabled
+end
+
+@[export("osmium_h_ecs_get_selected_entity")]
+@[nogc]
+def osmium_h_ecs_get_selected_entity(w_opt: Ptr[Void]?) -> U64
+  if w_opt == nil return 0 end
+  bitcast[Ptr[OsmEcsWorld]](w_opt).selected_entity
+end
+
+@[export("osmium_h_ecs_set_selected_entity")]
+@[nogc]
+def osmium_h_ecs_set_selected_entity(w_opt: Ptr[Void]?, entity: U64) -> Void
+  if w_opt == nil return end
+  bitcast[Ptr[OsmEcsWorld]](w_opt).selected_entity = entity
+end
+
+@[export("osmium_h_ecs_get_editor_mode")]
+@[nogc]
+def osmium_h_ecs_get_editor_mode(w_opt: Ptr[Void]?) -> U8
+  if w_opt == nil return 0 end
+  bitcast[Ptr[OsmEcsWorld]](w_opt).editor_mode
+end
+
+@[export("osmium_h_ecs_set_editor_mode")]
+@[nogc]
+def osmium_h_ecs_set_editor_mode(w_opt: Ptr[Void]?, enabled: U8) -> Void
+  if w_opt == nil return end
+  bitcast[Ptr[OsmEcsWorld]](w_opt).editor_mode = enabled
+end
+
+# ── Entity Spawn, Destroy, Lookup, Listing & Hierarchy ────────────────────────
+
+@[nogc]
+def osm_ecs_init_entity_pod(pod: Ptr[OsmEcsEntityPod], id: U64) -> Void
+  _ = osm_ecs_memset(bitcast[Ptr[U8]](pod), 0, sizeof[OsmEcsEntityPod]())
+  pod.id = id
+  pod.active = 1
+  pod.anim_loop = 1
+  pod.transform.scale = OsmEcsVec2 { x: 1.0.to_f32, y: 1.0.to_f32 }
+  pod.anim_base_uv = OsmEcsRect { x: 0.0.to_f32, y: 0.0.to_f32, w: 1.0.to_f32, h: 1.0.to_f32 }
+  pod.parallax = OsmEcsParallax2D { factor_x: 1.0.to_f32, factor_y: 1.0.to_f32 }
+  pod.physics_filter.layer = 1
+  pod.physics_filter.mask = 0xFFFFFFFF
+  pod.point_light.color = OsmiumColorRgba8 { r: 255, g: 220, b: 175, a: 255 }
+  pod.point_light.intensity = 1.25.to_f32
+  pod.point_light.radius = 5.0.to_f32
+  pod.point_light.falloff = 1.5.to_f32
+  pod.point_light.enabled = 1
+  pod.transform3d.rotation = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  pod.transform3d.scale = OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+  pod.local_rotation3d = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  pod.local_scale3d = OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+end
+
+@[nogc]
+def osm_ecs_spawn_internal(w: Ptr[OsmEcsWorld], name_opt: Ptr[U8]?) -> I32
+  if w.entity_count >= w.entity_cap
+    nc: U32 = 32
+    if w.entity_cap > 0 nc = w.entity_cap * 2 end
+    nb_opt = osm_ecs_realloc(bitcast[Ptr[U8]?](w.entities), nc.to_usize * sizeof[OsmEcsEntity]())
+    if nb_opt == nil return -1 end
+    w.entities = bitcast[Ptr[OsmEcsEntity]](nb_opt)
+    w.entity_cap = nc
+  end
+  ents_opt = w.entities
+  if ents_opt == nil return -1 end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+
+  idx = w.entity_count
+  id = w.next_id
+  w.next_id += 1
+  ent = &ents[idx.to_usize]
+  _ = osm_ecs_memset(bitcast[Ptr[U8]](ent), 0, sizeof[OsmEcsEntity]())
+  osm_ecs_init_entity_pod(&ent.pod, id)
+
+  has_name = false
+  if name_opt != nil
+    np: Ptr[U8] = name_opt
+    if np[0] != 0
+      osm_ecs_str_set_cstr(&ent.name, np)
+      has_name = true
+    end
+  end
+  if !has_name
+    osm_ecs_str_set_entity_default_name(&ent.name, id)
+  end
+
+  osm_ecs_map_set(w, id, idx)
+  w.entity_count += 1
+  idx.to_i32
+end
+
+@[export("osmium_h_ecs_spawn")]
+@[nogc]
+def osmium_h_ecs_spawn(w_opt: Ptr[Void]?, name_opt: Ptr[U8]?) -> U64
+  if w_opt == nil return 0 end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  idx = osm_ecs_spawn_internal(w, name_opt)
+  if idx < 0 return 0 end
+  ents_opt = w.entities
+  if ents_opt == nil return 0 end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+  ents[idx.to_usize].pod.id
+end
+
+@[export("osmium_h_ecs_destroy_entity")]
+@[nogc]
+def osmium_h_ecs_destroy_entity(w_opt: Ptr[Void]?, entity: U64) -> I32
+  if w_opt == nil or entity == 0 return -1 end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  idx_i = osm_ecs_map_find(w, entity)
+  if idx_i < 0 return -1 end
+  if w.selected_entity == entity
+    w.selected_entity = 0
+  end
+  ents_opt = w.entities
+  if ents_opt == nil return -1 end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+
+  i: U32 = 0
+  while i < w.entity_count
+    if ents[i.to_usize].pod.parent_id == entity
+      ents[i.to_usize].pod.parent_id = 0
+    end
+    i += 1
+  end
+
+  idx = idx_i.to_u32
+  osm_ecs_entity_free_heap(&ents[idx.to_usize])
+  last = w.entity_count - 1
+  if idx != last
+    ents[idx.to_usize] = ents[last.to_usize]
+    osm_ecs_map_set(w, ents[idx.to_usize].pod.id, idx)
+  end
+  w.entity_count -= 1
+  osm_ecs_map_remove(w, entity)
+  idx_i
+end
+
+@[export("osmium_h_ecs_find_index")]
+@[nogc]
+def osmium_h_ecs_find_index(w_opt: Ptr[Void]?, entity: U64) -> I32
+  if w_opt == nil or entity == 0 return -1 end
+  osm_ecs_map_find(bitcast[Ptr[OsmEcsWorld]](w_opt), entity)
+end
+
+@[export("osmium_h_ecs_find_by_name")]
+@[nogc]
+def osmium_h_ecs_find_by_name(w_opt: Ptr[Void]?, name_opt: Ptr[U8]?) -> U64
+  if w_opt == nil or name_opt == nil return 0 end
+  np: Ptr[U8] = name_opt
+  if np[0] == 0 return 0 end
+  nlen = osm_ecs_strlen(np).to_u32
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  ents_opt = w.entities
+  if ents_opt == nil return 0 end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+  i: U32 = 0
+  while i < w.entity_count
+    if osm_ecs_str_eq_cstr(ents[i.to_usize].name, np, nlen)
+      return ents[i.to_usize].pod.id
+    end
+    i += 1
+  end
+  0
+end
+
+@[export("osmium_h_ecs_entity_count")]
+@[nogc]
+def osmium_h_ecs_entity_count(w_opt: Ptr[Void]?) -> U32
+  if w_opt == nil return 0 end
+  bitcast[Ptr[OsmEcsWorld]](w_opt).entity_count
+end
+
+@[export("osmium_h_ecs_get_entity_pod")]
+@[nogc]
+def osmium_h_ecs_get_entity_pod(w_opt: Ptr[Void]?, idx: U32, out_pod: Ptr[OsmEcsEntityPod]?) -> I32
+  if w_opt == nil or out_pod == nil return 0 end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  ents_opt = w.entities
+  if ents_opt == nil or idx >= w.entity_count return 0 end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+  out_pod.* = ents[idx.to_usize].pod
+  1
+end
+
+@[export("osmium_h_ecs_set_entity_3d_state")]
+@[nogc]
+def osmium_h_ecs_set_entity_3d_state(
+  w_opt: Ptr[Void]?, idx: U32,
+  parent_id: U64,
+  tx3: Ptr[OsmiumTransform3D]?,
+  lp: Ptr[OsmiumVec3d]?,
+  lr: Ptr[OsmiumQuat]?,
+  ls: Ptr[OsmiumVec3]?
+) -> Void
+  if w_opt == nil return end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  ents_opt = w.entities
+  if ents_opt == nil or idx >= w.entity_count return end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+  e = &ents[idx.to_usize]
+  e.pod.parent_id = parent_id
+  if tx3 != nil e.pod.transform3d = tx3.* end
+  if lp != nil e.pod.local_position3d = lp.* end
+  if lr != nil e.pod.local_rotation3d = lr.* end
+  if ls != nil e.pod.local_scale3d = ls.* end
+end
+
+@[export("osmium_h_ecs_get_entity_3d_state")]
+@[nogc]
+def osmium_h_ecs_get_entity_3d_state(
+  w_opt: Ptr[Void]?, idx: U32,
+  out_parent_id: Ptr[U64]?,
+  out_has_tx3: Ptr[U8]?,
+  out_tx3: Ptr[OsmiumTransform3D]?,
+  out_lp: Ptr[OsmiumVec3d]?,
+  out_lr: Ptr[OsmiumQuat]?,
+  out_ls: Ptr[OsmiumVec3]?
+) -> I32
+  if w_opt == nil return 0 end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  ents_opt = w.entities
+  if ents_opt == nil or idx >= w.entity_count return 0 end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+  e = &ents[idx.to_usize]
+  if out_parent_id != nil out_parent_id.* = e.pod.parent_id end
+  if out_has_tx3 != nil out_has_tx3.* = e.pod.has_transform3d end
+  if out_tx3 != nil out_tx3.* = e.pod.transform3d end
+  if out_lp != nil out_lp.* = e.pod.local_position3d end
+  if out_lr != nil out_lr.* = e.pod.local_rotation3d end
+  if out_ls != nil out_ls.* = e.pod.local_scale3d end
+  1
+end
+
+@[export("osmium_h_ecs_set_entity_summary")]
+@[nogc]
+def osmium_h_ecs_set_entity_summary(
+  w_opt: Ptr[Void]?, idx: U32,
+  active: U8, has_sprite: U8, has_rb: U8, has_script: U8,
+  has_anim: U8, has_tilemap: U8, has_particles: U8, has_parallax: U8,
+  has_mesh3d: U8, has_rb3d: U8, has_char3d: U8, has_veh3d: U8,
+  has_rag3d: U8, has_light3d: U8, has_water3d: U8, has_terrain3d: U8,
+  parent_id: U64,
+  tx2: Ptr[OsmEcsTransform2D]?,
+  tx3: Ptr[OsmiumTransform3D]?
+) -> Void
+  if w_opt == nil return end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  ents_opt = w.entities
+  if ents_opt == nil or idx >= w.entity_count return end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+  e = &ents[idx.to_usize]
+  e.pod.active = active
+  e.pod.has_sprite = has_sprite
+  e.pod.has_rigidbody = has_rb
+  e.pod.has_script = has_script
+  e.pod.has_anim = has_anim
+  e.pod.has_tilemap = has_tilemap
+  e.pod.has_particles = has_particles
+  e.pod.has_parallax = has_parallax
+  e.pod.has_mesh3d = has_mesh3d
+  e.pod.has_rigidbody3d = has_rb3d
+  e.pod.has_character3d = has_char3d
+  e.pod.has_vehicle3d = has_veh3d
+  e.pod.has_ragdoll3d = has_rag3d
+  e.pod.has_point_light3d = has_light3d
+  e.pod.has_water3d = has_water3d
+  e.pod.has_terrain3d = has_terrain3d
+  e.pod.parent_id = parent_id
+  if tx2 != nil e.pod.transform = tx2.* end
+  if tx3 != nil e.pod.transform3d = tx3.* end
+end
+
+@[export("osmium_h_ecs_get_entity_str")]
+@[nogc]
+def osmium_h_ecs_get_entity_str(w_opt: Ptr[Void]?, idx: U32, field_id: U32, out_len: Ptr[U32]?) -> Ptr[U8]?
+  if out_len != nil out_len.* = 0 end
+  if w_opt == nil return nil end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  ents_opt = w.entities
+  if ents_opt == nil or idx >= w.entity_count return nil end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+  e = &ents[idx.to_usize]
+  s = OsmEcsStr.zero()
+  if field_id == 0
+    s = e.name
+  elsif field_id == 1
+    s = e.sprite_region
+  elsif field_id == 2
+    s = e.active_anim_state
+  elsif field_id == 3
+    s = e.script_type
+  end
+  if out_len != nil out_len.* = s.len end
+  s.data
+end
+
+@[export("osmium_h_ecs_get_entity_tiles")]
+@[nogc]
+def osmium_h_ecs_get_entity_tiles(w_opt: Ptr[Void]?, idx: U32, out_count: Ptr[U32]?) -> Ptr[I32]?
+  if out_count != nil out_count.* = 0 end
+  if w_opt == nil return nil end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  ents_opt = w.entities
+  if ents_opt == nil or idx >= w.entity_count return nil end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+  if out_count != nil out_count.* = ents[idx.to_usize].tilemap_tile_count end
+  ents[idx.to_usize].tilemap_tiles
+end
+
+@[export("osmium_h_ecs_get_entity_terrain_heights")]
+@[nogc]
+def osmium_h_ecs_get_entity_terrain_heights(w_opt: Ptr[Void]?, idx: U32, out_count: Ptr[U32]?) -> Ptr[F32]?
+  if out_count != nil out_count.* = 0 end
+  if w_opt == nil return nil end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  ents_opt = w.entities
+  if ents_opt == nil or idx >= w.entity_count return nil end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+  if out_count != nil out_count.* = ents[idx.to_usize].terrain_height_count end
+  ents[idx.to_usize].terrain_heights
+end
+
+@[export("osmium_h_ecs_get_entity_anim_state_count")]
+@[nogc]
+def osmium_h_ecs_get_entity_anim_state_count(w_opt: Ptr[Void]?, idx: U32) -> U32
+  if w_opt == nil return 0 end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  ents_opt = w.entities
+  if ents_opt == nil or idx >= w.entity_count return 0 end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+  ents[idx.to_usize].anim_state_count
+end
+
+@[export("osmium_h_ecs_get_entity_anim_state")]
+@[nogc]
+def osmium_h_ecs_get_entity_anim_state(
+  w_opt: Ptr[Void]?, idx: U32, sidx: U32,
+  out_name: Ptr[Ptr[U8]?]?, out_name_len: Ptr[U32]?,
+  out_state: Ptr[OsmEcsAnimState2D]?
+) -> I32
+  if w_opt == nil return 0 end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  ents_opt = w.entities
+  if ents_opt == nil or idx >= w.entity_count return 0 end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+  e = &ents[idx.to_usize]
+  as_opt = e.anim_states
+  if as_opt == nil or sidx >= e.anim_state_count return 0 end
+  arr: Ptr[OsmEcsAnimStateEntry] = as_opt
+  if out_name != nil out_name.* = arr[sidx.to_usize].name.data end
+  if out_name_len != nil out_name_len.* = arr[sidx.to_usize].name.len end
+  if out_state != nil out_state.* = arr[sidx.to_usize].state end
+  1
+end
+
+@[export("osmium_h_ecs_set_parent")]
+@[nogc]
+def osmium_h_ecs_set_parent(w_opt: Ptr[Void]?, child: U64, parent: U64) -> I32
+  if w_opt == nil or child == 0 or child == parent return 0 end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  cidx = osm_ecs_map_find(w, child)
+  if cidx < 0 return 0 end
+  ents_opt = w.entities
+  if ents_opt == nil return 0 end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+
+  if parent != 0
+    pidx = osm_ecs_map_find(w, parent)
+    if pidx < 0 return 0 end
+    # Cycle detection
+    cur = parent
+    guard: U32 = 0
+    while cur != 0 and guard < 65536
+      if cur == child return 0 end
+      ci = osm_ecs_map_find(w, cur)
+      if ci < 0
+        cur = 0
+      else
+        cur = ents[ci.to_usize].pod.parent_id
+      end
+      guard += 1
+    end
+    osmium_h_ecs_compute_local_from_parent(
+      &ents[cidx.to_usize].pod.transform3d,
+      &ents[pidx.to_usize].pod.transform3d,
+      &ents[cidx.to_usize].pod.local_position3d,
+      &ents[cidx.to_usize].pod.local_rotation3d,
+      &ents[cidx.to_usize].pod.local_scale3d)
+  end
+  ents[cidx.to_usize].pod.parent_id = parent
+  ents[cidx.to_usize].pod.has_transform3d = 1
+  1
+end
+
+@[export("osmium_h_ecs_propagate_hierarchy_3d_world")]
+@[nogc]
+def osmium_h_ecs_propagate_hierarchy_3d_world(w_opt: Ptr[Void]?) -> Void
+  if w_opt == nil return end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  n = w.entity_count
+  if n == 0 return end
+  ents_opt = w.entities
+  if ents_opt == nil return end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+
+  any_parented = false
+  i: U32 = 0
+  while i < n
+    if ents[i.to_usize].pod.parent_id != 0
+      any_parented = true
+      break
+    end
+    i += 1
+  end
+  if !any_parented return end
+
+  if w.hier_cap < n
+    nb_opt = osm_ecs_realloc(bitcast[Ptr[U8]?](w.hier_nodes), n.to_usize * sizeof[OsmiumEcsHierNode]())
+    if nb_opt == nil return end
+    w.hier_nodes = bitcast[Ptr[OsmiumEcsHierNode]](nb_opt)
+    w.hier_cap = n
+  end
+  nodes_opt = w.hier_nodes
+  if nodes_opt == nil return end
+  nodes: Ptr[OsmiumEcsHierNode] = nodes_opt
+
+  i = 0
+  while i < n
+    e = &ents[i.to_usize]
+    pidx: I32 = -1
+    if e.pod.parent_id != 0
+      found_p = osm_ecs_map_find(w, e.pod.parent_id)
+      if found_p >= 0
+        pidx = found_p
+      else
+        e.pod.parent_id = 0
+      end
+    end
+    res_flag: U8 = 0
+    if pidx < 0 res_flag = 1 end
+    nodes[i.to_usize] = OsmiumEcsHierNode {
+      parent_index: pidx,
+      resolved: res_flag,
+      pad0: StaticArray[U8, 3].zero(),
+      local_pos: e.pod.local_position3d,
+      local_rot: e.pod.local_rotation3d,
+      local_scale: e.pod.local_scale3d,
+      pad1: 0,
+      world: e.pod.transform3d
+    }
+    i += 1
+  end
+
+  osmium_h_ecs_propagate_hierarchy_3d(nodes, n)
+
+  i = 0
+  while i < n
+    if nodes[i.to_usize].parent_index >= 0
+      ents[i.to_usize].pod.transform3d = nodes[i.to_usize].world
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def osm_ecs_copy_name64(dst: Ptr[U8], s: OsmEcsStr) -> Void
+  _ = osm_ecs_memset(dst, 0, 64)
+  d_opt = s.data
+  if d_opt == nil or s.len == 0 return end
+  d: Ptr[U8] = d_opt
+  n = s.len.to_usize
+  if n > 63 n = 63 end
+  _ = osm_ecs_memcpy(dst, d, n)
+  dst[n] = 0
+end
+
+@[export("osmium_h_ecs_list")]
+@[nogc]
+def osmium_h_ecs_list(w_opt: Ptr[Void]?, out_items_opt: Ptr[OsmEcsEntityInfo]?, max_items: U32) -> U32
+  if w_opt == nil return 0 end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  total = w.entity_count
+  if out_items_opt == nil or max_items == 0
+    return total
+  end
+  ents_opt = w.entities
+  if ents_opt == nil return 0 end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+  out_items: Ptr[OsmEcsEntityInfo] = out_items_opt
+  count = total
+  if max_items < count count = max_items end
+  i: U32 = 0
+  while i < count
+    e = &ents[i.to_usize]
+    dst = &out_items[i.to_usize]
+    _ = osm_ecs_memset(bitcast[Ptr[U8]](dst), 0, sizeof[OsmEcsEntityInfo]())
+    dst.id = e.pod.id
+    osm_ecs_copy_name64(&dst.name[0], e.name)
+    dst.has_sprite = e.pod.has_sprite
+    dst.has_rigidbody = e.pod.has_rigidbody
+    dst.has_script = e.pod.has_script
+    dst.active = e.pod.active
+    dst.has_anim = e.pod.has_anim
+    dst.has_tilemap = e.pod.has_tilemap
+    dst.has_particles = e.pod.has_particles
+    dst.has_parallax = e.pod.has_parallax
+    dst.transform = e.pod.transform
+    i += 1
+  end
+  count
+end
+
+@[export("osmium_h_ecs_list3d")]
+@[nogc]
+def osmium_h_ecs_list3d(w_opt: Ptr[Void]?, out_items_opt: Ptr[OsmEcsEntityInfo3D]?, max_items: U32) -> U32
+  if w_opt == nil return 0 end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  total = w.entity_count
+  if out_items_opt == nil or max_items == 0
+    return total
+  end
+  ents_opt = w.entities
+  if ents_opt == nil return 0 end
+  ents: Ptr[OsmEcsEntity] = ents_opt
+  out_items: Ptr[OsmEcsEntityInfo3D] = out_items_opt
+  count = total
+  if max_items < count count = max_items end
+  i: U32 = 0
+  while i < count
+    e = &ents[i.to_usize]
+    dst = &out_items[i.to_usize]
+    _ = osm_ecs_memset(bitcast[Ptr[U8]](dst), 0, sizeof[OsmEcsEntityInfo3D]())
+    dst.id = e.pod.id
+    dst.parent_id = e.pod.parent_id
+    dst.transform = e.pod.transform3d
+    osm_ecs_copy_name64(&dst.name[0], e.name)
+    dst.active = e.pod.active
+    dst.has_mesh3d = e.pod.has_mesh3d
+    dst.has_rigidbody3d = e.pod.has_rigidbody3d
+    dst.has_character3d = e.pod.has_character3d
+    dst.has_vehicle3d = e.pod.has_vehicle3d
+    dst.has_ragdoll3d = e.pod.has_ragdoll3d
+    dst.has_light3d = e.pod.has_point_light3d
+    dst.has_water3d = e.pod.has_water3d
+    dst.has_terrain3d = e.pod.has_terrain3d
+    dst.has_script = e.pod.has_script
+    i += 1
+  end
+  count
+end
+
+@[export("osmium_h_ecs_apply_anim_state")]
+@[nogc]
+def osmium_h_ecs_apply_anim_state(
+  st_opt: Ptr[OsmEcsAnimState2D]?,
+  base_uv_opt: Ptr[OsmEcsRect]?,
+  has_sprite: U8,
+  out_anim_opt: Ptr[OsmEcsSpriteAnim2D]?,
+  out_start_frame: Ptr[U32]?,
+  out_loop: Ptr[U8]?,
+  out_sprite_uv_opt: Ptr[OsmEcsRect]?
+) -> Void
+  if st_opt == nil or out_anim_opt == nil return end
+  st = st_opt.*
+  fc = st.frame_count
+  if fc < 1 fc = 1 end
+  cols = st.cols
+  if cols < 1 cols = 1 end
+  rows = st.rows
+  if rows < 1 rows = 1 end
+  anim = out_anim_opt.*
+  anim.frame_count = fc
+  anim.current_frame = st.start_frame
+  anim.cols = cols
+  anim.rows = rows
+  anim.fps = st.fps
+  anim.timer = 0.0.to_f32
+  anim.playing = 1
+  out_anim_opt.* = anim
+  if out_start_frame != nil out_start_frame.* = st.start_frame end
+  if out_loop != nil
+    if st.loop != 0 out_loop.* = 1 else out_loop.* = 0 end
+  end
+  if has_sprite != 0 and base_uv_opt != nil and out_sprite_uv_opt != nil
+    buv = base_uv_opt.*
+    uv = StaticArray[F32, 4].zero()
+    osmium_h_ecs_sprite_anim_uv(
+      cols, rows, fc, st.start_frame, st.start_frame,
+      buv.x, buv.y, buv.w, buv.h, &uv[0])
+    out_sprite_uv_opt.* = OsmEcsRect { x: uv[0], y: uv[1], w: uv[2], h: uv[3] }
+  end
+end
+
+@[nogc]
+def osm_ecs_play_anim_state_on_ent(e: Ptr[OsmEcsEntity], state_name: OsmEcsStr) -> Bool
+  if state_name.len == 0 return false end
+  as_opt = e.anim_states
+  if as_opt == nil return false end
+  arr: Ptr[OsmEcsAnimStateEntry] = as_opt
+  i: U32 = 0
+  while i < e.anim_state_count
+    if osm_ecs_str_eq_str(arr[i.to_usize].name, state_name)
+      if osm_ecs_str_eq_str(e.active_anim_state, state_name) and e.pod.has_anim != 0 and e.pod.anim.playing != 0
+        return true
+      end
+      osm_ecs_str_set_n(&e.active_anim_state, arr[i.to_usize].name.data, arr[i.to_usize].name.len)
+      e.pod.has_anim = 1
+      st = arr[i.to_usize].state
+      osmium_h_ecs_apply_anim_state(
+        &st, &e.pod.anim_base_uv, e.pod.has_sprite,
+        &e.pod.anim, &e.pod.anim_start_frame, &e.pod.anim_loop, &e.pod.sprite.uv_rect)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+# ── Binary .oscene v1-v5 (2D / 3D / Additive Cell) Parser & Loader ────────────
+
+@[nogc]
+def osm_br_read(r: Ptr[OsmEcsBufReader], dst: Ptr[U8], n: Usize) -> Bool
+  if n > r.len - r.pos return false end
+  if n > 0
+    _ = osm_ecs_memcpy(dst, &r.data[r.pos], n)
+    r.pos += n
+  end
+  true
+end
+
+@[nogc]
+def osm_br_read_u8(r: Ptr[OsmEcsBufReader], out: Ptr[U8]) -> Bool
+  osm_br_read(r, out, 1)
+end
+
+@[nogc]
+def osm_br_read_u32(r: Ptr[OsmEcsBufReader], out: Ptr[U32]) -> Bool
+  osm_br_read(r, bitcast[Ptr[U8]](out), 4)
+end
+
+@[nogc]
+def osm_br_read_f32(r: Ptr[OsmEcsBufReader], out: Ptr[F32]) -> Bool
+  osm_br_read(r, bitcast[Ptr[U8]](out), 4)
+end
+
+@[nogc]
+def osm_br_read_str(r: Ptr[OsmEcsBufReader], max_len: U32, out_s: Ptr[OsmEcsStr]) -> Bool
+  out_s.data = nil
+  out_s.len = 0
+  slen: U32 = 0
+  if !osm_br_read_u32(r, &slen) or slen > max_len
+    return false
+  end
+  if slen.to_usize > r.len - r.pos
+    return false
+  end
+  if slen > 0
+    buf_opt = osm_ecs_malloc(slen.to_usize + 1)
+    if buf_opt == nil return false end
+    buf: Ptr[U8] = buf_opt
+    _ = osm_ecs_memcpy(buf, &r.data[r.pos], slen.to_usize)
+    buf[slen.to_usize] = 0
+    r.pos += slen.to_usize
+    out_s.data = buf
+    out_s.len = slen
+  end
+  true
+end
+
+@[nogc]
+def osm_br_read_path_table(
+  r: Ptr[OsmEcsBufReader],
+  max_count: U32,
+  dst: Ptr[OsmEcsStrList],
+  label: Ptr[U8],
+  out_err: Ptr[U8]?, err_cap: Usize
+) -> Bool
+  n: U32 = 0
+  if !osm_br_read_u32(r, &n) or n > max_count
+    osm_ecs_set_err2(out_err, err_cap, "Invalid path table count: ".cstr, label)
+    return false
+  end
+  i: U32 = 0
+  while i < n
+    s = OsmEcsStr.zero()
+    if !osm_br_read_str(r, 1024, &s)
+      osm_ecs_str_free(&s)
+      osm_ecs_set_err2(out_err, err_cap, "Corrupt path in .oscene: ".cstr, label)
+      return false
+    end
+    if !osm_ecs_strlist_push_take(dst, s)
+      osm_ecs_str_free(&s)
+      osm_ecs_set_err(out_err, err_cap, "Out of memory reading path table.".cstr)
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def osm_ecs_batch_push_id(w: Ptr[OsmEcsWorld], eid: U64) -> Void
+  if w.batch_spawned_count >= w.batch_spawned_cap
+    nc: U32 = 32
+    if w.batch_spawned_cap > 0 nc = w.batch_spawned_cap * 2 end
+    nb_opt = osm_ecs_realloc(bitcast[Ptr[U8]?](w.batch_spawned), nc.to_usize * 8)
+    if nb_opt == nil return end
+    w.batch_spawned = bitcast[Ptr[U64]](nb_opt)
+    w.batch_spawned_cap = nc
+  end
+  arr_opt = w.batch_spawned
+  if arr_opt == nil return end
+  arr: Ptr[U64] = arr_opt
+  arr[w.batch_spawned_count.to_usize] = eid
+  w.batch_spawned_count += 1
+end
+
+@[nogc]
+def osm_ecs_load_oscene_3d(
+  w: Ptr[OsmEcsWorld],
+  r: Ptr[OsmEcsBufReader],
+  additive: Bool,
+  out_err: Ptr[U8]?, err_cap: Usize
+) -> I32
+  cam3 = OsmiumCamera3D.zero()
+  sun = OsmEcsDirectionalLight3D.zero()
+  if !osm_br_read(r, bitcast[Ptr[U8]](&cam3), sizeof[OsmiumCamera3D]()) or \
+     !osm_br_read(r, bitcast[Ptr[U8]](&sun), sizeof[OsmEcsDirectionalLight3D]())
+    osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading 3D camera/sun header in .oscene v5.".cstr)
+    return 0
+  end
+
+  tex_paths = OsmEcsStrList.zero()
+  mesh_paths = OsmEcsStrList.zero()
+  audio_paths = OsmEcsStrList.zero()
+  if !osm_br_read_path_table(r, 2048, &tex_paths, "texture3d".cstr, out_err, err_cap) or \
+     !osm_br_read_path_table(r, 2048, &mesh_paths, "mesh3d".cstr, out_err, err_cap) or \
+     !osm_br_read_path_table(r, 2048, &audio_paths, "audio3d".cstr, out_err, err_cap)
+    osm_ecs_strlist_clear(&tex_paths)
+    osm_ecs_strlist_clear(&mesh_paths)
+    osm_ecs_strlist_clear(&audio_paths)
+    return 0
+  end
+
+  entity_count: U32 = 0
+  if !osm_br_read_u32(r, &entity_count) or entity_count > 65536
+    osm_ecs_strlist_clear(&tex_paths)
+    osm_ecs_strlist_clear(&mesh_paths)
+    osm_ecs_strlist_clear(&audio_paths)
+    osm_ecs_set_err(out_err, err_cap, "Invalid entity count in .oscene v5.".cstr)
+    return 0
+  end
+
+  w.batch_spawned_count = 0
+  osm_ecs_strlist_clear(&w.batch_tex_paths)
+  osm_ecs_strlist_clear(&w.batch_mesh_paths)
+  osm_ecs_strlist_clear(&w.batch_audio_paths)
+  osm_ecs_constraints_clear(&w.batch_constraints)
+
+  if !additive
+    osmium_h_ecs_clear(bitcast[Ptr[Void]?](w))
+    w.scene_mode = 1
+    w.camera3d = cam3
+    w.sun_light3d = sun
+    w.scene_3d_texture_paths = tex_paths
+    w.scene_3d_mesh_paths = mesh_paths
+    w.scene_audio_paths = audio_paths
+  else
+    w.scene_mode = 1
+    w.batch_tex_paths = tex_paths
+    w.batch_mesh_paths = mesh_paths
+    w.batch_audio_paths = audio_paths
+  end
+
+  i: U32 = 0
+  while i < entity_count
+    ename = OsmEcsStr.zero()
+    pname = OsmEcsStr.zero()
+    tx3 = OsmiumTransform3D.zero()
+    if !osm_br_read_str(r, 256, &ename) or !osm_br_read_str(r, 256, &pname) or \
+       !osm_br_read(r, bitcast[Ptr[U8]](&tx3), sizeof[OsmiumTransform3D]())
+      osm_ecs_str_free(&ename)
+      osm_ecs_str_free(&pname)
+      osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading 3D entity header in .oscene v5.".cstr)
+      return 0
+    end
+
+    has_mesh: U8 = 0
+    mr = OsmEcsMeshRenderer3D.zero()
+    mesh_idx: U32 = 0; alb_idx: U32 = 0; norm_idx: U32 = 0; mr_idx: U32 = 0; em_idx: U32 = 0
+    if !osm_br_read_u8(r, &has_mesh)
+      osm_ecs_str_free(&ename); osm_ecs_str_free(&pname)
+      return 0
+    end
+    if has_mesh != 0
+      if !osm_br_read(r, bitcast[Ptr[U8]](&mr), sizeof[OsmEcsMeshRenderer3D]()) or \
+         !osm_br_read_u32(r, &mesh_idx) or !osm_br_read_u32(r, &alb_idx) or \
+         !osm_br_read_u32(r, &norm_idx) or !osm_br_read_u32(r, &mr_idx) or !osm_br_read_u32(r, &em_idx)
+        osm_ecs_str_free(&ename); osm_ecs_str_free(&pname)
+        osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading MeshRenderer3D in .oscene v5.".cstr)
+        return 0
+      end
+    end
+
+    has_terrain: U8 = 0
+    tc = OsmiumTerrainChunk3D.zero()
+    t_splat: U32 = 0
+    t_alb = StaticArray[U32, 4].zero()
+    t_norm = StaticArray[U32, 4].zero()
+    t_heights: Ptr[F32]? = nil
+    hcount: U32 = 0
+    if !osm_br_read_u8(r, &has_terrain)
+      osm_ecs_str_free(&ename); osm_ecs_str_free(&pname)
+      return 0
+    end
+    if has_terrain != 0
+      if !osm_br_read(r, bitcast[Ptr[U8]](&tc), sizeof[OsmiumTerrainChunk3D]()) or \
+         !osm_br_read_u32(r, &t_splat) or \
+         !osm_br_read(r, bitcast[Ptr[U8]](&t_alb[0]), 16) or \
+         !osm_br_read(r, bitcast[Ptr[U8]](&t_norm[0]), 16) or \
+         !osm_br_read_u32(r, &hcount) or hcount > 1048576
+        osm_ecs_str_free(&ename); osm_ecs_str_free(&pname)
+        osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading TerrainChunk3D in .oscene v5.".cstr)
+        return 0
+      end
+      if hcount > 0
+        hbuf_opt = osm_ecs_malloc(hcount.to_usize * 4)
+        if hbuf_opt == nil or !osm_br_read(r, hbuf_opt, hcount.to_usize * 4)
+          if hbuf_opt != nil osm_ecs_free(hbuf_opt) end
+          osm_ecs_str_free(&ename); osm_ecs_str_free(&pname)
+          osm_ecs_set_err(out_err, err_cap, "Truncated TerrainChunk3D heights in .oscene v5.".cstr)
+          return 0
+        end
+        t_heights = bitcast[Ptr[F32]](hbuf_opt)
+      end
+    end
+
+    has_rb: U8 = 0; rb3 = OsmEcsRigidBody3D.zero()
+    has_char: U8 = 0; ch3 = OsmEcsCharacter3D.zero()
+    has_water: U8 = 0; water3 = OsmEcsWaterVolume3D.zero()
+    has_light: U8 = 0; light3 = OsmEcsPointLight3D.zero()
+    has_veh: U8 = 0; veh3 = OsmEcsVehicleDesc3D.zero()
+    has_rag: U8 = 0; rag3 = OsmEcsRagdollDesc3D.zero()
+    script_type = OsmEcsStr.zero()
+    audio_idx: U32 = 0
+
+    ok_tail = osm_br_read_u8(r, &has_rb)
+    if ok_tail and has_rb != 0 ok_tail = osm_br_read(r, bitcast[Ptr[U8]](&rb3), sizeof[OsmEcsRigidBody3D]()) end
+    if ok_tail ok_tail = osm_br_read_u8(r, &has_char) end
+    if ok_tail and has_char != 0 ok_tail = osm_br_read(r, bitcast[Ptr[U8]](&ch3), sizeof[OsmEcsCharacter3D]()) end
+    if ok_tail ok_tail = osm_br_read_u8(r, &has_water) end
+    if ok_tail and has_water != 0 ok_tail = osm_br_read(r, bitcast[Ptr[U8]](&water3), sizeof[OsmEcsWaterVolume3D]()) end
+    if ok_tail ok_tail = osm_br_read_u8(r, &has_light) end
+    if ok_tail and has_light != 0 ok_tail = osm_br_read(r, bitcast[Ptr[U8]](&light3), sizeof[OsmEcsPointLight3D]()) end
+    if ok_tail ok_tail = osm_br_read_u8(r, &has_veh) end
+    if ok_tail and has_veh != 0 ok_tail = osm_br_read(r, bitcast[Ptr[U8]](&veh3), sizeof[OsmEcsVehicleDesc3D]()) end
+    if ok_tail ok_tail = osm_br_read_u8(r, &has_rag) end
+    if ok_tail and has_rag != 0 ok_tail = osm_br_read(r, bitcast[Ptr[U8]](&rag3), sizeof[OsmEcsRagdollDesc3D]()) end
+    if ok_tail ok_tail = osm_br_read_str(r, 256, &script_type) end
+    if ok_tail ok_tail = osm_br_read_u32(r, &audio_idx) end
+    if !ok_tail
+      osm_ecs_str_free(&ename); osm_ecs_str_free(&pname); osm_ecs_str_free(&script_type)
+      if t_heights != nil osm_ecs_free(bitcast[Ptr[U8]?](t_heights)) end
+      osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading 3D physics/script components in .oscene v5.".cstr)
+      return 0
+    end
+
+    idx_i = osm_ecs_spawn_internal(w, ename.data)
+    osm_ecs_str_free(&ename)
+    if idx_i >= 0
+      ents_opt = w.entities
+      if ents_opt != nil
+        ents: Ptr[OsmEcsEntity] = ents_opt
+        e = &ents[idx_i.to_usize]
+        e.pending_parent_name = pname
+        e.pod.has_transform3d = 1
+        e.pod.transform3d = tx3
+        e.pod.local_position3d = tx3.world_position
+        e.pod.local_rotation3d = tx3.rotation
+        e.pod.local_scale3d = tx3.scale
+        if has_mesh != 0
+          e.pod.has_mesh3d = 1
+          e.pod.mesh3d = mr
+          e.pod.mesh_path_idx_plus_1 = mesh_idx
+          e.pod.mat_albedo_idx_plus_1 = alb_idx
+          e.pod.mat_normal_idx_plus_1 = norm_idx
+          e.pod.mat_mr_idx_plus_1 = mr_idx
+          e.pod.mat_emissive_idx_plus_1 = em_idx
+        end
+        if has_terrain != 0
+          e.pod.has_terrain3d = 1
+          e.pod.terrain3d = tc
+          e.pod.terrain_splat_idx_plus_1 = t_splat
+          e.pod.terrain_layer_albedo_idx = t_alb
+          e.pod.terrain_layer_normal_idx = t_norm
+          e.terrain_heights = t_heights
+          e.terrain_height_count = hcount
+        else
+          if t_heights != nil osm_ecs_free(bitcast[Ptr[U8]?](t_heights)) end
+        end
+        if has_rb != 0 e.pod.has_rigidbody3d = 1; e.pod.rigidbody3d = rb3 end
+        if has_char != 0 e.pod.has_character3d = 1; e.pod.character3d = ch3 end
+        if has_water != 0 e.pod.has_water3d = 1; e.pod.water3d = water3 end
+        if has_light != 0 e.pod.has_point_light3d = 1; e.pod.point_light3d = light3 end
+        if has_veh != 0 e.pod.has_vehicle3d = 1; e.pod.vehicle3d = veh3 end
+        if has_rag != 0 e.pod.has_ragdoll3d = 1; e.pod.ragdoll3d = rag3 end
+        if script_type.len > 0
+          e.pod.has_script = 1
+          e.script_type = script_type
+        else
+          osm_ecs_str_free(&script_type)
+        end
+        e.pod.audio_idx_plus_1 = audio_idx
+        osm_ecs_batch_push_id(w, e.pod.id)
+      else
+        osm_ecs_str_free(&pname); osm_ecs_str_free(&script_type)
+        if t_heights != nil osm_ecs_free(bitcast[Ptr[U8]?](t_heights)) end
+      end
+    else
+      osm_ecs_str_free(&pname); osm_ecs_str_free(&script_type)
+      if t_heights != nil osm_ecs_free(bitcast[Ptr[U8]?](t_heights)) end
+    end
+    i += 1
+  end
+
+  constraint_count: U32 = 0
+  if !osm_br_read_u32(r, &constraint_count) or constraint_count > 16384
+    osm_ecs_set_err(out_err, err_cap, "Invalid constraint count in .oscene v5.".cstr)
+    return 0
+  end
+  loaded_constraints = OsmEcsConstraintList.zero()
+  ci: U32 = 0
+  while ci < constraint_count
+    ce = OsmEcsConstraintEntry.zero()
+    if !osm_br_read_str(r, 256, &ce.entity_a_name) or \
+       !osm_br_read_str(r, 256, &ce.entity_b_name) or \
+       !osm_br_read(r, bitcast[Ptr[U8]](&ce.desc), sizeof[OsmEcsConstraint3DDesc]())
+      osm_ecs_str_free(&ce.entity_a_name)
+      osm_ecs_str_free(&ce.entity_b_name)
+      osm_ecs_constraints_clear(&loaded_constraints)
+      osm_ecs_set_err(out_err, err_cap, "Corrupt constraint entry in .oscene v5.".cstr)
+      return 0
+    end
+    if !osm_ecs_constraints_push_take(&loaded_constraints, ce)
+      osm_ecs_str_free(&ce.entity_a_name)
+      osm_ecs_str_free(&ce.entity_b_name)
+      osm_ecs_constraints_clear(&loaded_constraints)
+      return 0
+    end
+    ci += 1
+  end
+
+  if !additive
+    w.scene_3d_constraints = loaded_constraints
+  else
+    w.batch_constraints = loaded_constraints
+  end
+
+  # Resolve hierarchical parent links by name within this loaded batch
+  batch_opt = w.batch_spawned
+  ents_opt2 = w.entities
+  if batch_opt != nil and ents_opt2 != nil
+    batch: Ptr[U64] = batch_opt
+    ents2: Ptr[OsmEcsEntity] = ents_opt2
+    bi: U32 = 0
+    while bi < w.batch_spawned_count
+      eidx = osm_ecs_map_find(w, batch[bi.to_usize])
+      if eidx >= 0
+        rec = &ents2[eidx.to_usize]
+        if rec.pending_parent_name.len > 0
+          pid: U64 = 0
+          bj: U32 = 0
+          while bj < w.batch_spawned_count
+            cand = batch[bj.to_usize]
+            cidx = osm_ecs_map_find(w, cand)
+            if cidx >= 0 and osm_ecs_str_eq_str(ents2[cidx.to_usize].name, rec.pending_parent_name)
+              pid = cand
+              break
+            end
+            bj += 1
+          end
+          if pid != 0 and pid != rec.pod.id
+            rec.pod.parent_id = pid
+          end
+          osm_ecs_str_free(&rec.pending_parent_name)
+        end
+      end
+      bi += 1
+    end
+  end
+  1
+end
+
+@[export("osmium_h_ecs_load_oscene")]
+@[nogc]
+def osmium_h_ecs_load_oscene(
+  w_opt: Ptr[Void]?,
+  path_opt: Ptr[U8]?,
+  out_err: Ptr[U8]?, err_cap: Usize
+) -> I32
+  if w_opt == nil
+    osm_ecs_set_err(out_err, err_cap, "Null ECS world handle.".cstr)
+    return 0
+  end
+  if path_opt == nil
+    osm_ecs_set_err(out_err, err_cap, "Empty scene path.".cstr)
+    return 0
+  end
+  path: Ptr[U8] = path_opt
+  if path[0] == 0
+    osm_ecs_set_err(out_err, err_cap, "Empty scene path.".cstr)
+    return 0
+  end
+
+  raw_opt: Ptr[U8]? = nil
+  raw_len: Usize = 0
+  if osm_ecs_read_file_bytes(path, &raw_opt, &raw_len) == 0
+    osm_ecs_set_err2(out_err, err_cap, "Unable to open scene file: ".cstr, path)
+    return 0
+  end
+  raw_val = raw_opt
+  if raw_val == nil
+    osm_ecs_set_err2(out_err, err_cap, "Unable to open scene file: ".cstr, path)
+    return 0
+  end
+  raw = bitcast[Ptr[U8]]((&raw_opt).volatile_load())
+  r = OsmEcsBufReader { data: raw, len: raw_len, pos: 0 }
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+
+  magic = StaticArray[U8, 4].zero()
+  version: U32 = 0
+  if !osm_br_read(&r, &magic[0], 4) or osm_ecs_memcmp(&magic[0], "ORSC".cstr, 4) != 0 or \
+     !osm_br_read_u32(&r, &version) or version < 1 or version > 5
+    osm_ecs_free(raw_opt)
+    osm_ecs_set_err(out_err, err_cap, "Invalid or unsupported .oscene header.".cstr)
+    return 0
+  end
+
+  if version >= 5
+    mode_byte: U8 = 0
+    if !osm_br_read_u8(&r, &mode_byte)
+      osm_ecs_free(raw_opt)
+      osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading .oscene v5 scene mode.".cstr)
+      return 0
+    end
+    if mode_byte == 1
+      res3d = osm_ecs_load_oscene_3d(w, &r, false, out_err, err_cap)
+      osm_ecs_free(raw_opt)
+      return res3d
+    end
+    w.scene_mode = 0
+  else
+    w.scene_mode = 0
+  end
+
+  clear_rgba: U32 = 0
+  cam_x: F32 = 0.0.to_f32; cam_y: F32 = 0.0.to_f32
+  cam_zoom: F32 = 1.0.to_f32; cam_rot: F32 = 0.0.to_f32
+  if !osm_br_read_u32(&r, &clear_rgba) or \
+     !osm_br_read_f32(&r, &cam_x) or !osm_br_read_f32(&r, &cam_y) or \
+     !osm_br_read_f32(&r, &cam_zoom) or !osm_br_read_f32(&r, &cam_rot)
+    osm_ecs_free(raw_opt)
+    osm_ecs_set_err(out_err, err_cap, "Invalid or unsupported .oscene camera header.".cstr)
+    return 0
+  end
+
+  atlas_paths = OsmEcsStrList.zero()
+  audio_paths = OsmEcsStrList.zero()
+  if version >= 2
+    if !osm_br_read_path_table(&r, 1024, &atlas_paths, "atlas".cstr, out_err, err_cap) or \
+       !osm_br_read_path_table(&r, 1024, &audio_paths, "audio".cstr, out_err, err_cap)
+      osm_ecs_strlist_clear(&atlas_paths)
+      osm_ecs_strlist_clear(&audio_paths)
+      osm_ecs_free(raw_opt)
+      return 0
+    end
+  end
+
+  has_follow = false
+  follow_target_name = OsmEcsStr.zero()
+  follow = OsmEcsCameraFollow2D.zero()
+  if version >= 3
+    follow_flag: U8 = 0
+    if !osm_br_read_u8(&r, &follow_flag)
+      osm_ecs_strlist_clear(&atlas_paths); osm_ecs_strlist_clear(&audio_paths)
+      osm_ecs_free(raw_opt)
+      osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading camera_follow flag in .oscene v3.".cstr)
+      return 0
+    end
+    if follow_flag != 0
+      has_follow = true
+      if !osm_br_read_str(&r, 256, &follow_target_name) or \
+         !osm_br_read_f32(&r, &follow.smooth_speed) or \
+         !osm_br_read_f32(&r, &follow.shake_intensity) or \
+         !osm_br_read_f32(&r, &follow.shake_decay) or \
+         !osm_br_read_f32(&r, &follow.offset.x) or \
+         !osm_br_read_f32(&r, &follow.offset.y)
+        osm_ecs_str_free(&follow_target_name)
+        osm_ecs_strlist_clear(&atlas_paths); osm_ecs_strlist_clear(&audio_paths)
+        osm_ecs_free(raw_opt)
+        osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading camera_follow in .oscene v3.".cstr)
+        return 0
+      end
+    end
+  end
+
+  lighting_cfg = OsmEcsLightingConfig2D {
+    ambient_color: OsmiumColorRgba8 { r: 255, g: 255, b: 255, a: 255 },
+    ambient_intensity: 1.0.to_f32,
+    bloom_threshold: 0.85.to_f32,
+    bloom_intensity: 0.45.to_f32,
+    lighting_enabled: 0,
+    bloom_enabled: 0,
+    reserved: StaticArray[U8, 2].zero()
+  }
+  if version >= 4
+    if !osm_br_read(&r, bitcast[Ptr[U8]](&lighting_cfg), sizeof[OsmEcsLightingConfig2D]())
+      osm_ecs_str_free(&follow_target_name)
+      osm_ecs_strlist_clear(&atlas_paths); osm_ecs_strlist_clear(&audio_paths)
+      osm_ecs_free(raw_opt)
+      osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading lighting config in .oscene v4.".cstr)
+      return 0
+    end
+  end
+
+  count: U32 = 0
+  if !osm_br_read_u32(&r, &count) or count > 65536
+    osm_ecs_str_free(&follow_target_name)
+    osm_ecs_strlist_clear(&atlas_paths); osm_ecs_strlist_clear(&audio_paths)
+    osm_ecs_free(raw_opt)
+    osm_ecs_set_err(out_err, err_cap, "Invalid entity count in .oscene.".cstr)
+    return 0
+  end
+
+  osmium_h_ecs_clear(w_opt)
+  w.lighting = lighting_cfg
+  w.camera.position = OsmEcsVec2 { x: cam_x, y: cam_y }
+  if cam_zoom > 0.01.to_f32 w.camera.zoom = cam_zoom else w.camera.zoom = 1.0.to_f32 end
+  w.camera.rotation_rad = cam_rot
+  w.camera.clear_color = OsmiumColorRgba8 {
+    r: (clear_rgba & 0xFF).to_u8,
+    g: ((clear_rgba >> 8) & 0xFF).to_u8,
+    b: ((clear_rgba >> 16) & 0xFF).to_u8,
+    a: ((clear_rgba >> 24) & 0xFF).to_u8
+  }
+  w.scene_atlas_paths = atlas_paths
+  w.scene_audio_paths = audio_paths
+
+  i: U32 = 0
+  while i < count
+    ename = OsmEcsStr.zero()
+    tx = OsmEcsTransform2D.zero()
+    has_sprite: U8 = 0; has_anim: U8 = 0; has_rb: U8 = 0; has_tilemap: U8 = 0
+    sprite = OsmEcsSprite2D.zero()
+    sprite_atlas_idx: U32 = 0
+    sprite_region = OsmEcsStr.zero()
+    anim = OsmEcsSpriteAnim2D.zero()
+    rb = OsmEcsRigidBody2D.zero()
+    tilemap = OsmEcsTilemap2D.zero()
+    tilemap_atlas_idx: U32 = 0
+    tiles_ptr: Ptr[I32]? = nil
+    tile_count: U32 = 0
+    script_type = OsmEcsStr.zero()
+    audio_idx: U32 = 0
+
+    has_parallax: U8 = 0
+    parallax = OsmEcsParallax2D { factor_x: 1.0.to_f32, factor_y: 1.0.to_f32 }
+    has_particles: U8 = 0
+    emitter = OsmEcsParticleEmitter2D.zero()
+    particle_atlas_idx: U32 = 0
+    tmp_states: Ptr[OsmEcsAnimStateEntry]? = nil
+    tmp_state_count: U32 = 0
+    default_anim_state = OsmEcsStr.zero()
+
+    has_filter: U8 = 0
+    physics_filter = OsmEcsPhysicsFilter2D { layer: 1, mask: 0xFFFFFFFF, is_one_way: 0, reserved: StaticArray[U8, 3].zero() }
+    has_light: U8 = 0
+    point_light = OsmEcsPointLight2D.zero()
+
+    ok = osm_br_read_str(&r, 256, &ename)
+    if !ok osm_ecs_set_err(out_err, err_cap, "Corrupt entity name in .oscene.".cstr) end
+
+    if ok
+      ok = osm_br_read(&r, bitcast[Ptr[U8]](&tx), sizeof[OsmEcsTransform2D]()) and osm_br_read_u8(&r, &has_sprite)
+      if !ok osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading entity transform.".cstr) end
+    end
+    if ok and has_sprite != 0
+      ok = osm_br_read(&r, bitcast[Ptr[U8]](&sprite), sizeof[OsmEcsSprite2D]())
+      if ok and version >= 2
+        ok = osm_br_read_u32(&r, &sprite_atlas_idx) and osm_br_read_str(&r, 256, &sprite_region)
+      end
+      if !ok osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading sprite.".cstr) end
+    end
+    if ok and version >= 2
+      ok = osm_br_read_u8(&r, &has_anim)
+      if ok and has_anim != 0
+        ok = osm_br_read(&r, bitcast[Ptr[U8]](&anim), sizeof[OsmEcsSpriteAnim2D]())
+      end
+      if !ok osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading sprite anim.".cstr) end
+    end
+    if ok
+      ok = osm_br_read_u8(&r, &has_rb)
+      if ok and has_rb != 0
+        ok = osm_br_read(&r, bitcast[Ptr[U8]](&rb), sizeof[OsmEcsRigidBody2D]())
+      end
+      if !ok osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading rigidbody.".cstr) end
+    end
+    if ok and version >= 2
+      ok = osm_br_read_u8(&r, &has_tilemap)
+      if ok and has_tilemap != 0
+        ok = osm_br_read(&r, bitcast[Ptr[U8]](&tilemap), sizeof[OsmEcsTilemap2D]()) and \
+             osm_br_read_u32(&r, &tilemap_atlas_idx) and \
+             osm_br_read_u32(&r, &tile_count) and tile_count <= 262144
+        if ok and tile_count > 0
+          tbuf_opt = osm_ecs_malloc(tile_count.to_usize * 4)
+          if tbuf_opt != nil and osm_br_read(&r, tbuf_opt, tile_count.to_usize * 4)
+            tiles_ptr = bitcast[Ptr[I32]](tbuf_opt)
+          else
+            if tbuf_opt != nil osm_ecs_free(tbuf_opt) end
+            ok = false
+          end
+        end
+      end
+      if !ok osm_ecs_set_err(out_err, err_cap, "Corrupt tilemap in .oscene.".cstr) end
+    end
+    if ok
+      ok = osm_br_read_str(&r, 256, &script_type)
+      if !ok osm_ecs_set_err(out_err, err_cap, "Corrupt script type in .oscene.".cstr) end
+    end
+    if ok and version >= 2
+      ok = osm_br_read_u32(&r, &audio_idx)
+      if !ok osm_ecs_set_err(out_err, err_cap, "Unexpected EOF reading entity audio index.".cstr) end
+    end
+    if ok and version >= 3
+      ok = osm_br_read_u8(&r, &has_parallax)
+      if ok and has_parallax != 0
+        ok = osm_br_read(&r, bitcast[Ptr[U8]](&parallax), sizeof[OsmEcsParallax2D]())
+      end
+      if ok ok = osm_br_read_u8(&r, &has_particles) end
+      if ok and has_particles != 0
+        ok = osm_br_read(&r, bitcast[Ptr[U8]](&emitter), sizeof[OsmEcsParticleEmitter2D]()) and \
+             osm_br_read_u32(&r, &particle_atlas_idx)
+      end
+      scount: U32 = 0
+      if ok ok = osm_br_read_u32(&r, &scount) and scount <= 256 end
+      if ok and scount > 0
+        sbuf_opt = osm_ecs_calloc(scount.to_usize, sizeof[OsmEcsAnimStateEntry]())
+        if sbuf_opt == nil
+          ok = false
+        else
+          sarr = bitcast[Ptr[OsmEcsAnimStateEntry]](sbuf_opt)
+          tmp_states = sarr
+          si: U32 = 0
+          while si < scount and ok
+            if !osm_br_read_str(&r, 128, &sarr[si.to_usize].name) or \
+               !osm_br_read(&r, bitcast[Ptr[U8]](&sarr[si.to_usize].state), sizeof[OsmEcsAnimState2D]())
+              ok = false
+            else
+              tmp_state_count += 1
+            end
+            si += 1
+          end
+        end
+      end
+      if ok ok = osm_br_read_str(&r, 128, &default_anim_state) end
+      if !ok osm_ecs_set_err(out_err, err_cap, "Corrupt v3 entity block in .oscene.".cstr) end
+    end
+    if ok and version >= 4
+      ok = osm_br_read_u8(&r, &has_filter)
+      if ok and has_filter != 0
+        ok = osm_br_read(&r, bitcast[Ptr[U8]](&physics_filter), sizeof[OsmEcsPhysicsFilter2D]())
+      end
+      if ok ok = osm_br_read_u8(&r, &has_light) end
+      if ok and has_light != 0
+        ok = osm_br_read(&r, bitcast[Ptr[U8]](&point_light), sizeof[OsmEcsPointLight2D]())
+      end
+      if !ok osm_ecs_set_err(out_err, err_cap, "Corrupt v4 entity block in .oscene.".cstr) end
+    end
+
+    if !ok
+      osm_ecs_str_free(&ename); osm_ecs_str_free(&sprite_region); osm_ecs_str_free(&script_type)
+      osm_ecs_str_free(&default_anim_state); osm_ecs_str_free(&follow_target_name)
+      if tiles_ptr != nil osm_ecs_free(bitcast[Ptr[U8]?](tiles_ptr)) end
+      ts_opt = tmp_states
+      if ts_opt != nil
+        ts: Ptr[OsmEcsAnimStateEntry] = ts_opt
+        si2: U32 = 0
+        while si2 < tmp_state_count
+          osm_ecs_str_free(&ts[si2.to_usize].name)
+          si2 += 1
+        end
+        osm_ecs_free(bitcast[Ptr[U8]?](ts_opt))
+      end
+      osm_ecs_free(raw_opt)
+      return 0
+    end
+
+    idx_i = osm_ecs_spawn_internal(w, ename.data)
+    osm_ecs_str_free(&ename)
+    if idx_i >= 0
+      ents_opt = w.entities
+      if ents_opt != nil
+        ents: Ptr[OsmEcsEntity] = ents_opt
+        e = &ents[idx_i.to_usize]
+        e.pod.transform = tx
+        if has_sprite != 0
+          e.pod.has_sprite = 1
+          e.pod.sprite = sprite
+          e.pod.sprite_atlas_idx_plus_1 = sprite_atlas_idx
+          e.sprite_region = sprite_region
+          if sprite.uv_rect.w > 0.0.to_f32 and sprite.uv_rect.h > 0.0.to_f32
+            e.pod.anim_base_uv = sprite.uv_rect
+          else
+            e.pod.anim_base_uv = OsmEcsRect { x: 0.0.to_f32, y: 0.0.to_f32, w: 1.0.to_f32, h: 1.0.to_f32 }
+          end
+        else
+          osm_ecs_str_free(&sprite_region)
+        end
+        if has_anim != 0
+          e.pod.has_anim = 1
+          e.pod.anim = anim
+          if e.pod.has_sprite != 0
+            uv = StaticArray[F32, 4].zero()
+            osmium_h_ecs_sprite_anim_uv(
+              e.pod.anim.cols, e.pod.anim.rows, e.pod.anim.frame_count,
+              e.pod.anim_start_frame, e.pod.anim.current_frame,
+              e.pod.anim_base_uv.x, e.pod.anim_base_uv.y, e.pod.anim_base_uv.w, e.pod.anim_base_uv.h,
+              &uv[0])
+            e.pod.sprite.uv_rect = OsmEcsRect { x: uv[0], y: uv[1], w: uv[2], h: uv[3] }
+          end
+        end
+        if has_rb != 0
+          e.pod.has_rigidbody = 1
+          e.pod.rigidbody = rb
+        end
+        if has_tilemap != 0
+          e.pod.has_tilemap = 1
+          e.pod.tilemap = tilemap
+          e.pod.tilemap_atlas_idx_plus_1 = tilemap_atlas_idx
+          e.tilemap_tiles = tiles_ptr
+          e.tilemap_tile_count = tile_count
+        else
+          if tiles_ptr != nil osm_ecs_free(bitcast[Ptr[U8]?](tiles_ptr)) end
+        end
+        if script_type.len > 0
+          e.pod.has_script = 1
+          e.script_type = script_type
+        else
+          osm_ecs_str_free(&script_type)
+        end
+        e.pod.audio_idx_plus_1 = audio_idx
+        if has_parallax != 0
+          e.pod.has_parallax = 1
+          e.pod.parallax = parallax
+        end
+        if has_particles != 0
+          e.pod.has_particles = 1
+          e.pod.particle_emitter = emitter
+          e.pod.particle_atlas_idx_plus_1 = particle_atlas_idx
+        end
+        ts_opt2 = tmp_states
+        if ts_opt2 != nil
+          ts2: Ptr[OsmEcsAnimStateEntry] = ts_opt2
+          si3: U32 = 0
+          while si3 < tmp_state_count
+            osm_ecs_entity_set_anim_state(e, ts2[si3.to_usize].name, ts2[si3.to_usize].state)
+            si3 += 1
+          end
+          osm_ecs_free(bitcast[Ptr[U8]?](ts_opt2))
+        end
+        if default_anim_state.len > 0
+          _ = osm_ecs_play_anim_state_on_ent(e, default_anim_state)
+        end
+        osm_ecs_str_free(&default_anim_state)
+        if has_filter != 0
+          e.pod.has_physics_filter = 1
+          e.pod.physics_filter = physics_filter
+        end
+        if has_light != 0
+          e.pod.has_point_light = 1
+          e.pod.point_light = point_light
+        end
+      end
+    end
+    i += 1
+  end
+
+  if has_follow
+    follow.target = osmium_h_ecs_find_by_name(w_opt, follow_target_name.data)
+    w.has_camera_follow = 1
+    w.camera_follow = follow
+  end
+  osm_ecs_str_free(&follow_target_name)
+  osm_ecs_free(raw_opt)
+  1
+end
+
+@[export("osmium_h_ecs_load_oscene_cell_additive")]
+@[nogc]
+def osmium_h_ecs_load_oscene_cell_additive(
+  w_opt: Ptr[Void]?,
+  path_opt: Ptr[U8]?,
+  out_err: Ptr[U8]?, err_cap: Usize
+) -> I32
+  if w_opt == nil return 0 end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  w.batch_spawned_count = 0
+  osm_ecs_strlist_clear(&w.batch_tex_paths)
+  osm_ecs_strlist_clear(&w.batch_mesh_paths)
+  osm_ecs_strlist_clear(&w.batch_audio_paths)
+  osm_ecs_constraints_clear(&w.batch_constraints)
+
+  if path_opt == nil
+    osm_ecs_set_err(out_err, err_cap, "Empty additive cell path.".cstr)
+    return 0
+  end
+  path: Ptr[U8] = path_opt
+  if path[0] == 0
+    osm_ecs_set_err(out_err, err_cap, "Empty additive cell path.".cstr)
+    return 0
+  end
+
+  raw_opt: Ptr[U8]? = nil
+  raw_len: Usize = 0
+  if osm_ecs_read_file_bytes(path, &raw_opt, &raw_len) == 0
+    osm_ecs_set_err2(out_err, err_cap, "Unable to open additive cell file: ".cstr, path)
+    return 0
+  end
+  if raw_opt == nil
+    osm_ecs_set_err2(out_err, err_cap, "Unable to open additive cell file: ".cstr, path)
+    return 0
+  end
+  raw = bitcast[Ptr[U8]]((&raw_opt).volatile_load())
+  r = OsmEcsBufReader { data: raw, len: raw_len, pos: 0 }
+
+  magic = StaticArray[U8, 4].zero()
+  version: U32 = 0
+  mode_byte: U8 = 0
+  if !osm_br_read(&r, &magic[0], 4) or osm_ecs_memcmp(&magic[0], "ORSC".cstr, 4) != 0 or \
+     !osm_br_read_u32(&r, &version) or version < 5 or \
+     !osm_br_read_u8(&r, &mode_byte) or mode_byte != 1
+    osm_ecs_free(raw_opt)
+    osm_ecs_set_err(out_err, err_cap, "Additive streamed cell must be an .oscene v5 3D file.".cstr)
+    return 0
+  end
+
+  res = osm_ecs_load_oscene_3d(w, &r, true, out_err, err_cap)
+  osm_ecs_free(raw_opt)
+  res
+end
+
+# ── Scene Path Tables, Constraints & Additive Batch Accessors ─────────────────
+
+@[nogc]
+def osm_ecs_select_path_table(w: Ptr[OsmEcsWorld], table_id: U32) -> Ptr[OsmEcsStrList]?
+  if table_id == 0 return &w.scene_atlas_paths end
+  if table_id == 1 return &w.scene_audio_paths end
+  if table_id == 2 return &w.scene_3d_texture_paths end
+  if table_id == 3 return &w.scene_3d_mesh_paths end
+  if table_id == 4 return &w.batch_tex_paths end
+  if table_id == 5 return &w.batch_mesh_paths end
+  if table_id == 6 return &w.batch_audio_paths end
+  nil
+end
+
+@[export("osmium_h_ecs_path_table_count")]
+@[nogc]
+def osmium_h_ecs_path_table_count(w_opt: Ptr[Void]?, table_id: U32) -> U32
+  if w_opt == nil return 0 end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  tbl_opt = osm_ecs_select_path_table(w, table_id)
+  if tbl_opt == nil return 0 end
+  tbl: Ptr[OsmEcsStrList] = tbl_opt
+  tbl.count
+end
+
+@[export("osmium_h_ecs_path_table_get")]
+@[nogc]
+def osmium_h_ecs_path_table_get(w_opt: Ptr[Void]?, table_id: U32, idx: U32, out_len: Ptr[U32]?) -> Ptr[U8]?
+  if out_len != nil out_len.* = 0 end
+  if w_opt == nil return nil end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  tbl_opt = osm_ecs_select_path_table(w, table_id)
+  if tbl_opt == nil return nil end
+  tbl: Ptr[OsmEcsStrList] = tbl_opt
+  items_opt = tbl.items
+  if items_opt == nil or idx >= tbl.count return nil end
+  items: Ptr[OsmEcsStr] = items_opt
+  if out_len != nil out_len.* = items[idx.to_usize].len end
+  items[idx.to_usize].data
+end
+
+@[export("osmium_h_ecs_constraint_count")]
+@[nogc]
+def osmium_h_ecs_constraint_count(w_opt: Ptr[Void]?, from_batch: U8) -> U32
+  if w_opt == nil return 0 end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  if from_batch != 0
+    return w.batch_constraints.count
+  end
+  w.scene_3d_constraints.count
+end
+
+@[export("osmium_h_ecs_constraint_get")]
+@[nogc]
+def osmium_h_ecs_constraint_get(
+  w_opt: Ptr[Void]?, from_batch: U8, idx: U32,
+  out_a: Ptr[Ptr[U8]?]?, out_a_len: Ptr[U32]?,
+  out_b: Ptr[Ptr[U8]?]?, out_b_len: Ptr[U32]?,
+  out_desc: Ptr[OsmEcsConstraint3DDesc]?
+) -> I32
+  if w_opt == nil return 0 end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  lst = &w.scene_3d_constraints
+  if from_batch != 0 lst = &w.batch_constraints end
+  items_opt = lst.items
+  if items_opt == nil or idx >= lst.count return 0 end
+  items: Ptr[OsmEcsConstraintEntry] = items_opt
+  c = items[idx.to_usize]
+  if out_a != nil out_a.* = c.entity_a_name.data end
+  if out_a_len != nil out_a_len.* = c.entity_a_name.len end
+  if out_b != nil out_b.* = c.entity_b_name.data end
+  if out_b_len != nil out_b_len.* = c.entity_b_name.len end
+  if out_desc != nil out_desc.* = c.desc end
+  1
+end
+
+@[export("osmium_h_ecs_batch_spawned_get")]
+@[nogc]
+def osmium_h_ecs_batch_spawned_get(w_opt: Ptr[Void]?, out_count: Ptr[U32]?) -> Ptr[U64]?
+  if out_count != nil out_count.* = 0 end
+  if w_opt == nil return nil end
+  w = bitcast[Ptr[OsmEcsWorld]](w_opt)
+  if out_count != nil out_count.* = w.batch_spawned_count end
+  w.batch_spawned
+end

@@ -1,0 +1,1356 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Stateful skeletal animation system, track sampling, clip blending,
+# bone hierarchy world-pose evaluation, additive overrides, and GPU skin palette
+# generation in @[nogc] H.
+
+import "math_3d"
+
+extern "C" def osm_sk_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_sk_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_sk_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def osm_sk_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_sk_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def osm_sk_strlen(s: Ptr[U8]) -> Usize = "strlen"
+extern "C" def osm_sk_fmodf(x: F32, y: F32) -> F32 = "fmodf"
+
+const osm_sk_max_bones: U32 = 64
+const osm_sk_max_palette_bones: U32 = 16384
+
+type OsmSkLookupTxFn = @[nogc] Fn(Ptr[Void]?, U64, Ptr[OsmiumTransform3D]) -> I32
+
+# Matches 40-byte PoseBone layout
+@[repr(C)]
+struct OsmiumPoseBone
+  pos: OsmiumVec3
+  rot: OsmiumQuat
+  scale: OsmiumVec3
+end
+
+# Matches 32-byte AdditiveOverride layout
+@[repr(C)]
+struct OsmiumBoneOverride
+  pos_offset: OsmiumVec3
+  rot_offset: OsmiumQuat
+  active: U8
+  pad: StaticArray[U8, 3]
+end
+
+@[repr(C)]
+struct OsmSkTrack
+  keys: Ptr[OsmiumBoneKeyframe]?
+  count: U32
+  cap: U32
+end
+
+@[repr(C)]
+struct OsmSkClip
+  name: Ptr[U8]?
+  name_len: U32
+  duration: F32
+  loop_flag: U32
+  bone_count: U32
+  tracks: Ptr[OsmSkTrack]?
+end
+
+@[repr(C)]
+struct OsmSkSkeleton
+  entity: U64
+  bone_count: U32
+  has_overrides: U32
+  active_clip: I32
+  prev_clip: I32
+  clip_time: F32
+  prev_clip_time: F32
+  clip_speed: F32
+  blend_elapsed: F32
+  blend_duration: F32
+  pad0: U32
+  bones: StaticArray[OsmiumBoneDesc, 64]
+  inv_bind: StaticArray[OsmiumMat4, 64]
+  local_pose: StaticArray[OsmiumPoseBone, 64]
+  overrides: StaticArray[OsmiumBoneOverride, 64]
+  model_mats: StaticArray[OsmiumMat4, 64]
+  skin_mats: StaticArray[OsmiumMat4, 64]
+  world_pose: StaticArray[OsmiumTransform3D, 64]
+  clips: Ptr[OsmSkClip]?
+  clip_count: U32
+  clip_cap: U32
+end
+
+@[repr(C)]
+struct OsmSkSystem
+  skels: Ptr[Ptr[OsmSkSkeleton]?]?
+  count: U32
+  cap: U32
+  ht_keys: Ptr[U64]?
+  ht_vals: Ptr[U32]?
+  ht_states: Ptr[U8]?
+  ht_cap: U32
+  ht_used: U32
+end
+
+# ---------------------------------------------------------------------------
+# Preserved core kernel exports
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_quat_slerp")]
+def osmium_h_quat_slerp(a: Ptr[OsmiumQuat]?, b: Ptr[OsmiumQuat]?, t: F32, out_q: Ptr[OsmiumQuat]?) -> Void
+  if a == nil or b == nil or out_q == nil
+    return
+  end
+  ap: Ptr[OsmiumQuat] = a
+  bp: Ptr[OsmiumQuat] = b
+  oq: Ptr[OsmiumQuat] = out_q
+  oq.* = osm_quat_slerp(ap.*, bp.*, t)
+end
+
+@[nogc]
+@[export("osmium_h_skel_sample_track")]
+def osmium_h_skel_sample_track(
+  keys: Ptr[OsmiumBoneKeyframe]?,
+  key_count: U32,
+  rest: Ptr[OsmiumBoneDesc]?,
+  time_sec: F32,
+  out_pose: Ptr[OsmiumPoseBone]?
+) -> Void
+  if rest == nil or out_pose == nil
+    return
+  end
+  r: Ptr[OsmiumBoneDesc] = rest
+  op: Ptr[OsmiumPoseBone] = out_pose
+  op.pos = r.rest_pos
+  op.rot = osm_quat_normalize(r.rest_rot)
+  op.scale = r.rest_scale
+
+  if keys == nil or key_count == 0
+    return
+  end
+  k: Ptr[OsmiumBoneKeyframe] = keys
+  if key_count == 1 or time_sec <= k[0].time_sec
+    op.pos = k[0].pos
+    op.rot = osm_quat_normalize(k[0].rot)
+    op.scale = k[0].scale
+    return
+  end
+  last = (key_count - 1).to_usize
+  if time_sec >= k[last].time_sec
+    op.pos = k[last].pos
+    op.rot = osm_quat_normalize(k[last].rot)
+    op.scale = k[last].scale
+    return
+  end
+
+  i: Usize = 0
+  while i < last
+    t0 = k[i].time_sec
+    t1 = k[i + 1].time_sec
+    if time_sec >= t0 and time_sec <= t1
+      span = osm_f32_max(t1 - t0, 0.00001.to_f32)
+      alpha = osm_f32_clamp((time_sec - t0) / span, 0.0.to_f32, 1.0.to_f32)
+      op.pos = OsmiumVec3 {
+        x: k[i].pos.x + (k[i + 1].pos.x - k[i].pos.x) * alpha,
+        y: k[i].pos.y + (k[i + 1].pos.y - k[i].pos.y) * alpha,
+        z: k[i].pos.z + (k[i + 1].pos.z - k[i].pos.z) * alpha
+      }
+      op.rot = osm_quat_slerp(k[i].rot, k[i + 1].rot, alpha)
+      op.scale = OsmiumVec3 {
+        x: k[i].scale.x + (k[i + 1].scale.x - k[i].scale.x) * alpha,
+        y: k[i].scale.y + (k[i + 1].scale.y - k[i].scale.y) * alpha,
+        z: k[i].scale.z + (k[i + 1].scale.z - k[i].scale.z) * alpha
+      }
+      return
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_skel_eval_world_pose")]
+def osmium_h_skel_eval_world_pose(
+  bones: Ptr[OsmiumBoneDesc]?,
+  local_pose: Ptr[OsmiumPoseBone]?,
+  overrides: Ptr[OsmiumBoneOverride]?,
+  override_count: U32,
+  inv_bind: Ptr[OsmiumMat4]?,
+  bone_count: U32,
+  root_tx: Ptr[OsmiumTransform3D]?,
+  out_world_pose: Ptr[OsmiumTransform3D]?,
+  out_model_mats: Ptr[OsmiumMat4]?,
+  out_skin_mats: Ptr[OsmiumMat4]?
+) -> Void
+  if bones == nil or local_pose == nil or inv_bind == nil or root_tx == nil or \
+     out_world_pose == nil or out_model_mats == nil or out_skin_mats == nil or bone_count == 0
+    return
+  end
+  bs: Ptr[OsmiumBoneDesc] = bones
+  lp: Ptr[OsmiumPoseBone] = local_pose
+  ib: Ptr[OsmiumMat4] = inv_bind
+  rt: Ptr[OsmiumTransform3D] = root_tx
+  wp: Ptr[OsmiumTransform3D] = out_world_pose
+  mm: Ptr[OsmiumMat4] = out_model_mats
+  sm: Ptr[OsmiumMat4] = out_skin_mats
+
+  local_m = OsmiumMat4.zero()
+  i: U32 = 0
+  while i < bone_count
+    iu = i.to_usize
+    loc = lp[iu]
+    if overrides != nil and i < override_count
+      ovs: Ptr[OsmiumBoneOverride] = overrides
+      if ovs[iu].active != 0
+        loc.pos = OsmiumVec3 {
+          x: loc.pos.x + ovs[iu].pos_offset.x,
+          y: loc.pos.y + ovs[iu].pos_offset.y,
+          z: loc.pos.z + ovs[iu].pos_offset.z
+        }
+        loc.rot = osm_quat_normalize(osm_quat_mul(loc.rot, ovs[iu].rot_offset))
+      end
+    end
+
+    parent = bs[iu].parent_index
+    osm_mat4_trs(loc.pos, loc.rot, loc.scale, &local_m)
+    if parent >= 0 and parent.to_u32 < i
+      pu = parent.to_usize
+      osm_mat4_mul(&mm[pu], &local_m, &mm[iu])
+    else
+      mm[iu] = local_m
+    end
+    osm_mat4_mul(&mm[iu], &ib[iu], &sm[iu])
+
+    ptx = rt.*
+    if parent >= 0 and parent.to_u32 < i
+      ptx = wp[parent.to_usize]
+    end
+    scaled_p = OsmiumVec3 {
+      x: loc.pos.x * ptx.scale.x,
+      y: loc.pos.y * ptx.scale.y,
+      z: loc.pos.z * ptx.scale.z
+    }
+    rot_p = osm_quat_rotate_vec3(ptx.rotation, scaled_p)
+    wtx = OsmiumTransform3D.zero()
+    wtx.world_position = OsmiumVec3d {
+      x: ptx.world_position.x + rot_p.x.to_f64,
+      y: ptx.world_position.y + rot_p.y.to_f64,
+      z: ptx.world_position.z + rot_p.z.to_f64
+    }
+    wtx.rotation = osm_quat_normalize(osm_quat_mul(ptx.rotation, loc.rot))
+    wtx.scale = OsmiumVec3 {
+      x: ptx.scale.x * loc.scale.x,
+      y: ptx.scale.y * loc.scale.y,
+      z: ptx.scale.z * loc.scale.z
+    }
+    wp[iu] = wtx
+    i += 1
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Internal helpers for stateful skeletal system
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_sk_identity_tx() -> OsmiumTransform3D
+  OsmiumTransform3D {
+    world_position: OsmiumVec3d { x: 0.0, y: 0.0, z: 0.0 },
+    rotation: OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 },
+    scale: OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 },
+    pad0: 0.0.to_f32
+  }
+end
+
+@[nogc]
+def osm_sk_hash_u64(k: U64) -> U64
+  x = k ^ (k >> 33)
+  x = x * 0xFF51AFD7ED558CCD
+  x = x ^ (x >> 33)
+  x = x * 0xC4CEB9FE1A85EC53
+  x ^ (x >> 33)
+end
+
+@[nogc]
+def osm_sk_str_eq(a_opt: Ptr[U8]?, a_len: U32, b: Ptr[U8], b_len: Usize) -> Bool
+  if a_opt == nil return false end
+  if a_len.to_usize != b_len return false end
+  a: Ptr[U8] = a_opt
+  i: Usize = 0
+  while i < b_len
+    if a[i] != b[i] return false end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def osm_sk_ht_rehash(sys: Ptr[OsmSkSystem], new_cap: U32) -> Bool
+  k_raw = osm_sk_calloc(new_cap.to_usize, sizeof[U64]())
+  v_raw = osm_sk_calloc(new_cap.to_usize, sizeof[U32]())
+  s_raw = osm_sk_calloc(new_cap.to_usize, sizeof[U8]())
+  if k_raw == nil or v_raw == nil or s_raw == nil
+    if k_raw != nil osm_sk_free(k_raw) end
+    if v_raw != nil osm_sk_free(v_raw) end
+    if s_raw != nil osm_sk_free(s_raw) end
+    return false
+  end
+  nk = bitcast[Ptr[U64]](k_raw)
+  nv = bitcast[Ptr[U32]](v_raw)
+  ns = bitcast[Ptr[U8]](s_raw)
+  mask = (new_cap - 1).to_u64
+
+  old_k_opt = sys.ht_keys
+  old_v_opt = sys.ht_vals
+  old_s_opt = sys.ht_states
+  old_cap = sys.ht_cap
+  used: U32 = 0
+
+  if old_k_opt != nil and old_v_opt != nil and old_s_opt != nil and old_cap > 0
+    ok: Ptr[U64] = old_k_opt
+    ov: Ptr[U32] = old_v_opt
+    os: Ptr[U8] = old_s_opt
+    i: U32 = 0
+    while i < old_cap
+      iu = i.to_usize
+      if os[iu] == 1
+        key = ok[iu]
+        slot = (osm_sk_hash_u64(key) & mask).to_usize
+        while ns[slot] == 1
+          slot = (slot + 1) & mask.to_usize
+        end
+        nk[slot] = key
+        nv[slot] = ov[iu]
+        ns[slot] = 1
+        used += 1
+      end
+      i += 1
+    end
+  end
+
+  if old_k_opt != nil osm_sk_free(bitcast[Ptr[U8]?](old_k_opt)) end
+  if old_v_opt != nil osm_sk_free(bitcast[Ptr[U8]?](old_v_opt)) end
+  if old_s_opt != nil osm_sk_free(bitcast[Ptr[U8]?](old_s_opt)) end
+
+  sys.ht_keys = nk
+  sys.ht_vals = nv
+  sys.ht_states = ns
+  sys.ht_cap = new_cap
+  sys.ht_used = used
+  true
+end
+
+@[nogc]
+def osm_sk_ht_find(sys: Ptr[OsmSkSystem], entity: U64, out_idx: Ptr[U32]) -> Bool
+  if sys.ht_cap == 0 or sys.ht_keys == nil or sys.ht_vals == nil or sys.ht_states == nil
+    return false
+  end
+  k_opt = sys.ht_keys
+  v_opt = sys.ht_vals
+  s_opt = sys.ht_states
+  if k_opt == nil or v_opt == nil or s_opt == nil return false end
+  ks: Ptr[U64] = k_opt
+  vs: Ptr[U32] = v_opt
+  ss: Ptr[U8] = s_opt
+  mask = (sys.ht_cap - 1).to_usize
+  slot = (osm_sk_hash_u64(entity) & mask.to_u64).to_usize
+  probes: U32 = 0
+  while probes < sys.ht_cap
+    st = ss[slot]
+    if st == 0
+      return false
+    end
+    if st == 1 and ks[slot] == entity
+      out_idx.* = vs[slot]
+      return true
+    end
+    slot = (slot + 1) & mask
+    probes += 1
+  end
+  false
+end
+
+@[nogc]
+def osm_sk_ht_set(sys: Ptr[OsmSkSystem], entity: U64, idx: U32) -> Bool
+  if sys.ht_cap == 0
+    if !osm_sk_ht_rehash(sys, 32) return false end
+  elsif (sys.ht_used + 1) * 10 >= sys.ht_cap * 6
+    if !osm_sk_ht_rehash(sys, sys.ht_cap * 2) return false end
+  end
+  k_opt = sys.ht_keys
+  v_opt = sys.ht_vals
+  s_opt = sys.ht_states
+  if k_opt == nil or v_opt == nil or s_opt == nil return false end
+  ks: Ptr[U64] = k_opt
+  vs: Ptr[U32] = v_opt
+  ss: Ptr[U8] = s_opt
+  mask = (sys.ht_cap - 1).to_usize
+  slot = (osm_sk_hash_u64(entity) & mask.to_u64).to_usize
+  first_tomb: I64 = -1
+  probes: U32 = 0
+  while probes < sys.ht_cap
+    st = ss[slot]
+    if st == 0
+      dst = slot
+      if first_tomb >= 0
+        dst = first_tomb.to_usize
+      else
+        sys.ht_used = sys.ht_used + 1
+      end
+      ks[dst] = entity
+      vs[dst] = idx
+      ss[dst] = 1
+      return true
+    elsif st == 1 and ks[slot] == entity
+      vs[slot] = idx
+      return true
+    elsif st == 2 and first_tomb < 0
+      first_tomb = slot.to_i64
+    end
+    slot = (slot + 1) & mask
+    probes += 1
+  end
+  false
+end
+
+@[nogc]
+def osm_sk_ht_erase(sys: Ptr[OsmSkSystem], entity: U64) -> Void
+  if sys.ht_cap == 0 return end
+  k_opt = sys.ht_keys
+  s_opt = sys.ht_states
+  if k_opt == nil or s_opt == nil return end
+  ks: Ptr[U64] = k_opt
+  ss: Ptr[U8] = s_opt
+  mask = (sys.ht_cap - 1).to_usize
+  slot = (osm_sk_hash_u64(entity) & mask.to_u64).to_usize
+  probes: U32 = 0
+  while probes < sys.ht_cap
+    st = ss[slot]
+    if st == 0 return end
+    if st == 1 and ks[slot] == entity
+      ss[slot] = 2
+      return
+    end
+    slot = (slot + 1) & mask
+    probes += 1
+  end
+end
+
+@[nogc]
+def osm_sk_find_skel(sys: Ptr[OsmSkSystem], entity: U64) -> Ptr[OsmSkSkeleton]?
+  idx: U32 = 0
+  if !osm_sk_ht_find(sys, entity, &idx)
+    return nil
+  end
+  if idx >= sys.count return nil end
+  arr_opt = sys.skels
+  if arr_opt == nil return nil end
+  arr: Ptr[Ptr[OsmSkSkeleton]?] = arr_opt
+  arr[idx.to_usize]
+end
+
+@[nogc]
+def osm_sk_free_clip(clip: Ptr[OsmSkClip]) -> Void
+  if clip.name != nil
+    osm_sk_free(clip.name)
+    clip.name = nil
+  end
+  tr_opt = clip.tracks
+  if tr_opt != nil
+    trs: Ptr[OsmSkTrack] = tr_opt
+    i: U32 = 0
+    while i < clip.bone_count
+      if trs[i.to_usize].keys != nil
+        osm_sk_free(bitcast[Ptr[U8]?](trs[i.to_usize].keys))
+        trs[i.to_usize].keys = nil
+      end
+      i += 1
+    end
+    osm_sk_free(bitcast[Ptr[U8]?](tr_opt))
+    clip.tracks = nil
+  end
+  clip.name_len = 0
+  clip.bone_count = 0
+end
+
+@[nogc]
+def osm_sk_free_skeleton(skel: Ptr[OsmSkSkeleton]) -> Void
+  cl_opt = skel.clips
+  if cl_opt != nil
+    cls: Ptr[OsmSkClip] = cl_opt
+    i: U32 = 0
+    while i < skel.clip_count
+      osm_sk_free_clip(&cls[i.to_usize])
+      i += 1
+    end
+    osm_sk_free(bitcast[Ptr[U8]?](cl_opt))
+    skel.clips = nil
+  end
+  skel.clip_count = 0
+  skel.clip_cap = 0
+  osm_sk_free(bitcast[Ptr[U8]?](skel))
+end
+
+@[nogc]
+def osm_sk_eval_world(skel: Ptr[OsmSkSkeleton], root_tx: Ptr[OsmiumTransform3D]) -> Void
+  if skel.bone_count == 0 return end
+  ov_ptr: Ptr[OsmiumBoneOverride]? = nil
+  ov_cnt: U32 = 0
+  if skel.has_overrides != 0
+    ov_ptr = &skel.overrides[0]
+    ov_cnt = skel.bone_count
+  end
+  osmium_h_skel_eval_world_pose(
+    &skel.bones[0],
+    &skel.local_pose[0],
+    ov_ptr,
+    ov_cnt,
+    &skel.inv_bind[0],
+    skel.bone_count,
+    root_tx,
+    &skel.world_pose[0],
+    &skel.model_mats[0],
+    &skel.skin_mats[0]
+  )
+end
+
+@[nogc]
+def osm_sk_track_push(tr: Ptr[OsmSkTrack], k: OsmiumBoneKeyframe) -> Bool
+  if tr.count >= tr.cap
+    ncap: U32 = 8
+    if tr.cap != 0 ncap = tr.cap * 2 end
+    raw = osm_sk_realloc(bitcast[Ptr[U8]?](tr.keys), ncap.to_usize * sizeof[OsmiumBoneKeyframe]())
+    if raw == nil return false end
+    tr.keys = bitcast[Ptr[OsmiumBoneKeyframe]](raw)
+    tr.cap = ncap
+  end
+  ks_opt = tr.keys
+  if ks_opt == nil return false end
+  ks: Ptr[OsmiumBoneKeyframe] = ks_opt
+  ks[tr.count.to_usize] = k
+  tr.count = tr.count + 1
+  true
+end
+
+@[nogc]
+def osm_sk_sort_track(tr: Ptr[OsmSkTrack]) -> Void
+  if tr.count <= 1 or tr.keys == nil return end
+  ks_opt = tr.keys
+  if ks_opt == nil return end
+  ks: Ptr[OsmiumBoneKeyframe] = ks_opt
+  n = tr.count.to_usize
+  gap: Usize = 1
+  while gap < n / 3
+    gap = gap * 3 + 1
+  end
+  while gap >= 1
+    i = gap
+    while i < n
+      tmp = ks[i]
+      j = i
+      while j >= gap and ks[j - gap].time_sec > tmp.time_sec
+        ks[j] = ks[j - gap]
+        j -= gap
+      end
+      ks[j] = tmp
+      i += 1
+    end
+    gap = gap / 3
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Exported stateful SkeletalAnimSystem C-ABI
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_skel_sys_create")]
+def osmium_h_skel_sys_create() -> Ptr[OsmSkSystem]?
+  raw = osm_sk_calloc(1, sizeof[OsmSkSystem]())
+  if raw == nil return nil end
+  bitcast[Ptr[OsmSkSystem]](raw)
+end
+
+@[nogc]
+@[export("osmium_h_skel_clear")]
+def osmium_h_skel_clear(sys_opt: Ptr[OsmSkSystem]?) -> Void
+  if sys_opt == nil return end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  arr_opt = sys.skels
+  if arr_opt != nil
+    arr: Ptr[Ptr[OsmSkSkeleton]?] = arr_opt
+    i: U32 = 0
+    while i < sys.count
+      sk_opt = arr[i.to_usize]
+      if sk_opt != nil
+        osm_sk_free_skeleton(sk_opt)
+        arr[i.to_usize] = nil
+      end
+      i += 1
+    end
+  end
+  sys.count = 0
+  s_opt = sys.ht_states
+  if s_opt != nil and sys.ht_cap > 0
+    ss: Ptr[U8] = s_opt
+    i: U32 = 0
+    while i < sys.ht_cap
+      ss[i.to_usize] = 0
+      i += 1
+    end
+  end
+  sys.ht_used = 0
+end
+
+@[nogc]
+@[export("osmium_h_skel_sys_destroy")]
+def osmium_h_skel_sys_destroy(sys_opt: Ptr[OsmSkSystem]?) -> Void
+  if sys_opt == nil return end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  osmium_h_skel_clear(sys)
+  if sys.skels != nil
+    osm_sk_free(bitcast[Ptr[U8]?](sys.skels))
+    sys.skels = nil
+  end
+  if sys.ht_keys != nil
+    osm_sk_free(bitcast[Ptr[U8]?](sys.ht_keys))
+    sys.ht_keys = nil
+  end
+  if sys.ht_vals != nil
+    osm_sk_free(bitcast[Ptr[U8]?](sys.ht_vals))
+    sys.ht_vals = nil
+  end
+  if sys.ht_states != nil
+    osm_sk_free(bitcast[Ptr[U8]?](sys.ht_states))
+    sys.ht_states = nil
+  end
+  osm_sk_free(bitcast[Ptr[U8]?](sys))
+end
+
+@[nogc]
+@[export("osmium_h_skel_attach")]
+def osmium_h_skel_attach(
+  sys_opt: Ptr[OsmSkSystem]?,
+  entity: U64,
+  bones_opt: Ptr[OsmiumBoneDesc]?,
+  bone_count: U32
+) -> I32
+  if sys_opt == nil or entity == 0 or bones_opt == nil or bone_count == 0 or bone_count > osm_sk_max_bones
+    return 0
+  end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  bones: Ptr[OsmiumBoneDesc] = bones_opt
+
+  raw = osm_sk_calloc(1, sizeof[OsmSkSkeleton]())
+  if raw == nil return 0 end
+  inst = bitcast[Ptr[OsmSkSkeleton]](raw)
+  inst.entity = entity
+  inst.bone_count = bone_count
+  inst.active_clip = -1
+  inst.prev_clip = -1
+  inst.clip_speed = 1.0.to_f32
+
+  i: U32 = 0
+  while i < bone_count
+    iu = i.to_usize
+    b = bones[iu]
+    if b.rest_scale.x <= 0.0001.to_f32
+      b.rest_scale = OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+    end
+    b.rest_rot = osm_quat_normalize(b.rest_rot)
+    inst.bones[iu] = b
+    osm_mat4_identity(&inst.inv_bind[iu])
+    inst.local_pose[iu] = OsmiumPoseBone {
+      pos: b.rest_pos,
+      rot: b.rest_rot,
+      scale: b.rest_scale
+    }
+    i += 1
+  end
+
+  id_tx = osm_sk_identity_tx()
+  osm_sk_eval_world(inst, &id_tx)
+
+  existing_idx: U32 = 0
+  if osm_sk_ht_find(sys, entity, &existing_idx) and existing_idx < sys.count
+    arr_opt = sys.skels
+    if arr_opt != nil
+      arr: Ptr[Ptr[OsmSkSkeleton]?] = arr_opt
+      old_opt = arr[existing_idx.to_usize]
+      if old_opt != nil
+        osm_sk_free_skeleton(old_opt)
+      end
+      arr[existing_idx.to_usize] = inst
+      return 1
+    end
+  end
+
+  if sys.count >= sys.cap
+    ncap: U32 = 16
+    if sys.cap != 0 ncap = sys.cap * 2 end
+    nraw = osm_sk_realloc(bitcast[Ptr[U8]?](sys.skels), ncap.to_usize * sizeof[Ptr[OsmSkSkeleton]?]())
+    if nraw == nil
+      osm_sk_free_skeleton(inst)
+      return 0
+    end
+    sys.skels = bitcast[Ptr[Ptr[OsmSkSkeleton]?]](nraw)
+    sys.cap = ncap
+  end
+  arr_opt2 = sys.skels
+  if arr_opt2 == nil
+    osm_sk_free_skeleton(inst)
+    return 0
+  end
+  arr2: Ptr[Ptr[OsmSkSkeleton]?] = arr_opt2
+  new_idx = sys.count
+  if !osm_sk_ht_set(sys, entity, new_idx)
+    osm_sk_free_skeleton(inst)
+    return 0
+  end
+  arr2[new_idx.to_usize] = inst
+  sys.count = sys.count + 1
+  1
+end
+
+@[nogc]
+@[export("osmium_h_skel_set_inv_bind")]
+def osmium_h_skel_set_inv_bind(
+  sys_opt: Ptr[OsmSkSystem]?,
+  entity: U64,
+  inv_bind_opt: Ptr[OsmiumMat4]?,
+  count: U32
+) -> I32
+  if sys_opt == nil or inv_bind_opt == nil return 0 end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sk_opt = osm_sk_find_skel(sys, entity)
+  if sk_opt == nil return 0 end
+  skel: Ptr[OsmSkSkeleton] = sk_opt
+  if count != skel.bone_count return 0 end
+  src: Ptr[OsmiumMat4] = inv_bind_opt
+  i: U32 = 0
+  while i < count
+    skel.inv_bind[i.to_usize] = src[i.to_usize]
+    i += 1
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_skel_finalize_bind")]
+def osmium_h_skel_finalize_bind(sys_opt: Ptr[OsmSkSystem]?, entity: U64) -> I32
+  if sys_opt == nil return 0 end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sk_opt = osm_sk_find_skel(sys, entity)
+  if sk_opt == nil return 0 end
+  skel: Ptr[OsmSkSkeleton] = sk_opt
+  if skel.clip_count > 0
+    skel.active_clip = 0
+  end
+  id_tx = osm_sk_identity_tx()
+  osm_sk_eval_world(skel, &id_tx)
+  1
+end
+
+@[nogc]
+@[export("osmium_h_skel_remove")]
+def osmium_h_skel_remove(sys_opt: Ptr[OsmSkSystem]?, entity: U64) -> Void
+  if sys_opt == nil return end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  idx: U32 = 0
+  if !osm_sk_ht_find(sys, entity, &idx) return end
+  if idx >= sys.count return end
+  arr_opt = sys.skels
+  if arr_opt == nil return end
+  arr: Ptr[Ptr[OsmSkSkeleton]?] = arr_opt
+  sk_opt = arr[idx.to_usize]
+  if sk_opt != nil
+    osm_sk_free_skeleton(sk_opt)
+  end
+  osm_sk_ht_erase(sys, entity)
+
+  last_idx = sys.count - 1
+  if idx != last_idx
+    moved_opt = arr[last_idx.to_usize]
+    arr[idx.to_usize] = moved_opt
+    if moved_opt != nil
+      moved: Ptr[OsmSkSkeleton] = moved_opt
+      _ = osm_sk_ht_set(sys, moved.entity, idx)
+    end
+  end
+  arr[last_idx.to_usize] = nil
+  sys.count = last_idx
+end
+
+@[nogc]
+@[export("osmium_h_skel_add_clip")]
+def osmium_h_skel_add_clip(
+  sys_opt: Ptr[OsmSkSystem]?,
+  entity: U64,
+  name_opt: Ptr[U8]?,
+  duration_sec: F32,
+  loop_flag: U32,
+  keys_opt: Ptr[OsmiumBoneKeyframe]?,
+  key_count: U32
+) -> U32
+  if sys_opt == nil or name_opt == nil return 0 end
+  name: Ptr[U8] = name_opt
+  if name[0] == 0 return 0 end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sk_opt = osm_sk_find_skel(sys, entity)
+  if sk_opt == nil return 0 end
+  skel: Ptr[OsmSkSkeleton] = sk_opt
+
+  nlen = osm_sk_strlen(name)
+  name_copy_opt = osm_sk_malloc(nlen + 1)
+  if name_copy_opt == nil return 0 end
+  name_copy: Ptr[U8] = name_copy_opt
+  _ = osm_sk_memcpy(name_copy, name, nlen + 1)
+
+  tr_raw = osm_sk_calloc(skel.bone_count.to_usize, sizeof[OsmSkTrack]())
+  if tr_raw == nil
+    osm_sk_free(name_copy_opt)
+    return 0
+  end
+  trs = bitcast[Ptr[OsmSkTrack]](tr_raw)
+
+  if keys_opt != nil and key_count > 0
+    ks: Ptr[OsmiumBoneKeyframe] = keys_opt
+    ki: U32 = 0
+    while ki < key_count
+      k = ks[ki.to_usize]
+      if k.bone_index < skel.bone_count
+        if k.scale.x <= 0.0001.to_f32
+          k.scale = OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+        end
+        k.rot = osm_quat_normalize(k.rot)
+        _ = osm_sk_track_push(&trs[k.bone_index.to_usize], k)
+      end
+      ki += 1
+    end
+    bi: U32 = 0
+    while bi < skel.bone_count
+      osm_sk_sort_track(&trs[bi.to_usize])
+      bi += 1
+    end
+  end
+
+  clip = OsmSkClip {
+    name: name_copy,
+    name_len: nlen.to_u32,
+    duration: osm_f32_max(duration_sec, 0.01.to_f32),
+    loop_flag: loop_flag,
+    bone_count: skel.bone_count,
+    tracks: trs
+  }
+
+  # Replace existing clip with same name
+  cl_opt = skel.clips
+  if cl_opt != nil
+    cls: Ptr[OsmSkClip] = cl_opt
+    ci: U32 = 0
+    while ci < skel.clip_count
+      if osm_sk_str_eq(cls[ci.to_usize].name, cls[ci.to_usize].name_len, name, nlen)
+        osm_sk_free_clip(&cls[ci.to_usize])
+        cls[ci.to_usize] = clip
+        return ci + 1
+      end
+      ci += 1
+    end
+  end
+
+  if skel.clip_count >= skel.clip_cap
+    ncap: U32 = 4
+    if skel.clip_cap != 0 ncap = skel.clip_cap * 2 end
+    nraw = osm_sk_realloc(bitcast[Ptr[U8]?](skel.clips), ncap.to_usize * sizeof[OsmSkClip]())
+    if nraw == nil
+      osm_sk_free_clip(&clip)
+      return 0
+    end
+    skel.clips = bitcast[Ptr[OsmSkClip]](nraw)
+    skel.clip_cap = ncap
+  end
+  cl_opt2 = skel.clips
+  if cl_opt2 == nil
+    osm_sk_free_clip(&clip)
+    return 0
+  end
+  cls2: Ptr[OsmSkClip] = cl_opt2
+  cls2[skel.clip_count.to_usize] = clip
+  skel.clip_count = skel.clip_count + 1
+  skel.clip_count
+end
+
+@[nogc]
+@[export("osmium_h_skel_play_clip")]
+def osmium_h_skel_play_clip(
+  sys_opt: Ptr[OsmSkSystem]?,
+  entity: U64,
+  name_opt: Ptr[U8]?,
+  blend_time_sec: F32,
+  speed: F32
+) -> I32
+  if sys_opt == nil or name_opt == nil return 0 end
+  name: Ptr[U8] = name_opt
+  if name[0] == 0 return 0 end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sk_opt = osm_sk_find_skel(sys, entity)
+  if sk_opt == nil return 0 end
+  skel: Ptr[OsmSkSkeleton] = sk_opt
+  cl_opt = skel.clips
+  if cl_opt == nil or skel.clip_count == 0 return 0 end
+  cls: Ptr[OsmSkClip] = cl_opt
+  nlen = osm_sk_strlen(name)
+
+  found: I32 = -1
+  ci: U32 = 0
+  while ci < skel.clip_count
+    if osm_sk_str_eq(cls[ci.to_usize].name, cls[ci.to_usize].name_len, name, nlen)
+      found = ci.to_i32
+      break
+    end
+    ci += 1
+  end
+  if found < 0 return 0 end
+
+  if skel.active_clip != found
+    skel.prev_clip = skel.active_clip
+    skel.prev_clip_time = skel.clip_time
+    skel.active_clip = found
+    skel.clip_time = 0.0.to_f32
+    skel.blend_elapsed = 0.0.to_f32
+    skel.blend_duration = osm_f32_max(0.0.to_f32, blend_time_sec)
+  end
+  if osm_fabsf(speed) > 0.0001.to_f32
+    skel.clip_speed = speed
+  else
+    skel.clip_speed = 1.0.to_f32
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_skel_step")]
+def osmium_h_skel_step(
+  sys_opt: Ptr[OsmSkSystem]?,
+  dt: F32,
+  lookup_cb: Ptr[Void]?,
+  lookup_user: Ptr[Void]?
+) -> Void
+  if sys_opt == nil return end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  arr_opt = sys.skels
+  if arr_opt == nil or sys.count == 0 return end
+  arr: Ptr[Ptr[OsmSkSkeleton]?] = arr_opt
+
+  si: U32 = 0
+  while si < sys.count
+    sk_opt = arr[si.to_usize]
+    if sk_opt != nil
+      skel: Ptr[OsmSkSkeleton] = sk_opt
+      cl_opt = skel.clips
+      if cl_opt != nil and skel.active_clip >= 0 and skel.active_clip.to_u32 < skel.clip_count
+        cls: Ptr[OsmSkClip] = cl_opt
+        cur = &cls[skel.active_clip.to_usize]
+        skel.clip_time = skel.clip_time + dt * skel.clip_speed
+        if cur.loop_flag != 0
+          skel.clip_time = osm_sk_fmodf(skel.clip_time, cur.duration)
+          if skel.clip_time < 0.0.to_f32
+            skel.clip_time = skel.clip_time + cur.duration
+          end
+        else
+          skel.clip_time = osm_f32_clamp(skel.clip_time, 0.0.to_f32, cur.duration)
+        end
+
+        blend_w: F32 = 1.0.to_f32
+        blending = false
+        if skel.prev_clip >= 0 and skel.prev_clip.to_u32 < skel.clip_count and \
+           skel.blend_duration > 0.0001.to_f32 and skel.blend_elapsed < skel.blend_duration
+          blending = true
+          skel.blend_elapsed = skel.blend_elapsed + dt
+          blend_w = osm_f32_clamp(skel.blend_elapsed / skel.blend_duration, 0.0.to_f32, 1.0.to_f32)
+          prev = &cls[skel.prev_clip.to_usize]
+          if prev.loop_flag != 0
+            skel.prev_clip_time = osm_sk_fmodf(skel.prev_clip_time + dt, prev.duration)
+          else
+            skel.prev_clip_time = osm_f32_min(skel.prev_clip_time + dt, prev.duration)
+          end
+        end
+
+        cur_tr_opt = cur.tracks
+        prev_tr_opt: Ptr[OsmSkTrack]? = nil
+        if blending
+          prev_tr_opt = cls[skel.prev_clip.to_usize].tracks
+        end
+
+        b: U32 = 0
+        while b < skel.bone_count
+          bu = b.to_usize
+          cur_keys: Ptr[OsmiumBoneKeyframe]? = nil
+          cur_kcnt: U32 = 0
+          if cur_tr_opt != nil
+            ctrs: Ptr[OsmSkTrack] = cur_tr_opt
+            cur_keys = ctrs[bu].keys
+            cur_kcnt = ctrs[bu].count
+          end
+          cur_p = OsmiumPoseBone.zero()
+          osmium_h_skel_sample_track(cur_keys, cur_kcnt, &skel.bones[bu], skel.clip_time, &cur_p)
+
+          if blending
+            prev_keys: Ptr[OsmiumBoneKeyframe]? = nil
+            prev_kcnt: U32 = 0
+            if prev_tr_opt != nil
+              ptrs: Ptr[OsmSkTrack] = prev_tr_opt
+              prev_keys = ptrs[bu].keys
+              prev_kcnt = ptrs[bu].count
+            end
+            prev_p = OsmiumPoseBone.zero()
+            osmium_h_skel_sample_track(prev_keys, prev_kcnt, &skel.bones[bu], skel.prev_clip_time, &prev_p)
+            cur_p.pos = OsmiumVec3 {
+              x: prev_p.pos.x + (cur_p.pos.x - prev_p.pos.x) * blend_w,
+              y: prev_p.pos.y + (cur_p.pos.y - prev_p.pos.y) * blend_w,
+              z: prev_p.pos.z + (cur_p.pos.z - prev_p.pos.z) * blend_w
+            }
+            cur_p.rot = osm_quat_slerp(prev_p.rot, cur_p.rot, blend_w)
+            cur_p.scale = OsmiumVec3 {
+              x: prev_p.scale.x + (cur_p.scale.x - prev_p.scale.x) * blend_w,
+              y: prev_p.scale.y + (cur_p.scale.y - prev_p.scale.y) * blend_w,
+              z: prev_p.scale.z + (cur_p.scale.z - prev_p.scale.z) * blend_w
+            }
+          end
+          skel.local_pose[bu] = cur_p
+          b += 1
+        end
+      end
+
+      root_tx = osm_sk_identity_tx()
+      if lookup_cb != nil
+        fn_cb = bitcast[OsmSkLookupTxFn](lookup_cb)
+        tmp_tx = OsmiumTransform3D.zero()
+        if fn_cb(lookup_user, skel.entity, &tmp_tx) != 0
+          root_tx = tmp_tx
+        end
+      end
+      osm_sk_eval_world(skel, &root_tx)
+    end
+    si += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_skel_get_bone_world")]
+def osmium_h_skel_get_bone_world(
+  sys_opt: Ptr[OsmSkSystem]?,
+  entity: U64,
+  bone_index: U32,
+  out_tx: Ptr[OsmiumTransform3D]?
+) -> I32
+  if sys_opt == nil or out_tx == nil return 0 end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sk_opt = osm_sk_find_skel(sys, entity)
+  if sk_opt == nil return 0 end
+  skel: Ptr[OsmSkSkeleton] = sk_opt
+  if bone_index >= skel.bone_count return 0 end
+  out_tx.* = skel.world_pose[bone_index.to_usize]
+  1
+end
+
+@[nogc]
+@[export("osmium_h_skel_get_active_clip")]
+def osmium_h_skel_get_active_clip(
+  sys_opt: Ptr[OsmSkSystem]?,
+  entity: U64,
+  out_name: Ptr[U8]?,
+  out_cap: U32
+) -> I32
+  if sys_opt == nil or out_name == nil or out_cap == 0 return 0 end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sk_opt = osm_sk_find_skel(sys, entity)
+  if sk_opt == nil return 0 end
+  skel: Ptr[OsmSkSkeleton] = sk_opt
+  dst: Ptr[U8] = out_name
+  cl_opt = skel.clips
+  if cl_opt == nil or skel.active_clip < 0 or skel.active_clip.to_u32 >= skel.clip_count
+    dst[0] = 0
+    return 0
+  end
+  cls: Ptr[OsmSkClip] = cl_opt
+  c = &cls[skel.active_clip.to_usize]
+  src_opt = c.name
+  if src_opt == nil
+    dst[0] = 0
+    return 0
+  end
+  src: Ptr[U8] = src_opt
+  n = c.name_len.to_usize
+  max_n = (out_cap - 1).to_usize
+  if n > max_n n = max_n end
+  if n > 0
+    _ = osm_sk_memcpy(dst, src, n)
+  end
+  dst[n] = 0
+  1
+end
+
+@[nogc]
+@[export("osmium_h_skel_get_bone_count")]
+def osmium_h_skel_get_bone_count(sys_opt: Ptr[OsmSkSystem]?, entity: U64) -> U32
+  if sys_opt == nil return 0 end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sk_opt = osm_sk_find_skel(sys, entity)
+  if sk_opt == nil return 0 end
+  skel: Ptr[OsmSkSkeleton] = sk_opt
+  skel.bone_count
+end
+
+@[nogc]
+@[export("osmium_h_skel_get_clip_count")]
+def osmium_h_skel_get_clip_count(sys_opt: Ptr[OsmSkSystem]?, entity: U64) -> U32
+  if sys_opt == nil return 0 end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sk_opt = osm_sk_find_skel(sys, entity)
+  if sk_opt == nil return 0 end
+  skel: Ptr[OsmSkSkeleton] = sk_opt
+  skel.clip_count
+end
+
+@[nogc]
+@[export("osmium_h_skel_get_clip_name")]
+def osmium_h_skel_get_clip_name(
+  sys_opt: Ptr[OsmSkSystem]?,
+  entity: U64,
+  clip_index: U32,
+  out_name: Ptr[U8]?,
+  out_cap: U32,
+  out_duration: Ptr[F32]?
+) -> I32
+  if sys_opt == nil return 0 end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sk_opt = osm_sk_find_skel(sys, entity)
+  if sk_opt == nil return 0 end
+  skel: Ptr[OsmSkSkeleton] = sk_opt
+  cl_opt = skel.clips
+  if cl_opt == nil or clip_index >= skel.clip_count return 0 end
+  cls: Ptr[OsmSkClip] = cl_opt
+  c = &cls[clip_index.to_usize]
+  if out_name != nil and out_cap > 0
+    dst: Ptr[U8] = out_name
+    src_opt = c.name
+    n: Usize = 0
+    if src_opt != nil
+      src: Ptr[U8] = src_opt
+      n = c.name_len.to_usize
+      max_n = (out_cap - 1).to_usize
+      if n > max_n n = max_n end
+      if n > 0
+        _ = osm_sk_memcpy(dst, src, n)
+      end
+    end
+    dst[n] = 0
+  end
+  if out_duration != nil
+    out_duration.* = c.duration
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_skel_set_time")]
+def osmium_h_skel_set_time(
+  sys_opt: Ptr[OsmSkSystem]?,
+  entity: U64,
+  time_sec: F32,
+  root_tx_opt: Ptr[OsmiumTransform3D]?
+) -> I32
+  if sys_opt == nil or root_tx_opt == nil return 0 end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sk_opt = osm_sk_find_skel(sys, entity)
+  if sk_opt == nil return 0 end
+  skel: Ptr[OsmSkSkeleton] = sk_opt
+  cl_opt = skel.clips
+  if cl_opt == nil or skel.clip_count == 0 return 0 end
+  if skel.active_clip < 0 or skel.active_clip.to_u32 >= skel.clip_count
+    skel.active_clip = 0
+  end
+  cls: Ptr[OsmSkClip] = cl_opt
+  cur = &cls[skel.active_clip.to_usize]
+  skel.clip_time = osm_f32_clamp(time_sec, 0.0.to_f32, cur.duration)
+  skel.prev_clip = -1
+  skel.blend_duration = 0.0.to_f32
+
+  cur_tr_opt = cur.tracks
+  b: U32 = 0
+  while b < skel.bone_count
+    bu = b.to_usize
+    cur_keys: Ptr[OsmiumBoneKeyframe]? = nil
+    cur_kcnt: U32 = 0
+    if cur_tr_opt != nil
+      ctrs: Ptr[OsmSkTrack] = cur_tr_opt
+      cur_keys = ctrs[bu].keys
+      cur_kcnt = ctrs[bu].count
+    end
+    osmium_h_skel_sample_track(cur_keys, cur_kcnt, &skel.bones[bu], skel.clip_time, &skel.local_pose[bu])
+    b += 1
+  end
+
+  rtx: Ptr[OsmiumTransform3D] = root_tx_opt
+  osm_sk_eval_world(skel, rtx)
+  1
+end
+
+@[nogc]
+@[export("osmium_h_skel_get_time")]
+def osmium_h_skel_get_time(
+  sys_opt: Ptr[OsmSkSystem]?,
+  entity: U64,
+  out_time: Ptr[F32]?,
+  out_duration: Ptr[F32]?
+) -> I32
+  if sys_opt == nil return 0 end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sk_opt = osm_sk_find_skel(sys, entity)
+  if sk_opt == nil return 0 end
+  skel: Ptr[OsmSkSkeleton] = sk_opt
+  cl_opt = skel.clips
+  if cl_opt == nil or skel.active_clip < 0 or skel.active_clip.to_u32 >= skel.clip_count
+    if out_time != nil out_time.* = 0.0.to_f32 end
+    if out_duration != nil out_duration.* = 0.0.to_f32 end
+    return 0
+  end
+  cls: Ptr[OsmSkClip] = cl_opt
+  if out_time != nil out_time.* = skel.clip_time end
+  if out_duration != nil out_duration.* = cls[skel.active_clip.to_usize].duration end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_skel_set_override")]
+def osmium_h_skel_set_override(
+  sys_opt: Ptr[OsmSkSystem]?,
+  entity: U64,
+  bone_index: U32,
+  pos_offset: Ptr[OsmiumVec3]?,
+  rot_offset: Ptr[OsmiumQuat]?
+) -> I32
+  if sys_opt == nil or pos_offset == nil or rot_offset == nil return 0 end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sk_opt = osm_sk_find_skel(sys, entity)
+  if sk_opt == nil return 0 end
+  skel: Ptr[OsmSkSkeleton] = sk_opt
+  if bone_index >= skel.bone_count return 0 end
+  po: Ptr[OsmiumVec3] = pos_offset
+  ro: Ptr[OsmiumQuat] = rot_offset
+  skel.overrides[bone_index.to_usize] = OsmiumBoneOverride {
+    pos_offset: po.*,
+    rot_offset: osm_quat_normalize(ro.*),
+    active: 1,
+    pad: StaticArray[U8, 3].zero()
+  }
+  skel.has_overrides = 1
+  1
+end
+
+@[nogc]
+@[export("osmium_h_skel_clear_overrides")]
+def osmium_h_skel_clear_overrides(sys_opt: Ptr[OsmSkSystem]?, entity: U64) -> Void
+  if sys_opt == nil return end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sk_opt = osm_sk_find_skel(sys, entity)
+  if sk_opt == nil return end
+  skel: Ptr[OsmSkSkeleton] = sk_opt
+  i: U32 = 0
+  while i < skel.bone_count
+    skel.overrides[i.to_usize] = OsmiumBoneOverride.zero()
+    i += 1
+  end
+  skel.has_overrides = 0
+end
+
+@[nogc]
+@[export("osmium_h_skel_active_count")]
+def osmium_h_skel_active_count(sys_opt: Ptr[OsmSkSystem]?) -> U32
+  if sys_opt == nil return 0 end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  sys.count
+end
+
+@[nogc]
+@[export("osmium_h_skel_palette_counts")]
+def osmium_h_skel_palette_counts(
+  sys_opt: Ptr[OsmSkSystem]?,
+  out_bone_count: Ptr[U32]?,
+  out_entry_count: Ptr[U32]?
+) -> Void
+  total_bones: U32 = 0
+  total_entries: U32 = 0
+  if sys_opt != nil
+    sys: Ptr[OsmSkSystem] = sys_opt
+    arr_opt = sys.skels
+    if arr_opt != nil
+      arr: Ptr[Ptr[OsmSkSkeleton]?] = arr_opt
+      i: U32 = 0
+      while i < sys.count
+        sk_opt = arr[i.to_usize]
+        if sk_opt != nil
+          skel: Ptr[OsmSkSkeleton] = sk_opt
+          if skel.bone_count > 0
+            if total_bones + skel.bone_count > osm_sk_max_palette_bones
+              break
+            end
+            total_bones += skel.bone_count
+            total_entries += 1
+          end
+        end
+        i += 1
+      end
+    end
+  end
+  if out_bone_count != nil out_bone_count.* = total_bones end
+  if out_entry_count != nil out_entry_count.* = total_entries end
+end
+
+@[nogc]
+@[export("osmium_h_skel_pack_palette")]
+def osmium_h_skel_pack_palette(
+  sys_opt: Ptr[OsmSkSystem]?,
+  out_bones: Ptr[OsmiumMat4]?,
+  max_bones: U32,
+  out_entities: Ptr[U64]?,
+  out_offsets: Ptr[U32]?,
+  max_entries: U32
+) -> U32
+  if sys_opt == nil or out_bones == nil or out_entities == nil or out_offsets == nil
+    return 0
+  end
+  sys: Ptr[OsmSkSystem] = sys_opt
+  arr_opt = sys.skels
+  if arr_opt == nil return 0 end
+  arr: Ptr[Ptr[OsmSkSkeleton]?] = arr_opt
+  ob: Ptr[OsmiumMat4] = out_bones
+  oe: Ptr[U64] = out_entities
+  oo: Ptr[U32] = out_offsets
+
+  bone_off: U32 = 0
+  entry_cnt: U32 = 0
+  i: U32 = 0
+  while i < sys.count
+    sk_opt = arr[i.to_usize]
+    if sk_opt != nil
+      skel: Ptr[OsmSkSkeleton] = sk_opt
+      bc = skel.bone_count
+      if bc > 0
+        if bone_off + bc > osm_sk_max_palette_bones or bone_off + bc > max_bones or entry_cnt >= max_entries
+          break
+        end
+        oe[entry_cnt.to_usize] = skel.entity
+        oo[entry_cnt.to_usize] = bone_off
+        entry_cnt += 1
+        b: U32 = 0
+        while b < bc
+          ob[(bone_off + b).to_usize] = skel.skin_mats[b.to_usize]
+          b += 1
+        end
+        bone_off += bc
+      end
+    end
+    i += 1
+  end
+  entry_cnt
+end

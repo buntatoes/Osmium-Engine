@@ -1,0 +1,1837 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Cross-platform 48 kHz 32-voice 4-bus audio mixer, WAV/PCM loader,
+# and Windows WASAPI / WinMM waveOut + POSIX headless backend in @[nogc] H
+# (replaces native/c_hal/audio_wasapi.c).
+
+import "math_3d"
+
+extern "C" def osm_aud_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_aud_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_aud_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def osm_aud_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_aud_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8] = "memset"
+extern "C" def osm_aud_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+
+@[cfg(not(windows))]
+extern "C" def osm_aud_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]? = "fopen"
+@[cfg(not(windows))]
+extern "C" def osm_aud_fclose(fp: Ptr[Void]) -> I32 = "fclose"
+@[cfg(not(windows))]
+extern "C" def osm_aud_fseek(fp: Ptr[Void], off: I64, whence: I32) -> I32 = "fseek"
+@[cfg(not(windows))]
+extern "C" def osm_aud_ftell(fp: Ptr[Void]) -> I64 = "ftell"
+@[cfg(not(windows))]
+extern "C" def osm_aud_fread(buf: Ptr[U8], sz: Usize, nmemb: Usize, fp: Ptr[Void]) -> Usize = "fread"
+@[cfg(not(windows))]
+extern "C" def osm_aud_dlopen(path: Ptr[U8]?, flags: I32) -> Ptr[Void]? = "dlopen"
+@[cfg(not(windows))]
+extern "C" def osm_aud_dlsym(handle: Ptr[Void], sym: Ptr[U8]) -> Ptr[Void]? = "dlsym"
+@[cfg(not(windows))]
+extern "C" def osm_aud_dlclose(handle: Ptr[Void]) -> I32 = "dlclose"
+@[cfg(not(windows))]
+extern "C" def osm_aud_usleep(usec: U32) -> I32 = "usleep"
+@[cfg(not(windows))]
+extern "C" def osm_aud_write(fd: I32, buf: Ptr[U8], count: Usize) -> I64 = "write"
+@[cfg(not(windows))]
+extern "C" def osm_aud_pthread_mutex_init(m: Ptr[Void], attr: Ptr[Void]?) -> I32 = "pthread_mutex_init"
+@[cfg(not(windows))]
+extern "C" def osm_aud_pthread_mutex_destroy(m: Ptr[Void]) -> I32 = "pthread_mutex_destroy"
+@[cfg(not(windows))]
+extern "C" def osm_aud_pthread_mutex_lock(m: Ptr[Void]) -> I32 = "pthread_mutex_lock"
+@[cfg(not(windows))]
+extern "C" def osm_aud_pthread_mutex_unlock(m: Ptr[Void]) -> I32 = "pthread_mutex_unlock"
+@[cfg(not(windows))]
+extern "C" def osm_aud_pthread_create(tid: Ptr[U64], attr: Ptr[Void]?, start_fn: Ptr[Void], arg: Ptr[Void]?) -> I32 = "pthread_create"
+@[cfg(not(windows))]
+extern "C" def osm_aud_pthread_join(tid: U64, ret_val: Ptr[Ptr[Void]?]?) -> I32 = "pthread_join"
+
+@[cfg(not(windows))]
+@[repr(C)]
+struct OsmPaSampleSpec
+  format: I32
+  rate: U32
+  channels: U8
+end
+@[cfg(not(windows))]
+static_assert(sizeof[OsmPaSampleSpec]() == 12, "pa_sample_spec must be 12 bytes")
+
+const osm_audio_output_rate: U32     = 48000
+const osm_audio_output_channels: U32 = 2
+const osm_audio_max_voices: Usize    = 32
+const osm_audio_buffer_frames: U32   = 480
+const osm_audio_num_buffers: Usize   = 4
+const osm_audio_max_frames: U32      = 0x0FFFFFFF
+
+const osm_audio_bus_master: U32 = 0
+const osm_audio_bus_music: U32  = 1
+const osm_audio_bus_sfx: U32    = 2
+const osm_audio_bus_ui: U32     = 3
+const osm_audio_bus_count: U32  = 4
+
+@[repr(C)]
+struct OsmiumAudioClip
+  samples: Ptr[I16]?
+  frame_count: U32
+  pad: U32
+end
+
+@[repr(C)]
+struct OsmiumAudioBusState
+  volume: F32
+  muted: I32
+end
+
+@[repr(C)]
+struct OsmiumAudioVoice
+  voice_id: U32
+  clip_id: U32
+  cursor_frame: U32
+  bus_id: U32
+  start_seq: U64
+  gain_left: F32
+  gain_right: F32
+  loop_flag: I32
+  paused: I32
+  active: I32
+  pad: I32
+end
+
+# ---------------------------------------------------------------------------
+# Windows WASAPI / COM / WinMM definitions
+# ---------------------------------------------------------------------------
+
+@[cfg(windows)]
+@[repr(C)]
+struct OsmGuid
+  data1: U32
+  data2: U16
+  data3: U16
+  data4: StaticArray[U8, 8]
+end
+
+@[cfg(windows)]
+@[packed]
+struct OsmWaveFormatEx
+  w_format_tag: U16
+  n_channels: U16
+  n_samples_per_sec: U32
+  n_avg_bytes_per_sec: U32
+  n_block_align: U16
+  w_bits_per_sample: U16
+  cb_size: U16
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct OsmWaveHdr
+  lp_data: Ptr[U8]?
+  dw_buffer_length: U32
+  dw_bytes_recorded: U32
+  dw_user: U64
+  dw_flags: U32
+  dw_loops: U32
+  lp_next: Ptr[Void]?
+  reserved: U64
+end
+
+@[cfg(windows)]
+static_assert(sizeof[OsmGuid]() == 16, "OsmGuid must be 16 bytes")
+@[cfg(windows)]
+static_assert(sizeof[OsmWaveFormatEx]() == 18, "OsmWaveFormatEx must be 18 bytes")
+@[cfg(windows)]
+static_assert(sizeof[OsmWaveHdr]() == 48, "OsmWaveHdr must be 48 bytes on Win64")
+
+@[cfg(windows)]
+type AudCoInitExFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, U32) -> I32
+@[cfg(windows)]
+type AudCoUninitFn = @[nogc] @[callconv("winapi")] Fn() -> Void
+@[cfg(windows)]
+type AudCoCreateInstFn = @[nogc] @[callconv("winapi")] Fn(Ptr[OsmGuid], Ptr[Void]?, U32, Ptr[OsmGuid], Ptr[Ptr[Void]?]) -> I32
+
+@[cfg(windows)]
+type AudWaveGetDevsFn = @[nogc] @[callconv("winapi")] Fn() -> U32
+@[cfg(windows)]
+type AudWaveOpenFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Ptr[Void]?], U32, Ptr[OsmWaveFormatEx], U64, U64, U32) -> U32
+@[cfg(windows)]
+type AudWaveCloseFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+@[cfg(windows)]
+type AudWaveHdrFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[OsmWaveHdr], U32) -> U32
+@[cfg(windows)]
+type AudWaveResetFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+
+# COM vtable method signatures (Win64 stdcall/winapi)
+@[cfg(windows)]
+type ComReleaseFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+@[cfg(windows)]
+type ComGetDefEndpointFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type ComDevActivateFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[OsmGuid], U32, Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type ComClientInitFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, I64, I64, Ptr[OsmWaveFormatEx], Ptr[Void]?) -> I32
+@[cfg(windows)]
+type ComClientGetU32Fn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U32]) -> I32
+@[cfg(windows)]
+type ComClientVoidFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> I32
+@[cfg(windows)]
+type ComClientSetEvtFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]) -> I32
+@[cfg(windows)]
+type ComClientGetSvcFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[OsmGuid], Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type ComRenderGetBufFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Ptr[U8]?]) -> I32
+@[cfg(windows)]
+type ComRenderRelBufFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32) -> I32
+
+@[cfg(windows)]
+extern "C" def aud_w32_load_library_w(path: Ptr[U16]) -> Ptr[Void]? = "LoadLibraryW"
+@[cfg(windows)]
+extern "C" def aud_w32_free_library(mod: Ptr[Void]) -> I32 = "FreeLibrary"
+@[cfg(windows)]
+extern "C" def aud_w32_get_proc(mod: Ptr[Void], sym: Ptr[U8]) -> Ptr[Void]? = "GetProcAddress"
+@[cfg(windows)]
+extern "C" def aud_w32_init_srw(lock: Ptr[U64]) -> Void = "InitializeSRWLock"
+@[cfg(windows)]
+extern "C" def aud_w32_acq_srw_ex(lock: Ptr[U64]) -> Void = "AcquireSRWLockExclusive"
+@[cfg(windows)]
+extern "C" def aud_w32_rel_srw_ex(lock: Ptr[U64]) -> Void = "ReleaseSRWLockExclusive"
+@[cfg(windows)]
+extern "C" def aud_w32_acq_srw_sh(lock: Ptr[U64]) -> Void = "AcquireSRWLockShared"
+@[cfg(windows)]
+extern "C" def aud_w32_rel_srw_sh(lock: Ptr[U64]) -> Void = "ReleaseSRWLockShared"
+@[cfg(windows)]
+extern "C" def aud_w32_create_event_w(sa: Ptr[Void]?, manual: I32, init: I32, name: Ptr[U16]?) -> Ptr[Void]? = "CreateEventW"
+@[cfg(windows)]
+extern "C" def aud_w32_set_event(h: Ptr[Void]) -> I32 = "SetEvent"
+@[cfg(windows)]
+extern "C" def aud_w32_close_handle(h: Ptr[Void]) -> I32 = "CloseHandle"
+@[cfg(windows)]
+extern "C" def aud_w32_wait_single(h: Ptr[Void], ms: U32) -> U32 = "WaitForSingleObject"
+@[cfg(windows)]
+extern "C" def aud_w32_wait_multi(cnt: U32, handles: Ptr[Ptr[Void]?], wait_all: I32, ms: U32) -> U32 = "WaitForMultipleObjects"
+@[cfg(windows)]
+extern "C" def aud_w32_create_thread(sa: Ptr[Void]?, stack: Usize, entry: Ptr[Void], param: Ptr[Void]?, flags: U32, tid: Ptr[U32]?) -> Ptr[Void]? = "CreateThread"
+@[cfg(windows)]
+extern "C" def aud_w32_mb_to_wc(cp: U32, flags: U32, src: Ptr[U8], srclen: I32, dst: Ptr[U16]?, dstlen: I32) -> I32 = "MultiByteToWideChar"
+@[cfg(windows)]
+extern "C" def aud_w32_create_file_w(path: Ptr[U16], access: U32, share: U32, sa: Ptr[Void]?, disp: U32, attrs: U32, tmpl: Ptr[Void]?) -> Ptr[Void]? = "CreateFileW"
+@[cfg(windows)]
+extern "C" def aud_w32_get_file_size_ex(h: Ptr[Void], out_sz: Ptr[I64]) -> I32 = "GetFileSizeEx"
+@[cfg(windows)]
+extern "C" def aud_w32_read_file(h: Ptr[Void], buf: Ptr[U8], to_read: U32, got: Ptr[U32], ovl: Ptr[Void]?) -> I32 = "ReadFile"
+
+@[cfg(windows)]
+@[repr(C)]
+struct OsmOle32Api
+  module: Ptr[Void]?
+  co_init_ex: Ptr[Void]?
+  co_uninit: Ptr[Void]?
+  co_create_inst: Ptr[Void]?
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct OsmWinmmApi
+  module: Ptr[Void]?
+  get_num_devs: Ptr[Void]?
+  open: Ptr[Void]?
+  close: Ptr[Void]?
+  prepare_header: Ptr[Void]?
+  unprepare_header: Ptr[Void]?
+  write: Ptr[Void]?
+  reset: Ptr[Void]?
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct OsmiumAudioEngine
+  clips: Ptr[OsmiumAudioClip]?
+  clip_count: U32
+  clip_capacity: U32
+  buses: StaticArray[OsmiumAudioBusState, 4]
+  voices: StaticArray[OsmiumAudioVoice, 32]
+  next_voice_id: U32
+  pad_seq: U32
+  next_start_seq: U64
+  headless: I32
+  has_device: I32
+  use_wasapi: I32
+  wasapi_com_init: I32
+  srw_lock: U64
+  init_event: Ptr[Void]?
+  stop_event: Ptr[Void]?
+  wave_event: Ptr[Void]?
+  mixer_thread: Ptr[Void]?
+  ole32: OsmOle32Api
+  wasapi_client: Ptr[Void]?
+  wasapi_render: Ptr[Void]?
+  wasapi_buffer_frames: U32
+  pad_w: U32
+  winmm: OsmWinmmApi
+  hwo: Ptr[Void]?
+  wave_headers: StaticArray[OsmWaveHdr, 4]
+  wave_buffers: StaticArray[Ptr[I16]?, 4]
+  headers_prepared: StaticArray[I32, 4]
+end
+
+@[cfg(not(windows))]
+@[repr(C)]
+struct OsmiumAudioEngine
+  clips: Ptr[OsmiumAudioClip]?
+  clip_count: U32
+  clip_capacity: U32
+  buses: StaticArray[OsmiumAudioBusState, 4]
+  voices: StaticArray[OsmiumAudioVoice, 32]
+  next_voice_id: U32
+  pad_seq: U32
+  next_start_seq: U64
+  headless: I32
+  has_device: I32
+  use_wasapi: I32
+  stop_requested: I32
+  posix_mutex: StaticArray[U64, 8]
+  mutex_inited: I32
+  thread_started: I32
+  mixer_thread: U64
+  backend_kind: I32
+  pad_bk: I32
+  dl_handle: Ptr[Void]?
+  sink_handle: Ptr[Void]?
+  fn_write: Ptr[Void]?
+  fn_close: Ptr[Void]?
+  fn_recover: Ptr[Void]?
+  fn_prepare: Ptr[Void]?
+end
+
+# ---------------------------------------------------------------------------
+# Helpers & Software Mixer
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_aud_u16_le(p: Ptr[U8]) -> U16
+  p[0].to_u16 | (p[1].to_u16 << 8)
+end
+
+@[nogc]
+def osm_aud_u32_le(p: Ptr[U8]) -> U32
+  p[0].to_u32 | (p[1].to_u32 << 8) | (p[2].to_u32 << 16) | (p[3].to_u32 << 24)
+end
+
+@[nogc]
+def osm_aud_i16_le(p: Ptr[U8]) -> I16
+  bitcast[I16](osm_aud_u16_le(p))
+end
+
+@[nogc]
+def osm_aud_clampf(v: F32, lo: F32, hi: F32) -> F32
+  if !(v == v) return lo end
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def osm_aud_f64_to_i16(v: F64) -> I16
+  if v >= 32767.0 return 32767 end
+  if v <= -32768.0 return -32768 end
+  if v >= 0.0 return (v + 0.5).to_i32.to_i16 end
+  (v - 0.5).to_i32.to_i16
+end
+
+@[nogc]
+def osm_aud_tag_eq(p: Ptr[U8], a: U8, b: U8, c: U8, d: U8) -> Bool
+  p[0] == a and p[1] == b and p[2] == c and p[3] == d
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_aud_lock_ex(audio: Ptr[OsmiumAudioEngine]) -> Void
+  aud_w32_acq_srw_ex(&audio.srw_lock)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_aud_unlock_ex(audio: Ptr[OsmiumAudioEngine]) -> Void
+  aud_w32_rel_srw_ex(&audio.srw_lock)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_aud_lock_sh(audio: Ptr[OsmiumAudioEngine]) -> Void
+  aud_w32_acq_srw_sh(&audio.srw_lock)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_aud_unlock_sh(audio: Ptr[OsmiumAudioEngine]) -> Void
+  aud_w32_rel_srw_sh(&audio.srw_lock)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_aud_lock_ex(audio: Ptr[OsmiumAudioEngine]) -> Void
+  if audio.mutex_inited != 0
+    _ = osm_aud_pthread_mutex_lock(bitcast[Ptr[Void]](&audio.posix_mutex[0]))
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_aud_unlock_ex(audio: Ptr[OsmiumAudioEngine]) -> Void
+  if audio.mutex_inited != 0
+    _ = osm_aud_pthread_mutex_unlock(bitcast[Ptr[Void]](&audio.posix_mutex[0]))
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_aud_lock_sh(audio: Ptr[OsmiumAudioEngine]) -> Void
+  if audio.mutex_inited != 0
+    _ = osm_aud_pthread_mutex_lock(bitcast[Ptr[Void]](&audio.posix_mutex[0]))
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_aud_unlock_sh(audio: Ptr[OsmiumAudioEngine]) -> Void
+  if audio.mutex_inited != 0
+    _ = osm_aud_pthread_mutex_unlock(bitcast[Ptr[Void]](&audio.posix_mutex[0]))
+  end
+end
+
+@[nogc]
+def osm_audio_mix_block(audio: Ptr[OsmiumAudioEngine]?, out_s16: Ptr[I16]?, frame_count_in: U32) -> Void
+  if audio == nil or out_s16 == nil or frame_count_in == 0
+    return
+  end
+  a: Ptr[OsmiumAudioEngine] = audio
+  os: Ptr[I16] = out_s16
+  fc = frame_count_in
+  if fc > osm_audio_buffer_frames fc = osm_audio_buffer_frames end
+
+  mix = StaticArray[F32, 960].zero()
+  osm_aud_lock_ex(a)
+  master_gain: F32 = 0.0.to_f32
+  if a.buses[0].muted == 0
+    master_gain = a.buses[0].volume
+  end
+
+  clips_opt = a.clips
+  v: Usize = 0
+  while v < osm_audio_max_voices
+    if a.voices[v].active != 0 and a.voices[v].paused == 0
+      cid = a.voices[v].clip_id
+      if cid == 0 or cid > a.clip_count or clips_opt == nil
+        a.voices[v].active = 0
+        a.voices[v].voice_id = 0
+      else
+        clips_p: Ptr[OsmiumAudioClip] = clips_opt
+        clip = clips_p[(cid - 1).to_usize]
+        samp_opt = clip.samples
+        if samp_opt == nil or clip.frame_count == 0
+          a.voices[v].active = 0
+          a.voices[v].voice_id = 0
+        else
+          samp: Ptr[I16] = samp_opt
+          bid = a.voices[v].bus_id
+          if bid >= osm_audio_bus_count bid = osm_audio_bus_sfx end
+          bus_gain = master_gain
+          if bid != osm_audio_bus_master
+            if a.buses[bid.to_usize].muted != 0
+              bus_gain = 0.0.to_f32
+            else
+              bus_gain = bus_gain * a.buses[bid.to_usize].volume
+            end
+          end
+          scale = 1.0.to_f32 / 32768.0.to_f32
+          gl = a.voices[v].gain_left * bus_gain * scale
+          gr = a.voices[v].gain_right * bus_gain * scale
+          out_pos: U32 = 0
+          while out_pos < fc
+            if a.voices[v].cursor_frame >= clip.frame_count
+              if a.voices[v].loop_flag != 0
+                a.voices[v].cursor_frame = 0
+              else
+                a.voices[v].active = 0
+                a.voices[v].voice_id = 0
+                break
+              end
+            end
+            avail = clip.frame_count - a.voices[v].cursor_frame
+            chunk = fc - out_pos
+            if chunk > avail chunk = avail end
+            src_base = a.voices[v].cursor_frame.to_usize * 2
+            dst_base = out_pos.to_usize * 2
+            i: Usize = 0
+            cu = chunk.to_usize
+            while i < cu
+              mix[dst_base + i * 2] += samp[src_base + i * 2].to_f32 * gl
+              mix[dst_base + i * 2 + 1] += samp[src_base + i * 2 + 1].to_f32 * gr
+              i += 1
+            end
+            a.voices[v].cursor_frame += chunk
+            out_pos += chunk
+            if a.voices[v].loop_flag == 0 and a.voices[v].cursor_frame >= clip.frame_count
+              a.voices[v].active = 0
+              a.voices[v].voice_id = 0
+              break
+            end
+          end
+        end
+      end
+    end
+    v += 1
+  end
+  osm_aud_unlock_ex(a)
+
+  total_samples = (fc * osm_audio_output_channels).to_usize
+  i: Usize = 0
+  while i < total_samples
+    s = mix[i]
+    if s > 1.0.to_f32
+      s = 1.0.to_f32
+    elsif s < -1.0.to_f32
+      s = -1.0.to_f32
+    end
+    scaled = s * 32767.0.to_f32
+    if scaled >= 0.0.to_f32
+      os[i] = (scaled + 0.5.to_f32).to_i32.to_i16
+    else
+      os[i] = (scaled - 0.5.to_f32).to_i32.to_i16
+    end
+    i += 1
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Windows WASAPI & WinMM Backend
+# ---------------------------------------------------------------------------
+
+@[cfg(windows)]
+@[nogc]
+def com_vtbl_slot(iface: Ptr[Void], slot: Usize) -> Ptr[Void]
+  vtbl = (bitcast[Ptr[Ptr[Ptr[Void]]]](iface)).*
+  vtbl[slot]
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_aud_load_ole32(api: Ptr[OsmOle32Api]) -> Bool
+  mod_opt = aud_w32_load_library_w(utf16("ole32.dll"))
+  if mod_opt == nil return false end
+  mod: Ptr[Void] = mod_opt
+  api.module = mod
+  api.co_init_ex = aud_w32_get_proc(mod, "CoInitializeEx".cstr)
+  api.co_uninit = aud_w32_get_proc(mod, "CoUninitialize".cstr)
+  api.co_create_inst = aud_w32_get_proc(mod, "CoCreateInstance".cstr)
+  if api.co_init_ex == nil or api.co_uninit == nil or api.co_create_inst == nil
+    _ = aud_w32_free_library(mod)
+    _ = osm_aud_memset(bitcast[Ptr[U8]](api), 0, sizeof[OsmOle32Api]())
+    return false
+  end
+  true
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_aud_teardown_wasapi(a: Ptr[OsmiumAudioEngine]) -> Void
+  wc_opt = a.wasapi_client
+  if wc_opt != nil
+    stop_fn = bitcast[ComClientVoidFn](com_vtbl_slot(wc_opt, 11))
+    _ = stop_fn(wc_opt)
+  end
+  wr_opt = a.wasapi_render
+  if wr_opt != nil
+    rel_fn = bitcast[ComReleaseFn](com_vtbl_slot(wr_opt, 2))
+    _ = rel_fn(wr_opt)
+    a.wasapi_render = nil
+  end
+  if wc_opt != nil
+    rel_fn = bitcast[ComReleaseFn](com_vtbl_slot(wc_opt, 2))
+    _ = rel_fn(wc_opt)
+    a.wasapi_client = nil
+  end
+  we_opt = a.wave_event
+  if we_opt != nil and a.use_wasapi != 0
+    _ = aud_w32_close_handle(we_opt)
+    a.wave_event = nil
+  end
+  if a.wasapi_com_init != 0
+    cu_opt = a.ole32.co_uninit
+    if cu_opt != nil
+      cu_fn = bitcast[AudCoUninitFn](cu_opt)
+      cu_fn()
+    end
+    a.wasapi_com_init = 0
+  end
+  om_opt = a.ole32.module
+  if om_opt != nil
+    _ = aud_w32_free_library(om_opt)
+    _ = osm_aud_memset(bitcast[Ptr[U8]](&a.ole32), 0, sizeof[OsmOle32Api]())
+  end
+  a.use_wasapi = 0
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_aud_init_wasapi_on_thread(a: Ptr[OsmiumAudioEngine]) -> Bool
+  if !osm_aud_load_ole32(&a.ole32)
+    return false
+  end
+  ci_opt = a.ole32.co_init_ex
+  cc_opt = a.ole32.co_create_inst
+  if ci_opt == nil or cc_opt == nil
+    osm_aud_teardown_wasapi(a)
+    return false
+  end
+  co_init = bitcast[AudCoInitExFn](ci_opt)
+  co_create = bitcast[AudCoCreateInstFn](cc_opt)
+
+  hr = co_init(nil, 0) # COINIT_MULTITHREADED
+  if hr >= 0
+    a.wasapi_com_init = 1
+  elsif hr != -2147417850 # RPC_E_CHANGED_MODE (0x80010106)
+    osm_aud_teardown_wasapi(a)
+    return false
+  end
+
+  clsid_mmdev = OsmGuid { data1: 0xBCDE0395, data2: 0xE52F, data3: 0x467C, data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E] }
+  iid_enum = OsmGuid { data1: 0xA95664D2, data2: 0x9614, data3: 0x4F35, data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6] }
+  iid_client = OsmGuid { data1: 0x1CB9AD4C, data2: 0xDBFA, data3: 0x4C32, data4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2] }
+  iid_render = OsmGuid { data1: 0xF294ACFC, data2: 0x3146, data3: 0x4483, data4: [0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2] }
+
+  enum_opt: Ptr[Void]? = nil
+  hr = co_create(&clsid_mmdev, nil, 23, &iid_enum, &enum_opt) # CLSCTX_ALL = 23
+  if hr < 0 or enum_opt == nil
+    osm_aud_teardown_wasapi(a)
+    return false
+  end
+  en = bitcast[Ptr[Void]]((&enum_opt).volatile_load())
+
+  dev_opt: Ptr[Void]? = nil
+  get_ep = bitcast[ComGetDefEndpointFn](com_vtbl_slot(en, 4))
+  hr = get_ep(en, 0, 0, &dev_opt) # eRender=0, eConsole=0
+  en_rel = bitcast[ComReleaseFn](com_vtbl_slot(en, 2))
+  _ = en_rel(en)
+  if hr < 0 or dev_opt == nil
+    osm_aud_teardown_wasapi(a)
+    return false
+  end
+  dev = bitcast[Ptr[Void]]((&dev_opt).volatile_load())
+
+  cli_opt: Ptr[Void]? = nil
+  act_fn = bitcast[ComDevActivateFn](com_vtbl_slot(dev, 3))
+  hr = act_fn(dev, &iid_client, 23, nil, &cli_opt)
+  dev_rel = bitcast[ComReleaseFn](com_vtbl_slot(dev, 2))
+  _ = dev_rel(dev)
+  if hr < 0 or cli_opt == nil
+    osm_aud_teardown_wasapi(a)
+    return false
+  end
+  cli = bitcast[Ptr[Void]]((&cli_opt).volatile_load())
+  a.wasapi_client = cli
+
+  wfx = OsmWaveFormatEx {
+    w_format_tag: 1,
+    n_channels: 2,
+    n_samples_per_sec: osm_audio_output_rate,
+    n_avg_bytes_per_sec: osm_audio_output_rate * 4,
+    n_block_align: 4,
+    w_bits_per_sample: 16,
+    cb_size: 0
+  }
+  # EVENTCALLBACK (0x40000) | AUTOCONVERTPCM (0x80000000) | SRC_DEFAULT_QUALITY (0x08000000)
+  flags: U32 = 0x88040000
+  init_fn = bitcast[ComClientInitFn](com_vtbl_slot(cli, 3))
+  hr = init_fn(cli, 0, flags, 400000, 0, &wfx, nil)
+  if hr < 0
+    osm_aud_teardown_wasapi(a)
+    return false
+  end
+
+  evt_opt = aud_w32_create_event_w(nil, 0, 0, nil)
+  if evt_opt == nil
+    osm_aud_teardown_wasapi(a)
+    return false
+  end
+  evt: Ptr[Void] = evt_opt
+  a.wave_event = evt
+  a.use_wasapi = 1
+
+  set_evt = bitcast[ComClientSetEvtFn](com_vtbl_slot(cli, 13))
+  if set_evt(cli, evt) < 0
+    osm_aud_teardown_wasapi(a)
+    return false
+  end
+
+  get_bsz = bitcast[ComClientGetU32Fn](com_vtbl_slot(cli, 4))
+  if get_bsz(cli, &a.wasapi_buffer_frames) < 0 or a.wasapi_buffer_frames == 0
+    osm_aud_teardown_wasapi(a)
+    return false
+  end
+
+  ren_opt: Ptr[Void]? = nil
+  get_svc = bitcast[ComClientGetSvcFn](com_vtbl_slot(cli, 14))
+  if get_svc(cli, &iid_render, &ren_opt) < 0
+    osm_aud_teardown_wasapi(a)
+    return false
+  end
+  if ren_opt == nil
+    osm_aud_teardown_wasapi(a)
+    return false
+  end
+  ren = bitcast[Ptr[Void]]((&ren_opt).volatile_load())
+  a.wasapi_render = ren
+
+  data_opt: Ptr[U8]? = nil
+  get_buf = bitcast[ComRenderGetBufFn](com_vtbl_slot(ren, 3))
+  rel_buf = bitcast[ComRenderRelBufFn](com_vtbl_slot(ren, 4))
+  if get_buf(ren, a.wasapi_buffer_frames, &data_opt) >= 0
+    if data_opt != nil
+      _ = osm_aud_memset(data_opt, 0, a.wasapi_buffer_frames.to_usize * 4)
+      _ = rel_buf(ren, a.wasapi_buffer_frames, 0)
+    end
+  end
+
+  start_fn = bitcast[ComClientVoidFn](com_vtbl_slot(cli, 10))
+  if start_fn(cli) < 0
+    osm_aud_teardown_wasapi(a)
+    return false
+  end
+
+  a.has_device = 1
+  true
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_aud_load_winmm(api: Ptr[OsmWinmmApi]) -> Bool
+  mod_opt = aud_w32_load_library_w(utf16("winmm.dll"))
+  if mod_opt == nil return false end
+  mod: Ptr[Void] = mod_opt
+  api.module = mod
+  api.get_num_devs = aud_w32_get_proc(mod, "waveOutGetNumDevs".cstr)
+  api.open = aud_w32_get_proc(mod, "waveOutOpen".cstr)
+  api.close = aud_w32_get_proc(mod, "waveOutClose".cstr)
+  api.prepare_header = aud_w32_get_proc(mod, "waveOutPrepareHeader".cstr)
+  api.unprepare_header = aud_w32_get_proc(mod, "waveOutUnprepareHeader".cstr)
+  api.write = aud_w32_get_proc(mod, "waveOutWrite".cstr)
+  api.reset = aud_w32_get_proc(mod, "waveOutReset".cstr)
+  if api.get_num_devs == nil or api.open == nil or api.close == nil or api.prepare_header == nil or api.unprepare_header == nil or api.write == nil or api.reset == nil
+    _ = aud_w32_free_library(mod)
+    _ = osm_aud_memset(bitcast[Ptr[U8]](api), 0, sizeof[OsmWinmmApi]())
+    return false
+  end
+  true
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_aud_teardown_waveout(a: Ptr[OsmiumAudioEngine]) -> Void
+  hwo_opt = a.hwo
+  if hwo_opt != nil
+    rst_opt = a.winmm.reset
+    if rst_opt != nil
+      rst_fn = bitcast[AudWaveResetFn](rst_opt)
+      _ = rst_fn(hwo_opt)
+    end
+  end
+  i: Usize = 0
+  while i < osm_audio_num_buffers
+    if a.headers_prepared[i] != 0 and hwo_opt != nil
+      unp_opt = a.winmm.unprepare_header
+      if unp_opt != nil
+        unp_fn = bitcast[AudWaveHdrFn](unp_opt)
+        _ = unp_fn(hwo_opt, &a.wave_headers[i], sizeof[OsmWaveHdr]().to_u32)
+      end
+      a.headers_prepared[i] = 0
+    end
+    if a.wave_buffers[i] != nil
+      osm_aud_free(bitcast[Ptr[U8]?](a.wave_buffers[i]))
+      a.wave_buffers[i] = nil
+    end
+    i += 1
+  end
+  if hwo_opt != nil
+    cls_opt = a.winmm.close
+    if cls_opt != nil
+      cls_fn = bitcast[AudWaveCloseFn](cls_opt)
+      _ = cls_fn(hwo_opt)
+    end
+    a.hwo = nil
+  end
+  we_opt = a.wave_event
+  if we_opt != nil
+    _ = aud_w32_close_handle(we_opt)
+    a.wave_event = nil
+  end
+  wm_opt = a.winmm.module
+  if wm_opt != nil
+    _ = aud_w32_free_library(wm_opt)
+    _ = osm_aud_memset(bitcast[Ptr[U8]](&a.winmm), 0, sizeof[OsmWinmmApi]())
+  end
+  a.has_device = 0
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_aud_init_waveout(a: Ptr[OsmiumAudioEngine]) -> Bool
+  if !osm_aud_load_winmm(&a.winmm) return false end
+  gd_opt = a.winmm.get_num_devs
+  op_opt = a.winmm.open
+  pr_opt = a.winmm.prepare_header
+  wr_opt = a.winmm.write
+  if gd_opt == nil or op_opt == nil or pr_opt == nil or wr_opt == nil
+    return false
+  end
+  get_devs = bitcast[AudWaveGetDevsFn](gd_opt)
+  if get_devs() == 0
+    osm_aud_teardown_waveout(a)
+    return false
+  end
+  evt_opt = aud_w32_create_event_w(nil, 0, 0, nil)
+  if evt_opt == nil
+    osm_aud_teardown_waveout(a)
+    return false
+  end
+  a.wave_event = evt_opt
+
+  wfx = OsmWaveFormatEx {
+    w_format_tag: 1,
+    n_channels: 2,
+    n_samples_per_sec: osm_audio_output_rate,
+    n_avg_bytes_per_sec: osm_audio_output_rate * 4,
+    n_block_align: 4,
+    w_bits_per_sample: 16,
+    cb_size: 0
+  }
+  open_fn = bitcast[AudWaveOpenFn](op_opt)
+  # WAVE_MAPPER = 0xFFFFFFFF, CALLBACK_EVENT = 0x00050000
+  if open_fn(&a.hwo, 0xFFFFFFFF, &wfx, bitcast[U64](evt_opt), 0, 0x00050000) != 0 or a.hwo == nil
+    osm_aud_teardown_waveout(a)
+    return false
+  end
+  hwo_opt = a.hwo
+  if hwo_opt == nil return false end
+  hwo: Ptr[Void] = hwo_opt
+  prep_fn = bitcast[AudWaveHdrFn](pr_opt)
+  write_fn = bitcast[AudWaveHdrFn](wr_opt)
+  buf_bytes = osm_audio_buffer_frames.to_usize * 4
+  i: Usize = 0
+  while i < osm_audio_num_buffers
+    b_opt = osm_aud_calloc(1, buf_bytes)
+    if b_opt == nil return false end
+    a.wave_buffers[i] = bitcast[Ptr[I16]](b_opt)
+    a.wave_headers[i] = OsmWaveHdr.zero()
+    a.wave_headers[i].lp_data = b_opt
+    a.wave_headers[i].dw_buffer_length = buf_bytes.to_u32
+    if prep_fn(hwo, &a.wave_headers[i], sizeof[OsmWaveHdr]().to_u32) != 0
+      return false
+    end
+    a.headers_prepared[i] = 1
+    if write_fn(hwo, &a.wave_headers[i], sizeof[OsmWaveHdr]().to_u32) != 0
+      return false
+    end
+    i += 1
+  end
+  a.has_device = 1
+  true
+end
+
+@[cfg(windows)]
+@[nogc]
+@[callconv("winapi")]
+def osm_aud_thread_proc(param: Ptr[Void]?) -> U32
+  if param == nil return 0 end
+  a = bitcast[Ptr[OsmiumAudioEngine]](param)
+  null_scratch = StaticArray[I16, 960].zero()
+
+  if a.headless == 0
+    if !osm_aud_init_wasapi_on_thread(a)
+      if !osm_aud_init_waveout(a)
+        osm_aud_teardown_waveout(a)
+      end
+    end
+  end
+  ie_opt = a.init_event
+  if ie_opt != nil
+    _ = aud_w32_set_event(ie_opt)
+  end
+
+  se_opt = a.stop_event
+  if se_opt == nil return 0 end
+  se: Ptr[Void] = se_opt
+
+  if a.has_device == 0
+    while true
+      rc = aud_w32_wait_single(se, 10)
+      if rc == 0 break end
+      osm_audio_mix_block(a, &null_scratch[0], osm_audio_buffer_frames)
+    end
+    return 0
+  end
+
+  evts: StaticArray[Ptr[Void]?, 2] = [a.stop_event, a.wave_event]
+  if a.use_wasapi != 0
+    wc_opt = a.wasapi_client
+    wr_opt = a.wasapi_render
+    if wc_opt != nil and wr_opt != nil
+      wc: Ptr[Void] = wc_opt
+      wr: Ptr[Void] = wr_opt
+      get_pad = bitcast[ComClientGetU32Fn](com_vtbl_slot(wc, 6))
+      get_buf = bitcast[ComRenderGetBufFn](com_vtbl_slot(wr, 3))
+      rel_buf = bitcast[ComRenderRelBufFn](com_vtbl_slot(wr, 4))
+      while true
+        rc = aud_w32_wait_multi(2, &evts[0], 0, 50)
+        if rc == 0 break end
+        padding: U32 = 0
+        if get_pad(wc, &padding) >= 0
+          avail: U32 = 0
+          if a.wasapi_buffer_frames > padding
+            avail = a.wasapi_buffer_frames - padding
+          end
+          while avail > 0
+            chunk = avail
+            if chunk > osm_audio_buffer_frames chunk = osm_audio_buffer_frames end
+            data_opt: Ptr[U8]? = nil
+            if get_buf(wr, chunk, &data_opt) < 0 or data_opt == nil
+              break
+            end
+            osm_audio_mix_block(a, bitcast[Ptr[I16]](data_opt), chunk)
+            _ = rel_buf(wr, chunk, 0)
+            avail -= chunk
+          end
+        end
+      end
+    end
+    osm_aud_teardown_wasapi(a)
+    return 0
+  end
+
+  hwo_opt = a.hwo
+  wr_opt = a.winmm.write
+  if hwo_opt != nil and wr_opt != nil
+    hwo: Ptr[Void] = hwo_opt
+    write_fn = bitcast[AudWaveHdrFn](wr_opt)
+    while true
+      rc = aud_w32_wait_multi(2, &evts[0], 0, 50)
+      if rc == 0 break end
+      i: Usize = 0
+      while i < osm_audio_num_buffers
+        if (a.wave_headers[i].dw_flags & 1) != 0 # WHDR_DONE = 1
+          osm_audio_mix_block(a, a.wave_buffers[i], osm_audio_buffer_frames)
+          _ = write_fn(hwo, &a.wave_headers[i], sizeof[OsmWaveHdr]().to_u32)
+        end
+        i += 1
+      end
+    end
+  end
+  0
+end
+
+# ---------------------------------------------------------------------------
+# Cross-platform File Loader (Windows CreateFileW / POSIX fopen)
+# ---------------------------------------------------------------------------
+
+@[cfg(windows)]
+@[nogc]
+def osm_aud_read_file_bytes(path_utf8: Ptr[U8]?, out_size: Ptr[Usize]) -> Ptr[U8]?
+  out_size.* = 0
+  if path_utf8 == nil return nil end
+  p: Ptr[U8] = path_utf8
+  if p[0] == 0 return nil end
+  wlen = aud_w32_mb_to_wc(65001, 0, p, -1, nil, 0)
+  if wlen <= 0 return nil end
+  wraw = osm_aud_malloc(wlen.to_usize * 2)
+  if wraw == nil return nil end
+  wpath = bitcast[Ptr[U16]](wraw)
+  _ = aud_w32_mb_to_wc(65001, 0, p, -1, wpath, wlen)
+  # GENERIC_READ=0x80000000, FILE_SHARE_READ=1, OPEN_EXISTING=3, FILE_ATTRIBUTE_NORMAL=0x80
+  hf_opt = aud_w32_create_file_w(wpath, 0x80000000, 1, nil, 3, 0x80, nil)
+  osm_aud_free(wraw)
+  if hf_opt == nil or bitcast[Isize](hf_opt) == -1
+    return nil
+  end
+  hf: Ptr[Void] = hf_opt
+  fsz: I64 = 0
+  if aud_w32_get_file_size_ex(hf, &fsz) == 0 or fsz <= 0 or fsz > 268435456
+    _ = aud_w32_close_handle(hf)
+    return nil
+  end
+  file_size = fsz.to_usize
+  buf_opt = osm_aud_malloc(file_size)
+  if buf_opt == nil
+    _ = aud_w32_close_handle(hf)
+    return nil
+  end
+  buf: Ptr[U8] = buf_opt
+  total_read: Usize = 0
+  while total_read < file_size
+    rem = file_size - total_read
+    to_read: U32 = rem.to_u32
+    if rem > 0x40000000 to_read = 0x40000000 end
+    got: U32 = 0
+    if aud_w32_read_file(hf, &buf[total_read], to_read, &got, nil) == 0 or got == 0
+      osm_aud_free(buf_opt)
+      _ = aud_w32_close_handle(hf)
+      return nil
+    end
+    total_read += got.to_usize
+  end
+  _ = aud_w32_close_handle(hf)
+  out_size.* = file_size
+  buf_opt
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_aud_read_file_bytes(path_utf8: Ptr[U8]?, out_size: Ptr[Usize]) -> Ptr[U8]?
+  out_size.* = 0
+  if path_utf8 == nil return nil end
+  p: Ptr[U8] = path_utf8
+  if p[0] == 0 return nil end
+  fp_opt = osm_aud_fopen(p, "rb".cstr)
+  if fp_opt == nil return nil end
+  fp: Ptr[Void] = fp_opt
+  if osm_aud_fseek(fp, 0, 2) != 0
+    _ = osm_aud_fclose(fp)
+    return nil
+  end
+  len = osm_aud_ftell(fp)
+  if len <= 0 or len > 268435456
+    _ = osm_aud_fclose(fp)
+    return nil
+  end
+  if osm_aud_fseek(fp, 0, 0) != 0
+    _ = osm_aud_fclose(fp)
+    return nil
+  end
+  file_size = len.to_usize
+  buf_opt = osm_aud_malloc(file_size)
+  if buf_opt == nil
+    _ = osm_aud_fclose(fp)
+    return nil
+  end
+  buf: Ptr[U8] = buf_opt
+  if osm_aud_fread(buf, 1, file_size, fp) != file_size
+    osm_aud_free(buf_opt)
+    _ = osm_aud_fclose(fp)
+    return nil
+  end
+  _ = osm_aud_fclose(fp)
+  out_size.* = file_size
+  buf_opt
+end
+
+# ---------------------------------------------------------------------------
+# Exported C17 Audio API (osmium_audio.h)
+# ---------------------------------------------------------------------------
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_audio_create")]
+def osmium_audio_create(headless: I32) -> Ptr[OsmiumAudioEngine]?
+  raw_opt = osm_aud_calloc(1, sizeof[OsmiumAudioEngine]())
+  if raw_opt == nil return nil end
+  a = bitcast[Ptr[OsmiumAudioEngine]](raw_opt)
+  if headless != 0 a.headless = 1 end
+  b: Usize = 0
+  while b < 4
+    a.buses[b].volume = 1.0.to_f32
+    a.buses[b].muted = 0
+    b += 1
+  end
+  aud_w32_init_srw(&a.srw_lock)
+  a.stop_event = aud_w32_create_event_w(nil, 1, 0, nil)
+  a.init_event = aud_w32_create_event_w(nil, 1, 0, nil)
+  se_opt = a.stop_event
+  ie_opt = a.init_event
+  if se_opt == nil or ie_opt == nil
+    if se_opt != nil _ = aud_w32_close_handle(se_opt) end
+    if ie_opt != nil _ = aud_w32_close_handle(ie_opt) end
+    osm_aud_free(raw_opt)
+    return nil
+  end
+  a.mixer_thread = aud_w32_create_thread(nil, 0, bitcast[Ptr[Void]](&osm_aud_thread_proc), bitcast[Ptr[Void]?](a), 0, nil)
+  if a.mixer_thread == nil
+    _ = aud_w32_close_handle(ie_opt)
+    _ = aud_w32_close_handle(se_opt)
+    osm_aud_free(raw_opt)
+    return nil
+  end
+  _ = aud_w32_wait_single(ie_opt, 2000)
+  _ = aud_w32_close_handle(ie_opt)
+  a.init_event = nil
+  a
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_aud_posix_stderr(msg: Ptr[U8]) -> Void
+  n: Usize = 0
+  while msg[n] != 0
+    n += 1
+  end
+  if n > 0
+    _ = osm_aud_write(2, msg, n)
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_aud_posix_open_pulse(a: Ptr[OsmiumAudioEngine]) -> Bool
+  dl_opt = osm_aud_dlopen("libpulse-simple.so.0", 1)
+  if dl_opt == nil
+    dl_opt = osm_aud_dlopen("libpulse-simple.so", 1)
+  end
+  if dl_opt == nil
+    return false
+  end
+  dl: Ptr[Void] = dl_opt
+  p_new = osm_aud_dlsym(dl, "pa_simple_new")
+  p_write = osm_aud_dlsym(dl, "pa_simple_write")
+  p_free = osm_aud_dlsym(dl, "pa_simple_free")
+  if p_new == nil or p_write == nil or p_free == nil
+    _ = osm_aud_dlclose(dl)
+    return false
+  end
+  ss = OsmPaSampleSpec { format: 3, rate: osm_audio_output_rate, channels: osm_audio_output_channels.to_u8 }
+  err_code: I32 = 0
+  f_new = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[U8], I32, Ptr[U8]?, Ptr[U8], Ptr[OsmPaSampleSpec], Ptr[Void]?, Ptr[Void]?, Ptr[I32]?) -> Ptr[Void]?](p_new)
+  pa_opt = f_new(nil, "OsmiumEngine", 1, nil, "MasterOutput", &ss, nil, nil, &err_code)
+  if pa_opt == nil
+    _ = osm_aud_dlclose(dl)
+    return false
+  end
+  a.dl_handle = dl_opt
+  a.sink_handle = pa_opt
+  a.fn_write = p_write
+  a.fn_close = p_free
+  a.backend_kind = 1
+  a.has_device = 1
+  true
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_aud_posix_open_alsa(a: Ptr[OsmiumAudioEngine]) -> Bool
+  dl_opt = osm_aud_dlopen("libasound.so.2", 1)
+  if dl_opt == nil
+    dl_opt = osm_aud_dlopen("libasound.so", 1)
+  end
+  if dl_opt == nil
+    return false
+  end
+  dl: Ptr[Void] = dl_opt
+  p_open = osm_aud_dlsym(dl, "snd_pcm_open")
+  p_set = osm_aud_dlsym(dl, "snd_pcm_set_params")
+  p_writei = osm_aud_dlsym(dl, "snd_pcm_writei")
+  p_close = osm_aud_dlsym(dl, "snd_pcm_close")
+  p_recover = osm_aud_dlsym(dl, "snd_pcm_recover")
+  p_prepare = osm_aud_dlsym(dl, "snd_pcm_prepare")
+  if p_open == nil or p_set == nil or p_writei == nil or p_close == nil
+    _ = osm_aud_dlclose(dl)
+    return false
+  end
+  f_open = bitcast[@[nogc] Fn(Ptr[Ptr[Void]?], Ptr[U8], I32, I32) -> I32](p_open)
+  f_set = bitcast[@[nogc] Fn(Ptr[Void], I32, I32, U32, U32, I32, U32) -> I32](p_set)
+  f_close = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](p_close)
+  pcm_opt: Ptr[Void]? = nil
+  rc_open = f_open(&pcm_opt, "default", 0, 0)
+  if rc_open < 0
+    _ = osm_aud_dlclose(dl)
+    return false
+  end
+  if pcm_opt == nil
+    _ = osm_aud_dlclose(dl)
+    return false
+  end
+  pcm = bitcast[Ptr[Void]]((&pcm_opt).volatile_load())
+  # SND_PCM_FORMAT_S16_LE=2, SND_PCM_ACCESS_RW_INTERLEAVED=3, soft_resample=1, latency=40000us
+  if f_set(pcm, 2, 3, osm_audio_output_channels, osm_audio_output_rate, 1, 40000) < 0
+    _ = f_close(pcm)
+    _ = osm_aud_dlclose(dl)
+    return false
+  end
+  a.dl_handle = dl_opt
+  a.sink_handle = pcm_opt
+  a.fn_write = p_writei
+  a.fn_close = p_close
+  a.fn_recover = p_recover
+  a.fn_prepare = p_prepare
+  a.backend_kind = 2
+  a.has_device = 1
+  true
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_aud_posix_thread_fn(arg: Ptr[Void]?) -> Ptr[Void]?
+  if arg == nil return nil end
+  a = bitcast[Ptr[OsmiumAudioEngine]](arg)
+  pcm = StaticArray[I16, 960].zero()
+  while true
+    osm_aud_lock_ex(a)
+    stopping = a.stop_requested != 0
+    osm_aud_unlock_ex(a)
+    if stopping break end
+
+    osm_audio_mix_block(bitcast[Ptr[OsmiumAudioEngine]?](a), &pcm[0], osm_audio_buffer_frames)
+    sink_opt = a.sink_handle
+    fw_opt = a.fn_write
+    if sink_opt == nil or fw_opt == nil
+      _ = osm_aud_usleep(10000)
+    elsif a.backend_kind == 1
+      sink: Ptr[Void] = sink_opt
+      f_pa = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Void], Usize, Ptr[I32]?) -> I32](fw_opt)
+      err_code: I32 = 0
+      if f_pa(sink, bitcast[Ptr[Void]](&pcm[0]), (osm_audio_buffer_frames * osm_audio_output_channels * 2).to_usize, &err_code) < 0
+        _ = osm_aud_usleep(10000)
+      end
+    elsif a.backend_kind == 2
+      sink: Ptr[Void] = sink_opt
+      f_alsa = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Void], Usize) -> Isize](fw_opt)
+      written: Usize = 0
+      total = osm_audio_buffer_frames.to_usize
+      while written < total
+        rem = total - written
+        rc = f_alsa(sink, bitcast[Ptr[Void]](&pcm[written * 2]), rem)
+        if rc < 0
+          err_i = rc.to_i32
+          recovered = false
+          if a.fn_recover != nil
+            f_rec = bitcast[@[nogc] Fn(Ptr[Void], I32, I32) -> I32](a.fn_recover)
+            if f_rec(sink, err_i, 1) >= 0 recovered = true end
+          elsif err_i == -32 and a.fn_prepare != nil
+            f_prep = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](a.fn_prepare)
+            if f_prep(sink) >= 0 recovered = true end
+          end
+          if !recovered
+            _ = osm_aud_usleep(10000)
+            break
+          end
+        elsif rc == 0
+          break
+        else
+          written += rc.to_usize
+        end
+      end
+    else
+      _ = osm_aud_usleep(10000)
+    end
+  end
+  nil
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_audio_create")]
+def osmium_audio_create(headless: I32) -> Ptr[OsmiumAudioEngine]?
+  raw_opt = osm_aud_calloc(1, sizeof[OsmiumAudioEngine]())
+  if raw_opt == nil return nil end
+  a = bitcast[Ptr[OsmiumAudioEngine]](raw_opt)
+  if headless != 0 a.headless = 1 end
+  b: Usize = 0
+  while b < 4
+    a.buses[b].volume = 1.0.to_f32
+    a.buses[b].muted = 0
+    b += 1
+  end
+  if osm_aud_pthread_mutex_init(bitcast[Ptr[Void]](&a.posix_mutex[0]), nil) == 0
+    a.mutex_inited = 1
+  end
+  if a.headless == 0
+    opened = osm_aud_posix_open_pulse(a)
+    if !opened
+      opened = osm_aud_posix_open_alsa(a)
+    end
+    if opened
+      tid: U64 = 0
+      if osm_aud_pthread_create(&tid, nil, bitcast[Ptr[Void]](&osm_aud_posix_thread_fn), bitcast[Ptr[Void]?](a)) == 0
+        a.mixer_thread = tid
+        a.thread_started = 1
+      else
+        osm_aud_posix_stderr("[osmium/audio] warning: pthread_create failed for POSIX audio mixer thread; continuing without hardware output.\n")
+        a.has_device = 0
+      end
+    else
+      osm_aud_posix_stderr("[osmium/audio] warning: neither PulseAudio (libpulse-simple.so.0) nor ALSA (libasound.so.2) device could be opened; continuing in silent headless mixer mode.\n")
+    end
+  end
+  a
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_audio_destroy")]
+def osmium_audio_destroy(audio: Ptr[OsmiumAudioEngine]?) -> Void
+  if audio == nil return end
+  a: Ptr[OsmiumAudioEngine] = audio
+  se_opt = a.stop_event
+  if se_opt != nil
+    _ = aud_w32_set_event(se_opt)
+  end
+  mt_opt = a.mixer_thread
+  if mt_opt != nil
+    _ = aud_w32_wait_single(mt_opt, 3000)
+    _ = aud_w32_close_handle(mt_opt)
+    a.mixer_thread = nil
+  end
+  if a.use_wasapi == 0
+    osm_aud_teardown_waveout(a)
+  end
+  if se_opt != nil
+    _ = aud_w32_close_handle(se_opt)
+    a.stop_event = nil
+  end
+  clips_opt = a.clips
+  if clips_opt != nil
+    cs: Ptr[OsmiumAudioClip] = clips_opt
+    i: Usize = 0
+    n = a.clip_count.to_usize
+    while i < n
+      if cs[i].samples != nil
+        osm_aud_free(bitcast[Ptr[U8]?](cs[i].samples))
+      end
+      i += 1
+    end
+    osm_aud_free(bitcast[Ptr[U8]?](cs))
+    a.clips = nil
+  end
+  osm_aud_free(bitcast[Ptr[U8]?](a))
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_audio_destroy")]
+def osmium_audio_destroy(audio: Ptr[OsmiumAudioEngine]?) -> Void
+  if audio == nil return end
+  a: Ptr[OsmiumAudioEngine] = audio
+  osm_aud_lock_ex(a)
+  a.stop_requested = 1
+  osm_aud_unlock_ex(a)
+  if a.thread_started != 0
+    _ = osm_aud_pthread_join(a.mixer_thread, nil)
+    a.thread_started = 0
+  end
+  sink_opt = a.sink_handle
+  if sink_opt != nil
+    sink: Ptr[Void] = sink_opt
+    fc_opt = a.fn_close
+    if fc_opt != nil
+      if a.backend_kind == 1
+        f_pa_free = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](fc_opt)
+        f_pa_free(sink)
+      elsif a.backend_kind == 2
+        f_alsa_close = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](fc_opt)
+        _ = f_alsa_close(sink)
+      end
+    end
+    a.sink_handle = nil
+  end
+  dl_opt = a.dl_handle
+  if dl_opt != nil
+    _ = osm_aud_dlclose(dl_opt)
+    a.dl_handle = nil
+  end
+  clips_opt = a.clips
+  if clips_opt != nil
+    cs: Ptr[OsmiumAudioClip] = clips_opt
+    i: Usize = 0
+    n = a.clip_count.to_usize
+    while i < n
+      if cs[i].samples != nil
+        osm_aud_free(bitcast[Ptr[U8]?](cs[i].samples))
+      end
+      i += 1
+    end
+    osm_aud_free(bitcast[Ptr[U8]?](cs))
+    a.clips = nil
+  end
+  if a.mutex_inited != 0
+    _ = osm_aud_pthread_mutex_destroy(bitcast[Ptr[Void]](&a.posix_mutex[0]))
+    a.mutex_inited = 0
+  end
+  osm_aud_free(bitcast[Ptr[U8]?](a))
+end
+
+@[nogc]
+@[export("osmium_audio_load_pcm16")]
+def osmium_audio_load_pcm16(
+  audio: Ptr[OsmiumAudioEngine]?,
+  sample_rate: U32,
+  channels: U16,
+  samples: Ptr[I16]?,
+  frame_count: U32
+) -> U32
+  if audio == nil or samples == nil or frame_count == 0 or sample_rate == 0 or sample_rate > 384000
+    return 0
+  end
+  if channels != 1 and channels != 2
+    return 0
+  end
+  if frame_count > osm_audio_max_frames
+    return 0
+  end
+  a: Ptr[OsmiumAudioEngine] = audio
+  sp: Ptr[I16] = samples
+
+  out_frames_u64 = (frame_count.to_u64 * osm_audio_output_rate.to_u64 + (sample_rate / 2).to_u64) / sample_rate.to_u64
+  if out_frames_u64 == 0 out_frames_u64 = 1 end
+  if out_frames_u64 > osm_audio_max_frames.to_u64 return 0 end
+
+  out_frames = out_frames_u64.to_u32
+  alloc_bytes = out_frames.to_usize * 4
+  raw_opt = osm_aud_malloc(alloc_bytes)
+  if raw_opt == nil return 0 end
+  stereo48 = bitcast[Ptr[I16]](raw_opt)
+
+  if sample_rate == osm_audio_output_rate and channels == 2
+    _ = osm_aud_memcpy(raw_opt, bitcast[Ptr[U8]](sp), frame_count.to_usize * 4)
+  else
+    step = sample_rate.to_f64 / osm_audio_output_rate.to_f64
+    i: U32 = 0
+    while i < out_frames
+      src = i.to_f64 * step
+      idx0 = src.to_u32
+      if idx0 >= frame_count idx0 = frame_count - 1 end
+      idx1 = idx0
+      if idx0 + 1 < frame_count idx1 = idx0 + 1 end
+      frac = src - idx0.to_f64
+      l0: F64 = 0.0
+      r0: F64 = 0.0
+      l1: F64 = 0.0
+      r1: F64 = 0.0
+      if channels == 1
+        l0 = sp[idx0.to_usize].to_f64
+        r0 = l0
+        l1 = sp[idx1.to_usize].to_f64
+        r1 = l1
+      else
+        l0 = sp[idx0.to_usize * 2].to_f64
+        r0 = sp[idx0.to_usize * 2 + 1].to_f64
+        l1 = sp[idx1.to_usize * 2].to_f64
+        r1 = sp[idx1.to_usize * 2 + 1].to_f64
+      end
+      stereo48[i.to_usize * 2] = osm_aud_f64_to_i16(l0 + (l1 - l0) * frac)
+      stereo48[i.to_usize * 2 + 1] = osm_aud_f64_to_i16(r0 + (r1 - r0) * frac)
+      i += 1
+    end
+  end
+
+  osm_aud_lock_ex(a)
+  if a.clip_count == a.clip_capacity
+    new_cap: U32 = 32
+    if a.clip_capacity != 0 new_cap = a.clip_capacity * 2 end
+    grown_opt = osm_aud_realloc(bitcast[Ptr[U8]?](a.clips), new_cap.to_usize * sizeof[OsmiumAudioClip]())
+    if grown_opt == nil
+      osm_aud_unlock_ex(a)
+      osm_aud_free(raw_opt)
+      return 0
+    end
+    a.clips = bitcast[Ptr[OsmiumAudioClip]](grown_opt)
+    a.clip_capacity = new_cap
+  end
+
+  clips_opt = a.clips
+  if clips_opt == nil
+    osm_aud_unlock_ex(a)
+    osm_aud_free(raw_opt)
+    return 0
+  end
+  cs: Ptr[OsmiumAudioClip] = clips_opt
+  clip_id = a.clip_count + 1
+  cs[a.clip_count.to_usize] = OsmiumAudioClip { samples: stereo48, frame_count: out_frames, pad: 0 }
+  a.clip_count = clip_id
+  osm_aud_unlock_ex(a)
+  clip_id
+end
+
+@[nogc]
+@[export("osmium_audio_load_wav_file")]
+def osmium_audio_load_wav_file(audio: Ptr[OsmiumAudioEngine]?, path_utf8: Ptr[U8]?) -> U32
+  if audio == nil or path_utf8 == nil return 0 end
+  p: Ptr[U8] = path_utf8
+  if p[0] == 0 return 0 end
+
+  file_size: Usize = 0
+  data_opt = osm_aud_read_file_bytes(p, &file_size)
+  if data_opt == nil return 0 end
+  data: Ptr[U8] = data_opt
+
+  if file_size < 12 or !osm_aud_tag_eq(data, 82, 73, 70, 70) or !osm_aud_tag_eq(&data[8], 87, 65, 86, 69)
+    osm_aud_free(data_opt)
+    return 0
+  end
+
+  pcm_guid_tail: StaticArray[U8, 12] = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]
+  has_fmt = false
+  channels: U16 = 0
+  sample_rate: U32 = 0
+  bits_per_sample: U16 = 0
+  pcm_ptr: Ptr[U8]? = nil
+  pcm_bytes: Usize = 0
+
+  offset: Usize = 12
+  while offset + 8 <= file_size
+    cid = &data[offset]
+    chunk_size = osm_aud_u32_le(&data[offset + 4])
+    payload_off = offset + 8
+    avail = file_size - payload_off
+    csz = chunk_size.to_usize
+
+    if osm_aud_tag_eq(cid, 102, 109, 116, 32) # "fmt "
+      if chunk_size < 16 or csz > avail
+        osm_aud_free(data_opt)
+        return 0
+      end
+      fmt = &data[payload_off]
+      fmt_tag = osm_aud_u16_le(fmt)
+      channels = osm_aud_u16_le(&fmt[2])
+      sample_rate = osm_aud_u32_le(&fmt[4])
+      bits_per_sample = osm_aud_u16_le(&fmt[14])
+
+      if fmt_tag == 0xFFFE and chunk_size >= 40
+        sub_type = osm_aud_u32_le(&fmt[24])
+        if sub_type == 1
+          tail_ok = true
+          ti: Usize = 0
+          while ti < 12
+            if fmt[28 + ti] != pcm_guid_tail[ti]
+              tail_ok = false
+              break
+            end
+            ti += 1
+          end
+          if tail_ok fmt_tag = 1 end
+        end
+      end
+
+      if fmt_tag != 1 or (channels != 1 and channels != 2) or sample_rate == 0 or sample_rate > 384000 or (bits_per_sample != 8 and bits_per_sample != 16)
+        osm_aud_free(data_opt)
+        return 0
+      end
+      has_fmt = true
+    elsif osm_aud_tag_eq(cid, 100, 97, 116, 97) # "data"
+      pcm_ptr = &data[payload_off]
+      if csz <= avail
+        pcm_bytes = csz
+      else
+        pcm_bytes = avail
+      end
+    end
+
+    pad = csz & 1
+    if csz > avail break end
+    rem_after = avail - csz
+    if pad > rem_after break end
+    offset = payload_off + csz + pad
+  end
+
+  if !has_fmt or pcm_ptr == nil or pcm_bytes == 0
+    osm_aud_free(data_opt)
+    return 0
+  end
+  pp: Ptr[U8] = pcm_ptr
+
+  bpf = channels.to_u32 * (bits_per_sample / 8).to_u32
+  if bpf == 0
+    osm_aud_free(data_opt)
+    return 0
+  end
+  fc_sz = pcm_bytes / bpf.to_usize
+  if fc_sz == 0 or fc_sz > osm_audio_max_frames.to_usize
+    osm_aud_free(data_opt)
+    return 0
+  end
+  frame_count = fc_sz.to_u32
+  total_samples = fc_sz * channels.to_usize
+  pcm_raw = osm_aud_malloc(total_samples * 2)
+  if pcm_raw == nil
+    osm_aud_free(data_opt)
+    return 0
+  end
+  pcm16 = bitcast[Ptr[I16]](pcm_raw)
+
+  if bits_per_sample == 16
+    i: Usize = 0
+    while i < total_samples
+      pcm16[i] = osm_aud_i16_le(&pp[i * 2])
+      i += 1
+    end
+  else
+    i: Usize = 0
+    while i < total_samples
+      centered = pp[i].to_i32 - 128
+      pcm16[i] = (centered * 256).to_i16
+      i += 1
+    end
+  end
+
+  osm_aud_free(data_opt)
+  cid = osmium_audio_load_pcm16(audio, sample_rate, channels, pcm16, frame_count)
+  osm_aud_free(pcm_raw)
+  cid
+end
+
+@[nogc]
+@[export("osmium_audio_play_bus")]
+def osmium_audio_play_bus(
+  audio: Ptr[OsmiumAudioEngine]?,
+  clip_id: U32,
+  volume: F32,
+  pan: F32,
+  loop_flag: I32,
+  bus_id: U32
+) -> U32
+  if audio == nil or clip_id == 0 return 0 end
+  a: Ptr[OsmiumAudioEngine] = audio
+  vol = osm_aud_clampf(volume, 0.0.to_f32, 4.0.to_f32)
+  p = osm_aud_clampf(pan, -1.0.to_f32, 1.0.to_f32)
+  gain_l = vol
+  if p > 0.0.to_f32 gain_l = vol * osm_sqrtf(1.0.to_f32 - p) end
+  gain_r = vol
+  if p < 0.0.to_f32 gain_r = vol * osm_sqrtf(1.0.to_f32 + p) end
+  clamped_bus = bus_id
+  if clamped_bus >= osm_audio_bus_count clamped_bus = osm_audio_bus_sfx end
+
+  osm_aud_lock_ex(a)
+  if clip_id > a.clip_count
+    osm_aud_unlock_ex(a)
+    return 0
+  end
+
+  slot: Usize = osm_audio_max_voices
+  i: Usize = 0
+  while i < osm_audio_max_voices
+    if a.voices[i].active == 0
+      slot = i
+      break
+    end
+    i += 1
+  end
+  if slot == osm_audio_max_voices
+    oldest: U64 = 0xFFFFFFFFFFFFFFFF
+    slot = 0
+    i = 0
+    while i < osm_audio_max_voices
+      if a.voices[i].start_seq < oldest
+        oldest = a.voices[i].start_seq
+        slot = i
+      end
+      i += 1
+    end
+  end
+
+  a.next_voice_id += 1
+  if a.next_voice_id == 0 a.next_voice_id = 1 end
+  vid = a.next_voice_id
+  a.next_start_seq += 1
+
+  lf: I32 = 0
+  if loop_flag != 0 lf = 1 end
+  a.voices[slot] = OsmiumAudioVoice {
+    voice_id: vid,
+    clip_id: clip_id,
+    cursor_frame: 0,
+    bus_id: clamped_bus,
+    start_seq: a.next_start_seq,
+    gain_left: gain_l,
+    gain_right: gain_r,
+    loop_flag: lf,
+    paused: 0,
+    active: 1,
+    pad: 0
+  }
+  osm_aud_unlock_ex(a)
+  vid
+end
+
+@[nogc]
+@[export("osmium_audio_play")]
+def osmium_audio_play(
+  audio: Ptr[OsmiumAudioEngine]?,
+  clip_id: U32,
+  volume: F32,
+  pan: F32,
+  loop_flag: I32
+) -> U32
+  osmium_audio_play_bus(audio, clip_id, volume, pan, loop_flag, osm_audio_bus_sfx)
+end
+
+@[nogc]
+@[export("osmium_audio_set_bus")]
+def osmium_audio_set_bus(audio: Ptr[OsmiumAudioEngine]?, bus_id: U32, volume: F32, muted: I32) -> I32
+  if audio == nil or bus_id >= osm_audio_bus_count return 0 end
+  a: Ptr[OsmiumAudioEngine] = audio
+  osm_aud_lock_ex(a)
+  a.buses[bus_id.to_usize].volume = osm_aud_clampf(volume, 0.0.to_f32, 4.0.to_f32)
+  if muted != 0
+    a.buses[bus_id.to_usize].muted = 1
+  else
+    a.buses[bus_id.to_usize].muted = 0
+  end
+  osm_aud_unlock_ex(a)
+  1
+end
+
+@[nogc]
+@[export("osmium_audio_get_bus")]
+def osmium_audio_get_bus(
+  audio: Ptr[OsmiumAudioEngine]?,
+  bus_id: U32,
+  out_volume: Ptr[F32]?,
+  out_muted: Ptr[I32]?
+) -> I32
+  if audio == nil or bus_id >= osm_audio_bus_count return 0 end
+  a: Ptr[OsmiumAudioEngine] = audio
+  osm_aud_lock_sh(a)
+  if out_volume != nil out_volume.* = a.buses[bus_id.to_usize].volume end
+  if out_muted != nil out_muted.* = a.buses[bus_id.to_usize].muted end
+  osm_aud_unlock_sh(a)
+  1
+end
+
+@[nogc]
+@[export("osmium_audio_stop_bus")]
+def osmium_audio_stop_bus(audio: Ptr[OsmiumAudioEngine]?, bus_id: U32) -> Void
+  if audio == nil return end
+  a: Ptr[OsmiumAudioEngine] = audio
+  osm_aud_lock_ex(a)
+  i: Usize = 0
+  while i < osm_audio_max_voices
+    if a.voices[i].active != 0 and (bus_id == osm_audio_bus_master or a.voices[i].bus_id == bus_id)
+      a.voices[i].active = 0
+      a.voices[i].paused = 0
+      a.voices[i].voice_id = 0
+    end
+    i += 1
+  end
+  osm_aud_unlock_ex(a)
+end
+
+@[nogc]
+@[export("osmium_audio_update_voice")]
+def osmium_audio_update_voice(audio: Ptr[OsmiumAudioEngine]?, voice_id: U32, volume: F32, pan: F32) -> I32
+  if audio == nil or voice_id == 0 return 0 end
+  a: Ptr[OsmiumAudioEngine] = audio
+  vol = osm_aud_clampf(volume, 0.0.to_f32, 4.0.to_f32)
+  p = osm_aud_clampf(pan, -1.0.to_f32, 1.0.to_f32)
+  gain_l = vol
+  if p > 0.0.to_f32 gain_l = vol * osm_sqrtf(1.0.to_f32 - p) end
+  gain_r = vol
+  if p < 0.0.to_f32 gain_r = vol * osm_sqrtf(1.0.to_f32 + p) end
+  updated: I32 = 0
+  osm_aud_lock_ex(a)
+  i: Usize = 0
+  while i < osm_audio_max_voices
+    if a.voices[i].active != 0 and a.voices[i].voice_id == voice_id
+      a.voices[i].gain_left = gain_l
+      a.voices[i].gain_right = gain_r
+      updated = 1
+      break
+    end
+    i += 1
+  end
+  osm_aud_unlock_ex(a)
+  updated
+end
+
+@[nogc]
+@[export("osmium_audio_set_voice_paused")]
+def osmium_audio_set_voice_paused(audio: Ptr[OsmiumAudioEngine]?, voice_id: U32, paused: I32) -> I32
+  if audio == nil or voice_id == 0 return 0 end
+  a: Ptr[OsmiumAudioEngine] = audio
+  updated: I32 = 0
+  osm_aud_lock_ex(a)
+  i: Usize = 0
+  while i < osm_audio_max_voices
+    if a.voices[i].active != 0 and a.voices[i].voice_id == voice_id
+      if paused != 0
+        a.voices[i].paused = 1
+      else
+        a.voices[i].paused = 0
+      end
+      updated = 1
+      break
+    end
+    i += 1
+  end
+  osm_aud_unlock_ex(a)
+  updated
+end
+
+@[nogc]
+@[export("osmium_audio_backend_name")]
+def osmium_audio_backend_name(audio: Ptr[OsmiumAudioEngine]?) -> Ptr[U8]
+  if audio == nil
+    return "headless".cstr
+  end
+  a: Ptr[OsmiumAudioEngine] = audio
+  if a.has_device == 0
+    return "headless".cstr
+  end
+  if a.use_wasapi != 0
+    return "wasapi".cstr
+  end
+  "winmm".cstr
+end
+
+@[nogc]
+@[export("osmium_audio_stop_voice")]
+def osmium_audio_stop_voice(audio: Ptr[OsmiumAudioEngine]?, voice_id: U32) -> Void
+  if audio == nil or voice_id == 0 return end
+  a: Ptr[OsmiumAudioEngine] = audio
+  osm_aud_lock_ex(a)
+  i: Usize = 0
+  while i < osm_audio_max_voices
+    if a.voices[i].active != 0 and a.voices[i].voice_id == voice_id
+      a.voices[i].active = 0
+      a.voices[i].paused = 0
+      a.voices[i].voice_id = 0
+      break
+    end
+    i += 1
+  end
+  osm_aud_unlock_ex(a)
+end
+
+@[nogc]
+@[export("osmium_audio_stop_all")]
+def osmium_audio_stop_all(audio: Ptr[OsmiumAudioEngine]?) -> Void
+  if audio == nil return end
+  a: Ptr[OsmiumAudioEngine] = audio
+  osm_aud_lock_ex(a)
+  i: Usize = 0
+  while i < osm_audio_max_voices
+    a.voices[i].active = 0
+    a.voices[i].paused = 0
+    a.voices[i].voice_id = 0
+    i += 1
+  end
+  osm_aud_unlock_ex(a)
+end
+
+@[nogc]
+@[export("osmium_audio_active_voices")]
+def osmium_audio_active_voices(audio: Ptr[OsmiumAudioEngine]?) -> U32
+  if audio == nil return 0 end
+  a: Ptr[OsmiumAudioEngine] = audio
+  cnt: U32 = 0
+  osm_aud_lock_sh(a)
+  i: Usize = 0
+  while i < osm_audio_max_voices
+    if a.voices[i].active != 0
+      cnt += 1
+    end
+    i += 1
+  end
+  osm_aud_unlock_sh(a)
+  cnt
+end
+
+# Internal helper exported for deterministic software mixer testing
+@[nogc]
+@[export("osmium_h_audio_mix_block")]
+def osmium_h_audio_mix_block(audio: Ptr[OsmiumAudioEngine]?, out_s16: Ptr[I16]?, frame_count: U32) -> Void
+  osm_audio_mix_block(audio, out_s16, frame_count)
+end

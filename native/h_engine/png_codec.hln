@@ -1,0 +1,1328 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Pure-H @[nogc] PNG RGBA8 encoder and decoder (RFC 1950 zlib +
+# RFC 1951 stored/fixed/dynamic DEFLATE + PNG filters 0..4 + color types 0/2/3/4/6).
+# Replaces the PNG codec in native/cpp_engine/png_loader.cpp.
+
+extern "C" def osm_png_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_png_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_png_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def osm_png_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_png_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def osm_png_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8] = "memset"
+
+@[nogc]
+@[export("osmium_h_png_free")]
+def osmium_h_png_free(ptr: Ptr[U8]?) -> Void
+  if ptr != nil
+    osm_png_free(ptr)
+  end
+end
+
+@[nogc]
+@[export("osmium_h_crc32")]
+def osmium_h_crc32(data: Ptr[U8]?, len: Usize) -> U32
+  if data == nil or len == 0
+    return 0
+  end
+  p: Ptr[U8] = data
+  crc: U32 = 0xFFFFFFFF
+  i: Usize = 0
+  while i < len
+    crc = crc ^ p[i].to_u32
+    b: U32 = 0
+    while b < 8
+      if (crc & 1) != 0
+        crc = (crc >> 1) ^ 0xEDB88320
+      else
+        crc = crc >> 1
+      end
+      b += 1
+    end
+    i += 1
+  end
+  crc ^ 0xFFFFFFFF
+end
+
+@[nogc]
+@[export("osmium_h_adler32")]
+def osmium_h_adler32(data: Ptr[U8]?, len: Usize) -> U32
+  s1: U32 = 1
+  s2: U32 = 0
+  if data != nil
+    p: Ptr[U8] = data
+    i: Usize = 0
+    while i < len
+      s1 = (s1 + p[i].to_u32) % 65521
+      s2 = (s2 + s1) % 65521
+      i += 1
+    end
+  end
+  (s2 << 16) | s1
+end
+
+@[nogc]
+def osm_png_read_u32_be(p: Ptr[U8], off: Usize) -> U32
+  (p[off].to_u32 << 24) | (p[off + 1].to_u32 << 16) | (p[off + 2].to_u32 << 8) | p[off + 3].to_u32
+end
+
+@[nogc]
+def osm_png_write_u32_be(p: Ptr[U8], off: Usize, v: U32) -> Void
+  p[off] = ((v >> 24) & 0xFF).to_u8
+  p[off + 1] = ((v >> 16) & 0xFF).to_u8
+  p[off + 2] = ((v >> 8) & 0xFF).to_u8
+  p[off + 3] = (v & 0xFF).to_u8
+end
+
+struct OsmByteBuf
+  data: Ptr[U8]?
+  len: Usize
+  cap: Usize
+end
+
+@[nogc]
+def osm_bb_reserve(bb: Ptr[OsmByteBuf], need: Usize) -> Bool
+  if need <= bb.cap
+    return true
+  end
+  ncap: Usize = bb.cap
+  if ncap < 256
+    ncap = 256
+  end
+  while ncap < need
+    if ncap > 0x40000000
+      return false
+    end
+    ncap = ncap * 2
+  end
+  np = osm_png_realloc(bb.data, ncap)
+  if np == nil
+    return false
+  end
+  bb.data = np
+  bb.cap = ncap
+  true
+end
+
+@[nogc]
+def osm_bb_push(bb: Ptr[OsmByteBuf], b: U8) -> Bool
+  if !osm_bb_reserve(bb, bb.len + 1)
+    return false
+  end
+  d_opt = bb.data
+  if d_opt == nil
+    return false
+  end
+  d: Ptr[U8] = d_opt
+  d[bb.len] = b
+  bb.len = bb.len + 1
+  true
+end
+
+@[nogc]
+def osm_bb_append(bb: Ptr[OsmByteBuf], src: Ptr[U8], n: Usize) -> Bool
+  if n == 0
+    return true
+  end
+  if !osm_bb_reserve(bb, bb.len + n)
+    return false
+  end
+  d_opt = bb.data
+  if d_opt == nil
+    return false
+  end
+  d: Ptr[U8] = d_opt
+  _ = osm_png_memcpy(&d[bb.len], src, n)
+  bb.len = bb.len + n
+  true
+end
+
+@[nogc]
+def osm_bb_free(bb: Ptr[OsmByteBuf]) -> Void
+  if bb.data != nil
+    osm_png_free(bb.data)
+    bb.data = nil
+  end
+  bb.len = 0
+  bb.cap = 0
+end
+
+# ---- RFC 1951 DEFLATE Bitstream & Huffman Decoder ----
+
+struct OsmBitReader
+  data: Ptr[U8]
+  size: Usize
+  pos: Usize
+  bit_buf: U32
+  bit_cnt: U32
+end
+
+@[nogc]
+def osm_br_ensure(br: Ptr[OsmBitReader], bits: U32) -> Bool
+  while br.bit_cnt < bits
+    if br.pos >= br.size
+      return false
+    end
+    br.bit_buf = br.bit_buf | (br.data[br.pos].to_u32 << br.bit_cnt)
+    br.pos = br.pos + 1
+    br.bit_cnt = br.bit_cnt + 8
+  end
+  true
+end
+
+@[nogc]
+def osm_br_read(br: Ptr[OsmBitReader], bits: U32, out_v: Ptr[U32]) -> Bool
+  if bits == 0
+    out_v.* = 0
+    return true
+  end
+  if !osm_br_ensure(br, bits)
+    return false
+  end
+  mask = (1.to_u32 << bits) - 1
+  out_v.* = br.bit_buf & mask
+  br.bit_buf = br.bit_buf >> bits
+  br.bit_cnt = br.bit_cnt - bits
+  true
+end
+
+@[nogc]
+def osm_br_align(br: Ptr[OsmBitReader]) -> Void
+  drop = br.bit_cnt & 7
+  if drop != 0
+    br.bit_buf = br.bit_buf >> drop
+    br.bit_cnt = br.bit_cnt - drop
+  end
+end
+
+@[nogc]
+def osm_br_read_u16_aligned(br: Ptr[OsmBitReader], out_v: Ptr[U16]) -> Bool
+  osm_br_align(br)
+  v: U32 = 0
+  if !osm_br_read(br, 16, &v)
+    return false
+  end
+  out_v.* = v.to_u16
+  true
+end
+
+struct OsmHuff
+  counts: StaticArray[I32, 16]
+  symbols: StaticArray[U16, 320]
+  max_bits: I32
+end
+
+@[nogc]
+def osm_huff_build(h: Ptr[OsmHuff], lens: Ptr[U8], num_syms: Usize) -> Bool
+  if num_syms > 320
+    return false
+  end
+  i: Usize = 0
+  while i < 16
+    h.counts[i] = 0
+    i += 1
+  end
+  h.max_bits = 0
+  i = 0
+  while i < num_syms
+    l = lens[i].to_i32
+    if l > 15
+      return false
+    end
+    if l > 0
+      h.counts[l.to_usize] = h.counts[l.to_usize] + 1
+      if l > h.max_bits
+        h.max_bits = l
+      end
+    end
+    i += 1
+  end
+  if h.max_bits == 0
+    return true
+  end
+  left: I32 = 1
+  b: Usize = 1
+  while b <= 15
+    left = (left << 1) - h.counts[b]
+    if left < 0
+      return false
+    end
+    b += 1
+  end
+  offs = StaticArray[I32, 16].zero()
+  b = 1
+  while b < 15
+    offs[b + 1] = offs[b] + h.counts[b]
+    b += 1
+  end
+  i = 0
+  while i < num_syms
+    l = lens[i].to_usize
+    if l > 0
+      slot = offs[l]
+      offs[l] = slot + 1
+      h.symbols[slot.to_usize] = i.to_u16
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def osm_huff_decode(h: Ptr[OsmHuff], br: Ptr[OsmBitReader], out_sym: Ptr[U32]) -> Bool
+  code: I32 = 0
+  first: I32 = 0
+  index: I32 = 0
+  len: I32 = 1
+  while len <= h.max_bits
+    bit: U32 = 0
+    if !osm_br_read(br, 1, &bit)
+      return false
+    end
+    code = (code << 1) | bit.to_i32
+    cnt = h.counts[len.to_usize]
+    if code - cnt < first
+      out_sym.* = h.symbols[(index + (code - first)).to_usize].to_u32
+      return true
+    end
+    index = index + cnt
+    first = (first + cnt) << 1
+    len += 1
+  end
+  false
+end
+
+@[nogc]
+def osm_inflate_huffman_block(
+  br: Ptr[OsmBitReader],
+  lit_h: Ptr[OsmHuff],
+  dist_h: Ptr[OsmHuff],
+  out_bb: Ptr[OsmByteBuf]
+) -> Bool
+  len_base: StaticArray[U16, 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+  ]
+  len_extra: StaticArray[U8, 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+  ]
+  dist_base: StaticArray[U16, 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577
+  ]
+  dist_extra: StaticArray[U8, 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+  ]
+
+  while true
+    sym: U32 = 0
+    if !osm_huff_decode(lit_h, br, &sym)
+      return false
+    end
+    if sym < 256
+      if !osm_bb_push(out_bb, sym.to_u8)
+        return false
+      end
+    elsif sym == 256
+      return true
+    elsif sym <= 285
+      li = (sym - 257).to_usize
+      extra: U32 = 0
+      if !osm_br_read(br, len_extra[li].to_u32, &extra)
+        return false
+      end
+      mlen = len_base[li].to_usize + extra.to_usize
+
+      dsym: U32 = 0
+      if !osm_huff_decode(dist_h, br, &dsym)
+        return false
+      end
+      if dsym >= 30
+        return false
+      end
+      dextra: U32 = 0
+      if !osm_br_read(br, dist_extra[dsym.to_usize].to_u32, &dextra)
+        return false
+      end
+      dist = dist_base[dsym.to_usize].to_usize + dextra.to_usize
+      if dist == 0 or dist > out_bb.len
+        return false
+      end
+      if !osm_bb_reserve(out_bb, out_bb.len + mlen)
+        return false
+      end
+      d_opt = out_bb.data
+      if d_opt == nil
+        return false
+      end
+      d: Ptr[U8] = d_opt
+      k: Usize = 0
+      while k < mlen
+        d[out_bb.len] = d[out_bb.len - dist]
+        out_bb.len = out_bb.len + 1
+        k += 1
+      end
+    else
+      return false
+    end
+  end
+  true
+end
+
+@[nogc]
+def osm_inflate_zlib(src: Ptr[U8], size: Usize, out_bb: Ptr[OsmByteBuf]) -> Bool
+  if size < 6
+    return false
+  end
+  cmf = src[0].to_u32
+  flg = src[1].to_u32
+  if (cmf & 0x0F) != 8 or ((cmf * 256 + flg) % 31) != 0 or (flg & 0x20) != 0
+    return false
+  end
+
+  br = OsmBitReader { data: &src[2], size: size - 6, pos: 0, bit_buf: 0, bit_cnt: 0 }
+  bfinal: U32 = 0
+  while bfinal == 0
+    btype: U32 = 0
+    if !osm_br_read(&br, 1, &bfinal) or !osm_br_read(&br, 2, &btype)
+      return false
+    end
+    if btype == 0
+      slen: U16 = 0
+      nlen: U16 = 0
+      if !osm_br_read_u16_aligned(&br, &slen) or !osm_br_read_u16_aligned(&br, &nlen)
+        return false
+      end
+      if (slen ^ 0xFFFF.to_u16) != nlen
+        return false
+      end
+      # Drain any buffered bits (already byte-aligned)
+      while br.bit_cnt >= 8
+        br.pos = br.pos - 1
+        br.bit_cnt = br.bit_cnt - 8
+      end
+      br.bit_buf = 0
+      br.bit_cnt = 0
+      sl = slen.to_usize
+      if br.pos + sl > br.size
+        return false
+      end
+      if !osm_bb_append(out_bb, &br.data[br.pos], sl)
+        return false
+      end
+      br.pos = br.pos + sl
+    elsif btype == 1
+      ll = StaticArray[U8, 288].zero()
+      dl = StaticArray[U8, 32].zero()
+      i: Usize = 0
+      while i <= 143
+        ll[i] = 8
+        i += 1
+      end
+      while i <= 255
+        ll[i] = 9
+        i += 1
+      end
+      while i <= 279
+        ll[i] = 7
+        i += 1
+      end
+      while i <= 287
+        ll[i] = 8
+        i += 1
+      end
+      i = 0
+      while i < 32
+        dl[i] = 5
+        i += 1
+      end
+      lh = OsmHuff.zero()
+      dh = OsmHuff.zero()
+      if !osm_huff_build(&lh, &ll[0], 288) or !osm_huff_build(&dh, &dl[0], 32)
+        return false
+      end
+      if !osm_inflate_huffman_block(&br, &lh, &dh, out_bb)
+        return false
+      end
+    elsif btype == 2
+      hlit_raw: U32 = 0
+      hdist_raw: U32 = 0
+      hclen_raw: U32 = 0
+      if !osm_br_read(&br, 5, &hlit_raw) or !osm_br_read(&br, 5, &hdist_raw) or !osm_br_read(&br, 4, &hclen_raw)
+        return false
+      end
+      hlit = hlit_raw.to_usize + 257
+      hdist = hdist_raw.to_usize + 1
+      hclen = hclen_raw.to_usize + 4
+      if hlit > 286 or hdist > 30
+        return false
+      end
+      cl_order: StaticArray[U8, 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+      cl_lens = StaticArray[U8, 19].zero()
+      i: Usize = 0
+      while i < hclen
+        v: U32 = 0
+        if !osm_br_read(&br, 3, &v)
+          return false
+        end
+        cl_lens[cl_order[i].to_usize] = v.to_u8
+        i += 1
+      end
+      cl_h = OsmHuff.zero()
+      if !osm_huff_build(&cl_h, &cl_lens[0], 19)
+        return false
+      end
+
+      all_lens = StaticArray[U8, 320].zero()
+      total = hlit + hdist
+      idx: Usize = 0
+      while idx < total
+        sym: U32 = 0
+        if !osm_huff_decode(&cl_h, &br, &sym)
+          return false
+        end
+        if sym < 16
+          all_lens[idx] = sym.to_u8
+          idx += 1
+        elsif sym == 16
+          if idx == 0
+            return false
+          end
+          rep_v: U32 = 0
+          if !osm_br_read(&br, 2, &rep_v)
+            return false
+          end
+          rep = rep_v.to_usize + 3
+          prev = all_lens[idx - 1]
+          if idx + rep > total
+            return false
+          end
+          r: Usize = 0
+          while r < rep
+            all_lens[idx] = prev
+            idx += 1
+            r += 1
+          end
+        elsif sym == 17
+          rep_v: U32 = 0
+          if !osm_br_read(&br, 3, &rep_v)
+            return false
+          end
+          rep = rep_v.to_usize + 3
+          if idx + rep > total
+            return false
+          end
+          r: Usize = 0
+          while r < rep
+            all_lens[idx] = 0
+            idx += 1
+            r += 1
+          end
+        elsif sym == 18
+          rep_v: U32 = 0
+          if !osm_br_read(&br, 7, &rep_v)
+            return false
+          end
+          rep = rep_v.to_usize + 11
+          if idx + rep > total
+            return false
+          end
+          r: Usize = 0
+          while r < rep
+            all_lens[idx] = 0
+            idx += 1
+            r += 1
+          end
+        else
+          return false
+        end
+      end
+
+      lh = OsmHuff.zero()
+      dh = OsmHuff.zero()
+      if !osm_huff_build(&lh, &all_lens[0], hlit) or !osm_huff_build(&dh, &all_lens[hlit], hdist)
+        return false
+      end
+      if !osm_inflate_huffman_block(&br, &lh, &dh, out_bb)
+        return false
+      end
+    else
+      return false
+    end
+  end
+
+  expected_adler = osm_png_read_u32_be(src, size - 4)
+  got_adler = osmium_h_adler32(out_bb.data, out_bb.len)
+  got_adler == expected_adler
+end
+
+@[nogc]
+def osm_paeth(a: I32, b: I32, c: I32) -> I32
+  p = a + b - c
+  pa = p - a
+  if pa < 0 pa = -pa end
+  pb = p - b
+  if pb < 0 pb = -pb end
+  pc = p - c
+  if pc < 0 pc = -pc end
+  if pa <= pb and pa <= pc
+    return a
+  end
+  if pb <= pc
+    return b
+  end
+  c
+end
+
+@[nogc]
+def osm_tag_eq(p: Ptr[U8], c0: U8, c1: U8, c2: U8, c3: U8) -> Bool
+  p[0] == c0 and p[1] == c1 and p[2] == c2 and p[3] == c3
+end
+
+@[nogc]
+@[export("osmium_h_png_decode_rgba8")]
+def osmium_h_png_decode_rgba8(
+  data: Ptr[U8]?,
+  size: Usize,
+  out_w: Ptr[U32]?,
+  out_h: Ptr[U32]?,
+  out_rgba8: Ptr[Ptr[U8]?]?
+) -> I32
+  if out_w != nil out_w.* = 0 end
+  if out_h != nil out_h.* = 0 end
+  if out_rgba8 != nil out_rgba8.* = nil end
+  if data == nil or size < 8 or out_w == nil or out_h == nil or out_rgba8 == nil
+    return 0
+  end
+  d: Ptr[U8] = data
+  # PNG signature: 89 50 4E 47 0D 0A 1A 0A
+  if d[0] != 0x89 or d[1] != 0x50 or d[2] != 0x4E or d[3] != 0x47 or \
+     d[4] != 0x0D or d[5] != 0x0A or d[6] != 0x1A or d[7] != 0x0A
+    return 0
+  end
+
+  seen_ihdr = false
+  seen_iend = false
+  width: U32 = 0
+  height: U32 = 0
+  color_type: U8 = 0
+
+  pal_ptr: Ptr[U8]? = nil
+  pal_len: Usize = 0
+  trns_ptr: Ptr[U8]? = nil
+  trns_len: Usize = 0
+  idat = OsmByteBuf.zero()
+
+  pos: Usize = 8
+  while pos + 12 <= size
+    clen = osm_png_read_u32_be(d, pos).to_usize
+    tag = &d[pos + 4]
+    pos += 8
+    if pos + clen + 4 > size
+      osm_bb_free(&idat)
+      return 0
+    end
+    payload = &d[pos]
+    pos += clen + 4
+
+    if osm_tag_eq(tag, 73, 72, 68, 82) # IHDR
+      if clen != 13
+        osm_bb_free(&idat)
+        return 0
+      end
+      width = osm_png_read_u32_be(payload, 0)
+      height = osm_png_read_u32_be(payload, 4)
+      bit_depth = payload[8]
+      color_type = payload[9]
+      comp = payload[10]
+      filt = payload[11]
+      interlace = payload[12]
+      if width == 0 or height == 0 or width > 16384 or height > 16384 or \
+         bit_depth != 8 or comp != 0 or filt != 0 or interlace != 0
+        osm_bb_free(&idat)
+        return 0
+      end
+      seen_ihdr = true
+    elsif osm_tag_eq(tag, 80, 76, 84, 69) # PLTE
+      pal_ptr = payload
+      pal_len = clen
+    elsif osm_tag_eq(tag, 116, 82, 78, 83) # tRNS
+      trns_ptr = payload
+      trns_len = clen
+    elsif osm_tag_eq(tag, 73, 68, 65, 84) # IDAT
+      if !osm_bb_append(&idat, payload, clen)
+        osm_bb_free(&idat)
+        return 0
+      end
+    elsif osm_tag_eq(tag, 73, 69, 78, 68) # IEND
+      seen_iend = true
+      break
+    end
+  end
+
+  if !seen_ihdr or !seen_iend or idat.len == 0 or idat.data == nil
+    osm_bb_free(&idat)
+    return 0
+  end
+
+  channels: Usize = 0
+  if color_type == 0 or color_type == 3
+    channels = 1
+  elsif color_type == 2
+    channels = 3
+  elsif color_type == 4
+    channels = 2
+  elsif color_type == 6
+    channels = 4
+  else
+    osm_bb_free(&idat)
+    return 0
+  end
+
+  raw = OsmByteBuf.zero()
+  idat_opt = idat.data
+  if idat_opt == nil
+    osm_bb_free(&idat)
+    return 0
+  end
+  idat_d: Ptr[U8] = idat_opt
+  ok_inf = osm_inflate_zlib(idat_d, idat.len, &raw)
+  osm_bb_free(&idat)
+  raw_opt = raw.data
+  if !ok_inf or raw_opt == nil
+    osm_bb_free(&raw)
+    return 0
+  end
+  raw_d: Ptr[U8] = raw_opt
+
+  stride = width.to_usize * channels
+  expected_raw = (stride + 1) * height.to_usize
+  if raw.len < expected_raw
+    osm_bb_free(&raw)
+    return 0
+  end
+
+  unfilt_opt = osm_png_calloc(height.to_usize, stride)
+  if unfilt_opt == nil
+    osm_bb_free(&raw)
+    return 0
+  end
+  unfilt: Ptr[U8] = unfilt_opt
+
+  y: Usize = 0
+  while y < height.to_usize
+    ftype = raw_d[y * (stride + 1)]
+    src_row = &raw_d[y * (stride + 1) + 1]
+    dst_row = &unfilt[y * stride]
+    x: Usize = 0
+    while x < stride
+      left: I32 = 0
+      if x >= channels
+        left = dst_row[x - channels].to_i32
+      end
+      up: I32 = 0
+      up_left: I32 = 0
+      if y > 0
+        prev_row = &unfilt[(y - 1) * stride]
+        up = prev_row[x].to_i32
+        if x >= channels
+          up_left = prev_row[x - channels].to_i32
+        end
+      end
+      val = src_row[x].to_i32
+      if ftype == 0
+        # None
+      elsif ftype == 1
+        val = (val + left) & 0xFF
+      elsif ftype == 2
+        val = (val + up) & 0xFF
+      elsif ftype == 3
+        val = (val + ((left + up) >> 1)) & 0xFF
+      elsif ftype == 4
+        val = (val + osm_paeth(left, up, up_left)) & 0xFF
+      else
+        osm_png_free(unfilt_opt)
+        osm_bb_free(&raw)
+        return 0
+      end
+      dst_row[x] = val.to_u8
+      x += 1
+    end
+    y += 1
+  end
+  osm_bb_free(&raw)
+
+  px_cnt = width.to_usize * height.to_usize
+  rgba_opt = osm_png_malloc(px_cnt * 4)
+  if rgba_opt == nil
+    osm_png_free(unfilt_opt)
+    return 0
+  end
+  rgba: Ptr[U8] = rgba_opt
+
+  pi: Usize = 0
+  while pi < px_cnt
+    dst = &rgba[pi * 4]
+    src = &unfilt[pi * channels]
+    if color_type == 0
+      dst[0] = src[0]; dst[1] = src[0]; dst[2] = src[0]; dst[3] = 255
+    elsif color_type == 2
+      dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 255
+    elsif color_type == 3
+      pidx = src[0].to_usize * 3
+      if pal_ptr != nil and pidx + 2 < pal_len
+        pp: Ptr[U8] = pal_ptr
+        dst[0] = pp[pidx]; dst[1] = pp[pidx + 1]; dst[2] = pp[pidx + 2]
+      else
+        dst[0] = 0; dst[1] = 0; dst[2] = 0
+      end
+      if trns_ptr != nil and src[0].to_usize < trns_len
+        tp: Ptr[U8] = trns_ptr
+        dst[3] = tp[src[0].to_usize]
+      else
+        dst[3] = 255
+      end
+    elsif color_type == 4
+      dst[0] = src[0]; dst[1] = src[0]; dst[2] = src[0]; dst[3] = src[1]
+    else
+      dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3]
+    end
+    pi += 1
+  end
+
+  osm_png_free(unfilt_opt)
+  out_w.* = width
+  out_h.* = height
+  out_rgba8.* = rgba_opt
+  1
+end
+
+@[nogc]
+def osm_png_append_chunk(dst: Ptr[OsmByteBuf], c0: U8, c1: U8, c2: U8, c3: U8, payload: Ptr[U8]?, len: U32) -> Bool
+  len_be = StaticArray[U8, 4].zero()
+  osm_png_write_u32_be(&len_be[0], 0, len)
+  if !osm_bb_append(dst, &len_be[0], 4)
+    return false
+  end
+  crc_start = dst.len
+  tag: StaticArray[U8, 4] = [c0, c1, c2, c3]
+  if !osm_bb_append(dst, &tag[0], 4)
+    return false
+  end
+  if len > 0 and payload != nil
+    if !osm_bb_append(dst, payload, len.to_usize)
+      return false
+    end
+  end
+  d_opt = dst.data
+  if d_opt == nil
+    return false
+  end
+  d: Ptr[U8] = d_opt
+  crc = osmium_h_crc32(&d[crc_start], 4 + len.to_usize)
+  crc_be = StaticArray[U8, 4].zero()
+  osm_png_write_u32_be(&crc_be[0], 0, crc)
+  osm_bb_append(dst, &crc_be[0], 4)
+end
+
+@[nogc]
+@[export("osmium_h_png_encode_rgba8")]
+def osmium_h_png_encode_rgba8(
+  w: U32,
+  h: U32,
+  rgba8: Ptr[U8]?,
+  out_buf: Ptr[Ptr[U8]?]?,
+  out_len: Ptr[Usize]?
+) -> I32
+  if out_buf != nil out_buf.* = nil end
+  if out_len != nil out_len.* = 0 end
+  if rgba8 == nil or out_buf == nil or out_len == nil or w == 0 or h == 0 or w > 16384 or h > 16384
+    return 0
+  end
+  src: Ptr[U8] = rgba8
+  out = OsmByteBuf.zero()
+  sig: StaticArray[U8, 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+  if !osm_bb_append(&out, &sig[0], 8)
+    osm_bb_free(&out)
+    return 0
+  end
+
+  ihdr = StaticArray[U8, 13].zero()
+  osm_png_write_u32_be(&ihdr[0], 0, w)
+  osm_png_write_u32_be(&ihdr[0], 4, h)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  if !osm_png_append_chunk(&out, 73, 72, 68, 82, &ihdr[0], 13)
+    osm_bb_free(&out)
+    return 0
+  end
+
+  row_bytes = w.to_usize * 4
+  raw_len = (row_bytes + 1) * h.to_usize
+  raw_opt = osm_png_malloc(raw_len)
+  if raw_opt == nil
+    osm_bb_free(&out)
+    return 0
+  end
+  raw: Ptr[U8] = raw_opt
+  y: Usize = 0
+  while y < h.to_usize
+    raw[y * (row_bytes + 1)] = 0
+    _ = osm_png_memcpy(&raw[y * (row_bytes + 1) + 1], &src[y * row_bytes], row_bytes)
+    y += 1
+  end
+
+  zlib = OsmByteBuf.zero()
+  if !osm_bb_push(&zlib, 0x78) or !osm_bb_push(&zlib, 0x01)
+    osm_png_free(raw_opt)
+    osm_bb_free(&zlib)
+    osm_bb_free(&out)
+    return 0
+  end
+
+  pos: Usize = 0
+  while pos < raw_len
+    chunk = raw_len - pos
+    if chunk > 65535
+      chunk = 65535
+    end
+    hdr = StaticArray[U8, 5].zero()
+    if pos + chunk == raw_len
+      hdr[0] = 1
+    end
+    cl = chunk.to_u16
+    ncl = cl ^ 0xFFFF.to_u16
+    hdr[1] = (cl & 0xFF).to_u8
+    hdr[2] = ((cl >> 8) & 0xFF).to_u8
+    hdr[3] = (ncl & 0xFF).to_u8
+    hdr[4] = ((ncl >> 8) & 0xFF).to_u8
+    if !osm_bb_append(&zlib, &hdr[0], 5) or !osm_bb_append(&zlib, &raw[pos], chunk)
+      osm_png_free(raw_opt)
+      osm_bb_free(&zlib)
+      osm_bb_free(&out)
+      return 0
+    end
+    pos += chunk
+  end
+
+  adler = osmium_h_adler32(raw, raw_len)
+  osm_png_free(raw_opt)
+  adl_be = StaticArray[U8, 4].zero()
+  osm_png_write_u32_be(&adl_be[0], 0, adler)
+  if !osm_bb_append(&zlib, &adl_be[0], 4)
+    osm_bb_free(&zlib)
+    osm_bb_free(&out)
+    return 0
+  end
+
+  ok_idat = osm_png_append_chunk(&out, 73, 68, 65, 84, zlib.data, zlib.len.to_u32)
+  osm_bb_free(&zlib)
+  if !ok_idat or !osm_png_append_chunk(&out, 73, 69, 78, 68, nil, 0)
+    osm_bb_free(&out)
+    return 0
+  end
+
+  out_buf.* = out.data
+  out_len.* = out.len
+  1
+end
+
+@[export("osmium_h_png_encode_argb8888")]
+@[nogc]
+def osmium_h_png_encode_argb8888(
+  w: U32,
+  h: U32,
+  argb: Ptr[U32]?,
+  out_buf: Ptr[Ptr[U8]?]?,
+  out_len: Ptr[Usize]?
+) -> I32
+  if out_buf != nil out_buf.* = nil end
+  if out_len != nil out_len.* = 0 end
+  if argb == nil or out_buf == nil or out_len == nil or w == 0 or h == 0 or w > 16384 or h > 16384
+    return 0
+  end
+  px_cnt = w.to_usize * h.to_usize
+  rgba_opt = osm_png_malloc(px_cnt * 4)
+  if rgba_opt == nil
+    return 0
+  end
+  rgba: Ptr[U8] = rgba_opt
+  src: Ptr[U32] = argb
+  i: Usize = 0
+  while i < px_cnt
+    p = src[i]
+    rgba[i * 4 + 0] = ((p >> 16) & 0xFF).to_u8
+    rgba[i * 4 + 1] = ((p >> 8) & 0xFF).to_u8
+    rgba[i * 4 + 2] = (p & 0xFF).to_u8
+    rgba[i * 4 + 3] = ((p >> 24) & 0xFF).to_u8
+    i += 1
+  end
+  ok = osmium_h_png_encode_rgba8(w, h, rgba, out_buf, out_len)
+  osm_png_free(rgba_opt)
+  ok
+end
+
+@[export("osmium_h_png_save_argb_file")]
+@[nogc]
+def osmium_h_png_save_argb_file(path_opt: Ptr[U8]?, w: U32, h: U32, argb: Ptr[U32]?) -> I32
+  png_buf: Ptr[U8]? = nil
+  png_len: Usize = 0
+  if osmium_h_png_encode_argb8888(w, h, argb, &png_buf, &png_len) == 0 return 0 end
+  ok = osmium_h_write_file_bytes(path_opt, png_buf, png_len)
+  osm_png_free(png_buf)
+  ok
+end
+
+# ── Cross-platform UTF-8 file I/O, PNG file helpers & .oatlas (OATL v1) parser ─
+extern "C" def osm_png_strlen(s: Ptr[U8]) -> Usize = "strlen"
+extern "C" def osm_png_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]? = "fopen"
+extern "C" def osm_png_fclose(fp: Ptr[Void]) -> I32 = "fclose"
+extern "C" def osm_png_fseek(fp: Ptr[Void], off: I64, whence: I32) -> I32 = "fseek"
+extern "C" def osm_png_ftell(fp: Ptr[Void]) -> I64 = "ftell"
+extern "C" def osm_png_fread(buf: Ptr[U8], sz: Usize, n: Usize, fp: Ptr[Void]) -> Usize = "fread"
+extern "C" def osm_png_fwrite(buf: Ptr[U8], sz: Usize, n: Usize, fp: Ptr[Void]) -> Usize = "fwrite"
+
+@[cfg(not(windows))]
+extern "C" def osm_png_posix_mkdir(path: Ptr[U8], mode: U32) -> I32 = "mkdir"
+
+@[cfg(windows)]
+extern "C" def osm_png_w32_mb_to_wc(cp: U32, fl: U32, src: Ptr[U8], sl: I32, dst: Ptr[U16]?, dl: I32) -> I32 = "MultiByteToWideChar"
+@[cfg(windows)]
+extern "C" def osm_png_w32_create_dir(path: Ptr[U16], sec: Ptr[Void]?) -> I32 = "CreateDirectoryW"
+@[cfg(windows)]
+extern "C" def osm_png_w32_create_file(path: Ptr[U16], acc: U32, sh: U32, sec: Ptr[Void]?, disp: U32, fl: U32, tmpl: Ptr[Void]?) -> Ptr[Void]? = "CreateFileW"
+@[cfg(windows)]
+extern "C" def osm_png_w32_get_file_size_ex(h: Ptr[Void]?, sz: Ptr[I64]) -> I32 = "GetFileSizeEx"
+@[cfg(windows)]
+extern "C" def osm_png_w32_read_file(h: Ptr[Void]?, buf: Ptr[Void], n: U32, got: Ptr[U32], ov: Ptr[Void]?) -> I32 = "ReadFile"
+@[cfg(windows)]
+extern "C" def osm_png_w32_write_file(h: Ptr[Void]?, buf: Ptr[Void], n: U32, wrote: Ptr[U32], ov: Ptr[Void]?) -> I32 = "WriteFile"
+@[cfg(windows)]
+extern "C" def osm_png_w32_close_handle(h: Ptr[Void]?) -> I32 = "CloseHandle"
+
+@[nogc]
+def osm_png_read_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def osm_png_read_f32_le(p: Ptr[U8], off: Usize) -> F32
+  bitcast[F32](osm_png_read_u32_le(p, off))
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_png_mkdirs_parent(path: Ptr[U8]) -> Void
+  len = osm_png_strlen(path)
+  if len == 0 return end
+  buf_opt = osm_png_malloc(len + 1)
+  if buf_opt == nil return end
+  buf: Ptr[U8] = buf_opt
+  _ = osm_png_memcpy(buf, path, len + 1)
+  last_sep: Usize = 0
+  i: Usize = 0
+  while i < len
+    if buf[i] == 47 or buf[i] == 92 last_sep = i end
+    i += 1
+  end
+  if last_sep > 0
+    k: Usize = 1
+    while k <= last_sep
+      if buf[k] == 47 or buf[k] == 92
+        saved = buf[k]
+        buf[k] = 0
+        _ = osm_png_posix_mkdir(buf, 493) # 0755
+        buf[k] = saved
+      end
+      k += 1
+    end
+  end
+  osm_png_free(buf_opt)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_png_w32_utf8_to_wide(path: Ptr[U8]) -> Ptr[U16]?
+  n = osm_png_w32_mb_to_wc(65001, 0, path, -1, nil, 0)
+  if n <= 0 return nil end
+  raw = osm_png_malloc(n.to_usize * 2)
+  if raw == nil return nil end
+  w = bitcast[Ptr[U16]](raw)
+  _ = osm_png_w32_mb_to_wc(65001, 0, path, -1, w, n)
+  w
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_png_w32_mkdirs_parent(wpath: Ptr[U16]) -> Void
+  len: Usize = 0
+  while wpath[len] != 0 len += 1 end
+  if len == 0 return end
+  raw = osm_png_malloc((len + 1) * 2)
+  if raw == nil return end
+  buf = bitcast[Ptr[U16]](raw)
+  _ = osm_png_memcpy(raw, bitcast[Ptr[U8]](wpath), (len + 1) * 2)
+  last_sep: Usize = 0
+  i: Usize = 0
+  while i < len
+    if buf[i] == 47 or buf[i] == 92 last_sep = i end
+    i += 1
+  end
+  if last_sep > 0
+    k: Usize = 0
+    if len >= 3 and buf[1] == 58 and (buf[2] == 92 or buf[2] == 47) k = 3 end
+    while k <= last_sep
+      if buf[k] == 47 or buf[k] == 92
+        saved = buf[k]
+        buf[k] = 0
+        _ = osm_png_w32_create_dir(buf, nil)
+        buf[k] = saved
+      end
+      k += 1
+    end
+  end
+  osm_png_free(raw)
+end
+
+@[cfg(not(windows))]
+@[export("osmium_h_read_file_bytes")]
+@[nogc]
+def osmium_h_read_file_bytes(path_opt: Ptr[U8]?, out_buf: Ptr[Ptr[U8]?]?, out_len: Ptr[Usize]?) -> I32
+  if out_buf != nil out_buf.* = nil end
+  if out_len != nil out_len.* = 0 end
+  if path_opt == nil or out_buf == nil or out_len == nil return 0 end
+  path: Ptr[U8] = path_opt
+  if path[0] == 0 return 0 end
+  fp_opt = osm_png_fopen(path, "rb".cstr)
+  if fp_opt == nil return 0 end
+  fp: Ptr[Void] = fp_opt
+  _ = osm_png_fseek(fp, 0, 2)
+  sz = osm_png_ftell(fp)
+  if sz < 0
+    _ = osm_png_fclose(fp)
+    return 0
+  end
+  _ = osm_png_fseek(fp, 0, 0)
+  n = sz.to_usize
+  alloc_sz: Usize = 1
+  if n > 0 alloc_sz = n end
+  buf_opt = osm_png_malloc(alloc_sz)
+  if buf_opt == nil
+    _ = osm_png_fclose(fp)
+    return 0
+  end
+  buf: Ptr[U8] = buf_opt
+  if n > 0
+    got = osm_png_fread(buf, 1, n, fp)
+    if got != n
+      osm_png_free(buf_opt)
+      _ = osm_png_fclose(fp)
+      return 0
+    end
+  end
+  _ = osm_png_fclose(fp)
+  out_buf.* = buf
+  out_len.* = n
+  1
+end
+
+@[cfg(windows)]
+@[export("osmium_h_read_file_bytes")]
+@[nogc]
+def osmium_h_read_file_bytes(path_opt: Ptr[U8]?, out_buf: Ptr[Ptr[U8]?]?, out_len: Ptr[Usize]?) -> I32
+  if out_buf != nil out_buf.* = nil end
+  if out_len != nil out_len.* = 0 end
+  if path_opt == nil or out_buf == nil or out_len == nil return 0 end
+  path: Ptr[U8] = path_opt
+  if path[0] == 0 return 0 end
+  wp_opt = osm_png_w32_utf8_to_wide(path)
+  if wp_opt == nil return 0 end
+  wp: Ptr[U16] = wp_opt
+  h = osm_png_w32_create_file(wp, 0x80000000, 1, nil, 3, 0x80, nil)
+  osm_png_free(bitcast[Ptr[U8]?](wp))
+  if h == nil or bitcast[U64](h) == 0xFFFFFFFFFFFFFFFF return 0 end
+  sz: I64 = 0
+  if osm_png_w32_get_file_size_ex(h, &sz) == 0 or sz < 0
+    _ = osm_png_w32_close_handle(h)
+    return 0
+  end
+  n = sz.to_usize
+  alloc_sz: Usize = 1
+  if n > 0 alloc_sz = n end
+  buf_opt = osm_png_malloc(alloc_sz)
+  if buf_opt == nil
+    _ = osm_png_w32_close_handle(h)
+    return 0
+  end
+  buf: Ptr[U8] = buf_opt
+  done: Usize = 0
+  while done < n
+    rem = n - done
+    chunk: U32 = rem.to_u32
+    if rem > 0x40000000 chunk = 0x40000000 end
+    got: U32 = 0
+    if osm_png_w32_read_file(h, bitcast[Ptr[Void]](&buf[done]), chunk, &got, nil) == 0 or got == 0
+      osm_png_free(buf_opt)
+      _ = osm_png_w32_close_handle(h)
+      return 0
+    end
+    done += got.to_usize
+  end
+  _ = osm_png_w32_close_handle(h)
+  out_buf.* = buf
+  out_len.* = n
+  1
+end
+
+@[cfg(not(windows))]
+@[export("osmium_h_write_file_bytes")]
+@[nogc]
+def osmium_h_write_file_bytes(path_opt: Ptr[U8]?, data_opt: Ptr[U8]?, len: Usize) -> I32
+  if path_opt == nil return 0 end
+  path: Ptr[U8] = path_opt
+  if path[0] == 0 return 0 end
+  osm_png_mkdirs_parent(path)
+  fp_opt = osm_png_fopen(path, "wb".cstr)
+  if fp_opt == nil return 0 end
+  fp: Ptr[Void] = fp_opt
+  ok: I32 = 1
+  if len > 0
+    if data_opt == nil
+      ok = 0
+    else
+      d: Ptr[U8] = data_opt
+      if osm_png_fwrite(d, 1, len, fp) != len ok = 0 end
+    end
+  end
+  _ = osm_png_fclose(fp)
+  ok
+end
+
+@[cfg(windows)]
+@[export("osmium_h_write_file_bytes")]
+@[nogc]
+def osmium_h_write_file_bytes(path_opt: Ptr[U8]?, data_opt: Ptr[U8]?, len: Usize) -> I32
+  if path_opt == nil return 0 end
+  path: Ptr[U8] = path_opt
+  if path[0] == 0 return 0 end
+  wp_opt = osm_png_w32_utf8_to_wide(path)
+  if wp_opt == nil return 0 end
+  wp: Ptr[U16] = wp_opt
+  osm_png_w32_mkdirs_parent(wp)
+  h = osm_png_w32_create_file(wp, 0x40000000, 0, nil, 2, 0x80, nil)
+  osm_png_free(bitcast[Ptr[U8]?](wp))
+  if h == nil or bitcast[U64](h) == 0xFFFFFFFFFFFFFFFF return 0 end
+  ok: I32 = 1
+  if len > 0
+    if data_opt == nil
+      ok = 0
+    else
+      d: Ptr[U8] = data_opt
+      done: Usize = 0
+      while done < len
+        rem = len - done
+        chunk: U32 = rem.to_u32
+        if rem > 0x40000000 chunk = 0x40000000 end
+        wrote: U32 = 0
+        if osm_png_w32_write_file(h, bitcast[Ptr[Void]](&d[done]), chunk, &wrote, nil) == 0 or wrote != chunk
+          ok = 0
+          break
+        end
+        done += wrote.to_usize
+      end
+    end
+  end
+  _ = osm_png_w32_close_handle(h)
+  ok
+end
+
+@[export("osmium_h_png_load_file")]
+@[nogc]
+def osmium_h_png_load_file(path_opt: Ptr[U8]?, out_w: Ptr[U32]?, out_h: Ptr[U32]?, out_rgba8: Ptr[Ptr[U8]?]?) -> I32
+  raw: Ptr[U8]? = nil
+  raw_len: Usize = 0
+  if osmium_h_read_file_bytes(path_opt, &raw, &raw_len) == 0 return 0 end
+  rc = osmium_h_png_decode_rgba8(raw, raw_len, out_w, out_h, out_rgba8)
+  osm_png_free(raw)
+  rc
+end
+
+@[export("osmium_h_png_save_file")]
+@[nogc]
+def osmium_h_png_save_file(path_opt: Ptr[U8]?, w: U32, h: U32, rgba8: Ptr[U8]?) -> I32
+  png_buf: Ptr[U8]? = nil
+  png_len: Usize = 0
+  if osmium_h_png_encode_rgba8(w, h, rgba8, &png_buf, &png_len) == 0 return 0 end
+  ok = osmium_h_write_file_bytes(path_opt, png_buf, png_len)
+  osm_png_free(png_buf)
+  ok
+end
+
+@[export("osmium_h_oatlas_parse_header")]
+@[nogc]
+def osmium_h_oatlas_parse_header(
+  data_opt: Ptr[U8]?,
+  size: Usize,
+  out_w: Ptr[U32]?,
+  out_h: Ptr[U32]?,
+  out_region_count: Ptr[U32]?,
+  out_regions_offset: Ptr[Usize]?
+) -> I32
+  if data_opt == nil or size < 20 or out_w == nil or out_h == nil or out_region_count == nil or out_regions_offset == nil
+    return 0
+  end
+  d: Ptr[U8] = data_opt
+  if !osm_tag_eq(d, 79, 65, 84, 76) return 0 end # "OATL"
+  version = osm_png_read_u32_le(d, 4)
+  if version != 1 return 0 end
+  w = osm_png_read_u32_le(d, 8)
+  h = osm_png_read_u32_le(d, 12)
+  rc = osm_png_read_u32_le(d, 16)
+  if w == 0 or h == 0 or w > 16384 or h > 16384 return 0 end
+  pixel_bytes: U64 = w.to_u64 * h.to_u64 * 4
+  if 20 + pixel_bytes > size.to_u64 return 0 end
+  out_w.* = w
+  out_h.* = h
+  out_region_count.* = rc
+  out_regions_offset.* = 20 + pixel_bytes.to_usize
+  1
+end
+
+@[export("osmium_h_oatlas_read_region")]
+@[nogc]
+def osmium_h_oatlas_read_region(
+  data_opt: Ptr[U8]?,
+  size: Usize,
+  io_cursor: Ptr[Usize]?,
+  out_name_ptr: Ptr[Ptr[U8]?]?,
+  out_name_len: Ptr[U32]?,
+  out_u: Ptr[F32]?,
+  out_v: Ptr[F32]?,
+  out_w: Ptr[F32]?,
+  out_h: Ptr[F32]?,
+  out_px_w: Ptr[U32]?,
+  out_px_h: Ptr[U32]?
+) -> I32
+  if data_opt == nil or io_cursor == nil return 0 end
+  d: Ptr[U8] = data_opt
+  cur = io_cursor.*
+  if cur + 4 > size return 0 end
+  nlen = osm_png_read_u32_le(d, cur)
+  cur += 4
+  if cur + nlen.to_usize + 24 > size return 0 end
+  if out_name_ptr != nil out_name_ptr.* = &d[cur] end
+  if out_name_len != nil out_name_len.* = nlen end
+  cur += nlen.to_usize
+  if out_u != nil out_u.* = osm_png_read_f32_le(d, cur + 0) end
+  if out_v != nil out_v.* = osm_png_read_f32_le(d, cur + 4) end
+  if out_w != nil out_w.* = osm_png_read_f32_le(d, cur + 8) end
+  if out_h != nil out_h.* = osm_png_read_f32_le(d, cur + 12) end
+  if out_px_w != nil out_px_w.* = osm_png_read_u32_le(d, cur + 16) end
+  if out_px_h != nil out_px_h.* = osm_png_read_u32_le(d, cur + 20) end
+  cur += 24
+  io_cursor.* = cur
+  1
+end

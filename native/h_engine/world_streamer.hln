@@ -1,0 +1,2200 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Stateful open-world 64-bit biome heightfields, manifest loader,
+# async background chunk baking, cell streaming, floating-origin telemetry, and
+# HLOD horizon ring GPU instance builder in @[nogc] H.
+
+import "math_3d"
+
+extern "C" def osm_ws_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_ws_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_ws_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def osm_ws_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_ws_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def osm_ws_strlen(s: Ptr[U8]) -> Usize = "strlen"
+extern "C" def osm_ws_floor(x: F64) -> F64 = "floor"
+extern "C" def osm_ws_ceil(x: F64) -> F64 = "ceil"
+extern "C" def osm_ws_fabs(x: F64) -> F64 = "fabs"
+extern "C" def osm_ws_fmod(x: F64, y: F64) -> F64 = "fmod"
+
+extern "C" def osm_ws_jobs_enqueue(js: Ptr[Void]?, cb: Ptr[Void]?, user: Ptr[Void]?) -> Void = "osmium_h_jobs_enqueue"
+extern "C" def osm_ws_read_file_bytes(path: Ptr[U8]?, out_buf: Ptr[Ptr[U8]?]?, out_len: Ptr[Usize]?) -> I32 = "osmium_h_read_file_bytes"
+
+@[cfg(windows)]
+extern "C" def osm_ws_w32_init_srw(l: Ptr[U64]) -> Void = "InitializeSRWLock"
+@[cfg(windows)]
+extern "C" def osm_ws_w32_acq_srw(l: Ptr[U64]) -> Void = "AcquireSRWLockExclusive"
+@[cfg(windows)]
+extern "C" def osm_ws_w32_rel_srw(l: Ptr[U64]) -> Void = "ReleaseSRWLockExclusive"
+@[cfg(windows)]
+extern "C" def osm_ws_w32_switch() -> I32 = "SwitchToThread"
+
+@[cfg(not(windows))]
+extern "C" def osm_ws_posix_mutex_init(m: Ptr[U64], attr: Ptr[Void]?) -> I32 = "pthread_mutex_init"
+@[cfg(not(windows))]
+extern "C" def osm_ws_posix_mutex_destroy(m: Ptr[U64]) -> I32 = "pthread_mutex_destroy"
+@[cfg(not(windows))]
+extern "C" def osm_ws_posix_mutex_lock(m: Ptr[U64]) -> I32 = "pthread_mutex_lock"
+@[cfg(not(windows))]
+extern "C" def osm_ws_posix_mutex_unlock(m: Ptr[U64]) -> I32 = "pthread_mutex_unlock"
+@[cfg(not(windows))]
+extern "C" def osm_ws_posix_yield() -> I32 = "sched_yield"
+
+const osm_biome_ocean: U32        = 0
+const osm_biome_plains: U32       = 1
+const osm_biome_forest_hills: U32 = 2
+const osm_biome_alpine: U32       = 3
+const osm_biome_snow_peaks: U32   = 4
+const osm_biome_desert_mesa: U32  = 5
+
+const osm_ws_ord_relaxed: I32 = 0
+const osm_ws_ord_acquire: I32 = 1
+const osm_ws_ord_release: I32 = 2
+const osm_ws_ord_acq_rel: I32 = 3
+
+const osm_ws_chunk_grid_size: U32 = 17
+const osm_ws_max_inflight: U32 = 32
+
+# Matches 48-byte OsmiumHugeMapConfig3D in include/osmium/osmium_world_ext.h
+@[repr(C)]
+struct OsmWsHugeMapConfig3D
+  world_size_meters: F32
+  cell_size_meters: F32
+  sector_size_meters: F32
+  near_ring_meters: F32
+  mid_ring_meters: F32
+  far_hlod_meters: F32
+  far_clip_meters: F32
+  max_cell_ops_per_frame: U32
+  biome_seed: U32
+  terrain_amplitude: F32
+  enabled: U8
+  enable_hlod_horizon: U8
+  enable_floating_origin: U8
+  reserved: StaticArray[U8, 5]
+end
+
+static_assert(sizeof[OsmWsHugeMapConfig3D]() == 48, "OsmWsHugeMapConfig3D must be 48 bytes")
+
+# Matches 48-byte OsmiumHugeMapStats3D in include/osmium/osmium_world_ext.h
+@[repr(C)]
+struct OsmWsHugeMapStats3D
+  current_sector_x: I32
+  current_sector_z: I32
+  origin_shift_count: U32
+  near_cells_active: U32
+  mid_cells_active: U32
+  far_hlod_tiles_active: U32
+  pending_cell_ops: U32
+  current_biome_id: U32
+  distance_from_origin_km: F64
+  current_ground_height: F32
+  reserved: U32
+end
+
+static_assert(sizeof[OsmWsHugeMapStats3D]() == 48, "OsmWsHugeMapStats3D must be 48 bytes")
+
+# Matches 16-byte AsyncStreamStats3D in native/cpp_engine/world_streamer.hpp
+@[repr(C)]
+struct OsmWsAsyncStats3D
+  pending_jobs: U32
+  ready_queue: U32
+  cached_chunks: U32
+  total_completed: U32
+end
+
+static_assert(sizeof[OsmWsAsyncStats3D]() == 16, "OsmWsAsyncStats3D must be 16 bytes")
+
+@[repr(C)]
+struct OsmWsCellCoord
+  cx: I32
+  cz: I32
+end
+
+@[repr(C)]
+struct OsmWsCellEntry
+  cx: I32
+  cz: I32
+  scene_path: Ptr[U8]?
+  scene_len: U32
+  pad0: U32
+end
+
+@[repr(C)]
+struct OsmWsChunkBaked
+  key: U64
+  cx: I32
+  cz: I32
+  center_height: F32
+  biome_id: U32
+  grid_size: U32
+  height_count: U32
+  heights: Ptr[F32]?
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct OsmWsStreamer
+  manifest_dir: Ptr[U8]?
+  cell_size: F32
+  load_radius: I32
+  has_sector_origin: U32
+  pad0: U32
+
+  catalog: Ptr[OsmWsCellEntry]?
+  catalog_len: U32
+  catalog_cap: U32
+
+  active_cells: Ptr[OsmWsCellCoord]?
+  active_len: U32
+  active_cap: U32
+
+  pending_loads: Ptr[OsmWsCellEntry]?
+  pl_head: U32
+  pl_tail: U32
+  pl_len: U32
+  pl_cap: U32
+
+  pending_unloads: Ptr[OsmWsCellCoord]?
+  pu_head: U32
+  pu_tail: U32
+  pu_len: U32
+  pu_cap: U32
+
+  last_loads: Ptr[OsmWsCellEntry]?
+  last_loads_len: U32
+  last_loads_cap: U32
+
+  last_unloads: Ptr[OsmWsCellCoord]?
+  last_unloads_len: U32
+  last_unloads_cap: U32
+
+  hlod_objs: Ptr[OsmiumGpuObject3D]?
+  hlod_len: U32
+  hlod_cap: U32
+
+  async_lock: U64
+  inflight_keys: Ptr[U64]?
+  inflight_len: U32
+  inflight_cap: U32
+
+  ready_chunks: Ptr[OsmWsChunkBaked]?
+  rc_head: U32
+  rc_tail: U32
+  rc_len: U32
+  rc_cap: U32
+
+  cache_chunks: Ptr[OsmWsChunkBaked]?
+  cache_len: U32
+  cache_cap: U32
+
+  async_completed_total: U32
+  active_worker_jobs: U32
+  async_generation: U64
+
+  huge_cfg: OsmWsHugeMapConfig3D
+  huge_stats: OsmWsHugeMapStats3D
+end
+
+@[cfg(not(windows))]
+@[repr(C)]
+struct OsmWsStreamer
+  manifest_dir: Ptr[U8]?
+  cell_size: F32
+  load_radius: I32
+  has_sector_origin: U32
+  pad0: U32
+
+  catalog: Ptr[OsmWsCellEntry]?
+  catalog_len: U32
+  catalog_cap: U32
+
+  active_cells: Ptr[OsmWsCellCoord]?
+  active_len: U32
+  active_cap: U32
+
+  pending_loads: Ptr[OsmWsCellEntry]?
+  pl_head: U32
+  pl_tail: U32
+  pl_len: U32
+  pl_cap: U32
+
+  pending_unloads: Ptr[OsmWsCellCoord]?
+  pu_head: U32
+  pu_tail: U32
+  pu_len: U32
+  pu_cap: U32
+
+  last_loads: Ptr[OsmWsCellEntry]?
+  last_loads_len: U32
+  last_loads_cap: U32
+
+  last_unloads: Ptr[OsmWsCellCoord]?
+  last_unloads_len: U32
+  last_unloads_cap: U32
+
+  hlod_objs: Ptr[OsmiumGpuObject3D]?
+  hlod_len: U32
+  hlod_cap: U32
+
+  async_lock: StaticArray[U64, 8]
+  inflight_keys: Ptr[U64]?
+  inflight_len: U32
+  inflight_cap: U32
+
+  ready_chunks: Ptr[OsmWsChunkBaked]?
+  rc_head: U32
+  rc_tail: U32
+  rc_len: U32
+  rc_cap: U32
+
+  cache_chunks: Ptr[OsmWsChunkBaked]?
+  cache_len: U32
+  cache_cap: U32
+
+  async_completed_total: U32
+  active_worker_jobs: U32
+  async_generation: U64
+
+  huge_cfg: OsmWsHugeMapConfig3D
+  huge_stats: OsmWsHugeMapStats3D
+end
+
+@[repr(C)]
+struct OsmWsBakeJob
+  streamer: Ptr[OsmWsStreamer]?
+  key: U64
+  cx: I32
+  cz: I32
+  grid_size: U32
+  seed: U32
+  amp: F32
+  pad0: U32
+  csz: F64
+  gen: U64
+end
+
+# ---------------------------------------------------------------------------
+# Preserved procedural biome, chunk bake & HLOD ring kernels
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_ws_hash2d_f64(ix: I64, iz: I64, seed: U32) -> F64
+  h: U64 = (bitcast[U64](ix) * 0x9E3779B97F4A7C15) ^ (bitcast[U64](iz) * 0xBF58476D1CE4E5B9) ^ (seed.to_u64 * 0x94D049BB133111EB)
+  h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9
+  h = (h ^ (h >> 27)) * 0x94D049BB133111EB
+  h = h ^ (h >> 31)
+  (h & 0xFFFFFF).to_f64 / 16777216.0
+end
+
+@[nogc]
+def osm_ws_value_noise_f64(x: F64, z: F64, seed: U32) -> F64
+  ix = osm_ws_floor(x).to_i64
+  iz = osm_ws_floor(z).to_i64
+  fx = x - ix.to_f64
+  fz = z - iz.to_f64
+  ux = fx * fx * (3.0 - 2.0 * fx)
+  uz = fz * fz * (3.0 - 2.0 * fz)
+  n00 = osm_ws_hash2d_f64(ix, iz, seed)
+  n10 = osm_ws_hash2d_f64(ix + 1, iz, seed)
+  n01 = osm_ws_hash2d_f64(ix, iz + 1, seed)
+  n11 = osm_ws_hash2d_f64(ix + 1, iz + 1, seed)
+  nx0 = n00 + (n10 - n00) * ux
+  nx1 = n01 + (n11 - n01) * ux
+  nx0 + (nx1 - nx0) * uz
+end
+
+@[nogc]
+def osm_ws_fbm_f64(x: F64, z: F64, seed: U32, octaves: I32) -> F64
+  sum: F64 = 0.0
+  amp: F64 = 0.5
+  freq: F64 = 1.0
+  norm: F64 = 0.0
+  i: I32 = 0
+  while i < octaves
+    sum += amp * osm_ws_value_noise_f64(x * freq, z * freq, seed + (i * 97).to_u32)
+    norm += amp
+    amp = amp * 0.5
+    freq = freq * 2.02
+    i += 1
+  end
+  if norm > 0.0
+    return sum / norm
+  end
+  0.0
+end
+
+@[nogc]
+@[export("osmium_h_world_biome_color")]
+def osmium_h_world_biome_color(biome_id: U32, out_rgba: Ptr[F32]?) -> Void
+  if out_rgba == nil return end
+  o: Ptr[F32] = out_rgba
+  if biome_id == osm_biome_ocean
+    o[0] = 0.09.to_f32; o[1] = 0.25.to_f32; o[2] = 0.45.to_f32; o[3] = 1.0.to_f32
+  elsif biome_id == osm_biome_plains
+    o[0] = 0.27.to_f32; o[1] = 0.47.to_f32; o[2] = 0.20.to_f32; o[3] = 1.0.to_f32
+  elsif biome_id == osm_biome_forest_hills
+    o[0] = 0.16.to_f32; o[1] = 0.34.to_f32; o[2] = 0.17.to_f32; o[3] = 1.0.to_f32
+  elsif biome_id == osm_biome_alpine
+    o[0] = 0.38.to_f32; o[1] = 0.39.to_f32; o[2] = 0.41.to_f32; o[3] = 1.0.to_f32
+  elsif biome_id == osm_biome_snow_peaks
+    o[0] = 0.86.to_f32; o[1] = 0.89.to_f32; o[2] = 0.94.to_f32; o[3] = 1.0.to_f32
+  else
+    o[0] = 0.68.to_f32; o[1] = 0.48.to_f32; o[2] = 0.28.to_f32; o[3] = 1.0.to_f32
+  end
+end
+
+@[nogc]
+@[export("osmium_h_world_sample_biome_height")]
+def osmium_h_world_sample_biome_height(
+  world_x: F64,
+  world_z: F64,
+  seed_in: U32,
+  terrain_amplitude: F32,
+  out_biome_id: Ptr[U32]?
+) -> F32
+  seed = seed_in
+  if seed == 0 seed = 1337 end
+  continental = osm_ws_fbm_f64(world_x * 0.00012, world_z * 0.00012, seed, 4)
+  ridge_raw = osm_ws_fbm_f64(world_x * 0.00048, world_z * 0.00048, seed ^ 0x55AA3311, 4)
+  ridge = 1.0 - osm_ws_fabs(ridge_raw * 2.0 - 1.0)
+  moisture = osm_ws_fbm_f64(world_x * 0.00018 + 31.7, world_z * 0.00018 - 14.3, seed ^ 0xA3C59AC3, 3)
+  detail = osm_ws_fbm_f64(world_x * 0.0022, world_z * 0.0022, seed ^ 0x71F21109, 2) - 0.5
+
+  amp = osm_f32_max(10.0.to_f32, terrain_amplitude).to_f64
+  h = (continental - 0.42) * amp + (ridge * ridge) * amp * 0.65 + detail * amp * 0.08
+
+  biome = osm_biome_plains
+  if h < -2.0
+    biome = osm_biome_ocean
+    floor_h = -amp * 0.35
+    if h < floor_h h = floor_h end
+  elsif h > amp * 0.58
+    biome = osm_biome_snow_peaks
+  elsif h > amp * 0.34
+    biome = osm_biome_alpine
+  elsif moisture < 0.36
+    biome = osm_biome_desert_mesa
+    step = 12.0
+    pos_h = h
+    if pos_h < 0.0 pos_h = 0.0 end
+    h = osm_ws_floor(h / step) * step + osm_ws_fmod(pos_h, step) * 0.35
+  elsif moisture > 0.58 or h > amp * 0.16
+    biome = osm_biome_forest_hills
+  else
+    biome = osm_biome_plains
+  end
+
+  if out_biome_id != nil
+    out_biome_id.* = biome
+  end
+  h.to_f32
+end
+
+@[nogc]
+@[export("osmium_h_world_bake_chunk_heights")]
+def osmium_h_world_bake_chunk_heights(
+  cx: I32,
+  cz: I32,
+  cell_size: F64,
+  grid_size: U32,
+  seed: U32,
+  amp: F32,
+  out_heights: Ptr[F32]?,
+  out_center_h: Ptr[F32]?,
+  out_biome_id: Ptr[U32]?
+) -> Void
+  if grid_size < 2 return end
+  base_x = cx.to_f64 * cell_size
+  base_z = cz.to_f64 * cell_size
+  step = cell_size / (grid_size - 1).to_f64
+  if out_heights != nil
+    oh: Ptr[F32] = out_heights
+    gz: U32 = 0
+    while gz < grid_size
+      wz = base_z + gz.to_f64 * step
+      gx: U32 = 0
+      while gx < grid_size
+        wx = base_x + gx.to_f64 * step
+        oh[(gz * grid_size + gx).to_usize] = osmium_h_world_sample_biome_height(wx, wz, seed, amp, nil)
+        gx += 1
+      end
+      gz += 1
+    end
+  end
+  ch = osmium_h_world_sample_biome_height(base_x + cell_size * 0.5, base_z + cell_size * 0.5, seed, amp, out_biome_id)
+  if out_center_h != nil
+    out_center_h.* = ch
+  end
+end
+
+@[nogc]
+@[export("osmium_h_world_build_hlod_ring")]
+def osmium_h_world_build_hlod_ring(
+  cam_x: F64,
+  cam_y: F64,
+  cam_z: F64,
+  half_world: F64,
+  tile_sz: F64,
+  inner_m: F64,
+  outer_m: F64,
+  max_steps: I32,
+  seed: U32,
+  amp: F32,
+  out_objs: Ptr[OsmiumGpuObject3D]?,
+  max_objs: U32
+) -> U32
+  if tile_sz <= 0.0 or max_steps <= 0 return 0 end
+  cx0 = osm_ws_floor(cam_x / tile_sz).to_i64
+  cz0 = osm_ws_floor(cam_z / tile_sz).to_i64
+  r = osm_ws_ceil(outer_m / tile_sz).to_i32
+  if r < 1 r = 1 end
+  if r > max_steps r = max_steps end
+  inner2 = inner_m * inner_m
+  outer2 = outer_m * outer_m
+  q_id = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  tile_s = (tile_sz * 1.01).to_f32
+
+  count: U32 = 0
+  dz: I32 = -r
+  while dz <= r
+    dx: I32 = -r
+    while dx <= r
+      wx = ((cx0 + dx.to_i64).to_f64 + 0.5) * tile_sz
+      wz = ((cz0 + dz.to_i64).to_f64 + 0.5) * tile_sz
+      if osm_ws_fabs(wx) <= half_world and osm_ws_fabs(wz) <= half_world
+        rel_x = wx - cam_x
+        rel_z = wz - cam_z
+        d2 = rel_x * rel_x + rel_z * rel_z
+        if d2 >= inner2 and d2 <= outer2
+          if out_objs != nil and count < max_objs
+            objs: Ptr[OsmiumGpuObject3D] = out_objs
+            biome: U32 = osm_biome_plains
+            ground_y = osmium_h_world_sample_biome_height(wx, wz, seed, amp, &biome)
+            col_h = osm_f32_max(8.0.to_f32, ground_y + 42.0.to_f32)
+            center_y = ground_y - col_h * 0.5.to_f32
+            pos = OsmiumVec3 {
+              x: rel_x.to_f32,
+              y: (center_y.to_f64 - cam_y).to_f32,
+              z: rel_z.to_f32
+            }
+            scl = OsmiumVec3 { x: tile_s, y: col_h, z: tile_s }
+            m = OsmiumMat4.zero()
+            osm_mat4_trs(pos, q_id, scl, &m)
+            obj = OsmiumGpuObject3D.zero()
+            mi: Usize = 0
+            while mi < 16
+              obj.model[mi] = m.m[mi]
+              mi += 1
+            end
+            osmium_h_world_biome_color(biome, &obj.base_color[0])
+            if biome == osm_biome_ocean
+              obj.pbr_params[0] = 0.15.to_f32
+              obj.pbr_params[1] = 0.18.to_f32
+            else
+              obj.pbr_params[0] = 0.0.to_f32
+              obj.pbr_params[1] = 0.88.to_f32
+            end
+            obj.pbr_params[2] = 1.0.to_f32
+            obj.pbr_params[3] = 1.0.to_f32
+            obj.extra_params[0] = 0.5.to_f32
+            objs[count.to_usize] = obj
+          end
+          count += 1
+        end
+      end
+      dx += 1
+    end
+    dz += 1
+  end
+  count
+end
+
+# ---------------------------------------------------------------------------
+# Platform sync wrappers
+# ---------------------------------------------------------------------------
+
+@[cfg(windows)]
+@[nogc]
+def osm_ws_lock_init(s: Ptr[OsmWsStreamer]) -> Void
+  osm_ws_w32_init_srw(&s.async_lock)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_ws_lock_destroy(s: Ptr[OsmWsStreamer]) -> Void
+  _ = s
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_ws_lock(s: Ptr[OsmWsStreamer]) -> Void
+  osm_ws_w32_acq_srw(&s.async_lock)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_ws_unlock(s: Ptr[OsmWsStreamer]) -> Void
+  osm_ws_w32_rel_srw(&s.async_lock)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_ws_yield() -> Void
+  _ = osm_ws_w32_switch()
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_ws_lock_init(s: Ptr[OsmWsStreamer]) -> Void
+  _ = osm_ws_posix_mutex_init(&s.async_lock[0], nil)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_ws_lock_destroy(s: Ptr[OsmWsStreamer]) -> Void
+  _ = osm_ws_posix_mutex_destroy(&s.async_lock[0])
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_ws_lock(s: Ptr[OsmWsStreamer]) -> Void
+  _ = osm_ws_posix_mutex_lock(&s.async_lock[0])
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_ws_unlock(s: Ptr[OsmWsStreamer]) -> Void
+  _ = osm_ws_posix_mutex_unlock(&s.async_lock[0])
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_ws_yield() -> Void
+  _ = osm_ws_posix_yield()
+end
+
+# ---------------------------------------------------------------------------
+# Internal helpers (math, keys, containers, JSON & path normalization)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_ws_chunk_key(cx: I32, cz: I32) -> U64
+  (bitcast[U32](cx).to_u64 << 32) | bitcast[U32](cz).to_u64
+end
+
+@[nogc]
+def osm_ws_abs_i32(v: I32) -> I32
+  if v < 0 return -v end
+  v
+end
+
+@[nogc]
+def osm_ws_max_i32(a: I32, b: I32) -> I32
+  if a > b return a end
+  b
+end
+
+@[nogc]
+def osm_ws_clamp_i32(v: I32, lo: I32, hi: I32) -> I32
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def osm_ws_clamp_u32(v: U32, lo: U32, hi: U32) -> U32
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def osm_ws_f64_max(a: F64, b: F64) -> F64
+  if a > b return a end
+  b
+end
+
+@[nogc]
+def osm_ws_f64_min(a: F64, b: F64) -> F64
+  if a < b return a end
+  b
+end
+
+@[nogc]
+def osm_ws_llround(x: F64) -> I64
+  if x >= 0.0
+    return (x + 0.5).to_i64
+  end
+  (x - 0.5).to_i64
+end
+
+@[nogc]
+def osm_ws_default_huge_cfg() -> OsmWsHugeMapConfig3D
+  OsmWsHugeMapConfig3D {
+    world_size_meters: 100000.0.to_f32,
+    cell_size_meters: 256.0.to_f32,
+    sector_size_meters: 1024.0.to_f32,
+    near_ring_meters: 1024.0.to_f32,
+    mid_ring_meters: 4096.0.to_f32,
+    far_hlod_meters: 22000.0.to_f32,
+    far_clip_meters: 32000.0.to_f32,
+    max_cell_ops_per_frame: 4,
+    biome_seed: 1337,
+    terrain_amplitude: 140.0.to_f32,
+    enabled: 0,
+    enable_hlod_horizon: 1,
+    enable_floating_origin: 1,
+    reserved: StaticArray[U8, 5].zero()
+  }
+end
+
+@[nogc]
+def osm_ws_strdup_range(src: Ptr[U8], len: Usize) -> Ptr[U8]?
+  raw = osm_ws_malloc(len + 1)
+  if raw == nil return nil end
+  dst: Ptr[U8] = raw
+  if len > 0
+    _ = osm_ws_memcpy(dst, src, len)
+  end
+  dst[len] = 0
+  dst
+end
+
+@[nogc]
+def osm_ws_clone_entry(src: Ptr[OsmWsCellEntry]) -> OsmWsCellEntry
+  dup: Ptr[U8]? = nil
+  src_p = src.scene_path
+  if src_p != nil
+    p: Ptr[U8] = src_p
+    dup = osm_ws_strdup_range(p, src.scene_len.to_usize)
+  end
+  OsmWsCellEntry {
+    cx: src.cx,
+    cz: src.cz,
+    scene_path: dup,
+    scene_len: src.scene_len,
+    pad0: 0
+  }
+end
+
+@[nogc]
+def osm_ws_free_entry(e: Ptr[OsmWsCellEntry]) -> Void
+  if e.scene_path != nil
+    osm_ws_free(e.scene_path)
+    e.scene_path = nil
+  end
+  e.scene_len = 0
+end
+
+@[nogc]
+def osm_ws_free_chunk(c: Ptr[OsmWsChunkBaked]) -> Void
+  if c.heights != nil
+    osm_ws_free(bitcast[Ptr[U8]?](c.heights))
+    c.heights = nil
+  end
+  c.height_count = 0
+end
+
+@[nogc]
+def osm_ws_clear_entries_arr(arr_opt: Ptr[OsmWsCellEntry]?, len: U32) -> Void
+  if arr_opt == nil return end
+  arr: Ptr[OsmWsCellEntry] = arr_opt
+  i: U32 = 0
+  while i < len
+    osm_ws_free_entry(&arr[i.to_usize])
+    i += 1
+  end
+end
+
+@[nogc]
+def osm_ws_clear_pending_loads(s: Ptr[OsmWsStreamer]) -> Void
+  pl_opt = s.pending_loads
+  if pl_opt != nil and s.pl_len > 0 and s.pl_cap > 0
+    arr: Ptr[OsmWsCellEntry] = pl_opt
+    i: U32 = 0
+    while i < s.pl_len
+      idx = (s.pl_head + i) % s.pl_cap
+      osm_ws_free_entry(&arr[idx.to_usize])
+      i += 1
+    end
+  end
+  s.pl_head = 0
+  s.pl_tail = 0
+  s.pl_len = 0
+end
+
+@[nogc]
+def osm_ws_clear_async_locked(s: Ptr[OsmWsStreamer]) -> Void
+  s.inflight_len = 0
+
+  rc_opt = s.ready_chunks
+  if rc_opt != nil and s.rc_len > 0 and s.rc_cap > 0
+    rc: Ptr[OsmWsChunkBaked] = rc_opt
+    i: U32 = 0
+    while i < s.rc_len
+      idx = (s.rc_head + i) % s.rc_cap
+      osm_ws_free_chunk(&rc[idx.to_usize])
+      i += 1
+    end
+  end
+  s.rc_head = 0
+  s.rc_tail = 0
+  s.rc_len = 0
+
+  cc_opt = s.cache_chunks
+  if cc_opt != nil and s.cache_len > 0
+    cc: Ptr[OsmWsChunkBaked] = cc_opt
+    i: U32 = 0
+    while i < s.cache_len
+      osm_ws_free_chunk(&cc[i.to_usize])
+      i += 1
+    end
+  end
+  s.cache_len = 0
+end
+
+@[nogc]
+def osm_ws_catalog_push(s: Ptr[OsmWsStreamer], e: OsmWsCellEntry) -> Bool
+  if s.catalog_len >= s.catalog_cap
+    ncap: U32 = 16
+    if s.catalog_cap != 0 ncap = s.catalog_cap * 2 end
+    nraw = osm_ws_realloc(bitcast[Ptr[U8]?](s.catalog), ncap.to_usize * sizeof[OsmWsCellEntry]())
+    if nraw == nil return false end
+    s.catalog = bitcast[Ptr[OsmWsCellEntry]](nraw)
+    s.catalog_cap = ncap
+  end
+  cat_opt = s.catalog
+  if cat_opt == nil return false end
+  cat: Ptr[OsmWsCellEntry] = cat_opt
+  cat[s.catalog_len.to_usize] = e
+  s.catalog_len = s.catalog_len + 1
+  true
+end
+
+@[nogc]
+def osm_ws_active_push(s: Ptr[OsmWsStreamer], c: OsmWsCellCoord) -> Bool
+  if s.active_len >= s.active_cap
+    ncap: U32 = 16
+    if s.active_cap != 0 ncap = s.active_cap * 2 end
+    nraw = osm_ws_realloc(bitcast[Ptr[U8]?](s.active_cells), ncap.to_usize * sizeof[OsmWsCellCoord]())
+    if nraw == nil return false end
+    s.active_cells = bitcast[Ptr[OsmWsCellCoord]](nraw)
+    s.active_cap = ncap
+  end
+  ac_opt = s.active_cells
+  if ac_opt == nil return false end
+  ac: Ptr[OsmWsCellCoord] = ac_opt
+  ac[s.active_len.to_usize] = c
+  s.active_len = s.active_len + 1
+  true
+end
+
+@[nogc]
+def osm_ws_active_contains(s: Ptr[OsmWsStreamer], cx: I32, cz: I32) -> Bool
+  ac_opt = s.active_cells
+  if ac_opt == nil return false end
+  ac: Ptr[OsmWsCellCoord] = ac_opt
+  i: U32 = 0
+  while i < s.active_len
+    if ac[i.to_usize].cx == cx and ac[i.to_usize].cz == cz
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def osm_ws_pl_contains(s: Ptr[OsmWsStreamer], cx: I32, cz: I32) -> Bool
+  pl_opt = s.pending_loads
+  if pl_opt == nil or s.pl_len == 0 or s.pl_cap == 0 return false end
+  pl: Ptr[OsmWsCellEntry] = pl_opt
+  i: U32 = 0
+  while i < s.pl_len
+    idx = (s.pl_head + i) % s.pl_cap
+    if pl[idx.to_usize].cx == cx and pl[idx.to_usize].cz == cz
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def osm_ws_pl_push(s: Ptr[OsmWsStreamer], e: OsmWsCellEntry) -> Bool
+  if s.pl_len >= s.pl_cap
+    ncap: U32 = 16
+    if s.pl_cap != 0 ncap = s.pl_cap * 2 end
+    nraw = osm_ws_malloc(ncap.to_usize * sizeof[OsmWsCellEntry]())
+    if nraw == nil return false end
+    narr = bitcast[Ptr[OsmWsCellEntry]](nraw)
+    old_opt = s.pending_loads
+    if old_opt != nil and s.pl_len > 0 and s.pl_cap > 0
+      old: Ptr[OsmWsCellEntry] = old_opt
+      i: U32 = 0
+      while i < s.pl_len
+        src_i = (s.pl_head + i) % s.pl_cap
+        narr[i.to_usize] = old[src_i.to_usize]
+        i += 1
+      end
+    end
+    if old_opt != nil osm_ws_free(bitcast[Ptr[U8]?](old_opt)) end
+    s.pending_loads = narr
+    s.pl_cap = ncap
+    s.pl_head = 0
+    s.pl_tail = s.pl_len
+  end
+  pl_opt = s.pending_loads
+  if pl_opt == nil return false end
+  pl: Ptr[OsmWsCellEntry] = pl_opt
+  pl[s.pl_tail.to_usize] = e
+  s.pl_tail = (s.pl_tail + 1) % s.pl_cap
+  s.pl_len = s.pl_len + 1
+  true
+end
+
+@[nogc]
+def osm_ws_pl_pop(s: Ptr[OsmWsStreamer], out_e: Ptr[OsmWsCellEntry]) -> Bool
+  if s.pl_len == 0 or s.pending_loads == nil return false end
+  pl_opt = s.pending_loads
+  if pl_opt == nil return false end
+  pl: Ptr[OsmWsCellEntry] = pl_opt
+  out_e.* = pl[s.pl_head.to_usize]
+  s.pl_head = (s.pl_head + 1) % s.pl_cap
+  s.pl_len = s.pl_len - 1
+  true
+end
+
+@[nogc]
+def osm_ws_pu_contains(s: Ptr[OsmWsStreamer], cx: I32, cz: I32) -> Bool
+  pu_opt = s.pending_unloads
+  if pu_opt == nil or s.pu_len == 0 or s.pu_cap == 0 return false end
+  pu: Ptr[OsmWsCellCoord] = pu_opt
+  i: U32 = 0
+  while i < s.pu_len
+    idx = (s.pu_head + i) % s.pu_cap
+    if pu[idx.to_usize].cx == cx and pu[idx.to_usize].cz == cz
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def osm_ws_pu_push(s: Ptr[OsmWsStreamer], c: OsmWsCellCoord) -> Bool
+  if s.pu_len >= s.pu_cap
+    ncap: U32 = 16
+    if s.pu_cap != 0 ncap = s.pu_cap * 2 end
+    nraw = osm_ws_malloc(ncap.to_usize * sizeof[OsmWsCellCoord]())
+    if nraw == nil return false end
+    narr = bitcast[Ptr[OsmWsCellCoord]](nraw)
+    old_opt = s.pending_unloads
+    if old_opt != nil and s.pu_len > 0 and s.pu_cap > 0
+      old: Ptr[OsmWsCellCoord] = old_opt
+      i: U32 = 0
+      while i < s.pu_len
+        src_i = (s.pu_head + i) % s.pu_cap
+        narr[i.to_usize] = old[src_i.to_usize]
+        i += 1
+      end
+    end
+    if old_opt != nil osm_ws_free(bitcast[Ptr[U8]?](old_opt)) end
+    s.pending_unloads = narr
+    s.pu_cap = ncap
+    s.pu_head = 0
+    s.pu_tail = s.pu_len
+  end
+  pu_opt = s.pending_unloads
+  if pu_opt == nil return false end
+  pu: Ptr[OsmWsCellCoord] = pu_opt
+  pu[s.pu_tail.to_usize] = c
+  s.pu_tail = (s.pu_tail + 1) % s.pu_cap
+  s.pu_len = s.pu_len + 1
+  true
+end
+
+@[nogc]
+def osm_ws_pu_pop(s: Ptr[OsmWsStreamer], out_c: Ptr[OsmWsCellCoord]) -> Bool
+  if s.pu_len == 0 or s.pending_unloads == nil return false end
+  pu_opt = s.pending_unloads
+  if pu_opt == nil return false end
+  pu: Ptr[OsmWsCellCoord] = pu_opt
+  out_c.* = pu[s.pu_head.to_usize]
+  s.pu_head = (s.pu_head + 1) % s.pu_cap
+  s.pu_len = s.pu_len - 1
+  true
+end
+
+@[nogc]
+def osm_ws_last_loads_push(s: Ptr[OsmWsStreamer], e: OsmWsCellEntry) -> Bool
+  if s.last_loads_len >= s.last_loads_cap
+    ncap: U32 = 16
+    if s.last_loads_cap != 0 ncap = s.last_loads_cap * 2 end
+    nraw = osm_ws_realloc(bitcast[Ptr[U8]?](s.last_loads), ncap.to_usize * sizeof[OsmWsCellEntry]())
+    if nraw == nil return false end
+    s.last_loads = bitcast[Ptr[OsmWsCellEntry]](nraw)
+    s.last_loads_cap = ncap
+  end
+  ll_opt = s.last_loads
+  if ll_opt == nil return false end
+  ll: Ptr[OsmWsCellEntry] = ll_opt
+  ll[s.last_loads_len.to_usize] = e
+  s.last_loads_len = s.last_loads_len + 1
+  true
+end
+
+@[nogc]
+def osm_ws_last_unloads_push(s: Ptr[OsmWsStreamer], c: OsmWsCellCoord) -> Bool
+  if s.last_unloads_len >= s.last_unloads_cap
+    ncap: U32 = 16
+    if s.last_unloads_cap != 0 ncap = s.last_unloads_cap * 2 end
+    nraw = osm_ws_realloc(bitcast[Ptr[U8]?](s.last_unloads), ncap.to_usize * sizeof[OsmWsCellCoord]())
+    if nraw == nil return false end
+    s.last_unloads = bitcast[Ptr[OsmWsCellCoord]](nraw)
+    s.last_unloads_cap = ncap
+  end
+  lu_opt = s.last_unloads
+  if lu_opt == nil return false end
+  lu: Ptr[OsmWsCellCoord] = lu_opt
+  lu[s.last_unloads_len.to_usize] = c
+  s.last_unloads_len = s.last_unloads_len + 1
+  true
+end
+
+@[nogc]
+def osm_ws_inflight_has(s: Ptr[OsmWsStreamer], k: U64) -> Bool
+  ik_opt = s.inflight_keys
+  if ik_opt == nil return false end
+  ik: Ptr[U64] = ik_opt
+  i: U32 = 0
+  while i < s.inflight_len
+    if ik[i.to_usize] == k return true end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def osm_ws_inflight_insert(s: Ptr[OsmWsStreamer], k: U64) -> Bool
+  if osm_ws_inflight_has(s, k) return true end
+  if s.inflight_len >= s.inflight_cap
+    ncap: U32 = 32
+    if s.inflight_cap != 0 ncap = s.inflight_cap * 2 end
+    nraw = osm_ws_realloc(bitcast[Ptr[U8]?](s.inflight_keys), ncap.to_usize * sizeof[U64]())
+    if nraw == nil return false end
+    s.inflight_keys = bitcast[Ptr[U64]](nraw)
+    s.inflight_cap = ncap
+  end
+  ik_opt = s.inflight_keys
+  if ik_opt == nil return false end
+  ik: Ptr[U64] = ik_opt
+  ik[s.inflight_len.to_usize] = k
+  s.inflight_len = s.inflight_len + 1
+  true
+end
+
+@[nogc]
+def osm_ws_inflight_erase(s: Ptr[OsmWsStreamer], k: U64) -> Void
+  ik_opt = s.inflight_keys
+  if ik_opt == nil return end
+  ik: Ptr[U64] = ik_opt
+  i: U32 = 0
+  while i < s.inflight_len
+    if ik[i.to_usize] == k
+      last = s.inflight_len - 1
+      ik[i.to_usize] = ik[last.to_usize]
+      s.inflight_len = last
+      return
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def osm_ws_rc_push(s: Ptr[OsmWsStreamer], ch: OsmWsChunkBaked) -> Bool
+  if s.rc_len >= s.rc_cap
+    ncap: U32 = 32
+    if s.rc_cap != 0 ncap = s.rc_cap * 2 end
+    nraw = osm_ws_malloc(ncap.to_usize * sizeof[OsmWsChunkBaked]())
+    if nraw == nil return false end
+    narr = bitcast[Ptr[OsmWsChunkBaked]](nraw)
+    old_opt = s.ready_chunks
+    if old_opt != nil and s.rc_len > 0 and s.rc_cap > 0
+      old: Ptr[OsmWsChunkBaked] = old_opt
+      i: U32 = 0
+      while i < s.rc_len
+        src_i = (s.rc_head + i) % s.rc_cap
+        narr[i.to_usize] = old[src_i.to_usize]
+        i += 1
+      end
+    end
+    if old_opt != nil osm_ws_free(bitcast[Ptr[U8]?](old_opt)) end
+    s.ready_chunks = narr
+    s.rc_cap = ncap
+    s.rc_head = 0
+    s.rc_tail = s.rc_len
+  end
+  rc_opt = s.ready_chunks
+  if rc_opt == nil return false end
+  rc: Ptr[OsmWsChunkBaked] = rc_opt
+  rc[s.rc_tail.to_usize] = ch
+  s.rc_tail = (s.rc_tail + 1) % s.rc_cap
+  s.rc_len = s.rc_len + 1
+  true
+end
+
+@[nogc]
+def osm_ws_rc_pop(s: Ptr[OsmWsStreamer], out_ch: Ptr[OsmWsChunkBaked]) -> Bool
+  if s.rc_len == 0 or s.ready_chunks == nil return false end
+  rc_opt = s.ready_chunks
+  if rc_opt == nil return false end
+  rc: Ptr[OsmWsChunkBaked] = rc_opt
+  out_ch.* = rc[s.rc_head.to_usize]
+  s.rc_head = (s.rc_head + 1) % s.rc_cap
+  s.rc_len = s.rc_len - 1
+  true
+end
+
+@[nogc]
+def osm_ws_cache_find(s: Ptr[OsmWsStreamer], k: U64) -> I32
+  cc_opt = s.cache_chunks
+  if cc_opt == nil return -1 end
+  cc: Ptr[OsmWsChunkBaked] = cc_opt
+  i: U32 = 0
+  while i < s.cache_len
+    if cc[i.to_usize].key == k return i.to_i32 end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def osm_ws_cache_put(s: Ptr[OsmWsStreamer], ch: OsmWsChunkBaked) -> Bool
+  idx = osm_ws_cache_find(s, ch.key)
+  if idx >= 0
+    cc_opt = s.cache_chunks
+    if cc_opt != nil
+      cc: Ptr[OsmWsChunkBaked] = cc_opt
+      osm_ws_free_chunk(&cc[idx.to_usize])
+      cc[idx.to_usize] = ch
+      return true
+    end
+  end
+  if s.cache_len >= s.cache_cap
+    ncap: U32 = 64
+    if s.cache_cap != 0 ncap = s.cache_cap * 2 end
+    nraw = osm_ws_realloc(bitcast[Ptr[U8]?](s.cache_chunks), ncap.to_usize * sizeof[OsmWsChunkBaked]())
+    if nraw == nil return false end
+    s.cache_chunks = bitcast[Ptr[OsmWsChunkBaked]](nraw)
+    s.cache_cap = ncap
+  end
+  cc_opt2 = s.cache_chunks
+  if cc_opt2 == nil return false end
+  cc2: Ptr[OsmWsChunkBaked] = cc_opt2
+  cc2[s.cache_len.to_usize] = ch
+  s.cache_len = s.cache_len + 1
+  true
+end
+
+# ---------------------------------------------------------------------------
+# Lightweight JSON scanner & path normalizer for world manifest loading
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_ws_is_space(ch: U8) -> Bool
+  ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 11 or ch == 12
+end
+
+@[nogc]
+def osm_ws_find_char(buf: Ptr[U8], start: Usize, end_pos: Usize, ch: U8) -> I64
+  i = start
+  while i < end_pos
+    if buf[i] == ch return i.to_i64 end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def osm_ws_find_quoted_key(buf: Ptr[U8], start: Usize, end_pos: Usize, key: Ptr[U8], klen: Usize) -> I64
+  need = klen + 2
+  if end_pos < start or (end_pos - start) < need return -1 end
+  limit = end_pos - need
+  i = start
+  while i <= limit
+    if buf[i] == 34 and buf[i + klen + 1] == 34
+      ok = true
+      j: Usize = 0
+      while j < klen
+        if buf[i + 1 + j] != key[j]
+          ok = false
+          break
+        end
+        j += 1
+      end
+      if ok return i.to_i64 end
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def osm_ws_parse_f64(buf: Ptr[U8], start: Usize, end_pos: Usize, out_val: Ptr[F64]) -> Bool
+  p = start
+  while p < end_pos and osm_ws_is_space(buf[p])
+    p += 1
+  end
+  if p >= end_pos return false end
+  neg = false
+  if buf[p] == 45
+    neg = true
+    p += 1
+  elsif buf[p] == 43
+    p += 1
+  end
+  val: F64 = 0.0
+  digits: U32 = 0
+  while p < end_pos and buf[p] >= 48 and buf[p] <= 57
+    val = val * 10.0 + (buf[p] - 48).to_f64
+    digits += 1
+    p += 1
+  end
+  if p < end_pos and buf[p] == 46
+    p += 1
+    frac: F64 = 0.1
+    while p < end_pos and buf[p] >= 48 and buf[p] <= 57
+      val = val + (buf[p] - 48).to_f64 * frac
+      frac = frac * 0.1
+      digits += 1
+      p += 1
+    end
+  end
+  if digits == 0 return false end
+  if p < end_pos and (buf[p] == 101 or buf[p] == 69)
+    p += 1
+    eneg = false
+    if p < end_pos and buf[p] == 45
+      eneg = true
+      p += 1
+    elsif p < end_pos and buf[p] == 43
+      p += 1
+    end
+    exp_v: I32 = 0
+    while p < end_pos and buf[p] >= 48 and buf[p] <= 57
+      if exp_v < 300
+        exp_v = exp_v * 10 + (buf[p] - 48).to_i32
+      end
+      p += 1
+    end
+    e: I32 = 0
+    while e < exp_v
+      if eneg
+        val = val * 0.1
+      else
+        val = val * 10.0
+      end
+      e += 1
+    end
+  end
+  if neg val = -val end
+  out_val.* = val
+  true
+end
+
+@[nogc]
+def osm_ws_extract_json_number(buf: Ptr[U8], start: Usize, end_pos: Usize, key: Ptr[U8], out_val: Ptr[F64]) -> Bool
+  klen = osm_ws_strlen(key)
+  pos = osm_ws_find_quoted_key(buf, start, end_pos, key, klen)
+  if pos < 0 return false end
+  colon = osm_ws_find_char(buf, pos.to_usize + klen + 2, end_pos, 58)
+  if colon < 0 return false end
+  osm_ws_parse_f64(buf, colon.to_usize + 1, end_pos, out_val)
+end
+
+@[nogc]
+def osm_ws_extract_json_string(
+  buf: Ptr[U8],
+  start: Usize,
+  end_pos: Usize,
+  key: Ptr[U8],
+  out_start: Ptr[Usize],
+  out_len: Ptr[Usize]
+) -> Bool
+  klen = osm_ws_strlen(key)
+  pos = osm_ws_find_quoted_key(buf, start, end_pos, key, klen)
+  if pos < 0 return false end
+  colon = osm_ws_find_char(buf, pos.to_usize + klen + 2, end_pos, 58)
+  if colon < 0 return false end
+  q0 = osm_ws_find_char(buf, colon.to_usize + 1, end_pos, 34)
+  if q0 < 0 return false end
+  beg = q0.to_usize + 1
+  close = beg
+  while close < end_pos and buf[close] != 34
+    if buf[close] == 92 and close + 1 < end_pos
+      close += 2
+    else
+      close += 1
+    end
+  end
+  if close >= end_pos return false end
+  out_start.* = beg
+  out_len.* = close - beg
+  true
+end
+
+@[nogc]
+def osm_ws_parent_dir(path: Ptr[U8], len: Usize) -> Ptr[U8]?
+  last_sep: I64 = -1
+  i: Usize = 0
+  while i < len
+    if path[i] == 47 or path[i] == 92
+      last_sep = i.to_i64
+    end
+    i += 1
+  end
+  if last_sep < 0
+    return osm_ws_strdup_range("".cstr, 0)
+  end
+  if last_sep == 0
+    return osm_ws_strdup_range(path, 1)
+  end
+  osm_ws_strdup_range(path, last_sep.to_usize)
+end
+
+@[nogc]
+def osm_ws_resolve_and_normalize_path(
+  dir_opt: Ptr[U8]?,
+  rel: Ptr[U8],
+  rel_len: Usize,
+  out_len: Ptr[U32]
+) -> Ptr[U8]?
+  is_abs = false
+  if rel_len > 0 and (rel[0] == 47 or rel[0] == 92)
+    is_abs = true
+  elsif rel_len >= 2 and rel[1] == 58
+    is_abs = true
+  end
+
+  dir_len: Usize = 0
+  if !is_abs and dir_opt != nil
+    dp: Ptr[U8] = dir_opt
+    dir_len = osm_ws_strlen(dp)
+  end
+
+  comb_len = rel_len
+  add_sep: Usize = 0
+  if dir_len > 0
+    comb_len = dir_len + 1 + rel_len
+    add_sep = 1
+  end
+  comb_raw = osm_ws_malloc(comb_len + 2)
+  if comb_raw == nil return nil end
+  comb: Ptr[U8] = comb_raw
+  off: Usize = 0
+  if dir_len > 0 and dir_opt != nil
+    dp2: Ptr[U8] = dir_opt
+    _ = osm_ws_memcpy(comb, dp2, dir_len)
+    off = dir_len
+    if add_sep != 0
+      comb[off] = 47
+      off += 1
+    end
+  end
+  if rel_len > 0
+    _ = osm_ws_memcpy(&comb[off], rel, rel_len)
+    off += rel_len
+  end
+  comb[off] = 0
+
+  # Normalize lexical segments (collapse '.' and '..')
+  norm_raw = osm_ws_malloc(off + 4)
+  if norm_raw == nil
+    osm_ws_free(comb_raw)
+    return nil
+  end
+  norm: Ptr[U8] = norm_raw
+
+  # Prefix handling: leading '/' or Windows 'X:/'
+  prefix_len: Usize = 0
+  has_root = false
+  i: Usize = 0
+  if off >= 2 and comb[1] == 58
+    norm[0] = comb[0]
+    norm[1] = 58
+    prefix_len = 2
+    i = 2
+    if i < off and (comb[i] == 47 or comb[i] == 92)
+      norm[2] = 47
+      prefix_len = 3
+      has_root = true
+      i = 3
+    end
+  elsif off >= 1 and (comb[0] == 47 or comb[0] == 92)
+    norm[0] = 47
+    prefix_len = 1
+    has_root = true
+    i = 1
+  end
+
+  # Segment stack storing start offsets in `norm`
+  seg_starts = StaticArray[Usize, 128].zero()
+  seg_is_dotdot = StaticArray[U8, 128].zero()
+  seg_cnt: Usize = 0
+  out_pos = prefix_len
+
+  while i < off
+    while i < off and (comb[i] == 47 or comb[i] == 92)
+      i += 1
+    end
+    if i >= off break end
+    sbeg = i
+    while i < off and comb[i] != 47 and comb[i] != 92
+      i += 1
+    end
+    slen = i - sbeg
+    if slen == 1 and comb[sbeg] == 46
+      next
+    elsif slen == 2 and comb[sbeg] == 46 and comb[sbeg + 1] == 46
+      if seg_cnt > 0 and seg_is_dotdot[seg_cnt - 1] == 0
+        seg_cnt -= 1
+        out_pos = seg_starts[seg_cnt]
+      elsif !has_root
+        if seg_cnt < 128
+          seg_starts[seg_cnt] = out_pos
+          seg_is_dotdot[seg_cnt] = 1
+          seg_cnt += 1
+        end
+        if out_pos > prefix_len
+          norm[out_pos] = 47
+          out_pos += 1
+        end
+        norm[out_pos] = 46
+        norm[out_pos + 1] = 46
+        out_pos += 2
+      end
+    else
+      if seg_cnt < 128
+        seg_starts[seg_cnt] = out_pos
+        seg_is_dotdot[seg_cnt] = 0
+        seg_cnt += 1
+      end
+      if out_pos > prefix_len
+        norm[out_pos] = 47
+        out_pos += 1
+      end
+      _ = osm_ws_memcpy(&norm[out_pos], &comb[sbeg], slen)
+      out_pos += slen
+    end
+  end
+
+  if out_pos == 0
+    norm[0] = 46
+    out_pos = 1
+  end
+  norm[out_pos] = 0
+  osm_ws_free(comb_raw)
+  out_len.* = out_pos.to_u32
+  norm
+end
+
+# ---------------------------------------------------------------------------
+# Async background chunk baker callback
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_ws_bake_run(job: Ptr[OsmWsBakeJob], from_worker: Bool) -> Void
+  s_opt = job.streamer
+  if s_opt != nil
+    s: Ptr[OsmWsStreamer] = s_opt
+    g = job.grid_size
+    total_f = g * g
+    h_raw = osm_ws_malloc(total_f.to_usize * sizeof[F32]())
+    if h_raw != nil
+      hs = bitcast[Ptr[F32]](h_raw)
+      center_h: F32 = 0.0.to_f32
+      biome_id: U32 = osm_biome_plains
+      osmium_h_world_bake_chunk_heights(
+        job.cx, job.cz, job.csz, g, job.seed, job.amp,
+        hs, &center_h, &biome_id
+      )
+      baked = OsmWsChunkBaked {
+        key: job.key,
+        cx: job.cx,
+        cz: job.cz,
+        center_height: center_h,
+        biome_id: biome_id,
+        grid_size: g,
+        height_count: total_f,
+        heights: hs
+      }
+      osm_ws_lock(s)
+      osm_ws_inflight_erase(s, job.key)
+      cur_gen = (&s.async_generation).atomic_load(osm_ws_ord_acquire)
+      if cur_gen == job.gen
+        if osm_ws_rc_push(s, baked)
+          _ = (&s.async_completed_total).atomic_add(1, osm_ws_ord_relaxed)
+        else
+          osm_ws_free_chunk(&baked)
+        end
+      else
+        osm_ws_free_chunk(&baked)
+      end
+      osm_ws_unlock(s)
+    else
+      osm_ws_lock(s)
+      osm_ws_inflight_erase(s, job.key)
+      osm_ws_unlock(s)
+    end
+    if from_worker
+      _ = (&s.active_worker_jobs).atomic_sub(1, osm_ws_ord_acq_rel)
+    end
+  end
+  osm_ws_free(bitcast[Ptr[U8]?](job))
+end
+
+@[nogc]
+def osm_ws_bake_worker_cb(user: Ptr[Void]?) -> Void
+  if user == nil return end
+  job = bitcast[Ptr[OsmWsBakeJob]](user)
+  osm_ws_bake_run(job, true)
+end
+
+# ---------------------------------------------------------------------------
+# Exported stateful WorldStreamer3D C-ABI
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_streamer_create")]
+def osmium_h_streamer_create() -> Ptr[OsmWsStreamer]?
+  raw = osm_ws_calloc(1, sizeof[OsmWsStreamer]())
+  if raw == nil return nil end
+  s = bitcast[Ptr[OsmWsStreamer]](raw)
+  s.cell_size = 256.0.to_f32
+  s.load_radius = 1
+  s.async_generation = 1
+  s.huge_cfg = osm_ws_default_huge_cfg()
+  osm_ws_lock_init(s)
+  s
+end
+
+@[nogc]
+@[export("osmium_h_streamer_clear")]
+def osmium_h_streamer_clear(s_opt: Ptr[OsmWsStreamer]?) -> Void
+  if s_opt == nil return end
+  s: Ptr[OsmWsStreamer] = s_opt
+  _ = (&s.async_generation).atomic_add(1, osm_ws_ord_acq_rel)
+  if s.manifest_dir != nil
+    osm_ws_free(s.manifest_dir)
+    s.manifest_dir = nil
+  end
+  s.cell_size = 256.0.to_f32
+  s.load_radius = 1
+  osm_ws_clear_entries_arr(s.catalog, s.catalog_len)
+  s.catalog_len = 0
+  s.active_len = 0
+  osm_ws_clear_pending_loads(s)
+  s.pu_head = 0
+  s.pu_tail = 0
+  s.pu_len = 0
+  osm_ws_clear_entries_arr(s.last_loads, s.last_loads_len)
+  s.last_loads_len = 0
+  s.last_unloads_len = 0
+  osm_ws_lock(s)
+  osm_ws_clear_async_locked(s)
+  osm_ws_unlock(s)
+  s.huge_stats = OsmWsHugeMapStats3D.zero()
+  s.has_sector_origin = 0
+end
+
+@[nogc]
+@[export("osmium_h_streamer_destroy")]
+def osmium_h_streamer_destroy(s_opt: Ptr[OsmWsStreamer]?) -> Void
+  if s_opt == nil return end
+  s: Ptr[OsmWsStreamer] = s_opt
+  _ = (&s.async_generation).atomic_add(1, osm_ws_ord_acq_rel)
+  while (&s.active_worker_jobs).atomic_load(osm_ws_ord_acquire) > 0
+    osm_ws_yield()
+  end
+  osmium_h_streamer_clear(s)
+  if s.catalog != nil osm_ws_free(bitcast[Ptr[U8]?](s.catalog)) end
+  if s.active_cells != nil osm_ws_free(bitcast[Ptr[U8]?](s.active_cells)) end
+  if s.pending_loads != nil osm_ws_free(bitcast[Ptr[U8]?](s.pending_loads)) end
+  if s.pending_unloads != nil osm_ws_free(bitcast[Ptr[U8]?](s.pending_unloads)) end
+  if s.last_loads != nil osm_ws_free(bitcast[Ptr[U8]?](s.last_loads)) end
+  if s.last_unloads != nil osm_ws_free(bitcast[Ptr[U8]?](s.last_unloads)) end
+  if s.hlod_objs != nil osm_ws_free(bitcast[Ptr[U8]?](s.hlod_objs)) end
+  if s.inflight_keys != nil osm_ws_free(bitcast[Ptr[U8]?](s.inflight_keys)) end
+  if s.ready_chunks != nil osm_ws_free(bitcast[Ptr[U8]?](s.ready_chunks)) end
+  if s.cache_chunks != nil osm_ws_free(bitcast[Ptr[U8]?](s.cache_chunks)) end
+  osm_ws_lock_destroy(s)
+  osm_ws_free(bitcast[Ptr[U8]?](s))
+end
+
+@[nogc]
+@[export("osmium_h_streamer_load_manifest")]
+def osmium_h_streamer_load_manifest(s_opt: Ptr[OsmWsStreamer]?, path_opt: Ptr[U8]?) -> I32
+  if s_opt == nil or path_opt == nil return 0 end
+  s: Ptr[OsmWsStreamer] = s_opt
+  osmium_h_streamer_clear(s)
+
+  path: Ptr[U8] = path_opt
+  if path[0] == 0 return 0 end
+
+  raw_buf: Ptr[U8]? = nil
+  raw_len: Usize = 0
+  if osm_ws_read_file_bytes(path_opt, &raw_buf, &raw_len) == 0
+    return 0
+  end
+  if raw_buf == nil or raw_len == 0
+    if raw_buf != nil osm_ws_free(raw_buf) end
+    return 0
+  end
+  json = bitcast[Ptr[U8]]((&raw_buf).volatile_load())
+
+  plen = osm_ws_strlen(path)
+  s.manifest_dir = osm_ws_parent_dir(path, plen)
+
+  num: F64 = 0.0
+  if osm_ws_extract_json_number(json, 0, raw_len, "cell_size".cstr, &num) and num >= 16.0
+    s.cell_size = num.to_f32
+  end
+  if osm_ws_extract_json_number(json, 0, raw_len, "load_radius".cstr, &num) and num >= 0.0
+    s.load_radius = osm_ws_clamp_i32(num.to_i32, 0, 8)
+  end
+
+  cells_pos = osm_ws_find_quoted_key(json, 0, raw_len, "cells".cstr, 5)
+  if cells_pos < 0
+    osm_ws_free(raw_buf)
+    return 1
+  end
+  arr_start = osm_ws_find_char(json, cells_pos.to_usize + 7, raw_len, 91)
+  if arr_start < 0
+    osm_ws_free(raw_buf)
+    return 1
+  end
+
+  cursor = arr_start.to_usize + 1
+  while cursor < raw_len
+    obj_start = osm_ws_find_char(json, cursor, raw_len, 123)
+    arr_end = osm_ws_find_char(json, cursor, raw_len, 93)
+    if obj_start < 0 or (arr_end >= 0 and arr_end < obj_start)
+      break
+    end
+    obj_end = osm_ws_find_char(json, obj_start.to_usize + 1, raw_len, 125)
+    if obj_end < 0
+      break
+    end
+
+    cx_d: F64 = 0.0
+    cz_d: F64 = 0.0
+    sc_beg: Usize = 0
+    sc_len: Usize = 0
+    os_u = obj_start.to_usize
+    oe_u = obj_end.to_usize
+    if osm_ws_extract_json_number(json, os_u, oe_u, "cx".cstr, &cx_d) and \
+       osm_ws_extract_json_number(json, os_u, oe_u, "cz".cstr, &cz_d) and \
+       osm_ws_extract_json_string(json, os_u, oe_u, "scene".cstr, &sc_beg, &sc_len)
+      norm_len: U32 = 0
+      norm_p = osm_ws_resolve_and_normalize_path(s.manifest_dir, &json[sc_beg], sc_len, &norm_len)
+      entry = OsmWsCellEntry {
+        cx: osm_ws_llround(cx_d).to_i32,
+        cz: osm_ws_llround(cz_d).to_i32,
+        scene_path: norm_p,
+        scene_len: norm_len,
+        pad0: 0
+      }
+      if !osm_ws_catalog_push(s, entry)
+        osm_ws_free_entry(&entry)
+      end
+    end
+    cursor = oe_u + 1
+  end
+
+  osm_ws_free(raw_buf)
+  1
+end
+
+@[nogc]
+@[export("osmium_h_streamer_set_load_radius")]
+def osmium_h_streamer_set_load_radius(s_opt: Ptr[OsmWsStreamer]?, radius_cells: I32) -> Void
+  if s_opt == nil return end
+  s: Ptr[OsmWsStreamer] = s_opt
+  s.load_radius = osm_ws_clamp_i32(radius_cells, 0, 16)
+end
+
+@[nogc]
+@[export("osmium_h_streamer_configure_huge_map")]
+def osmium_h_streamer_configure_huge_map(s_opt: Ptr[OsmWsStreamer]?, cfg_opt: Ptr[OsmWsHugeMapConfig3D]?) -> Void
+  if s_opt == nil or cfg_opt == nil return end
+  s: Ptr[OsmWsStreamer] = s_opt
+  cfg: Ptr[OsmWsHugeMapConfig3D] = cfg_opt
+  _ = (&s.async_generation).atomic_add(1, osm_ws_ord_acq_rel)
+
+  c = cfg.*
+  ws = 100000.0.to_f32
+  if c.world_size_meters > 0.0.to_f32 ws = c.world_size_meters end
+  c.world_size_meters = osm_f32_clamp(ws, 1024.0.to_f32, 1000000.0.to_f32)
+
+  cs = 256.0.to_f32
+  if c.cell_size_meters > 0.0.to_f32 cs = c.cell_size_meters end
+  c.cell_size_meters = osm_f32_clamp(cs, 32.0.to_f32, 4096.0.to_f32)
+
+  ss = 1024.0.to_f32
+  if c.sector_size_meters > 0.0.to_f32 ss = c.sector_size_meters end
+  c.sector_size_meters = osm_f32_clamp(ss, 128.0.to_f32, 16384.0.to_f32)
+
+  nr = 1024.0.to_f32
+  if c.near_ring_meters > 0.0.to_f32 nr = c.near_ring_meters end
+  c.near_ring_meters = osm_f32_clamp(nr, 128.0.to_f32, 8192.0.to_f32)
+
+  mr = c.near_ring_meters * 3.0.to_f32
+  if c.mid_ring_meters > c.near_ring_meters mr = c.mid_ring_meters end
+  c.mid_ring_meters = osm_f32_clamp(mr, c.near_ring_meters, 24000.0.to_f32)
+
+  fh = c.mid_ring_meters * 4.0.to_f32
+  if c.far_hlod_meters > c.mid_ring_meters fh = c.far_hlod_meters end
+  c.far_hlod_meters = osm_f32_clamp(fh, c.mid_ring_meters, 64000.0.to_f32)
+
+  fc = osm_f32_max(c.far_hlod_meters * 1.4.to_f32, 20000.0.to_f32)
+  if c.far_clip_meters > 0.0.to_f32 fc = c.far_clip_meters end
+  c.far_clip_meters = osm_f32_clamp(fc, 500.0.to_f32, 100000.0.to_f32)
+
+  mops: U32 = 4
+  if c.max_cell_ops_per_frame > 0 mops = c.max_cell_ops_per_frame end
+  c.max_cell_ops_per_frame = osm_ws_clamp_u32(mops, 1, 64)
+
+  amp = 140.0.to_f32
+  if c.terrain_amplitude > 0.0.to_f32 amp = c.terrain_amplitude end
+  c.terrain_amplitude = osm_f32_clamp(amp, 10.0.to_f32, 2000.0.to_f32)
+
+  s.huge_cfg = c
+  if s.huge_cfg.enabled != 0
+    s.cell_size = s.huge_cfg.cell_size_meters
+    lr = osm_ws_ceil(s.huge_cfg.near_ring_meters.to_f64 / s.cell_size.to_f64).to_i32
+    s.load_radius = osm_ws_clamp_i32(lr, 1, 16)
+  end
+
+  osm_ws_lock(s)
+  osm_ws_clear_async_locked(s)
+  osm_ws_unlock(s)
+end
+
+@[nogc]
+@[export("osmium_h_streamer_get_huge_map_config")]
+def osmium_h_streamer_get_huge_map_config(s_opt: Ptr[OsmWsStreamer]?, out_cfg: Ptr[OsmWsHugeMapConfig3D]?) -> Void
+  if out_cfg == nil return end
+  if s_opt == nil
+    out_cfg.* = osm_ws_default_huge_cfg()
+    return
+  end
+  s: Ptr[OsmWsStreamer] = s_opt
+  out_cfg.* = s.huge_cfg
+end
+
+@[nogc]
+@[export("osmium_h_streamer_get_huge_map_stats")]
+def osmium_h_streamer_get_huge_map_stats(s_opt: Ptr[OsmWsStreamer]?, out_stats: Ptr[OsmWsHugeMapStats3D]?) -> Void
+  if out_stats == nil return end
+  if s_opt == nil
+    out_stats.* = OsmWsHugeMapStats3D.zero()
+    return
+  end
+  s: Ptr[OsmWsStreamer] = s_opt
+  out_stats.* = s.huge_stats
+end
+
+@[nogc]
+@[export("osmium_h_streamer_get_async_stats")]
+def osmium_h_streamer_get_async_stats(s_opt: Ptr[OsmWsStreamer]?, out_stats: Ptr[OsmWsAsyncStats3D]?) -> Void
+  if out_stats == nil return end
+  if s_opt == nil
+    out_stats.* = OsmWsAsyncStats3D.zero()
+    return
+  end
+  s: Ptr[OsmWsStreamer] = s_opt
+  osm_ws_lock(s)
+  st = OsmWsAsyncStats3D {
+    pending_jobs: s.inflight_len,
+    ready_queue: s.rc_len,
+    cached_chunks: s.cache_len,
+    total_completed: (&s.async_completed_total).atomic_load(osm_ws_ord_relaxed)
+  }
+  osm_ws_unlock(s)
+  out_stats.* = st
+end
+
+@[nogc]
+@[export("osmium_h_streamer_sample_biome_height")]
+def osmium_h_streamer_sample_biome_height(
+  s_opt: Ptr[OsmWsStreamer]?,
+  world_x: F64,
+  world_z: F64,
+  out_biome_id: Ptr[U32]?
+) -> F32
+  seed: U32 = 1337
+  amp = 140.0.to_f32
+  if s_opt != nil
+    s: Ptr[OsmWsStreamer] = s_opt
+    seed = s.huge_cfg.biome_seed
+    amp = s.huge_cfg.terrain_amplitude
+  end
+  osmium_h_world_sample_biome_height(world_x, world_z, seed, amp, out_biome_id)
+end
+
+@[nogc]
+@[export("osmium_h_streamer_cell_size")]
+def osmium_h_streamer_cell_size(s_opt: Ptr[OsmWsStreamer]?) -> F32
+  if s_opt == nil return 256.0.to_f32 end
+  s: Ptr[OsmWsStreamer] = s_opt
+  s.cell_size
+end
+
+@[nogc]
+@[export("osmium_h_streamer_load_radius")]
+def osmium_h_streamer_load_radius(s_opt: Ptr[OsmWsStreamer]?) -> I32
+  if s_opt == nil return 1 end
+  s: Ptr[OsmWsStreamer] = s_opt
+  s.load_radius
+end
+
+@[nogc]
+@[export("osmium_h_streamer_active_cell_count")]
+def osmium_h_streamer_active_cell_count(s_opt: Ptr[OsmWsStreamer]?) -> U32
+  if s_opt == nil return 0 end
+  s: Ptr[OsmWsStreamer] = s_opt
+  s.active_len
+end
+
+@[nogc]
+@[export("osmium_h_streamer_pump_async")]
+def osmium_h_streamer_pump_async(
+  s_opt: Ptr[OsmWsStreamer]?,
+  cam_x: F64,
+  cam_y: F64,
+  cam_z: F64,
+  jobs: Ptr[Void]?,
+  max_commits_in: U32
+) -> Void
+  _ = cam_y
+  if s_opt == nil return end
+  s: Ptr[OsmWsStreamer] = s_opt
+  if s.huge_cfg.enabled == 0 return end
+
+  csz = osm_ws_f64_max(32.0, s.huge_cfg.cell_size_meters.to_f64)
+  cam_cx = osm_ws_floor(cam_x / csz).to_i32
+  cam_cz = osm_ws_floor(cam_z / csz).to_i32
+  radius = osm_ws_clamp_i32(s.load_radius, 1, 6)
+  evict_radius = radius + 2
+  max_commits: U32 = 1
+  if max_commits_in > 1 max_commits = max_commits_in end
+
+  # 1. Drain completed async chunks into the active cache within per-frame budget
+  osm_ws_lock(s)
+  committed: U32 = 0
+  while s.rc_len > 0 and committed < max_commits
+    ch = OsmWsChunkBaked.zero()
+    if !osm_ws_rc_pop(s, &ch) break end
+    if !osm_ws_cache_put(s, ch)
+      osm_ws_free_chunk(&ch)
+    end
+    committed += 1
+  end
+
+  # Evict distant cached chunks
+  cc_opt = s.cache_chunks
+  if cc_opt != nil
+    cc: Ptr[OsmWsChunkBaked] = cc_opt
+    i: U32 = 0
+    while i < s.cache_len
+      dx = osm_ws_abs_i32(cc[i.to_usize].cx - cam_cx)
+      dz = osm_ws_abs_i32(cc[i.to_usize].cz - cam_cz)
+      if osm_ws_max_i32(dx, dz) > evict_radius
+        osm_ws_free_chunk(&cc[i.to_usize])
+        last = s.cache_len - 1
+        cc[i.to_usize] = cc[last.to_usize]
+        s.cache_len = last
+      else
+        i += 1
+      end
+    end
+  end
+  osm_ws_unlock(s)
+
+  # 2. Enqueue missing nearby chunks onto background worker threads
+  gen = (&s.async_generation).atomic_load(osm_ws_ord_acquire)
+  seed = s.huge_cfg.biome_seed
+  amp = s.huge_cfg.terrain_amplitude
+
+  dz: I32 = -radius
+  while dz <= radius
+    dx: I32 = -radius
+    while dx <= radius
+      cx = cam_cx + dx
+      cz = cam_cz + dz
+      k = osm_ws_chunk_key(cx, cz)
+
+      should_enqueue = false
+      hit_cap = false
+      osm_ws_lock(s)
+      if osm_ws_cache_find(s, k) < 0 and !osm_ws_inflight_has(s, k)
+        if s.inflight_len >= osm_ws_max_inflight
+          hit_cap = true
+        else
+          if osm_ws_inflight_insert(s, k)
+            should_enqueue = true
+          end
+        end
+      end
+      osm_ws_unlock(s)
+
+      if hit_cap return end
+      if should_enqueue
+        jraw = osm_ws_malloc(sizeof[OsmWsBakeJob]())
+        if jraw != nil
+          job = bitcast[Ptr[OsmWsBakeJob]](jraw)
+          job.* = OsmWsBakeJob {
+            streamer: s,
+            key: k,
+            cx: cx,
+            cz: cz,
+            grid_size: osm_ws_chunk_grid_size,
+            seed: seed,
+            amp: amp,
+            pad0: 0,
+            csz: csz,
+            gen: gen
+          }
+          if jobs != nil
+            _ = (&s.active_worker_jobs).atomic_add(1, osm_ws_ord_relaxed)
+            osm_ws_jobs_enqueue(jobs, bitcast[Ptr[Void]?](&osm_ws_bake_worker_cb), bitcast[Ptr[Void]?](job))
+          else
+            osm_ws_bake_run(job, false)
+          end
+        else
+          osm_ws_lock(s)
+          osm_ws_inflight_erase(s, k)
+          osm_ws_unlock(s)
+        end
+      end
+      dx += 1
+    end
+    dz += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_streamer_get_cached_chunk")]
+def osmium_h_streamer_get_cached_chunk(
+  s_opt: Ptr[OsmWsStreamer]?,
+  cx: I32,
+  cz: I32,
+  out_center_h: Ptr[F32]?,
+  out_biome_id: Ptr[U32]?,
+  out_grid_size: Ptr[U32]?,
+  out_heights: Ptr[F32]?,
+  max_heights: U32,
+  out_height_count: Ptr[U32]?
+) -> I32
+  if s_opt == nil return 0 end
+  s: Ptr[OsmWsStreamer] = s_opt
+  k = osm_ws_chunk_key(cx, cz)
+  osm_ws_lock(s)
+  idx = osm_ws_cache_find(s, k)
+  if idx < 0
+    osm_ws_unlock(s)
+    return 0
+  end
+  cc_opt = s.cache_chunks
+  if cc_opt == nil
+    osm_ws_unlock(s)
+    return 0
+  end
+  cc: Ptr[OsmWsChunkBaked] = cc_opt
+  ch = &cc[idx.to_usize]
+  if out_center_h != nil out_center_h.* = ch.center_height end
+  if out_biome_id != nil out_biome_id.* = ch.biome_id end
+  if out_grid_size != nil out_grid_size.* = ch.grid_size end
+  if out_height_count != nil out_height_count.* = ch.height_count end
+  if out_heights != nil and max_heights >= ch.height_count and ch.heights != nil and ch.height_count > 0
+    dst: Ptr[F32] = out_heights
+    src_opt = ch.heights
+    if src_opt != nil
+      src: Ptr[F32] = src_opt
+      _ = osm_ws_memcpy(bitcast[Ptr[U8]](dst), bitcast[Ptr[U8]](src), ch.height_count.to_usize * sizeof[F32]())
+    end
+  end
+  osm_ws_unlock(s)
+  1
+end
+
+@[nogc]
+@[export("osmium_h_streamer_update")]
+def osmium_h_streamer_update(
+  s_opt: Ptr[OsmWsStreamer]?,
+  cam_x: F64,
+  cam_y: F64,
+  cam_z: F64,
+  jobs: Ptr[Void]?
+) -> Void
+  if s_opt == nil return end
+  s: Ptr[OsmWsStreamer] = s_opt
+
+  osm_ws_clear_entries_arr(s.last_loads, s.last_loads_len)
+  s.last_loads_len = 0
+  s.last_unloads_len = 0
+
+  # Floating-origin sector tracking & live huge-map telemetry
+  sec_sz = osm_ws_f64_max(s.huge_cfg.sector_size_meters.to_f64, 128.0)
+  sec_x = osm_ws_floor(cam_x / sec_sz).to_i32
+  sec_z = osm_ws_floor(cam_z / sec_sz).to_i32
+  if s.has_sector_origin == 0
+    s.huge_stats.current_sector_x = sec_x
+    s.huge_stats.current_sector_z = sec_z
+    s.has_sector_origin = 1
+  elsif s.huge_cfg.enable_floating_origin != 0 and \
+        (sec_x != s.huge_stats.current_sector_x or sec_z != s.huge_stats.current_sector_z)
+    s.huge_stats.current_sector_x = sec_x
+    s.huge_stats.current_sector_z = sec_z
+    s.huge_stats.origin_shift_count = s.huge_stats.origin_shift_count + 1
+  end
+
+  s.huge_stats.distance_from_origin_km = osm_sqrt(cam_x * cam_x + cam_z * cam_z) * 0.001
+  biome_id: U32 = osm_biome_plains
+  s.huge_stats.current_ground_height = osmium_h_streamer_sample_biome_height(s, cam_x, cam_z, &biome_id)
+  s.huge_stats.current_biome_id = biome_id
+
+  if s.huge_cfg.enabled != 0
+    commits: U32 = 1
+    if s.huge_cfg.max_cell_ops_per_frame > 1 commits = s.huge_cfg.max_cell_ops_per_frame end
+    osmium_h_streamer_pump_async(s, cam_x, cam_y, cam_z, jobs, commits)
+  end
+
+  if s.catalog_len == 0
+    if s.huge_cfg.enabled != 0
+      near_r = osm_ws_max_i32(1, osm_ws_ceil(s.huge_cfg.near_ring_meters.to_f64 / osm_f32_max(s.cell_size, 32.0.to_f32).to_f64).to_i32)
+      mid_r = osm_ws_max_i32(near_r + 1, osm_ws_ceil(s.huge_cfg.mid_ring_meters.to_f64 / osm_f32_max(s.cell_size * 2.0.to_f32, 64.0.to_f32).to_f64).to_i32)
+      s.huge_stats.near_cells_active = ((near_r * 2 + 1) * (near_r * 2 + 1)).to_u32
+      s.huge_stats.mid_cells_active = ((mid_r * 2 + 1) * (mid_r * 2 + 1)).to_u32
+    end
+    as = OsmWsAsyncStats3D.zero()
+    osmium_h_streamer_get_async_stats(s, &as)
+    s.huge_stats.pending_cell_ops = as.pending_jobs + as.ready_queue
+    return
+  end
+
+  inv_cell = 1.0 / osm_ws_f64_max(s.cell_size.to_f64, 16.0)
+  cam_cx = osm_ws_floor(cam_x * inv_cell + 0.5).to_i32
+  cam_cz = osm_ws_floor(cam_z * inv_cell + 0.5).to_i32
+  unload_radius = s.load_radius + 1
+
+  # Filter active cells: keep nearby, queue distant for unload
+  ac_opt = s.active_cells
+  if ac_opt != nil and s.active_len > 0
+    ac: Ptr[OsmWsCellCoord] = ac_opt
+    kept: U32 = 0
+    i: U32 = 0
+    while i < s.active_len
+      cell = ac[i.to_usize]
+      dx = osm_ws_abs_i32(cell.cx - cam_cx)
+      dz = osm_ws_abs_i32(cell.cz - cam_cz)
+      if osm_ws_max_i32(dx, dz) > unload_radius
+        if !osm_ws_pu_contains(s, cell.cx, cell.cz)
+          _ = osm_ws_pu_push(s, cell)
+        end
+      else
+        ac[kept.to_usize] = cell
+        kept += 1
+      end
+      i += 1
+    end
+    s.active_len = kept
+  end
+
+  # Queue catalog cells within load_radius
+  cat_opt = s.catalog
+  if cat_opt != nil
+    cat: Ptr[OsmWsCellEntry] = cat_opt
+    i: U32 = 0
+    while i < s.catalog_len
+      entry = &cat[i.to_usize]
+      dx = osm_ws_abs_i32(entry.cx - cam_cx)
+      dz = osm_ws_abs_i32(entry.cz - cam_cz)
+      if osm_ws_max_i32(dx, dz) <= s.load_radius
+        if !osm_ws_active_contains(s, entry.cx, entry.cz) and !osm_ws_pl_contains(s, entry.cx, entry.cz)
+          dup = osm_ws_clone_entry(entry)
+          if !osm_ws_pl_push(s, dup)
+            osm_ws_free_entry(&dup)
+          end
+        end
+      end
+      i += 1
+    end
+  end
+
+  budget: U32 = 64
+  if s.huge_cfg.enabled != 0
+    budget = 1
+    if s.huge_cfg.max_cell_ops_per_frame > 1 budget = s.huge_cfg.max_cell_ops_per_frame end
+  end
+
+  ops: U32 = 0
+  while s.pu_len > 0 and ops < budget
+    c = OsmWsCellCoord.zero()
+    if !osm_ws_pu_pop(s, &c) break end
+    _ = osm_ws_last_unloads_push(s, c)
+    ops += 1
+  end
+  while s.pl_len > 0 and ops < budget
+    e = OsmWsCellEntry.zero()
+    if !osm_ws_pl_pop(s, &e) break end
+    _ = osm_ws_active_push(s, OsmWsCellCoord { cx: e.cx, cz: e.cz })
+    if !osm_ws_last_loads_push(s, e)
+      osm_ws_free_entry(&e)
+    end
+    ops += 1
+  end
+
+  s.huge_stats.near_cells_active = s.active_len
+  s.huge_stats.pending_cell_ops = s.pl_len + s.pu_len
+end
+
+@[nogc]
+@[export("osmium_h_streamer_last_load_count")]
+def osmium_h_streamer_last_load_count(s_opt: Ptr[OsmWsStreamer]?) -> U32
+  if s_opt == nil return 0 end
+  s: Ptr[OsmWsStreamer] = s_opt
+  s.last_loads_len
+end
+
+@[nogc]
+@[export("osmium_h_streamer_last_load_get")]
+def osmium_h_streamer_last_load_get(
+  s_opt: Ptr[OsmWsStreamer]?,
+  idx: U32,
+  out_cx: Ptr[I32]?,
+  out_cz: Ptr[I32]?
+) -> Ptr[U8]?
+  if s_opt == nil return nil end
+  s: Ptr[OsmWsStreamer] = s_opt
+  ll_opt = s.last_loads
+  if ll_opt == nil or idx >= s.last_loads_len return nil end
+  ll: Ptr[OsmWsCellEntry] = ll_opt
+  e = &ll[idx.to_usize]
+  if out_cx != nil out_cx.* = e.cx end
+  if out_cz != nil out_cz.* = e.cz end
+  e.scene_path
+end
+
+@[nogc]
+@[export("osmium_h_streamer_last_unload_count")]
+def osmium_h_streamer_last_unload_count(s_opt: Ptr[OsmWsStreamer]?) -> U32
+  if s_opt == nil return 0 end
+  s: Ptr[OsmWsStreamer] = s_opt
+  s.last_unloads_len
+end
+
+@[nogc]
+@[export("osmium_h_streamer_last_unload_get")]
+def osmium_h_streamer_last_unload_get(
+  s_opt: Ptr[OsmWsStreamer]?,
+  idx: U32,
+  out_cx: Ptr[I32]?,
+  out_cz: Ptr[I32]?
+) -> I32
+  if s_opt == nil return 0 end
+  s: Ptr[OsmWsStreamer] = s_opt
+  lu_opt = s.last_unloads
+  if lu_opt == nil or idx >= s.last_unloads_len return 0 end
+  lu: Ptr[OsmWsCellCoord] = lu_opt
+  if out_cx != nil out_cx.* = lu[idx.to_usize].cx end
+  if out_cz != nil out_cz.* = lu[idx.to_usize].cz end
+  1
+end
+
+@[nogc]
+def osm_ws_hlod_emit_ring(
+  s: Ptr[OsmWsStreamer],
+  cam_x: F64,
+  cam_y: F64,
+  cam_z: F64,
+  half_world: F64,
+  tile_sz: F64,
+  inner_m: F64,
+  outer_m: F64,
+  max_steps: I32
+) -> Void
+  need = osmium_h_world_build_hlod_ring(
+    cam_x, cam_y, cam_z, half_world, tile_sz, inner_m, outer_m, max_steps,
+    s.huge_cfg.biome_seed, s.huge_cfg.terrain_amplitude, nil, 0
+  )
+  if need == 0 return end
+  req = s.hlod_len + need
+  if req > s.hlod_cap
+    ncap: U32 = 256
+    if s.hlod_cap != 0 ncap = s.hlod_cap end
+    while ncap < req
+      ncap = ncap * 2
+    end
+    nraw = osm_ws_realloc(bitcast[Ptr[U8]?](s.hlod_objs), ncap.to_usize * sizeof[OsmiumGpuObject3D]())
+    if nraw == nil return end
+    s.hlod_objs = bitcast[Ptr[OsmiumGpuObject3D]](nraw)
+    s.hlod_cap = ncap
+  end
+  ho_opt = s.hlod_objs
+  if ho_opt == nil return end
+  ho: Ptr[OsmiumGpuObject3D] = ho_opt
+  got = osmium_h_world_build_hlod_ring(
+    cam_x, cam_y, cam_z, half_world, tile_sz, inner_m, outer_m, max_steps,
+    s.huge_cfg.biome_seed, s.huge_cfg.terrain_amplitude, &ho[s.hlod_len.to_usize], need
+  )
+  s.hlod_len = s.hlod_len + got
+end
+
+@[nogc]
+@[export("osmium_h_streamer_build_hlod")]
+def osmium_h_streamer_build_hlod(
+  s_opt: Ptr[OsmWsStreamer]?,
+  cam_x: F64,
+  cam_y: F64,
+  cam_z: F64,
+  tile_mesh_id: U32,
+  out_objs: Ptr[Ptr[OsmiumGpuObject3D]?]?,
+  out_count: Ptr[U32]?
+) -> U32
+  if out_objs != nil out_objs.* = nil end
+  if out_count != nil out_count.* = 0 end
+  if s_opt == nil return 0 end
+  s: Ptr[OsmWsStreamer] = s_opt
+  s.huge_stats.far_hlod_tiles_active = 0
+  s.hlod_len = 0
+  if s.huge_cfg.enabled == 0 or s.huge_cfg.enable_hlod_horizon == 0 or tile_mesh_id == 0xFFFFFFFF
+    return 0
+  end
+
+  half_world = s.huge_cfg.world_size_meters.to_f64 * 0.5
+  near_clamped = osm_ws_f64_min(s.huge_cfg.near_ring_meters.to_f64, 640.0)
+
+  osm_ws_hlod_emit_ring(s, cam_x, cam_y, cam_z, half_world, 64.0, 0.0, near_clamped, 10)
+  osm_ws_hlod_emit_ring(
+    s, cam_x, cam_y, cam_z, half_world,
+    osm_ws_f64_max(128.0, s.huge_cfg.cell_size_meters.to_f64),
+    near_clamped * 0.9,
+    s.huge_cfg.mid_ring_meters.to_f64,
+    8
+  )
+  osm_ws_hlod_emit_ring(
+    s, cam_x, cam_y, cam_z, half_world,
+    osm_ws_f64_max(512.0, s.huge_cfg.sector_size_meters.to_f64),
+    s.huge_cfg.mid_ring_meters.to_f64 * 0.85,
+    s.huge_cfg.far_hlod_meters.to_f64,
+    12
+  )
+
+  s.huge_stats.far_hlod_tiles_active = s.hlod_len
+  if out_objs != nil out_objs.* = s.hlod_objs end
+  if out_count != nil out_count.* = s.hlod_len end
+  s.hlod_len
+end

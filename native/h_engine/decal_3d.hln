@@ -1,0 +1,216 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - 2,048-slot ring-buffered 3D GPU decal manager in @[nogc] H
+# (replaces native/cpp_engine/decal_3d.cpp logic).
+
+import "math_3d"
+
+extern "C" def osm_dec_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_dec_free(ptr: Ptr[U8]?) -> Void = "free"
+
+const osm_max_decals_3d: Usize = 2048
+
+@[repr(C)]
+struct OsmiumDecalEntry
+  desc: OsmiumDecalDesc3D
+  age_sec: F32
+  active: U8
+  pad: StaticArray[U8, 3]
+end
+
+@[repr(C)]
+struct OsmiumDecalManagerH
+  entries: StaticArray[OsmiumDecalEntry, 2048]
+  next_slot: U32
+  has_any: U8
+  pad: StaticArray[U8, 3]
+end
+
+@[nogc]
+@[export("osmium_h_decal_create")]
+def osmium_h_decal_create() -> Ptr[OsmiumDecalManagerH]?
+  raw_opt = osm_dec_calloc(1, sizeof[OsmiumDecalManagerH]())
+  if raw_opt == nil
+    return nil
+  end
+  bitcast[Ptr[OsmiumDecalManagerH]](raw_opt)
+end
+
+@[nogc]
+@[export("osmium_h_decal_destroy")]
+def osmium_h_decal_destroy(mgr: Ptr[OsmiumDecalManagerH]?) -> Void
+  if mgr == nil
+    return
+  end
+  osm_dec_free(bitcast[Ptr[U8]?](mgr))
+end
+
+@[nogc]
+@[export("osmium_h_decal_spawn")]
+def osmium_h_decal_spawn(mgr: Ptr[OsmiumDecalManagerH]?, desc: Ptr[OsmiumDecalDesc3D]?) -> U32
+  if mgr == nil or desc == nil
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  d: Ptr[OsmiumDecalDesc3D] = desc
+  slot = m.next_slot % osm_max_decals_3d.to_u32
+  m.next_slot = (slot + 1) % osm_max_decals_3d.to_u32
+
+  e = OsmiumDecalEntry.zero()
+  e.desc = d.*
+  e.desc.half_extents.x = osm_f32_max(d.half_extents.x, 0.03.to_f32)
+  e.desc.half_extents.y = osm_f32_max(d.half_extents.y, 0.04.to_f32)
+  e.desc.half_extents.z = osm_f32_max(d.half_extents.z, 0.03.to_f32)
+  e.age_sec = 0.0.to_f32
+  e.active = 1
+  m.entries[slot.to_usize] = e
+  m.has_any = 1
+  slot + 1
+end
+
+@[nogc]
+@[export("osmium_h_decal_clear")]
+def osmium_h_decal_clear(mgr: Ptr[OsmiumDecalManagerH]?) -> Void
+  if mgr == nil
+    return
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    m.entries[i].active = 0
+    i += 1
+  end
+  m.next_slot = 0
+  m.has_any = 0
+end
+
+@[nogc]
+@[export("osmium_h_decal_tick")]
+def osmium_h_decal_tick(mgr: Ptr[OsmiumDecalManagerH]?, dt: F32) -> Void
+  if mgr == nil or dt <= 0.0.to_f32
+    return
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  if m.has_any == 0
+    return
+  end
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    if m.entries[i].active != 0
+      age = m.entries[i].age_sec + dt
+      m.entries[i].age_sec = age
+      life = m.entries[i].desc.lifetime_sec
+      if life > 0.0.to_f32 and age >= life
+        m.entries[i].active = 0
+      end
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_decal_active_count")]
+def osmium_h_decal_active_count(mgr: Ptr[OsmiumDecalManagerH]?) -> U32
+  if mgr == nil
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  if m.has_any == 0
+    return 0
+  end
+  cnt: U32 = 0
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    if m.entries[i].active != 0
+      cnt += 1
+    end
+    i += 1
+  end
+  cnt
+end
+
+@[nogc]
+@[export("osmium_h_decal_build_gpu")]
+def osmium_h_decal_build_gpu(
+  mgr: Ptr[OsmiumDecalManagerH]?,
+  cam: Ptr[OsmiumCamera3D]?,
+  out_buf: Ptr[OsmiumGpuDecal3D]?,
+  max_out: U32
+) -> U32
+  if mgr == nil or cam == nil or out_buf == nil or max_out == 0
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  if m.has_any == 0
+    return 0
+  end
+  c: Ptr[OsmiumCamera3D] = cam
+  ob: Ptr[OsmiumGpuDecal3D] = out_buf
+
+  max_dist = osm_f32_min(osm_f32_max(c.far_z, 120.0.to_f32), 180.0.to_f32)
+  max_d2 = max_dist * max_dist
+  fade_dist_denom = osm_f32_max(max_dist * 0.2.to_f32, 10.0.to_f32)
+
+  written: U32 = 0
+  model = OsmiumMat4.zero()
+  inv_m = OsmiumMat4.zero()
+  up_axis = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    if written >= max_out
+      break
+    end
+    if m.entries[i].active != 0
+      e = m.entries[i]
+      rel = osm_vec3d_diff_f32(e.desc.world_position, c.position)
+      d2 = rel.x * rel.x + rel.y * rel.y + rel.z * rel.z
+      if d2 <= max_d2
+        full_scale = OsmiumVec3 {
+          x: e.desc.half_extents.x * 2.0.to_f32,
+          y: e.desc.half_extents.y * 2.0.to_f32,
+          z: e.desc.half_extents.z * 2.0.to_f32
+        }
+        osm_mat4_trs(rel, e.desc.rotation, full_scale, &model)
+        if osm_mat4_invert_affine(&model, &inv_m)
+          fade: F32 = 1.0.to_f32
+          if e.desc.lifetime_sec > 0.0.to_f32
+            rem = osm_f32_max(0.0.to_f32, e.desc.lifetime_sec - e.age_sec)
+            fade_win = osm_f32_min(2.5.to_f32, e.desc.lifetime_sec * 0.25.to_f32)
+            if rem < fade_win
+              fade = osm_f32_clamp(rem / osm_f32_max(fade_win, 0.01.to_f32), 0.0.to_f32, 1.0.to_f32)
+            end
+          end
+          dist = osm_sqrtf(d2)
+          fade = fade * osm_f32_clamp((max_dist - dist) / fade_dist_denom, 0.0.to_f32, 1.0.to_f32)
+          if fade >= 0.01.to_f32
+            gd = OsmiumGpuDecal3D.zero()
+            k: Usize = 0
+            while k < 16
+              gd.model[k] = model.m[k]
+              gd.inv_model[k] = inv_m.m[k]
+              k += 1
+            end
+            gd.color[0] = osm_powf(e.desc.color.r.to_f32 / 255.0.to_f32, 2.2.to_f32)
+            gd.color[1] = osm_powf(e.desc.color.g.to_f32 / 255.0.to_f32, 2.2.to_f32)
+            gd.color[2] = osm_powf(e.desc.color.b.to_f32 / 255.0.to_f32, 2.2.to_f32)
+            gd.color[3] = e.desc.color.a.to_f32 / 255.0.to_f32
+            gd.params[0] = e.desc.kind.to_f32
+            gd.params[1] = fade
+            gd.params[2] = e.age_sec
+            gd.params[3] = 0.25.to_f32
+            up = osm_quat_rotate_vec3(e.desc.rotation, up_axis)
+            gd.normal_up[0] = up.x
+            gd.normal_up[1] = up.y
+            gd.normal_up[2] = up.z
+            gd.normal_up[3] = 0.25.to_f32
+            ob[written.to_usize] = gd
+            written += 1
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  written
+end

@@ -1,0 +1,1261 @@
+# Full immediate-mode 2D/3D Osmium Scene Editor UI powered by hlgui, hlgraphics, and hlwin.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/process" as process
+import "std/result"
+import "std/str" as str
+import "hlgraphics/color"
+import "hlgraphics/canvas"
+import "hlwin/events"
+import "hlgui/ui"
+import "scene_doc" as sd
+import "viewport_canvas" as vc
+
+def resolve_repo_rel_path(rel: String) -> String
+  if fs.exists(rel)
+    return rel
+  end
+  up1 = path.join("..", rel)
+  if fs.exists(up1)
+    return up1
+  end
+  up2 = path.join("../..", rel)
+  if fs.exists(up2)
+    return up2
+  end
+  ep = process.exe_path()
+  if ep.len > 0
+    ed = path.dirname(ep)
+    c1 = path.join(ed, rel)
+    if fs.exists(c1)
+      return c1
+    end
+    c_par = path.join(path.dirname(ed), rel)
+    if fs.exists(c_par)
+      return c_par
+    end
+    c2 = path.join(path.dirname(path.dirname(ed)), rel)
+    if fs.exists(c2)
+      return c2
+    end
+  end
+  rel
+end
+
+def resolve_project_or_scene_arg(raw_arg: String) -> String
+  resolved = resolve_repo_rel_path(raw_arg)
+  if fs.is_dir(resolved)
+    proj_file = path.join(resolved, "osmium.project.json")
+    if fs.is_file(proj_file)
+      txt = fs.read_file(proj_file)
+      if txt != nil
+        match json.parse(txt)
+        when .ok(pv)
+          def_sc = json.obj_get_str(pv, "default_scene")
+          if def_sc != nil and def_sc.len > 0
+            cand = path.join(resolved, def_sc)
+            if fs.is_file(cand)
+              return cand
+            end
+          end
+        when .err(_)
+          # fall through
+        end
+      end
+    end
+    scenes_dir = path.join(resolved, "scenes")
+    if fs.is_dir(scenes_dir)
+      match fs.list_dir(scenes_dir)
+      when .ok(entries)
+        i: Usize = 0
+        while i < entries.len
+          if str.ends_with(entries[i].name, ".osmium.json")
+            return path.join(scenes_dir, entries[i].name)
+          end
+          i += 1
+        end
+      when .err(_)
+        # fall through
+      end
+    end
+  end
+  resolved
+end
+
+def discover_default_startup_scene() -> String
+  c1 = resolve_repo_rel_path("samples/sandbox_2d/scenes/arena.osmium.json")
+  if fs.is_file(c1)
+    return c1
+  end
+  c2 = resolve_repo_rel_path("samples/open_world_sandbox/scenes/open_world.osmium.json")
+  if fs.is_file(c2)
+    return c2
+  end
+  ""
+end
+
+priv def find_tool_binary(tool_name: String) -> String?
+  cands = Array[String].new()
+  cands.push(resolve_repo_rel_path("build/bin/#{tool_name}"))
+  cands.push(resolve_repo_rel_path("build/bin/#{tool_name}.exe"))
+  ep = process.exe_path()
+  if ep.len > 0
+    ed = path.dirname(ep)
+    cands.push(path.join(ed, tool_name))
+    cands.push(path.join(ed, "#{tool_name}.exe"))
+  end
+  i: Usize = 0
+  while i < cands.len
+    if fs.is_executable(cands[i])
+      return cands[i]
+    end
+    i += 1
+  end
+  process.look_path(tool_name)
+end
+
+def derive_oscene_path(scene_json_path: String) -> String
+  if str.ends_with(scene_json_path, ".osmium.json")
+    base_len = scene_json_path.len - 12
+    return scene_json_path.slice(0, base_len).to_string + ".oscene"
+  end
+  if str.ends_with(scene_json_path, ".json")
+    base_len = scene_json_path.len - 5
+    return scene_json_path.slice(0, base_len).to_string + ".oscene"
+  end
+  scene_json_path + ".oscene"
+end
+
+class EditorApp
+  doc: sd.SceneDoc
+  vp_state: vc.ViewportState
+  selected_idx: I32
+  theme_mode: I32
+  inspector_tab: I32
+  bottom_tab: I32
+  hierarchy_filter: String
+  save_path_input: String
+
+  logs: Array[String]
+  toast_active: Bool
+  toast_msg: String
+  toast_kind: ToastKind
+  toast_frames_left: I32
+
+  json_preview: String
+  json_cache_dirty: Bool
+  backend_label: String
+
+  # Recorded layout regions for deterministic pixel & hit-test verification
+  last_menubar_rect: Rect
+  last_toolbar_rect: Rect
+  last_hierarchy_rect: Rect
+  last_viewport_rect: Rect
+  last_inspector_rect: Rect
+  last_bottom_rect: Rect
+
+  def initialize()
+    @doc = sd.new_scene_2d()
+    @vp_state = vc.ViewportState.new()
+    @selected_idx = 0
+    @theme_mode = 0
+    @inspector_tab = 0
+    @bottom_tab = 0
+    @hierarchy_filter = ""
+    @save_path_input = "untitled.osmium.json"
+
+    @logs = Array[String].new()
+    @toast_active = true
+    @toast_msg = "Osmium Editor ready"
+    @toast_kind = ToastKind.info
+    @toast_frames_left = 360
+
+    @json_preview = ""
+    @json_cache_dirty = true
+    @backend_label = "Headless"
+
+    @last_menubar_rect = Rect.new(0, 0, 0, 0)
+    @last_toolbar_rect = Rect.new(0, 0, 0, 0)
+    @last_hierarchy_rect = Rect.new(0, 0, 0, 0)
+    @last_viewport_rect = Rect.new(0, 0, 0, 0)
+    @last_inspector_rect = Rect.new(0, 0, 0, 0)
+    @last_bottom_rect = Rect.new(0, 0, 0, 0)
+
+    vc.sync_camera_from_doc(@vp_state, @doc)
+    self.log_info("Initialized Osmium Scene Editor (2D/3D Pure H)")
+  end
+
+  def active_theme() -> Theme
+    if @theme_mode == 1
+      return theme_light()
+    elsif @theme_mode == 2
+      return theme_high_contrast()
+    end
+    theme_dark()
+  end
+
+  def push_log(prefix: String, msg: String) -> Void
+    if @logs.len >= 200
+      trimmed = Array[String].new()
+      i: Usize = 40
+      while i < @logs.len
+        trimmed.push(@logs[i])
+        i += 1
+      end
+      @logs = trimmed
+    end
+    @logs.push("#{prefix} #{msg}")
+  end
+
+  def log_info(msg: String) -> Void
+    self.push_log("[INFO]", msg)
+  end
+
+  def log_ok(msg: String) -> Void
+    self.push_log("[OK]", msg)
+  end
+
+  def log_warn(msg: String) -> Void
+    self.push_log("[WARN]", msg)
+  end
+
+  def log_err(msg: String) -> Void
+    self.push_log("[ERR]", msg)
+  end
+
+  def notify(msg: String, kind: ToastKind) -> Void
+    @toast_active = true
+    @toast_msg = msg
+    @toast_kind = kind
+    @toast_frames_left = 360
+  end
+
+  def refresh_json_preview() -> Void
+    @json_preview = sd.serialize_scene_json(@doc)
+    @json_cache_dirty = false
+  end
+
+  def mark_dirty() -> Void
+    if !@vp_state.playing
+      @doc.dirty = true
+      @json_cache_dirty = true
+    end
+  end
+
+  def set_document(new_doc: sd.SceneDoc) -> Void
+    if @vp_state.playing
+      vc.stop_play_preview(@vp_state, @doc)
+    end
+    @doc = new_doc
+    if @doc.entities.len > 0
+      # Prefer "Player" if present, else first foreground non-terrain/non-water entity
+      sel = sd.find_entity_index_by_name(@doc, "Player")
+      if sel < 0
+        sel = 0
+        i: Usize = 0
+        while i < @doc.entities.len
+          e = @doc.entities[i]
+          if !e.hint_has_terrain and !e.hint_has_water and !e.hint_has_tilemap and (!e.has_sprite or e.spr_sort_order >= 0)
+            sel = i.to_i32
+            break
+          end
+          i += 1
+        end
+      end
+      @selected_idx = sel
+    else
+      @selected_idx = -1
+    end
+    if @doc.file_path.len > 0
+      @save_path_input = @doc.file_path
+    else
+      @save_path_input = "#{str.to_lower(@doc.name)}.osmium.json"
+    end
+    @json_cache_dirty = true
+    vc.sync_camera_from_doc(@vp_state, @doc)
+  end
+
+  def open_scene_file(raw_path: String) -> Bool
+    resolved = resolve_project_or_scene_arg(raw_path)
+    match sd.load_scene_json(resolved)
+    when .ok(loaded)
+      self.set_document(loaded)
+      msg = "Opened #{@doc.name} (#{@doc.mode}, #{@doc.entities.len} entities)"
+      self.log_ok("#{msg} from #{resolved}")
+      self.notify(msg, ToastKind.success)
+      return true
+    when .err(e)
+      self.log_err("Open failed: #{e}")
+      self.notify("Open failed: #{e}", ToastKind.error)
+      return false
+    end
+  end
+
+  def save_current_scene() -> Bool
+    if @vp_state.playing
+      vc.stop_play_preview(@vp_state, @doc)
+    end
+    target = @doc.file_path
+    if target.len == 0
+      target = @save_path_input
+    end
+    if target.len == 0
+      target = "untitled.osmium.json"
+    end
+    match sd.save_scene_json(@doc, target)
+    when .ok(_)
+      @save_path_input = target
+      @json_cache_dirty = true
+      self.log_ok("Saved scene JSON to #{target}")
+      self.notify("Saved #{path.basename(target)}", ToastKind.success)
+      return true
+    when .err(e)
+      self.log_err("Save failed: #{e}")
+      self.notify("Save failed: #{e}", ToastKind.error)
+      return false
+    end
+  end
+
+  def bake_current_scene() -> String?
+    if @doc.dirty or @doc.file_path.len == 0
+      if !self.save_current_scene()
+        return nil
+      end
+    end
+    cli_opt = find_tool_binary("osmium")
+    if cli_opt == nil
+      self.log_warn("osmium CLI binary not found in build/bin or PATH")
+      self.notify("osmium CLI binary not found (build tools/osmium_cli first)", ToastKind.warning)
+      return nil
+    end
+    argv_list = Array[String].new()
+    argv_list.push(cli_opt)
+    argv_list.push("bake")
+    argv_list.push(@doc.file_path)
+    match process.capture(cli_opt, argv_list)
+    when .ok(res)
+      if res.stdout.len > 0
+        self.log_info(str.trim(res.stdout))
+      end
+      if res.status == 0
+        oscene = derive_oscene_path(@doc.file_path)
+        self.log_ok("Baked binary scene: #{oscene}")
+        self.notify("Baked #{path.basename(oscene)}", ToastKind.success)
+        return oscene
+      end
+      err_txt = str.trim(res.stderr)
+      if err_txt.len == 0
+        err_txt = "exit status #{res.status}"
+      end
+      self.log_err("Bake failed: #{err_txt}")
+      self.notify("Bake failed: #{err_txt}", ToastKind.error)
+      return nil
+    when .err(e)
+      self.log_err("Bake execution failed: #{e}")
+      self.notify("Bake failed: #{e}", ToastKind.error)
+      return nil
+    end
+  end
+
+  def bake_and_launch_player() -> Bool
+    oscene_opt = self.bake_current_scene()
+    oscene_path = ""
+    if oscene_opt != nil
+      oscene_path = oscene_opt
+    elsif @doc.file_path.len > 0
+      cand_osc = derive_oscene_path(@doc.file_path)
+      if fs.is_file(cand_osc)
+        oscene_path = cand_osc
+      end
+    end
+    if oscene_path.len == 0
+      return false
+    end
+    player_opt = find_tool_binary("osmium_player")
+    if player_opt == nil
+      self.log_warn("osmium_player binary not found in build/bin or PATH")
+      self.notify("osmium_player not found in build/bin", ToastKind.warning)
+      return false
+    end
+    argv_list = Array[String].new()
+    argv_list.push(player_opt)
+    argv_list.push(oscene_path)
+    match process.spawn_argv(player_opt, argv_list)
+    when .ok(child)
+      self.log_ok("Launched osmium_player (pid #{child.pid}) with #{oscene_path}")
+      self.notify("Launched osmium_player (pid #{child.pid})", ToastKind.success)
+      return true
+    when .err(e)
+      self.log_err("Failed launching osmium_player: #{e}")
+      self.notify("Player launch failed: #{e}", ToastKind.error)
+      return false
+    end
+  end
+
+  def toggle_play_preview() -> Void
+    if @vp_state.playing
+      vc.stop_play_preview(@vp_state, @doc)
+      self.log_info("Stopped in-editor preview; restored scene snapshot")
+      self.notify("Stopped preview (transforms restored)", ToastKind.info)
+    else
+      vc.start_play_preview(@vp_state, @doc)
+      self.log_info("Started in-editor preview simulation")
+      self.notify("Playing in-editor preview", ToastKind.success)
+    end
+  end
+
+  def add_preset_action(kind: String) -> Void
+    if @vp_state.playing
+      vc.stop_play_preview(@vp_state, @doc)
+    end
+    idx = sd.add_entity_preset(@doc, kind)
+    @selected_idx = idx
+    @inspector_tab = 0
+    @json_cache_dirty = true
+    ename = @doc.entities[idx.to_usize].name
+    self.log_ok("Added entity '#{ename}' (#{kind})")
+    self.notify("Added #{ename}", ToastKind.info)
+  end
+
+  def duplicate_selected_action() -> Void
+    if @selected_idx < 0 or @selected_idx >= @doc.entities.len.to_i32
+      return
+    end
+    if @vp_state.playing
+      vc.stop_play_preview(@vp_state, @doc)
+    end
+    new_idx = sd.duplicate_entity(@doc, @selected_idx)
+    if new_idx >= 0
+      @selected_idx = new_idx
+      @json_cache_dirty = true
+      ename = @doc.entities[new_idx.to_usize].name
+      self.log_ok("Duplicated entity -> '#{ename}'")
+      self.notify("Duplicated #{ename}", ToastKind.info)
+    end
+  end
+
+  def delete_selected_action() -> Void
+    if @selected_idx < 0 or @selected_idx >= @doc.entities.len.to_i32
+      return
+    end
+    if @vp_state.playing
+      vc.stop_play_preview(@vp_state, @doc)
+    end
+    old_name = @doc.entities[@selected_idx.to_usize].name
+    if sd.delete_entity(@doc, @selected_idx)
+      if @selected_idx >= @doc.entities.len.to_i32
+        @selected_idx = @doc.entities.len.to_i32 - 1
+      end
+      @json_cache_dirty = true
+      self.log_warn("Deleted entity '#{old_name}'")
+      self.notify("Deleted #{old_name}", ToastKind.warning)
+    end
+  end
+
+  def toggle_2d_3d_mode() -> Void
+    if @vp_state.playing
+      vc.stop_play_preview(@vp_state, @doc)
+    end
+    if @doc.is_3d()
+      @doc.mode = "2d"
+      @doc.has_camera2d = true
+      @doc.has_clear_color = true
+    else
+      @doc.mode = "3d"
+      @doc.has_camera3d = true
+      if !@doc.has_sun_obj and !@doc.has_env_obj
+        @doc.has_sun_obj = true
+      end
+    end
+    @doc.dirty = true
+    @json_cache_dirty = true
+    vc.sync_camera_from_doc(@vp_state, @doc)
+    self.log_info("Switched viewport & scene mode to #{str.to_upper(@doc.mode)}")
+  end
+end
+
+priv def check_f32_edit(app: EditorApp, old_v: F32, new_v: F32) -> F32
+  if old_v != new_v
+    app.mark_dirty()
+  end
+  new_v
+end
+
+priv def check_i32_edit(app: EditorApp, old_v: I32, new_v: I32) -> I32
+  if old_v != new_v
+    app.mark_dirty()
+  end
+  new_v
+end
+
+priv def check_bool_edit(app: EditorApp, old_v: Bool, new_v: Bool) -> Bool
+  if old_v != new_v
+    app.mark_dirty()
+  end
+  new_v
+end
+
+priv def check_str_edit(app: EditorApp, old_v: String, new_v: String) -> String
+  if old_v != new_v
+    app.mark_dirty()
+  end
+  new_v
+end
+
+priv def check_color_edit(app: EditorApp, old_v: Color, new_v: Color) -> Color
+  if old_v.r != new_v.r or old_v.g != new_v.g or old_v.b != new_v.b or old_v.a != new_v.a
+    app.mark_dirty()
+  end
+  new_v
+end
+
+priv def entity_badge_tag(e: sd.SceneEntity) -> String
+  if e.hint_has_terrain
+    return "TER"
+  elsif e.hint_has_water
+    return "WAT"
+  elsif e.hint_has_veh
+    return "VEH"
+  elsif e.has_mesh3d
+    return "3D"
+  elsif e.hint_has_tilemap
+    return "MAP"
+  elsif e.has_light and !e.has_sprite
+    return "LGT"
+  elsif e.has_rb
+    return "RB"
+  elsif e.has_sprite
+    return "SPR"
+  end
+  "ENT"
+end
+
+priv def draw_selectable_row(u: Ui, label: String, right_tag: String, selected: Bool, indent_px: I32) -> Bool
+  wid = u.alloc_widget_id()
+  u.register_focusable(wid)
+  r = u.allocate(0, 24)
+  hov = u.is_hovered(r)
+  if hov
+    u.cursor_hint = CursorShape.pointer
+  end
+  clicked = false
+  if hov and u.input.mouse_pressed
+    u.focused_id = wid
+    u.active_id = wid
+    clicked = true
+  end
+
+  if selected
+    canvas_fill_rounded_rect(&u.canvas, r, 5, color_with_alpha(u.theme.accent, 54), 1, u.theme.accent)
+    canvas_fill_rect(&u.canvas, Rect.new(r.x + 1, r.y + 4, 3, r.h - 8), u.theme.accent)
+  elsif hov
+    canvas_fill_rounded_rect(&u.canvas, r, 5, u.theme.surface_hover, 0, u.theme.surface_hover)
+  end
+
+  tag_w: I32 = 0
+  if right_tag.len > 0
+    tw = canvas_measure_text_px(&u.canvas, right_tag, 10, true)
+    tag_w = tw + 12
+    if r.w > tag_w + 40
+      tr = Rect.new(r.x + r.w - tag_w - 4, r.y + 4, tag_w, r.h - 8)
+      canvas_fill_rounded_rect(&u.canvas, tr, 4, u.theme.surface, 0, u.theme.surface)
+      canvas_draw_text_px(&u.canvas, tr.x + 6, tr.y + 2, right_tag, 10, true, u.theme.text_muted)
+    end
+  end
+
+  tx = r.x + 8 + indent_px
+  max_tw = (r.x + r.w - tag_w - 10) - tx
+  if max_tw > 12
+    th = canvas_text_height_px(&u.canvas, 13, selected)
+    u.push_clip(Rect.new(tx, r.y + 2, max_tw, r.h - 4))
+    tcol = u.theme.text
+    if selected
+      tcol = u.theme.accent
+    end
+    canvas_draw_text_px(&u.canvas, tx, r.y + (r.h - th) / 2 + 1, label, 13, selected, tcol)
+    u.pop_clip()
+  end
+  clicked
+end
+
+priv def render_menubar_and_toolbar(u: Ui, app: EditorApp) -> Void
+  # Keyboard shortcuts (when not typing in a text input)
+  if u.focused_id == 0 or u.input.ctrl_down
+    if u.shortcut(true, false, false, 115) # Ctrl+S
+      _ = app.save_current_scene()
+    elsif u.shortcut(true, false, false, 98) # Ctrl+B
+      _ = app.bake_current_scene()
+    elsif u.shortcut(true, false, false, 100) # Ctrl+D
+      app.duplicate_selected_action()
+    elsif u.shortcut(true, false, false, 110) # Ctrl+N
+      app.set_document(sd.new_scene_2d())
+      app.notify("Created new 2D scene", ToastKind.info)
+    elsif u.shortcut(true, true, false, 110) # Ctrl+Shift+N
+      app.set_document(sd.new_scene_3d())
+      app.notify("Created new 3D scene", ToastKind.info)
+    end
+  end
+
+  u.menu_bar() do |mb|
+    mb.menu_group("File") do |m|
+      if m.menu_item("New 2D Scene", "Ctrl+N")
+        app.set_document(sd.new_scene_2d())
+        app.log_info("Created new 2D scene")
+        app.notify("Created new 2D scene", ToastKind.info)
+      end
+      if m.menu_item("New 3D Scene", "Ctrl+Shift+N")
+        app.set_document(sd.new_scene_3d())
+        app.log_info("Created new 3D scene")
+        app.notify("Created new 3D scene", ToastKind.info)
+      end
+      if m.menu_item("Open sandbox_2d")
+        _ = app.open_scene_file("samples/sandbox_2d/scenes/arena.osmium.json")
+      end
+      if m.menu_item("Open open_world_sandbox")
+        _ = app.open_scene_file("samples/open_world_sandbox/scenes/open_world.osmium.json")
+      end
+      if m.menu_item("Save .osmium.json", "Ctrl+S")
+        _ = app.save_current_scene()
+      end
+      if m.menu_item("Bake .oscene", "Ctrl+B")
+        _ = app.bake_current_scene()
+      end
+    end
+
+    mb.menu_group("Entity") do |m|
+      if m.menu_item("Add Sprite2D")
+        app.add_preset_action("sprite2d")
+      end
+      if m.menu_item("Add Static Platform")
+        app.add_preset_action("platform2d")
+      end
+      if m.menu_item("Add PointLight2D")
+        app.add_preset_action("light2d")
+      end
+      if m.menu_item("Add 3D Prop")
+        app.add_preset_action("prop3d")
+      end
+      if m.menu_item("Duplicate Selected", "Ctrl+D")
+        app.duplicate_selected_action()
+      end
+      if m.menu_item("Delete Selected", "Del")
+        app.delete_selected_action()
+      end
+    end
+
+    mb.menu_group("Run") do |m|
+      play_lbl = "Play Preview"
+      if app.vp_state.playing
+        play_lbl = "Stop Preview"
+      end
+      if m.menu_item(play_lbl, "F5")
+        app.toggle_play_preview()
+      end
+      if m.menu_item("Bake & Launch osmium_player")
+        _ = app.bake_and_launch_player()
+      end
+    end
+
+    mb.menu_group("View") do |m|
+      if m.menu_item("Reset Camera")
+        vc.sync_camera_from_doc(app.vp_state, app.doc)
+      end
+      if m.menu_item("Frame Selected Entity")
+        vc.frame_selected_entity(app.vp_state, app.doc, app.selected_idx)
+      end
+      if m.menu_item("Toggle Grid")
+        app.vp_state.show_grid = !app.vp_state.show_grid
+      end
+      if m.menu_item("Toggle Colliders")
+        app.vp_state.show_colliders = !app.vp_state.show_colliders
+      end
+      if m.menu_item("Dark Theme")
+        app.theme_mode = 0
+      end
+      if m.menu_item("Light Theme")
+        app.theme_mode = 1
+      end
+      if m.menu_item("High-Contrast Theme")
+        app.theme_mode = 2
+      end
+    end
+
+    # Right side of menu bar: active scene title + display backend pill
+    scene_title = "#{app.doc.name}"
+    if app.doc.dirty
+      scene_title = "#{app.doc.name} *"
+    end
+    b_w = canvas_measure_text_px(&mb.canvas, scene_title, 12, true) + 34
+    mb.push_right(b_w)
+    mb.muted_label(scene_title)
+  end
+  app.last_menubar_rect = u.last_rect
+
+  # Toolbar row
+  tb_y = u.current_layout().cursor_y
+  tb_x = u.current_layout().cursor_x
+  tb_w = u.available_width()
+  u.hstack(34, 6) do |tb|
+    save_lbl = "Save"
+    if app.doc.dirty
+      save_lbl = "Save *"
+    end
+    if tb.compact_button(save_lbl)
+      _ = app.save_current_scene()
+    end
+    if tb.compact_button("Bake")
+      _ = app.bake_current_scene()
+    end
+
+    play_btn = "Play"
+    if app.vp_state.playing
+      play_btn = "Stop"
+    end
+    if tb.accent_button(play_btn)
+      app.toggle_play_preview()
+    end
+
+    if tb.compact_button("Launch Player")
+      _ = app.bake_and_launch_player()
+    end
+
+    if tb.compact_button("+ Entity")
+      app.add_preset_action("auto")
+    end
+    if tb.compact_button("Dup")
+      app.duplicate_selected_action()
+    end
+    if tb.compact_button("Del")
+      app.delete_selected_action()
+    end
+
+    mode_btn = "Mode: 2D"
+    if app.doc.is_3d()
+      mode_btn = "Mode: 3D"
+    end
+    if tb.compact_button(mode_btn)
+      app.toggle_2d_3d_mode()
+    end
+
+    if app.doc.dirty
+      tb.badge("MODIFIED *", u.theme.warning)
+    else
+      tb.badge("SAVED", u.theme.success)
+    end
+  end
+  app.last_toolbar_rect = Rect.new(tb_x, tb_y, tb_w, 34)
+end
+
+priv def render_left_pane(u: Ui, app: EditorApp) -> Void
+  pane_bounds = u.current_layout().bounds
+  app.last_hierarchy_rect = pane_bounds
+
+  u.panel("Scene & Project", pane_bounds.h) do |p|
+    app.hierarchy_filter = p.text_input("Filter Hierarchy", app.hierarchy_filter)
+    filter_lc = str.to_lower(str.trim(app.hierarchy_filter))
+
+    lf = p.current_layout()
+    rem_h = (lf.bounds.y + lf.bounds.h) - lf.cursor_y
+    if rem_h < 48
+      rem_h = 48
+    end
+
+    p.scroll_area("left_hierarchy_scroll", 0, rem_h) do |sa|
+      root_lbl = "[Scene Root] #{app.doc.name}"
+      if sa.tree_node("tree_scene_root", root_lbl, 0, true)
+        if draw_selectable_row(sa, "Scene Settings (#{app.doc.mode})", "CFG", app.inspector_tab == 1 or app.selected_idx < 0, 12)
+          app.inspector_tab = 1
+        end
+
+        i: Usize = 0
+        while i < app.doc.entities.len
+          ent = app.doc.entities[i]
+          show = true
+          if filter_lc.len > 0
+            show = str.contains(str.to_lower(ent.name), filter_lc)
+          end
+          if show
+            is_sel = (app.selected_idx == i.to_i32 and app.inspector_tab == 0)
+            if draw_selectable_row(sa, ent.name, entity_badge_tag(ent), is_sel, 14)
+              app.selected_idx = i.to_i32
+              app.inspector_tab = 0
+            end
+          end
+          i += 1
+        end
+      end
+
+      sa.separator()
+      if sa.tree_node("tree_proj_browser", "Project Browser (#{app.doc.project_name})", 0, true)
+        if sa.tree_node("tree_proj_scenes", "scenes (#{app.doc.project_scenes.len})", 1, true)
+          si: Usize = 0
+          while si < app.doc.project_scenes.len
+            sp = app.doc.project_scenes[si]
+            is_cur = (sp == app.doc.file_path)
+            if draw_selectable_row(sa, path.basename(sp), "SCN", is_cur, 20)
+              _ = app.open_scene_file(sp)
+            end
+            si += 1
+          end
+        end
+
+        if sa.tree_node("tree_proj_prefabs", "prefabs (#{app.doc.project_prefabs.len})", 1, true)
+          pi: Usize = 0
+          while pi < app.doc.project_prefabs.len
+            pp = app.doc.project_prefabs[pi]
+            if draw_selectable_row(sa, "+ " + path.basename(pp), "PFB", false, 20)
+              match sd.instantiate_prefab(app.doc, pp)
+              when .ok(nidx)
+                app.selected_idx = nidx
+                app.inspector_tab = 0
+                app.json_cache_dirty = true
+                app.log_ok("Instantiated prefab #{path.basename(pp)}")
+                app.notify("Spawned #{path.basename(pp)}", ToastKind.success)
+              when .err(e)
+                app.log_err("Prefab error: #{e}")
+                app.notify("Prefab error: #{e}", ToastKind.error)
+              end
+            end
+            pi += 1
+          end
+        end
+
+        if sa.tree_node("tree_proj_assets", "assets (#{app.doc.project_assets.len})", 1, false)
+          ai: Usize = 0
+          while ai < app.doc.project_assets.len
+            ap = app.doc.project_assets[ai]
+            sa.muted_label("  " + path.basename(ap))
+            ai += 1
+          end
+        end
+      end
+    end
+  end
+end
+
+priv def render_center_viewport_pane(u: Ui, app: EditorApp) -> Void
+  pane_bounds = u.current_layout().bounds
+  vp_r = u.viewport_box(0, pane_bounds.h)
+  app.last_viewport_rect = vp_r
+
+  allow_vp_input = !u.is_blocked_by_overlay() and u.open_menu_id.len == 0 and \
+                   u.open_combo_id.len == 0 and u.open_ctx_id.len == 0
+  prev_sel = app.selected_idx
+  prev_dirty = app.doc.dirty
+  vc.render_and_interact_viewport(
+    &u.canvas,
+    u.theme,
+    u.input,
+    vp_r,
+    app.doc,
+    app.vp_state,
+    &app.selected_idx,
+    allow_vp_input
+  )
+  if app.selected_idx != prev_sel and app.selected_idx >= 0
+    app.inspector_tab = 0
+  end
+  if !prev_dirty and app.doc.dirty
+    app.json_cache_dirty = true
+  end
+end
+
+priv def find_str_index(items: Array[String], needle: String) -> I32
+  i: Usize = 0
+  while i < items.len
+    if items[i] == needle
+      return i.to_i32
+    end
+    i += 1
+  end
+  0
+end
+
+priv def render_entity_inspector(sa: Ui, app: EditorApp, ent: sd.SceneEntity, idx: I32) -> Void
+  ent.name = check_str_edit(app, ent.name, sa.text_input("Entity Name", ent.name))
+
+  sa.hstack(28, 6) do |row|
+    if row.compact_button("Frame")
+      vc.frame_selected_entity(app.vp_state, app.doc, idx)
+    end
+    if row.compact_button("Duplicate")
+      app.duplicate_selected_action()
+    end
+    if row.compact_button("Delete")
+      app.delete_selected_action()
+    end
+  end
+
+  if app.selected_idx < 0 or app.selected_idx >= app.doc.entities.len.to_i32
+    return
+  end
+
+  sa.separator()
+
+  if !app.doc.is_3d() or ent.has_transform2d
+    if sa.tree_node("insp_tx2d", "Transform 2D", 0, true)
+      ent.has_transform2d = true
+      ent.tx = check_f32_edit(app, ent.tx, sa.number_drag_f32("tx2_x", "Pos X", ent.tx, 0.05.to_f32, -2000.0.to_f32, 2000.0.to_f32))
+      ent.ty = check_f32_edit(app, ent.ty, sa.number_drag_f32("tx2_y", "Pos Y", ent.ty, 0.05.to_f32, -2000.0.to_f32, 2000.0.to_f32))
+      ent.sx = check_f32_edit(app, ent.sx, sa.number_drag_f32("tx2_sx", "Scale X", ent.sx, 0.05.to_f32, -100.0.to_f32, 100.0.to_f32))
+      ent.sy = check_f32_edit(app, ent.sy, sa.number_drag_f32("tx2_sy", "Scale Y", ent.sy, 0.05.to_f32, -100.0.to_f32, 100.0.to_f32))
+      ent.rot = check_f32_edit(app, ent.rot, sa.number_drag_f32("tx2_rot", "Rot (rad)", ent.rot, 0.02.to_f32, -6.28.to_f32, 6.28.to_f32))
+      ent.z_bias = check_f32_edit(app, ent.z_bias, sa.number_drag_f32("tx2_zb", "Z Bias", ent.z_bias, 0.02.to_f32, -100.0.to_f32, 100.0.to_f32))
+    end
+
+    ent.has_sprite = check_bool_edit(app, ent.has_sprite, sa.checkbox("Sprite 2D", ent.has_sprite))
+    if ent.has_sprite and sa.tree_node("insp_spr2d", "Sprite Properties", 0, true)
+      ent.spr_w = check_f32_edit(app, ent.spr_w, sa.number_drag_f32("spr_w", "Width", ent.spr_w, 0.05.to_f32, 0.05.to_f32, 500.0.to_f32))
+      ent.spr_h = check_f32_edit(app, ent.spr_h, sa.number_drag_f32("spr_h", "Height", ent.spr_h, 0.05.to_f32, 0.05.to_f32, 500.0.to_f32))
+      so64 = sa.number_drag_i64("spr_so", "Sort Order", ent.spr_sort_order.to_i64, 1, -1000, 1000)
+      ent.spr_sort_order = check_i32_edit(app, ent.spr_sort_order, so64.to_i32)
+      ent.spr_atlas = check_str_edit(app, ent.spr_atlas, sa.text_input("Atlas / Texture", ent.spr_atlas))
+      ent.spr_region = check_str_edit(app, ent.spr_region, sa.text_input("Atlas Region", ent.spr_region))
+      ent.spr_color = check_color_edit(app, ent.spr_color, sa.color_picker("spr_col", ent.spr_color))
+    end
+
+    ent.has_rb = check_bool_edit(app, ent.has_rb, sa.checkbox("Rigidbody 2D", ent.has_rb))
+    if ent.has_rb and sa.tree_node("insp_rb2d", "Rigidbody 2D Properties", 0, true)
+      ent.rb_half_w = check_f32_edit(app, ent.rb_half_w, sa.number_drag_f32("rb_hw", "Half W", ent.rb_half_w, 0.02.to_f32, 0.02.to_f32, 500.0.to_f32))
+      ent.rb_half_h = check_f32_edit(app, ent.rb_half_h, sa.number_drag_f32("rb_hh", "Half H", ent.rb_half_h, 0.02.to_f32, 0.02.to_f32, 500.0.to_f32))
+      ent.rb_restitution = check_f32_edit(app, ent.rb_restitution, sa.number_drag_f32("rb_rest", "Restitution", ent.rb_restitution, 0.02.to_f32, 0.0.to_f32, 1.5.to_f32))
+      ent.rb_gravity_scale = check_f32_edit(app, ent.rb_gravity_scale, sa.number_drag_f32("rb_grav", "Gravity Scale", ent.rb_gravity_scale, 0.05.to_f32, -5.0.to_f32, 10.0.to_f32))
+      ent.rb_static = check_bool_edit(app, ent.rb_static, sa.checkbox("Static Body", ent.rb_static))
+      ent.rb_trigger = check_bool_edit(app, ent.rb_trigger, sa.checkbox("Trigger Sensor", ent.rb_trigger))
+    end
+
+    ent.has_light = check_bool_edit(app, ent.has_light, sa.checkbox("Point Light 2D", ent.has_light))
+    if ent.has_light and sa.tree_node("insp_lt2d", "Point Light 2D Properties", 0, true)
+      ent.light_intensity = check_f32_edit(app, ent.light_intensity, sa.number_drag_f32("lt_int", "Intensity", ent.light_intensity, 0.05.to_f32, 0.0.to_f32, 25.0.to_f32))
+      ent.light_radius = check_f32_edit(app, ent.light_radius, sa.number_drag_f32("lt_rad", "Radius", ent.light_radius, 0.1.to_f32, 0.1.to_f32, 100.0.to_f32))
+      ent.light_color = check_color_edit(app, ent.light_color, sa.color_picker("lt_col", ent.light_color))
+    end
+  end
+
+  if app.doc.is_3d() or ent.has_transform3d or ent.has_mesh3d or ent.has_rb3d
+    if sa.tree_node("insp_tx3d", "Transform 3D", 0, true)
+      ent.has_transform3d = true
+      ent.parent = check_str_edit(app, ent.parent, sa.text_input("Parent Entity", ent.parent))
+      ent.pos3d_x = check_f32_edit(app, ent.pos3d_x, sa.number_drag_f32("p3_x", "Pos X", ent.pos3d_x, 0.1.to_f32, -10000.0.to_f32, 10000.0.to_f32))
+      ent.pos3d_y = check_f32_edit(app, ent.pos3d_y, sa.number_drag_f32("p3_y", "Pos Y", ent.pos3d_y, 0.1.to_f32, -10000.0.to_f32, 10000.0.to_f32))
+      ent.pos3d_z = check_f32_edit(app, ent.pos3d_z, sa.number_drag_f32("p3_z", "Pos Z", ent.pos3d_z, 0.1.to_f32, -10000.0.to_f32, 10000.0.to_f32))
+      ent.rot3d_x = check_f32_edit(app, ent.rot3d_x, sa.number_drag_f32("r3_x", "Rot X (deg)", ent.rot3d_x, 1.0.to_f32, -360.0.to_f32, 360.0.to_f32))
+      ent.rot3d_y = check_f32_edit(app, ent.rot3d_y, sa.number_drag_f32("r3_y", "Rot Y (deg)", ent.rot3d_y, 1.0.to_f32, -360.0.to_f32, 360.0.to_f32))
+      ent.rot3d_z = check_f32_edit(app, ent.rot3d_z, sa.number_drag_f32("r3_z", "Rot Z (deg)", ent.rot3d_z, 1.0.to_f32, -360.0.to_f32, 360.0.to_f32))
+      ent.scale3d_x = check_f32_edit(app, ent.scale3d_x, sa.number_drag_f32("s3_x", "Scale X", ent.scale3d_x, 0.05.to_f32, 0.05.to_f32, 1000.0.to_f32))
+      ent.scale3d_y = check_f32_edit(app, ent.scale3d_y, sa.number_drag_f32("s3_y", "Scale Y", ent.scale3d_y, 0.05.to_f32, 0.05.to_f32, 1000.0.to_f32))
+      ent.scale3d_z = check_f32_edit(app, ent.scale3d_z, sa.number_drag_f32("s3_z", "Scale Z", ent.scale3d_z, 0.05.to_f32, 0.05.to_f32, 1000.0.to_f32))
+    end
+
+    ent.has_mesh3d = check_bool_edit(app, ent.has_mesh3d, sa.checkbox("Mesh 3D", ent.has_mesh3d))
+    if ent.has_mesh3d and sa.tree_node("insp_mesh3d", "Mesh 3D & PBR Material", 0, true)
+      prims: Array[String] = ["box", "sphere", "plane", "capsule", "cylinder", "ramp", "cone", "pyramid", "octahedron"]
+      p_sel = find_str_index(prims, ent.mesh_primitive)
+      next_psel = sa.combo_box("m3_prim", "Primitive", prims, p_sel)
+      if next_psel != p_sel
+        ent.mesh_primitive = prims[next_psel.to_usize]
+        ent.had_mesh_primitive = true
+        app.mark_dirty()
+      end
+      ent.mesh_asset = check_str_edit(app, ent.mesh_asset, sa.text_input("Mesh Asset (.omesh)", ent.mesh_asset))
+      new_met = sa.number_drag_f32("m3_met", "Metallic", ent.mesh_metallic, 0.02.to_f32, 0.0.to_f32, 1.0.to_f32)
+      if new_met != ent.mesh_metallic
+        ent.mesh_metallic = new_met
+        ent.had_mesh_metallic = true
+        app.mark_dirty()
+      end
+      new_rgh = sa.number_drag_f32("m3_rgh", "Roughness", ent.mesh_roughness, 0.02.to_f32, 0.02.to_f32, 1.0.to_f32)
+      if new_rgh != ent.mesh_roughness
+        ent.mesh_roughness = new_rgh
+        ent.had_mesh_roughness = true
+        app.mark_dirty()
+      end
+      ent.mesh_color = check_color_edit(app, ent.mesh_color, sa.color_picker("m3_col", ent.mesh_color))
+    end
+
+    ent.has_rb3d = check_bool_edit(app, ent.has_rb3d, sa.checkbox("Rigidbody / Collider 3D", ent.has_rb3d))
+    if ent.has_rb3d and sa.tree_node("insp_rb3d", "Collider 3D Properties", 0, true)
+      shapes: Array[String] = ["box", "sphere", "capsule", "mesh"]
+      sh_sel = find_str_index(shapes, ent.rb3d_shape)
+      next_sh = sa.combo_box("rb3_shape", "Collider Shape", shapes, sh_sel)
+      if next_sh != sh_sel
+        ent.rb3d_shape = shapes[next_sh.to_usize]
+        app.mark_dirty()
+      end
+      motions: Array[String] = ["static", "kinematic", "dynamic"]
+      mo_sel = find_str_index(motions, ent.rb3d_motion)
+      next_mo = sa.combo_box("rb3_motion", "Motion Type", motions, mo_sel)
+      if next_mo != mo_sel
+        ent.rb3d_motion = motions[next_mo.to_usize]
+        ent.had_rb3d_motion = true
+        app.mark_dirty()
+      end
+      ent.rb3d_hx = check_f32_edit(app, ent.rb3d_hx, sa.number_drag_f32("rb3_hx", "Half Ext X", ent.rb3d_hx, 0.05.to_f32, 0.05.to_f32, 500.0.to_f32))
+      ent.rb3d_hy = check_f32_edit(app, ent.rb3d_hy, sa.number_drag_f32("rb3_hy", "Half Ext Y", ent.rb3d_hy, 0.05.to_f32, 0.05.to_f32, 500.0.to_f32))
+      ent.rb3d_hz = check_f32_edit(app, ent.rb3d_hz, sa.number_drag_f32("rb3_hz", "Half Ext Z", ent.rb3d_hz, 0.05.to_f32, 0.05.to_f32, 500.0.to_f32))
+      ent.rb3d_mass = check_f32_edit(app, ent.rb3d_mass, sa.number_drag_f32("rb3_mass", "Mass (kg)", ent.rb3d_mass, 1.0.to_f32, 0.1.to_f32, 50000.0.to_f32))
+      ent.rb3d_trigger = check_bool_edit(app, ent.rb3d_trigger, sa.checkbox("Trigger Volume", ent.rb3d_trigger))
+    end
+  end
+
+  sa.separator()
+  if sa.tree_node("insp_scripts", "Scripts & Bindings", 0, true)
+    ent.script = check_str_edit(app, ent.script, sa.text_input("Script Class", ent.script))
+    ent.native_script = check_str_edit(app, ent.native_script, sa.text_input("Native H Script", ent.native_script))
+  end
+
+  if ent.extra_fields.len > 0
+    if sa.tree_node("insp_extras", "Preserved Components (#{ent.extra_fields.len})", 0, false)
+      xi: Usize = 0
+      while xi < ent.extra_fields.len
+        sa.kv_row(ent.extra_fields[xi].key, "lossless", sa.theme.success)
+        xi += 1
+      end
+    end
+  end
+end
+
+priv def render_scene_inspector(sa: Ui, app: EditorApp) -> Void
+  doc = app.doc
+  doc.name = check_str_edit(app, doc.name, sa.text_input("Scene Name", doc.name))
+  app.save_path_input = sa.text_input("Scene File Path", app.save_path_input)
+  if doc.file_path != app.save_path_input and app.save_path_input.len > 0
+    doc.file_path = app.save_path_input
+  end
+
+  modes: Array[String] = ["2d", "3d"]
+  m_sel: I32 = 0
+  if doc.is_3d()
+    m_sel = 1
+  end
+  next_m = sa.combo_box("scene_mode_cb", "Scene Mode", modes, m_sel)
+  if next_m != m_sel
+    app.toggle_2d_3d_mode()
+  end
+
+  if !doc.is_3d()
+    if sa.tree_node("sc_cam2d", "2D Camera", 0, true)
+      doc.has_camera2d = true
+      doc.cam_x = check_f32_edit(app, doc.cam_x, sa.number_drag_f32("sc_cx", "Camera X", doc.cam_x, 0.1.to_f32, -2000.0.to_f32, 2000.0.to_f32))
+      doc.cam_y = check_f32_edit(app, doc.cam_y, sa.number_drag_f32("sc_cy", "Camera Y", doc.cam_y, 0.1.to_f32, -2000.0.to_f32, 2000.0.to_f32))
+      doc.cam_zoom = check_f32_edit(app, doc.cam_zoom, sa.number_drag_f32("sc_cz", "Zoom", doc.cam_zoom, 0.05.to_f32, 0.1.to_f32, 16.0.to_f32))
+      doc.cam_rotation = check_f32_edit(app, doc.cam_rotation, sa.number_drag_f32("sc_cr", "Rotation", doc.cam_rotation, 0.02.to_f32, -6.28.to_f32, 6.28.to_f32))
+    end
+
+    if sa.tree_node("sc_lt2d", "2D Lighting & Bloom", 0, true)
+      doc.has_lighting2d = true
+      doc.light_enabled = check_bool_edit(app, doc.light_enabled, sa.checkbox("Enable 2D Lighting", doc.light_enabled))
+      doc.ambient_intensity = check_f32_edit(app, doc.ambient_intensity, sa.number_drag_f32("sc_ambi", "Ambient Intensity", doc.ambient_intensity, 0.02.to_f32, 0.0.to_f32, 4.0.to_f32))
+      doc.bloom_enabled = check_bool_edit(app, doc.bloom_enabled, sa.checkbox("Enable Bloom", doc.bloom_enabled))
+      doc.bloom_intensity = check_f32_edit(app, doc.bloom_intensity, sa.number_drag_f32("sc_blmi", "Bloom Intensity", doc.bloom_intensity, 0.02.to_f32, 0.0.to_f32, 4.0.to_f32))
+      doc.bloom_threshold = check_f32_edit(app, doc.bloom_threshold, sa.number_drag_f32("sc_blmt", "Bloom Threshold", doc.bloom_threshold, 0.02.to_f32, 0.0.to_f32, 2.0.to_f32))
+    end
+
+    if sa.tree_node("sc_clr2d", "Clear Color", 0, true)
+      doc.has_clear_color = true
+      doc.clear_color = check_color_edit(app, doc.clear_color, sa.color_picker("sc_clear", doc.clear_color))
+    end
+  else
+    if sa.tree_node("sc_cam3d", "3D Camera", 0, true)
+      doc.has_camera3d = true
+      doc.cam3d_pos_x = check_f32_edit(app, doc.cam3d_pos_x, sa.number_drag_f32("c3_px", "Cam Pos X", doc.cam3d_pos_x, 0.2.to_f32, -5000.0.to_f32, 5000.0.to_f32))
+      doc.cam3d_pos_y = check_f32_edit(app, doc.cam3d_pos_y, sa.number_drag_f32("c3_py", "Cam Pos Y", doc.cam3d_pos_y, 0.2.to_f32, -5000.0.to_f32, 5000.0.to_f32))
+      doc.cam3d_pos_z = check_f32_edit(app, doc.cam3d_pos_z, sa.number_drag_f32("c3_pz", "Cam Pos Z", doc.cam3d_pos_z, 0.2.to_f32, -5000.0.to_f32, 5000.0.to_f32))
+      doc.cam3d_target_x = check_f32_edit(app, doc.cam3d_target_x, sa.number_drag_f32("c3_tx", "Target X", doc.cam3d_target_x, 0.2.to_f32, -5000.0.to_f32, 5000.0.to_f32))
+      doc.cam3d_target_y = check_f32_edit(app, doc.cam3d_target_y, sa.number_drag_f32("c3_ty", "Target Y", doc.cam3d_target_y, 0.2.to_f32, -5000.0.to_f32, 5000.0.to_f32))
+      doc.cam3d_target_z = check_f32_edit(app, doc.cam3d_target_z, sa.number_drag_f32("c3_tz", "Target Z", doc.cam3d_target_z, 0.2.to_f32, -5000.0.to_f32, 5000.0.to_f32))
+      doc.cam3d_fov = check_f32_edit(app, doc.cam3d_fov, sa.number_drag_f32("c3_fov", "FOV (deg)", doc.cam3d_fov, 0.5.to_f32, 25.0.to_f32, 110.0.to_f32))
+    end
+
+    if sa.tree_node("sc_env3d", "3D Sun & Environment", 0, true)
+      if !doc.has_sun_obj and !doc.has_env_obj
+        doc.has_sun_obj = true
+      end
+      doc.cam3d_has_sky_env = true
+      doc.env_sun_dx = check_f32_edit(app, doc.env_sun_dx, sa.number_drag_f32("sn_dx", "Sun Dir X", doc.env_sun_dx, 0.02.to_f32, -1.0.to_f32, 1.0.to_f32))
+      doc.env_sun_dy = check_f32_edit(app, doc.env_sun_dy, sa.number_drag_f32("sn_dy", "Sun Dir Y", doc.env_sun_dy, 0.02.to_f32, -1.0.to_f32, 1.0.to_f32))
+      doc.env_sun_dz = check_f32_edit(app, doc.env_sun_dz, sa.number_drag_f32("sn_dz", "Sun Dir Z", doc.env_sun_dz, 0.02.to_f32, -1.0.to_f32, 1.0.to_f32))
+      doc.env_sun_intensity = check_f32_edit(app, doc.env_sun_intensity, sa.number_drag_f32("sn_int", "Sun Intensity", doc.env_sun_intensity, 0.05.to_f32, 0.0.to_f32, 20.0.to_f32))
+      doc.env_fog_density = check_f32_edit(app, doc.env_fog_density, sa.number_drag_f32("sn_fog", "Fog Density", doc.env_fog_density, 0.0005.to_f32, 0.0.to_f32, 0.1.to_f32))
+      sa.muted_label("Sky Zenith Color:")
+      doc.env_sky_top = check_color_edit(app, doc.env_sky_top, sa.color_picker("sky_top_c", doc.env_sky_top))
+      sa.muted_label("Sky Horizon Color:")
+      doc.env_sky_horizon = check_color_edit(app, doc.env_sky_horizon, sa.color_picker("sky_hor_c", doc.env_sky_horizon))
+    end
+  end
+end
+
+priv def render_right_inspector_pane(u: Ui, app: EditorApp) -> Void
+  pane_bounds = u.current_layout().bounds
+  app.last_inspector_rect = pane_bounds
+
+  u.panel("Inspector", pane_bounds.h) do |p|
+    itabs: Array[String] = ["Entity", "Scene"]
+    app.inspector_tab = p.tabs(itabs, app.inspector_tab)
+
+    lf = p.current_layout()
+    rem_h = (lf.bounds.y + lf.bounds.h) - lf.cursor_y
+    if rem_h < 48
+      rem_h = 48
+    end
+
+    p.scroll_area("right_inspector_scroll", 0, rem_h) do |sa|
+      if app.inspector_tab == 0
+        if app.selected_idx >= 0 and app.selected_idx < app.doc.entities.len.to_i32
+          ent = app.doc.entities[app.selected_idx.to_usize]
+          render_entity_inspector(sa, app, ent, app.selected_idx)
+        else
+          sa.muted_label("No entity selected.")
+          if sa.accent_button("+ Add Entity")
+            app.add_preset_action("auto")
+          end
+        end
+      else
+        render_scene_inspector(sa, app)
+      end
+    end
+  end
+end
+
+priv def render_bottom_pane(u: Ui, app: EditorApp) -> Void
+  pane_bounds = u.current_layout().bounds
+  app.last_bottom_rect = pane_bounds
+
+  if app.toast_active
+    if app.toast_frames_left > 0
+      app.toast_frames_left = app.toast_frames_left - 1
+      if app.toast_frames_left == 0
+        app.toast_active = false
+      end
+    end
+    if pane_bounds.h >= 108
+      if u.toast(app.toast_msg, app.toast_kind)
+        app.toast_active = false
+      end
+    end
+  end
+
+  lf0 = u.current_layout()
+  rem_panel_h = (lf0.bounds.y + lf0.bounds.h) - lf0.cursor_y
+  if rem_panel_h < 56
+    rem_panel_h = 56
+  end
+
+  u.panel("", rem_panel_h) do |p|
+    p.hstack(28, 8) do |hdr|
+      if hdr.compact_button("Console (#{app.logs.len})")
+        app.bottom_tab = 0
+      end
+      if hdr.compact_button("Scene JSON")
+        app.bottom_tab = 1
+        if app.json_cache_dirty or app.json_preview.len == 0
+          app.refresh_json_preview()
+        end
+      end
+      if app.bottom_tab == 0
+        if hdr.compact_button("Clear")
+          app.logs = Array[String].new()
+          app.log_info("Console cleared")
+        end
+      else
+        if hdr.compact_button("Refresh JSON")
+          app.refresh_json_preview()
+        end
+        if hdr.compact_button("Apply JSON")
+          match sd.parse_scene_json_str(app.json_preview, app.doc.file_path)
+          when .ok(parsed)
+            parsed.dirty = true
+            app.set_document(parsed)
+            app.log_ok("Applied live JSON edits to scene")
+            app.notify("Applied JSON edits", ToastKind.success)
+          when .err(e)
+            app.log_err("Invalid JSON: #{e}")
+            app.notify("JSON parse error: #{e}", ToastKind.error)
+          end
+        end
+      end
+      hdr.muted_label("Backend: #{app.backend_label}  |  Project: #{app.doc.project_name}")
+    end
+
+    lf = p.current_layout()
+    body_h = (lf.bounds.y + lf.bounds.h) - lf.cursor_y
+    if body_h < 48
+      body_h = 48
+    end
+
+    if app.bottom_tab == 0
+      p.scroll_area("console_log_scroll", 0, body_h) do |sa|
+        li: Usize = 0
+        while li < app.logs.len
+          line = app.logs[li]
+          col = sa.theme.text_muted
+          if str.starts_with(line, "[OK]")
+            col = sa.theme.success
+          elsif str.starts_with(line, "[WARN]")
+            col = sa.theme.warning
+          elsif str.starts_with(line, "[ERR]")
+            col = sa.theme.danger
+          end
+          lr = sa.allocate(0, 18)
+          canvas_draw_text_px(&sa.canvas, lr.x + 4, lr.y + 1, line, 12, false, col)
+          li += 1
+        end
+      end
+    else
+      if app.json_cache_dirty or app.json_preview.len == 0
+        app.refresh_json_preview()
+      end
+      app.json_preview = p.multiline_text_input("scene_json_editor", app.json_preview, body_h, true)
+    end
+  end
+end
+
+def render_editor_frame(u: Ui, app: EditorApp, dt_sec: F32) -> Bool
+  if app.vp_state.playing
+    vc.step_play_preview(app.vp_state, app.doc, dt_sec)
+  end
+
+  render_menubar_and_toolbar(u, app)
+
+  _ = u.split_v(
+    "editor_main_vsplit",
+    0,
+    0.72.to_f32,
+    0.38.to_f32,
+    0.88.to_f32,
+    fn() -> Void do
+      _ = u.split_h(
+        "editor_left_hsplit",
+        0,
+        0.22.to_f32,
+        0.14.to_f32,
+        0.42.to_f32,
+        fn() -> Void do
+          render_left_pane(u, app)
+        end,
+        fn() -> Void do
+          _ = u.split_h(
+            "editor_right_hsplit",
+            0,
+            0.67.to_f32,
+            0.35.to_f32,
+            0.85.to_f32,
+            fn() -> Void do
+              render_center_viewport_pane(u, app)
+            end,
+            fn() -> Void do
+              render_right_inspector_pane(u, app)
+            end
+          )
+        end
+      )
+    end,
+    fn() -> Void do
+      render_bottom_pane(u, app)
+    end
+  )
+
+  app.vp_state.playing
+end

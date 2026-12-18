@@ -1,0 +1,632 @@
+import json
+import math
+import path
+import result
+import str
+
+import bytes_io
+import png_wav
+
+class PbrMaterial
+  base_color: Array[I64]
+  emissive_color: Array[I64]
+  metallic: F32
+  roughness: F32
+  emissive_intensity: F32
+  alpha_cutoff: F32
+  uv_scale_x: F32
+  uv_scale_y: F32
+  surface_type: U8
+  double_sided: Bool
+  alpha_mode: U8
+
+  def initialize()
+    @base_color = [215, 215, 215, 255]
+    @emissive_color = [0, 0, 0, 255]
+    @metallic = 0.05.to_f32
+    @roughness = 0.65.to_f32
+    @emissive_intensity = 0.0.to_f32
+    @alpha_cutoff = 0.5.to_f32
+    @uv_scale_x = 1.0.to_f32
+    @uv_scale_y = 1.0.to_f32
+    @surface_type = 0
+    @double_sided = false
+    @alpha_mode = 0
+  end
+end
+
+def resolve_surface_type(s: String) -> U8
+  k = str.to_lower(str.trim(s))
+  if k == "asphalt" return 0 end
+  if k == "dirt" return 1 end
+  if k == "grass" return 2 end
+  if k == "wood" return 3 end
+  if k == "metal" return 4 end
+  if k == "water" return 5 end
+  0
+end
+
+# Write OsmiumMaterialPbr (52 bytes) matching native/h_engine/vk_renderer_3d expectations.
+def write_material_pbr(w: ByteWriter, mat: PbrMaterial) -> Void
+  w.write_rgba8(mat.base_color)
+  w.write_rgba8(mat.emissive_color)
+  w.write_f32_le(mat.metallic)
+  w.write_f32_le(mat.roughness)
+  w.write_f32_le(mat.emissive_intensity)
+  w.write_f32_le(mat.alpha_cutoff)
+  w.write_f32_le(mat.uv_scale_x)
+  w.write_f32_le(mat.uv_scale_y)
+  w.write_u32_le(0)
+  w.write_u32_le(0)
+  w.write_u32_le(0)
+  w.write_u32_le(0)
+  w.write_u8(mat.surface_type)
+  w.write_bool_u8(mat.double_sided)
+  w.write_u8(mat.alpha_mode)
+  w.write_u8(0)
+end
+
+class Vertex3D
+  px: F32
+  py: F32
+  pz: F32
+  nx: F32
+  ny: F32
+  nz: F32
+  tx: F32
+  ty: F32
+  tz: F32
+  tw: F32
+  u: F32
+  v: F32
+
+  def initialize(
+    @px: F32, @py: F32, @pz: F32,
+    @nx: F32, @ny: F32, @nz: F32,
+    @tx: F32, @ty: F32, @tz: F32, @tw: F32,
+    @u: F32, @v: F32
+  )
+  end
+end
+
+def write_omesh(
+  out_path: String,
+  verts: Array[Vertex3D],
+  indices: Array[U32],
+  mat: PbrMaterial,
+  albedo_path: String = "",
+  normal_path: String = "",
+  mr_path: String = ""
+) -> Result[String, String]
+  if verts.len == 0 or indices.len == 0
+    return Result[String, String].err("cannot write empty mesh '#{out_path}' (vertices=#{verts.len}, indices=#{indices.len})")
+  end
+  w = bytes_io.ByteWriter.new()
+  w.write_ascii("ORMS")
+  w.write_u32_le(1)
+  w.write_u32_le(verts.len.to_u32)
+  w.write_u32_le(indices.len.to_u32)
+  write_material_pbr(w, mat)
+  w.write_str16_le(albedo_path)
+  w.write_str16_le(normal_path)
+  w.write_str16_le(mr_path)
+
+  vi: Usize = 0
+  while vi < verts.len
+    vx = verts[vi]
+    w.write_f32_le(vx.px)
+    w.write_f32_le(vx.py)
+    w.write_f32_le(vx.pz)
+    w.write_f32_le(vx.nx)
+    w.write_f32_le(vx.ny)
+    w.write_f32_le(vx.nz)
+    w.write_f32_le(vx.tx)
+    w.write_f32_le(vx.ty)
+    w.write_f32_le(vx.tz)
+    w.write_f32_le(vx.tw)
+    w.write_f32_le(vx.u)
+    w.write_f32_le(vx.v)
+    vi += 1
+  end
+
+  ii: Usize = 0
+  while ii < indices.len
+    w.write_u32_le(indices[ii])
+    ii += 1
+  end
+
+  _ = bytes_io.write_bytes_checked(out_path, w.as_slice())?
+  Result[String, String].ok(out_path)
+end
+
+def add_box_part(
+  verts: Array[Vertex3D],
+  inds: Array[U32],
+  cx: F64, cy: F64, cz: F64,
+  hx: F64, hy: F64, hz: F64
+) -> Void
+  x0 = (cx - hx).to_f32; x1 = (cx + hx).to_f32
+  y0 = (cy - hy).to_f32; y1 = (cy + hy).to_f32
+  z0 = (cz - hz).to_f32; z1 = (cz + hz).to_f32
+  f0 = 0.0.to_f32; f1 = 1.0.to_f32; fn1 = -1.0.to_f32
+
+  # +Z front
+  b = verts.len.to_u32
+  verts.push(Vertex3D.new(x0, y0, z1, f0, f0, f1, f1, f0, f0, f1, f0, f0))
+  verts.push(Vertex3D.new(x1, y0, z1, f0, f0, f1, f1, f0, f0, f1, f1, f0))
+  verts.push(Vertex3D.new(x1, y1, z1, f0, f0, f1, f1, f0, f0, f1, f1, f1))
+  verts.push(Vertex3D.new(x0, y1, z1, f0, f0, f1, f1, f0, f0, f1, f0, f1))
+  inds.push(b); inds.push(b + 1); inds.push(b + 2); inds.push(b); inds.push(b + 2); inds.push(b + 3)
+
+  # -Z back
+  b = verts.len.to_u32
+  verts.push(Vertex3D.new(x1, y0, z0, f0, f0, fn1, fn1, f0, f0, f1, f0, f0))
+  verts.push(Vertex3D.new(x0, y0, z0, f0, f0, fn1, fn1, f0, f0, f1, f1, f0))
+  verts.push(Vertex3D.new(x0, y1, z0, f0, f0, fn1, fn1, f0, f0, f1, f1, f1))
+  verts.push(Vertex3D.new(x1, y1, z0, f0, f0, fn1, fn1, f0, f0, f1, f0, f1))
+  inds.push(b); inds.push(b + 1); inds.push(b + 2); inds.push(b); inds.push(b + 2); inds.push(b + 3)
+
+  # +Y top
+  b = verts.len.to_u32
+  verts.push(Vertex3D.new(x0, y1, z1, f0, f1, f0, f1, f0, f0, f1, f0, f0))
+  verts.push(Vertex3D.new(x1, y1, z1, f0, f1, f0, f1, f0, f0, f1, f1, f0))
+  verts.push(Vertex3D.new(x1, y1, z0, f0, f1, f0, f1, f0, f0, f1, f1, f1))
+  verts.push(Vertex3D.new(x0, y1, z0, f0, f1, f0, f1, f0, f0, f1, f0, f1))
+  inds.push(b); inds.push(b + 1); inds.push(b + 2); inds.push(b); inds.push(b + 2); inds.push(b + 3)
+
+  # -Y bottom
+  b = verts.len.to_u32
+  verts.push(Vertex3D.new(x0, y0, z0, f0, fn1, f0, f1, f0, f0, f1, f0, f0))
+  verts.push(Vertex3D.new(x1, y0, z0, f0, fn1, f0, f1, f0, f0, f1, f1, f0))
+  verts.push(Vertex3D.new(x1, y0, z1, f0, fn1, f0, f1, f0, f0, f1, f1, f1))
+  verts.push(Vertex3D.new(x0, y0, z1, f0, fn1, f0, f1, f0, f0, f1, f0, f1))
+  inds.push(b); inds.push(b + 1); inds.push(b + 2); inds.push(b); inds.push(b + 2); inds.push(b + 3)
+
+  # +X right
+  b = verts.len.to_u32
+  verts.push(Vertex3D.new(x1, y0, z1, f1, f0, f0, f0, f0, fn1, f1, f0, f0))
+  verts.push(Vertex3D.new(x1, y0, z0, f1, f0, f0, f0, f0, fn1, f1, f1, f0))
+  verts.push(Vertex3D.new(x1, y1, z0, f1, f0, f0, f0, f0, fn1, f1, f1, f1))
+  verts.push(Vertex3D.new(x1, y1, z1, f1, f0, f0, f0, f0, fn1, f1, f0, f1))
+  inds.push(b); inds.push(b + 1); inds.push(b + 2); inds.push(b); inds.push(b + 2); inds.push(b + 3)
+
+  # -X left
+  b = verts.len.to_u32
+  verts.push(Vertex3D.new(x0, y0, z0, fn1, f0, f0, f0, f0, f1, f1, f0, f0))
+  verts.push(Vertex3D.new(x0, y0, z1, fn1, f0, f0, f0, f0, f1, f1, f1, f0))
+  verts.push(Vertex3D.new(x0, y1, z1, fn1, f0, f0, f0, f0, f1, f1, f1, f1))
+  verts.push(Vertex3D.new(x0, y1, z0, fn1, f0, f0, f0, f0, f1, f1, f0, f1))
+  inds.push(b); inds.push(b + 1); inds.push(b + 2); inds.push(b); inds.push(b + 2); inds.push(b + 3)
+end
+
+def generate_sample_meshes_3d(assets_dir: String) -> Result[Array[String], String]
+  mesh_dir = path.join(assets_dir, "meshes")
+  _ = bytes_io.mkdir_p(mesh_dir)?
+  out = Array[String].new()
+
+  # Car
+  verts = Array[Vertex3D].new()
+  inds = Array[U32].new()
+  add_box_part(verts, inds, 0.0, 0.0, 0.0, 0.95, 0.32, 2.25)
+  add_box_part(verts, inds, 0.0, 0.50, -0.18, 0.78, 0.24, 1.02)
+  add_box_part(verts, inds, 0.0, 0.42, 1.88, 0.86, 0.06, 0.16)
+  m_car = PbrMaterial.new()
+  m_car.base_color = [215, 58, 48, 255]
+  m_car.metallic = 0.45.to_f32
+  m_car.roughness = 0.28.to_f32
+  m_car.surface_type = 4
+  p_car = path.join(mesh_dir, "sandbox_car.omesh")
+  _ = write_omesh(p_car, verts, inds, m_car)?
+  out.push(p_car)
+
+  # Streetlight
+  verts = Array[Vertex3D].new()
+  inds = Array[U32].new()
+  add_box_part(verts, inds, 0.0, 0.25, 0.0, 0.24, 0.25, 0.24)
+  add_box_part(verts, inds, 0.0, 3.25, 0.0, 0.10, 3.0, 0.10)
+  add_box_part(verts, inds, 0.85, 6.18, 0.0, 0.95, 0.08, 0.12)
+  add_box_part(verts, inds, 1.62, 6.06, 0.0, 0.28, 0.08, 0.20)
+  m_lamp = PbrMaterial.new()
+  m_lamp.base_color = [110, 122, 136, 255]
+  m_lamp.metallic = 0.78.to_f32
+  m_lamp.roughness = 0.35.to_f32
+  m_lamp.surface_type = 4
+  p_lamp = path.join(mesh_dir, "streetlight.omesh")
+  _ = write_omesh(p_lamp, verts, inds, m_lamp)?
+  out.push(p_lamp)
+
+  # Crate
+  verts = Array[Vertex3D].new()
+  inds = Array[U32].new()
+  add_box_part(verts, inds, 0.0, 0.0, 0.0, 0.52, 0.52, 0.52)
+  add_box_part(verts, inds, 0.0, 0.53, 0.0, 0.56, 0.05, 0.56)
+  add_box_part(verts, inds, 0.0, -0.53, 0.0, 0.56, 0.05, 0.56)
+  m_crate = PbrMaterial.new()
+  m_crate.base_color = [188, 138, 86, 255]
+  m_crate.metallic = 0.02.to_f32
+  m_crate.roughness = 0.78.to_f32
+  m_crate.surface_type = 3
+  p_crate = path.join(mesh_dir, "cargo_crate.omesh")
+  _ = write_omesh(p_crate, verts, inds, m_crate)?
+  out.push(p_crate)
+
+  # Barrel
+  verts = Array[Vertex3D].new()
+  inds = Array[U32].new()
+  segs: I32 = 14
+  r = 0.38
+  h = 0.58.to_f32
+  f0 = 0.0.to_f32
+  f1 = 1.0.to_f32
+  pi2 = 6.283185307179586
+  si: I32 = 0
+  while si < segs
+    a0 = (pi2 * si.to_f64) / segs.to_f64
+    a1 = (pi2 * (si + 1).to_f64) / segs.to_f64
+    am = 0.5 * (a0 + a1)
+    x0 = (math.cos_f64(a0) * r).to_f32; z0 = (math.sin_f64(a0) * r).to_f32
+    x1 = (math.cos_f64(a1) * r).to_f32; z1 = (math.sin_f64(a1) * r).to_f32
+    nx = math.cos_f64(am).to_f32; nz = math.sin_f64(am).to_f32
+    u0 = (si.to_f64 / segs.to_f64).to_f32
+    u1 = ((si + 1).to_f64 / segs.to_f64).to_f32
+    base = verts.len.to_u32
+    verts.push(Vertex3D.new(x0, 0.0.to_f32 - h, z0, nx, f0, nz, 0.0.to_f32 - nz, f0, nx, f1, u0, f0))
+    verts.push(Vertex3D.new(x1, 0.0.to_f32 - h, z1, nx, f0, nz, 0.0.to_f32 - nz, f0, nx, f1, u1, f0))
+    verts.push(Vertex3D.new(x1, h, z1, nx, f0, nz, 0.0.to_f32 - nz, f0, nx, f1, u1, f1))
+    verts.push(Vertex3D.new(x0, h, z0, nx, f0, nz, 0.0.to_f32 - nz, f0, nx, f1, u0, f1))
+    inds.push(base); inds.push(base + 1); inds.push(base + 2)
+    inds.push(base); inds.push(base + 2); inds.push(base + 3)
+
+    top = verts.len.to_u32
+    uh = (0.5 + nx.to_f64 * 0.5).to_f32
+    vh = (0.5 + nz.to_f64 * 0.5).to_f32
+    verts.push(Vertex3D.new(f0, h, f0, f0, f1, f0, f1, f0, f0, f1, 0.5.to_f32, 0.5.to_f32))
+    verts.push(Vertex3D.new(x0, h, z0, f0, f1, f0, f1, f0, f0, f1, uh, vh))
+    verts.push(Vertex3D.new(x1, h, z1, f0, f1, f0, f1, f0, f0, f1, uh, vh))
+    inds.push(top); inds.push(top + 2); inds.push(top + 1)
+    si += 1
+  end
+  m_bar = PbrMaterial.new()
+  m_bar.base_color = [214, 92, 42, 255]
+  m_bar.metallic = 0.55.to_f32
+  m_bar.roughness = 0.42.to_f32
+  m_bar.surface_type = 4
+  p_bar = path.join(mesh_dir, "fuel_barrel.omesh")
+  _ = write_omesh(p_bar, verts, inds, m_bar)?
+  out.push(p_bar)
+
+  Result[Array[String], String].ok(out)
+end
+
+# glTF 2.0 (.glb) -> .omesh importer (multi-primitive, PBR materials, normal generation, strict bounds validation).
+def glb_get_accessor_span(
+  gltf: JsonValue,
+  accs: Array[JsonValue],
+  views: Array[JsonValue],
+  acc_idx: I64,
+  min_elem_bytes: Usize,
+  ctx: String
+) -> Result[GlbAccInfo, String]
+  if acc_idx < 0 or acc_idx.to_usize >= accs.len
+    return Result[GlbAccInfo, String].err("#{ctx}: accessor index #{acc_idx} out of range (0..#{accs.len})")
+  end
+  acc = accs[acc_idx.to_usize]
+  bv_idx = bytes_io.json_opt_i64(acc, "bufferView", -1, "#{ctx} accessor[#{acc_idx}]")?
+  if bv_idx < 0 or bv_idx.to_usize >= views.len
+    return Result[GlbAccInfo, String].err("#{ctx} accessor[#{acc_idx}]: missing or out-of-range bufferView #{bv_idx} (bufferViews.len=#{views.len})")
+  end
+  bv = views[bv_idx.to_usize]
+  cnt = bytes_io.json_opt_i64(acc, "count", 0, "#{ctx} accessor[#{acc_idx}]")?
+  comp_type = bytes_io.json_opt_i64(acc, "componentType", 5126, "#{ctx} accessor[#{acc_idx}]")?
+  acc_off = bytes_io.json_opt_i64(acc, "byteOffset", 0, "#{ctx} accessor[#{acc_idx}]")?
+  bv_off = bytes_io.json_opt_i64(bv, "byteOffset", 0, "#{ctx} bufferView[#{bv_idx}]")?
+  stride = bytes_io.json_opt_i64(bv, "byteStride", 0, "#{ctx} bufferView[#{bv_idx}]")?
+  eff_stride = min_elem_bytes
+  if stride > 0 eff_stride = stride.to_usize end
+  if eff_stride < min_elem_bytes
+    return Result[GlbAccInfo, String].err("#{ctx} bufferView[#{bv_idx}]: byteStride #{eff_stride} < element size #{min_elem_bytes}")
+  end
+  _ = gltf
+  Result[GlbAccInfo, String].ok(GlbAccInfo.new(cnt.to_usize, comp_type, (bv_off + acc_off).to_usize, eff_stride))
+end
+
+class GlbAccInfo
+  count: Usize
+  comp_type: I64
+  base_off: Usize
+  stride: Usize
+
+  def initialize(@count: Usize, @comp_type: I64, @base_off: Usize, @stride: Usize)
+  end
+end
+
+def convert_glb_to_omesh(glb_path: String, out_omesh_path: String) -> Result[JsonValue, String]
+  bytes = bytes_io.read_bytes_checked(glb_path, "provide a valid binary glTF 2.0 (.glb) file")?
+  if bytes.len < 20
+    return Result[JsonValue, String].err("GLB '#{glb_path}': file truncated (#{bytes.len} bytes < 20-byte header)")
+  end
+  r = bytes_io.ByteReader.new(bytes.as_slice, glb_path)
+  magic = r.read_u32_le("magic")?
+  if magic != 0x46546C67
+    return Result[JsonValue, String].err("GLB '#{glb_path}': invalid magic bytes (expected 'glTF' / 0x46546C67; text .gltf files are not binary .glb — export as Binary glTF .glb)")
+  end
+  version = r.read_u32_le("version")?
+  if version != 2
+    return Result[JsonValue, String].err("GLB '#{glb_path}': unsupported glTF version #{version} (expected version 2)")
+  end
+  total_len = r.read_u32_le("totalLength")?.to_usize
+  if total_len > bytes.len or total_len < 20
+    return Result[JsonValue, String].err("GLB '#{glb_path}': declared totalLength #{total_len} invalid for file size #{bytes.len}")
+  end
+
+  json_text = ""
+  has_json = false
+  bin_chunk = Array[U8].new()
+  has_bin = false
+
+  while r.pos + 8 <= total_len
+    clen = r.read_u32_le("chunkLength")?.to_usize
+    ctype = r.read_u32_le("chunkType")?
+    payload = r.read_bytes(clen, "chunkData")?
+    if ctype == 0x4E4F534A
+      json_text = String.from_bytes(payload.ptr, clen)
+      has_json = true
+    elsif ctype == 0x004E4942
+      bi: Usize = 0
+      while bi < clen
+        bin_chunk.push(payload[bi])
+        bi += 1
+      end
+      has_bin = true
+    end
+  end
+
+  if !has_json
+    return Result[JsonValue, String].err("GLB '#{glb_path}': missing JSON chunk (0x4E4F534A)")
+  end
+  if !has_bin
+    return Result[JsonValue, String].err("GLB '#{glb_path}': missing binary BIN chunk (0x004E4942) — external .bin buffers are not supported; pack buffers inside .glb")
+  end
+
+  gltf = bytes_io.json_parse_text_with_context(json_text, "#{glb_path} [JSON chunk]")?
+  meshes_opt = bytes_io.json_opt_arr(gltf, "meshes", glb_path)?
+  if meshes_opt == nil
+    return Result[JsonValue, String].err("GLB '#{glb_path}': scene contains no 'meshes' array")
+  end
+  meshes: Array[JsonValue] = meshes_opt
+  if meshes.len == 0
+    return Result[JsonValue, String].err("GLB '#{glb_path}': 'meshes' array is empty")
+  end
+
+  accs = Array[JsonValue].new()
+  accs_opt = bytes_io.json_opt_arr(gltf, "accessors", glb_path)?
+  if accs_opt != nil accs = accs_opt end
+  views = Array[JsonValue].new()
+  views_opt = bytes_io.json_opt_arr(gltf, "bufferViews", glb_path)?
+  if views_opt != nil views = views_opt end
+  mats = Array[JsonValue].new()
+  mats_opt = bytes_io.json_opt_arr(gltf, "materials", glb_path)?
+  if mats_opt != nil mats = mats_opt end
+
+  mesh0 = meshes[0]
+  prims_opt = bytes_io.json_opt_arr(mesh0, "primitives", "#{glb_path} meshes[0]")?
+  if prims_opt == nil
+    return Result[JsonValue, String].err("GLB '#{glb_path}': meshes[0] has no 'primitives'")
+  end
+  prims: Array[JsonValue] = prims_opt
+  if prims.len == 0
+    return Result[JsonValue, String].err("GLB '#{glb_path}': meshes[0].primitives is empty")
+  end
+
+  all_verts = Array[Vertex3D].new()
+  all_inds = Array[U32].new()
+  mat_out = PbrMaterial.new()
+  parsed_mat = false
+  bin_r = bytes_io.ByteReader.new(bin_chunk.as_slice, "#{glb_path} [BIN chunk]")
+
+  pi: Usize = 0
+  while pi < prims.len
+    prim = prims[pi]
+    pctx = "#{glb_path} meshes[0].primitives[#{pi}]"
+    mode = bytes_io.json_opt_i64(prim, "mode", 4, pctx)?
+    if mode != 4
+      return Result[JsonValue, String].err("#{pctx}: unsupported primitive mode #{mode} (only TRIANGLES=4 is supported; triangulate mesh on export)")
+    end
+    attrs_opt = bytes_io.json_opt_obj(prim, "attributes", pctx)?
+    if attrs_opt == nil
+      return Result[JsonValue, String].err("#{pctx}: missing 'attributes' object")
+    end
+    attrs: JsonValue = attrs_opt
+    pos_idx = bytes_io.json_opt_i64(attrs, "POSITION", -1, "#{pctx}.attributes")?
+    if pos_idx < 0
+      return Result[JsonValue, String].err("#{pctx}: primitive is missing required POSITION attribute")
+    end
+    pos_info = glb_get_accessor_span(gltf, accs, views, pos_idx, 12, pctx)?
+    if pos_info.comp_type != 5126
+      return Result[JsonValue, String].err("#{pctx}: POSITION accessor componentType=#{pos_info.comp_type} unsupported (expected FLOAT=5126)")
+    end
+    vcount = pos_info.count
+    if vcount > 0
+      nrm_idx = bytes_io.json_opt_i64(attrs, "NORMAL", -1, "#{pctx}.attributes")?
+      has_nrm = nrm_idx >= 0
+      nrm_info = GlbAccInfo.new(0, 5126, 0, 12)
+      if has_nrm nrm_info = glb_get_accessor_span(gltf, accs, views, nrm_idx, 12, pctx)? end
+
+      uv_idx = bytes_io.json_opt_i64(attrs, "TEXCOORD_0", -1, "#{pctx}.attributes")?
+      has_uv = uv_idx >= 0
+      uv_info = GlbAccInfo.new(0, 5126, 0, 8)
+      if has_uv uv_info = glb_get_accessor_span(gltf, accs, views, uv_idx, 8, pctx)? end
+
+      tan_idx = bytes_io.json_opt_i64(attrs, "TANGENT", -1, "#{pctx}.attributes")?
+      has_tan = tan_idx >= 0
+      tan_info = GlbAccInfo.new(0, 5126, 0, 16)
+      if has_tan tan_info = glb_get_accessor_span(gltf, accs, views, tan_idx, 16, pctx)? end
+
+      if !parsed_mat
+        mat_idx = bytes_io.json_opt_i64(prim, "material", -1, pctx)?
+        if mat_idx >= 0 and mat_idx.to_usize < mats.len
+          gm = mats[mat_idx.to_usize]
+          mctx = "#{glb_path} materials[#{mat_idx}]"
+          pbr_opt = bytes_io.json_opt_obj(gm, "pbrMetallicRoughness", mctx)?
+          if pbr_opt != nil
+            pbr: JsonValue = pbr_opt
+            bcf = bytes_io.json_opt_f64_arr(pbr, "baseColorFactor", 4, [0.85, 0.85, 0.85, 1.0], mctx)?
+            mat_out.base_color = [
+              math.clamp_i64((bcf[0] * 255.0).to_i64, 0, 255),
+              math.clamp_i64((bcf[1] * 255.0).to_i64, 0, 255),
+              math.clamp_i64((bcf[2] * 255.0).to_i64, 0, 255),
+              math.clamp_i64((bcf[3] * 255.0).to_i64, 0, 255)
+            ]
+            mat_out.metallic = bytes_io.json_opt_f64(pbr, "metallicFactor", 0.05, mctx)?.to_f32
+            mat_out.roughness = bytes_io.json_opt_f64(pbr, "roughnessFactor", 0.65, mctx)?.to_f32
+          end
+          em = bytes_io.json_opt_f64_arr(gm, "emissiveFactor", 3, [0.0, 0.0, 0.0], mctx)?
+          mat_out.emissive_color = [
+            math.clamp_i64((em[0] * 255.0).to_i64, 0, 255),
+            math.clamp_i64((em[1] * 255.0).to_i64, 0, 255),
+            math.clamp_i64((em[2] * 255.0).to_i64, 0, 255),
+            255
+          ]
+          if em[0] > 0.0 or em[1] > 0.0 or em[2] > 0.0
+            mat_out.emissive_intensity = 1.0.to_f32
+          end
+          mat_out.double_sided = bytes_io.json_opt_bool(gm, "doubleSided", false, mctx)?
+          mat_out.alpha_cutoff = bytes_io.json_opt_f64(gm, "alphaCutoff", 0.5, mctx)?.to_f32
+          am_str = bytes_io.json_opt_str(gm, "alphaMode", "OPAQUE", mctx)?
+          if am_str == "MASK"
+            mat_out.alpha_mode = 1
+          elsif am_str == "BLEND"
+            mat_out.alpha_mode = 2
+          else
+            mat_out.alpha_mode = 0
+          end
+          parsed_mat = true
+        end
+      end
+
+      base_vertex = all_verts.len.to_u32
+      vi: Usize = 0
+      while vi < vcount
+        poff = pos_info.base_off + vi * pos_info.stride
+        px = bin_r.read_f32_le_at(poff + 0, "POSITION.x")?
+        py = bin_r.read_f32_le_at(poff + 4, "POSITION.y")?
+        pz = bin_r.read_f32_le_at(poff + 8, "POSITION.z")?
+
+        nx: F32 = 0.0.to_f32; ny: F32 = 0.0.to_f32; nz: F32 = 0.0.to_f32
+        if has_nrm
+          ny = 1.0.to_f32
+          if vi < nrm_info.count
+            noff = nrm_info.base_off + vi * nrm_info.stride
+            nx = bin_r.read_f32_le_at(noff + 0, "NORMAL.x")?
+            ny = bin_r.read_f32_le_at(noff + 4, "NORMAL.y")?
+            nz = bin_r.read_f32_le_at(noff + 8, "NORMAL.z")?
+          end
+        end
+
+        u: F32 = 0.0.to_f32; v: F32 = 0.0.to_f32
+        if has_uv and vi < uv_info.count and uv_info.comp_type == 5126
+          uoff = uv_info.base_off + vi * uv_info.stride
+          u = bin_r.read_f32_le_at(uoff + 0, "TEXCOORD_0.u")?
+          v = bin_r.read_f32_le_at(uoff + 4, "TEXCOORD_0.v")?
+        end
+
+        tx: F32 = 1.0.to_f32; ty: F32 = 0.0.to_f32; tz: F32 = 0.0.to_f32; tw: F32 = 1.0.to_f32
+        if has_tan and vi < tan_info.count and tan_info.comp_type == 5126
+          toff = tan_info.base_off + vi * tan_info.stride
+          tx = bin_r.read_f32_le_at(toff + 0, "TANGENT.x")?
+          ty = bin_r.read_f32_le_at(toff + 4, "TANGENT.y")?
+          tz = bin_r.read_f32_le_at(toff + 8, "TANGENT.z")?
+          tw = bin_r.read_f32_le_at(toff + 12, "TANGENT.w")?
+        end
+
+        all_verts.push(Vertex3D.new(px, py, pz, nx, ny, nz, tx, ty, tz, tw, u, v))
+        vi += 1
+      end
+
+      prim_inds_start = all_inds.len
+      ind_idx = bytes_io.json_opt_i64(prim, "indices", -1, pctx)?
+      if ind_idx >= 0
+        if ind_idx.to_usize >= accs.len
+          return Result[JsonValue, String].err("#{pctx}: indices accessor #{ind_idx} out of range")
+        end
+        ia = accs[ind_idx.to_usize]
+        icomp = bytes_io.json_opt_i64(ia, "componentType", 5123, "#{pctx}.indices")?
+        elem_b: Usize = 2
+        if icomp == 5121 elem_b = 1
+        elsif icomp == 5125 elem_b = 4
+        elsif icomp != 5123
+          return Result[JsonValue, String].err("#{pctx}: unsupported index componentType #{icomp} (supported: u8=5121, u16=5123, u32=5125)")
+        end
+        i_info = glb_get_accessor_span(gltf, accs, views, ind_idx, elem_b, pctx)?
+        ii: Usize = 0
+        while ii < i_info.count
+          ioff = i_info.base_off + ii * i_info.stride
+          val: U32 = 0
+          if icomp == 5121
+            val = bin_r.read_u8_at(ioff, "index[u8]")?.to_u32
+          elsif icomp == 5123
+            val = bin_r.read_u16_le_at(ioff, "index[u16]")?.to_u32
+          else
+            val = bin_r.read_u32_le_at(ioff, "index[u32]")?
+          end
+          if val.to_usize >= vcount
+            return Result[JsonValue, String].err("#{pctx}: index #{val} out of bounds for primitive vertex count #{vcount}")
+          end
+          all_inds.push(base_vertex + val)
+          ii += 1
+        end
+      else
+        vi = 0
+        while vi < vcount
+          all_inds.push(base_vertex + vi.to_u32)
+          vi += 1
+        end
+      end
+
+      if !has_nrm
+        ti = prim_inds_start
+        while ti + 2 < all_inds.len
+          i0 = all_inds[ti + 0].to_usize
+          i1 = all_inds[ti + 1].to_usize
+          i2 = all_inds[ti + 2].to_usize
+          v0 = all_verts[i0]
+          v1 = all_verts[i1]
+          v2 = all_verts[i2]
+          e1x = (v1.px - v0.px).to_f64; e1y = (v1.py - v0.py).to_f64; e1z = (v1.pz - v0.pz).to_f64
+          e2x = (v2.px - v0.px).to_f64; e2y = (v2.py - v0.py).to_f64; e2z = (v2.pz - v0.pz).to_f64
+          fnx = (e1y * e2z - e1z * e2y).to_f32
+          fny = (e1z * e2x - e1x * e2z).to_f32
+          fnz = (e1x * e2y - e1y * e2x).to_f32
+          all_verts[i0].nx = v0.nx + fnx; all_verts[i0].ny = v0.ny + fny; all_verts[i0].nz = v0.nz + fnz
+          all_verts[i1].nx = v1.nx + fnx; all_verts[i1].ny = v1.ny + fny; all_verts[i1].nz = v1.nz + fnz
+          all_verts[i2].nx = v2.nx + fnx; all_verts[i2].ny = v2.ny + fny; all_verts[i2].nz = v2.nz + fnz
+          ti += 3
+        end
+        vi = base_vertex.to_usize
+        while vi < all_verts.len
+          vx = all_verts[vi]
+          nx = vx.nx.to_f64; ny = vx.ny.to_f64; nz = vx.nz.to_f64
+          len = math.sqrt_f64(nx * nx + ny * ny + nz * nz)
+          if len > 0.000001
+            all_verts[vi].nx = (nx / len).to_f32
+            all_verts[vi].ny = (ny / len).to_f32
+            all_verts[vi].nz = (nz / len).to_f32
+          else
+            all_verts[vi].ny = 1.0.to_f32
+          end
+          vi += 1
+        end
+      end
+    end
+
+    pi += 1
+  end
+
+  _ = write_omesh(out_omesh_path, all_verts, all_inds, mat_out)?
+  fields = Array[json.JsonField].new()
+  fields.push(bytes_io.jf("vertices", json.j_int(all_verts.len.to_i64)))
+  fields.push(bytes_io.jf("indices", json.j_int(all_inds.len.to_i64)))
+  fields.push(bytes_io.jf("primitives", json.j_int(prims.len.to_i64)))
+  fields.push(bytes_io.jf("omesh", json.j_str(out_omesh_path)))
+  Result[JsonValue, String].ok(json.j_obj(fields))
+end

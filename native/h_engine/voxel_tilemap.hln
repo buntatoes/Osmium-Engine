@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Voxel procedural noise, 2D fBM heightfields, and 2D tilemap/camera
+# projection & FNV-1a hashing kernels in @[nogc] H
+# (replaces math/noise kernels in voxel_world.cpp and tilemap_2d.cpp).
+
+import "math_3d"
+
+extern "C" def osm_tm_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8] = "memset"
+
+@[nogc]
+@[export("osmium_h_voxel_hash2d")]
+def osmium_h_voxel_hash2d(x: I32, z: I32, seed: U32) -> F32
+  h: U32 = bitcast[U32](x) * 374761393 + bitcast[U32](z) * 668265263 + seed * 2246822519
+  h = (h ^ (h >> 13)) * 1274126177
+  h = h ^ (h >> 16)
+  (h & 0x00FFFFFF).to_f32 / 16777216.0.to_f32
+end
+
+@[nogc]
+def osm_voxel_value_noise_2d(x: F32, z: F32, seed: U32) -> F32
+  ix = osm_floorf(x).to_i32
+  iz = osm_floorf(z).to_i32
+  fx = x - ix.to_f32
+  fz = z - iz.to_f32
+  ux = fx * fx * (3.0.to_f32 - 2.0.to_f32 * fx)
+  uz = fz * fz * (3.0.to_f32 - 2.0.to_f32 * fz)
+  a = osmium_h_voxel_hash2d(ix, iz, seed)
+  b = osmium_h_voxel_hash2d(ix + 1, iz, seed)
+  c = osmium_h_voxel_hash2d(ix, iz + 1, seed)
+  d = osmium_h_voxel_hash2d(ix + 1, iz + 1, seed)
+  ab = a + (b - a) * ux
+  cd = c + (d - c) * ux
+  ab + (cd - ab) * uz
+end
+
+@[nogc]
+@[export("osmium_h_voxel_fbm2d")]
+def osmium_h_voxel_fbm2d(x: F32, z: F32, seed: U32) -> F32
+  sum: F32 = 0.0.to_f32
+  amp: F32 = 0.5.to_f32
+  freq: F32 = 1.0.to_f32
+  oct: U32 = 0
+  while oct < 4
+    sum += osm_voxel_value_noise_2d(x * freq, z * freq, seed + oct * 101) * amp
+    freq = freq * 2.02.to_f32
+    amp = amp * 0.5.to_f32
+    oct += 1
+  end
+  sum
+end
+
+@[nogc]
+@[export("osmium_h_tile_hash")]
+def osmium_h_tile_hash(tiles: Ptr[I32]?, count: Usize) -> U64
+  h: U64 = 14695981039346656037
+  if tiles == nil or count == 0
+    return h
+  end
+  tp: Ptr[I32] = tiles
+  i: Usize = 0
+  while i < count
+    u = bitcast[U32](tp[i]).to_u64
+    h = (h ^ u) * 1099511628211
+    i += 1
+  end
+  h
+end
+
+@[nogc]
+@[export("osmium_h_camera_frustum_2d")]
+def osmium_h_camera_frustum_2d(
+  cam_x: F32, cam_y: F32, cam_zoom: F32, cam_rot: F32,
+  vp_w: U32, vp_h: U32,
+  out_min_x: Ptr[F32]?, out_min_y: Ptr[F32]?,
+  out_max_x: Ptr[F32]?, out_max_y: Ptr[F32]?
+) -> Void
+  aspect: F32 = 16.0.to_f32 / 9.0.to_f32
+  if vp_h > 0
+    aspect = vp_w.to_f32 / vp_h.to_f32
+  end
+  half_h = 5.0.to_f32 / osm_f32_max(cam_zoom, 0.05.to_f32)
+  half_w = half_h * aspect
+  c = osm_fabsf(osm_cosf(cam_rot))
+  s = osm_fabsf(osm_sinf(cam_rot))
+  ext_x = c * half_w + s * half_h
+  ext_y = s * half_w + c * half_h
+  if out_min_x != nil out_min_x.* = cam_x - ext_x end
+  if out_max_x != nil out_max_x.* = cam_x + ext_x end
+  if out_min_y != nil out_min_y.* = cam_y - ext_y end
+  if out_max_y != nil out_max_y.* = cam_y + ext_y end
+end
+
+@[nogc]
+@[export("osmium_h_build_ortho_2d")]
+def osmium_h_build_ortho_2d(
+  cam_x: F32, cam_y: F32, cam_zoom: F32, cam_rot: F32,
+  vp_w: U32, vp_h: U32, flip_y: U8, out_m: Ptr[F32]?
+) -> Void
+  if out_m == nil
+    return
+  end
+  om: Ptr[F32] = out_m
+  aspect: F32 = 1.0.to_f32
+  if vp_h > 0
+    aspect = vp_w.to_f32 / vp_h.to_f32
+  end
+  half_h = 5.0.to_f32 / osm_f32_max(cam_zoom, 0.05.to_f32)
+  half_w = half_h * aspect
+  sx = 1.0.to_f32 / osm_f32_max(half_w, 0.001.to_f32)
+  y_sign: F32 = 1.0.to_f32
+  if flip_y != 0 y_sign = -1.0.to_f32 end
+  sy = y_sign / osm_f32_max(half_h, 0.001.to_f32)
+  c = osm_cosf(-cam_rot)
+  s = osm_sinf(-cam_rot)
+  tx = -cam_x
+  ty = -cam_y
+  _ = osm_tm_memset(bitcast[Ptr[U8]](om), 0, 64)
+  om[0] = c * sx
+  om[1] = s * sy
+  om[4] = -s * sx
+  om[5] = c * sy
+  om[10] = -0.01.to_f32
+  om[12] = (tx * c - ty * s) * sx
+  om[13] = (tx * s + ty * c) * sy
+  om[14] = 0.5.to_f32
+  om[15] = 1.0.to_f32
+end
+
+@[nogc]
+@[export("osmium_h_build_ui_ortho")]
+def osmium_h_build_ui_ortho(vp_w: U32, vp_h: U32, flip_y: U8, out_m: Ptr[F32]?) -> Void
+  if out_m == nil
+    return
+  end
+  om: Ptr[F32] = out_m
+  w = vp_w
+  if w < 1 w = 1 end
+  h = vp_h
+  if h < 1 h = 1 end
+  _ = osm_tm_memset(bitcast[Ptr[U8]](om), 0, 64)
+  om[0] = 2.0.to_f32 / w.to_f32
+  if flip_y != 0
+    om[5] = -2.0.to_f32 / h.to_f32
+    om[13] = 1.0.to_f32
+  else
+    om[5] = 2.0.to_f32 / h.to_f32
+    om[13] = -1.0.to_f32
+  end
+  om[10] = -0.01.to_f32
+  om[12] = -1.0.to_f32
+  om[14] = 0.5.to_f32
+  om[15] = 1.0.to_f32
+end

@@ -1,0 +1,758 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Cross-platform .NET CoreCLR hostfxr native host bridge in @[nogc] H
+# (replaces native/cpp_engine/dotnet_host.cpp; boots C# Osmium.RuntimeHost on Windows & POSIX).
+
+import "hal_dynlib"
+
+extern "C" def osm_dn_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_dn_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_dn_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_dn_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8] = "memset"
+extern "C" def osm_dn_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def osm_dn_strlen(s: Ptr[U8]) -> Usize = "strlen"
+extern "C" def osm_dn_strcmp(a: Ptr[U8], b: Ptr[U8]) -> I32 = "strcmp"
+extern "C" def osm_dn_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+
+const osm_hdt_load_asm_and_get_fn: I32 = 5
+
+# Managed HostEntry [UnmanagedCallersOnly] callback signatures (winapi on Win64, c on POSIX)
+@[cfg(windows)]
+type DnHostInitFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?, Ptr[Void]?) -> I32
+@[cfg(windows)]
+type DnHostLoadScriptsFn = @[nogc] @[callconv("winapi")] Fn(Ptr[U8]?) -> I32
+@[cfg(windows)]
+type DnHostClearScriptsFn = @[nogc] @[callconv("winapi")] Fn() -> Void
+@[cfg(windows)]
+type DnHostAttachScriptFn = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[U8]?) -> I32
+@[cfg(windows)]
+type DnHostTickFn = @[nogc] @[callconv("winapi")] Fn(F32, I32) -> Void
+@[cfg(windows)]
+type DnHostDispatchColFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void]?) -> Void
+@[cfg(windows)]
+type DnHostShutdownFn = @[nogc] @[callconv("winapi")] Fn() -> Void
+
+@[cfg(not(windows))]
+type DnHostInitFn = @[nogc] Fn(Ptr[Void]?, Ptr[Void]?) -> I32
+@[cfg(not(windows))]
+type DnHostLoadScriptsFn = @[nogc] Fn(Ptr[U8]?) -> I32
+@[cfg(not(windows))]
+type DnHostClearScriptsFn = @[nogc] Fn() -> Void
+@[cfg(not(windows))]
+type DnHostAttachScriptFn = @[nogc] Fn(U64, Ptr[U8]?) -> I32
+@[cfg(not(windows))]
+type DnHostTickFn = @[nogc] Fn(F32, I32) -> Void
+@[cfg(not(windows))]
+type DnHostDispatchColFn = @[nogc] Fn(Ptr[Void]?) -> Void
+@[cfg(not(windows))]
+type DnHostShutdownFn = @[nogc] Fn() -> Void
+
+# hostfxr native ABI signatures
+@[cfg(windows)]
+type FxrInitConfigFn = @[nogc] Fn(Ptr[U16], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type FxrGetDelegateFn = @[nogc] Fn(Ptr[Void], I32, Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type FxrCloseFn = @[nogc] Fn(Ptr[Void]) -> I32
+@[cfg(windows)]
+type FxrLoadAsmFn = @[nogc] @[callconv("winapi")] Fn(Ptr[U16], Ptr[U16], Ptr[U16], Ptr[U16]?, Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+
+@[cfg(not(windows))]
+type FxrInitConfigFn = @[nogc] Fn(Ptr[U8], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+@[cfg(not(windows))]
+type FxrGetDelegateFn = @[nogc] Fn(Ptr[Void], I32, Ptr[Ptr[Void]?]) -> I32
+@[cfg(not(windows))]
+type FxrCloseFn = @[nogc] Fn(Ptr[Void]) -> I32
+@[cfg(not(windows))]
+type FxrLoadAsmFn = @[nogc] Fn(Ptr[U8], Ptr[U8], Ptr[U8], Ptr[U8]?, Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+
+# OS directory & file-existence externs
+@[cfg(windows)]
+@[repr(C)]
+struct DnWinFindDataW
+  dw_file_attributes: U32
+  ft_creation_lo: U32
+  ft_creation_hi: U32
+  ft_access_lo: U32
+  ft_access_hi: U32
+  ft_write_lo: U32
+  ft_write_hi: U32
+  n_file_size_hi: U32
+  n_file_size_lo: U32
+  dw_reserved0: U32
+  dw_reserved1: U32
+  c_file_name: StaticArray[U16, 260]
+  c_alt_name: StaticArray[U16, 14]
+end
+
+@[cfg(windows)]
+static_assert(sizeof[DnWinFindDataW]() == 592, "DnWinFindDataW must be 592 bytes")
+
+@[cfg(windows)]
+extern "C" def dn_w32_mb_to_wc(cp: U32, flags: U32, src: Ptr[U8], srclen: I32, dst: Ptr[U16]?, dstlen: I32) -> I32 = "MultiByteToWideChar"
+@[cfg(windows)]
+extern "C" def dn_w32_wc_to_mb(cp: U32, flags: U32, src: Ptr[U16], srclen: I32, dst: Ptr[U8]?, dstlen: I32, defch: Ptr[U8]?, used: Ptr[I32]?) -> I32 = "WideCharToMultiByte"
+@[cfg(windows)]
+extern "C" def dn_w32_get_file_attrs_w(path: Ptr[U16]) -> U32 = "GetFileAttributesW"
+@[cfg(windows)]
+extern "C" def dn_w32_find_first_w(pattern: Ptr[U16], data: Ptr[DnWinFindDataW]) -> Ptr[Void]? = "FindFirstFileW"
+@[cfg(windows)]
+extern "C" def dn_w32_find_next_w(handle: Ptr[Void], data: Ptr[DnWinFindDataW]) -> I32 = "FindNextFileW"
+@[cfg(windows)]
+extern "C" def dn_w32_find_close(handle: Ptr[Void]) -> I32 = "FindClose"
+@[cfg(windows)]
+extern "C" def dn_w32_acq_srw_ex(lock: Ptr[U64]) -> Void = "AcquireSRWLockExclusive"
+@[cfg(windows)]
+extern "C" def dn_w32_rel_srw_ex(lock: Ptr[U64]) -> Void = "ReleaseSRWLockExclusive"
+
+@[cfg(not(windows))]
+extern "C" def dn_posix_access(path: Ptr[U8], mode: I32) -> I32 = "access"
+@[cfg(not(windows))]
+extern "C" def dn_posix_opendir(path: Ptr[U8]) -> Ptr[Void]? = "opendir"
+@[cfg(not(windows))]
+extern "C" def dn_posix_readdir(dir: Ptr[Void]) -> Ptr[U8]? = "readdir"
+@[cfg(not(windows))]
+extern "C" def dn_posix_closedir(dir: Ptr[Void]) -> I32 = "closedir"
+@[cfg(not(windows))]
+extern "C" def dn_posix_mutex_lock(mu: Ptr[U64]) -> I32 = "pthread_mutex_lock"
+@[cfg(not(windows))]
+extern "C" def dn_posix_mutex_unlock(mu: Ptr[U64]) -> I32 = "pthread_mutex_unlock"
+
+# Process-wide hostfxr cache (CoreCLR initializes once per process)
+g_fxr_lib: Ptr[OsmiumDynLib]? = nil
+g_fxr_load_asm: Ptr[Void]? = nil
+@[cfg(windows)]
+g_fxr_lock: U64 = 0
+@[cfg(not(windows))]
+g_fxr_lock: StaticArray[U64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+
+@[cfg(windows)]
+@[nogc]
+def dn_cache_lock() -> Void
+  dn_w32_acq_srw_ex(&g_fxr_lock)
+end
+
+@[cfg(windows)]
+@[nogc]
+def dn_cache_unlock() -> Void
+  dn_w32_rel_srw_ex(&g_fxr_lock)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def dn_cache_lock() -> Void
+  _ = dn_posix_mutex_lock(&g_fxr_lock[0])
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def dn_cache_unlock() -> Void
+  _ = dn_posix_mutex_unlock(&g_fxr_lock[0])
+end
+
+@[repr(C)]
+struct OsmiumDotNetHost
+  fn_init: Ptr[Void]?
+  fn_load_scripts: Ptr[Void]?
+  fn_clear_scripts: Ptr[Void]?
+  fn_attach_script: Ptr[Void]?
+  fn_tick: Ptr[Void]?
+  fn_dispatch_collision: Ptr[Void]?
+  fn_dispatch_collision3d: Ptr[Void]?
+  fn_shutdown: Ptr[Void]?
+  initialized: I32
+  pad: I32
+  last_error: StaticArray[U8, 256]
+end
+
+@[nogc]
+def dn_set_error(h: Ptr[OsmiumDotNetHost], msg: Ptr[U8]) -> Void
+  len = osm_dn_strlen(msg)
+  if len > 255 len = 255 end
+  if len > 0
+    _ = osm_dn_memcpy(&h.last_error[0], msg, len)
+  end
+  h.last_error[len] = 0
+end
+
+@[nogc]
+def dn_str_append(dst: Ptr[U8], cap: Usize, pos: Ptr[Usize], src: Ptr[U8]) -> Bool
+  slen = osm_dn_strlen(src)
+  if pos.* + slen + 1 > cap
+    return false
+  end
+  if slen > 0
+    _ = osm_dn_memcpy(&dst[pos.*], src, slen)
+  end
+  pos.* = pos.* + slen
+  dst[pos.*] = 0
+  true
+end
+
+@[nogc]
+def dn_build_runtimeconfig_path(dll_path: Ptr[U8], out_buf: Ptr[U8], cap: Usize) -> Bool
+  len = osm_dn_strlen(dll_path)
+  if len == 0 return false end
+  # Strip extension after last '.' that follows last '/' or '\'
+  dot: Usize = len
+  i = len
+  while i > 0
+    i -= 1
+    ch = dll_path[i]
+    if ch == 47 or ch == 92
+      break
+    end
+    if ch == 46
+      dot = i
+      break
+    end
+  end
+  suffix = ".runtimeconfig.json".cstr
+  slen = osm_dn_strlen(suffix)
+  if dot + slen + 1 > cap return false end
+  _ = osm_dn_memcpy(out_buf, dll_path, dot)
+  _ = osm_dn_memcpy(&out_buf[dot], suffix, slen)
+  out_buf[dot + slen] = 0
+  true
+end
+
+# ---------------------------------------------------------------------------
+# Cross-platform hostfxr discovery
+# ---------------------------------------------------------------------------
+
+@[cfg(windows)]
+@[nogc]
+def dn_file_exists_utf8(path: Ptr[U8]) -> Bool
+  wbuf = StaticArray[U16, 1024].zero()
+  n = dn_w32_mb_to_wc(65001, 0, path, -1, &wbuf[0], 1024)
+  if n <= 0 return false end
+  attrs = dn_w32_get_file_attrs_w(&wbuf[0])
+  attrs != 0xFFFFFFFF
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def dn_file_exists_utf8(path: Ptr[U8]) -> Bool
+  dn_posix_access(path, 0) == 0
+end
+
+@[cfg(windows)]
+@[nogc]
+def dn_probe_fxr_root(root: Ptr[U8], out_path: Ptr[U8], cap: Usize) -> Bool
+  pattern = StaticArray[U8, 1024].zero()
+  pos: Usize = 0
+  if !dn_str_append(&pattern[0], 1024, &pos, root) return false end
+  if !dn_str_append(&pattern[0], 1024, &pos, "\\host\\fxr\\*".cstr) return false end
+
+  wpat = StaticArray[U16, 1024].zero()
+  if dn_w32_mb_to_wc(65001, 0, &pattern[0], -1, &wpat[0], 1024) <= 0
+    return false
+  end
+  fd = DnWinFindDataW.zero()
+  fh_opt = dn_w32_find_first_w(&wpat[0], &fd)
+  if fh_opt == nil or bitcast[Isize](fh_opt) == -1
+    return false
+  end
+  fh: Ptr[Void] = fh_opt
+
+  best = StaticArray[U8, 1024].zero()
+  found = false
+  more: I32 = 1
+  while more != 0
+    # FILE_ATTRIBUTE_DIRECTORY = 0x10
+    if (fd.dw_file_attributes & 0x10) != 0
+      name_u8 = StaticArray[U8, 512].zero()
+      if dn_w32_wc_to_mb(65001, 0, &fd.c_file_name[0], -1, &name_u8[0], 512, nil, nil) > 0
+        if name_u8[0] != 46 # skip "." and ".."
+          cand = StaticArray[U8, 1024].zero()
+          cpos: Usize = 0
+          ok = dn_str_append(&cand[0], 1024, &cpos, root) and dn_str_append(&cand[0], 1024, &cpos, "\\host\\fxr\\".cstr) and dn_str_append(&cand[0], 1024, &cpos, &name_u8[0]) and dn_str_append(&cand[0], 1024, &cpos, "\\hostfxr.dll".cstr)
+          if ok and dn_file_exists_utf8(&cand[0])
+            if !found or osm_dn_strcmp(&cand[0], &best[0]) > 0
+              _ = osm_dn_memcpy(&best[0], &cand[0], cpos + 1)
+              found = true
+            end
+          end
+        end
+      end
+    end
+    more = dn_w32_find_next_w(fh, &fd)
+  end
+  _ = dn_w32_find_close(fh)
+  if !found return false end
+  blen = osm_dn_strlen(&best[0])
+  if blen + 1 > cap return false end
+  _ = osm_dn_memcpy(out_path, &best[0], blen + 1)
+  true
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def dn_probe_fxr_root(root: Ptr[U8], out_path: Ptr[U8], cap: Usize) -> Bool
+  fxr_dir = StaticArray[U8, 1024].zero()
+  pos: Usize = 0
+  if !dn_str_append(&fxr_dir[0], 1024, &pos, root) return false end
+  if !dn_str_append(&fxr_dir[0], 1024, &pos, "/host/fxr".cstr) return false end
+
+  dir_opt = dn_posix_opendir(&fxr_dir[0])
+  if dir_opt == nil return false end
+  dir: Ptr[Void] = dir_opt
+
+  best = StaticArray[U8, 1024].zero()
+  found = false
+  while true
+    ent_opt = dn_posix_readdir(dir)
+    if ent_opt == nil break end
+    ent: Ptr[U8] = ent_opt
+    # Linux x86_64 glibc struct dirent: d_name begins at byte offset 19
+    name = &ent[19]
+    if name[0] != 0 and name[0] != 46
+      cand = StaticArray[U8, 1024].zero()
+      cpos: Usize = 0
+      ok = dn_str_append(&cand[0], 1024, &cpos, &fxr_dir[0]) and dn_str_append(&cand[0], 1024, &cpos, "/".cstr) and dn_str_append(&cand[0], 1024, &cpos, name) and dn_str_append(&cand[0], 1024, &cpos, "/libhostfxr.so".cstr)
+      if ok and dn_file_exists_utf8(&cand[0])
+        if !found or osm_dn_strcmp(&cand[0], &best[0]) > 0
+          _ = osm_dn_memcpy(&best[0], &cand[0], cpos + 1)
+          found = true
+        end
+      end
+    end
+  end
+  _ = dn_posix_closedir(dir)
+  if !found return false end
+  blen = osm_dn_strlen(&best[0])
+  if blen + 1 > cap return false end
+  _ = osm_dn_memcpy(out_path, &best[0], blen + 1)
+  true
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_h_dotnet_find_hostfxr")]
+def osmium_h_dotnet_find_hostfxr(out_path: Ptr[U8]?, cap: Usize) -> I32
+  if out_path == nil or cap < 32 return 0 end
+  op: Ptr[U8] = out_path
+  env_root = osm_dn_getenv("DOTNET_ROOT".cstr)
+  if env_root != nil
+    if dn_probe_fxr_root(env_root, op, cap) return 1 end
+  end
+  pf = osm_dn_getenv("ProgramFiles".cstr)
+  if pf != nil
+    pbuf = StaticArray[U8, 1024].zero()
+    ppos: Usize = 0
+    if dn_str_append(&pbuf[0], 1024, &ppos, pf) and dn_str_append(&pbuf[0], 1024, &ppos, "\\dotnet".cstr)
+      if dn_probe_fxr_root(&pbuf[0], op, cap) return 1 end
+    end
+  end
+  if dn_probe_fxr_root("C:\\Program Files\\dotnet".cstr, op, cap) return 1 end
+  0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_h_dotnet_find_hostfxr")]
+def osmium_h_dotnet_find_hostfxr(out_path: Ptr[U8]?, cap: Usize) -> I32
+  if out_path == nil or cap < 32 return 0 end
+  op: Ptr[U8] = out_path
+  env_root = osm_dn_getenv("DOTNET_ROOT".cstr)
+  if env_root != nil
+    if dn_probe_fxr_root(env_root, op, cap) return 1 end
+  end
+  if dn_probe_fxr_root("/usr/share/dotnet".cstr, op, cap) return 1 end
+  if dn_probe_fxr_root("/usr/lib/dotnet".cstr, op, cap) return 1 end
+  if dn_probe_fxr_root("/usr/local/share/dotnet".cstr, op, cap) return 1 end
+  home = osm_dn_getenv("HOME".cstr)
+  if home != nil
+    hbuf = StaticArray[U8, 1024].zero()
+    hpos: Usize = 0
+    if dn_str_append(&hbuf[0], 1024, &hpos, home) and dn_str_append(&hbuf[0], 1024, &hpos, "/.dotnet".cstr)
+      if dn_probe_fxr_root(&hbuf[0], op, cap) return 1 end
+    end
+  end
+  0
+end
+
+# ---------------------------------------------------------------------------
+# Exported DotNetHost lifecycle & C# entry point dispatch
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_dotnet_create")]
+def osmium_h_dotnet_create() -> Ptr[OsmiumDotNetHost]?
+  raw_opt = osm_dn_calloc(1, sizeof[OsmiumDotNetHost]())
+  if raw_opt == nil return nil end
+  bitcast[Ptr[OsmiumDotNetHost]](raw_opt)
+end
+
+@[nogc]
+@[export("osmium_h_dotnet_shutdown")]
+def osmium_h_dotnet_shutdown(host: Ptr[OsmiumDotNetHost]?) -> Void
+  if host == nil return end
+  h: Ptr[OsmiumDotNetHost] = host
+  if h.initialized != 0
+    sd_opt = h.fn_shutdown
+    if sd_opt != nil
+      sd_fn = bitcast[DnHostShutdownFn](sd_opt)
+      sd_fn()
+    end
+  end
+  h.initialized = 0
+  h.fn_init = nil
+  h.fn_load_scripts = nil
+  h.fn_clear_scripts = nil
+  h.fn_attach_script = nil
+  h.fn_tick = nil
+  h.fn_dispatch_collision = nil
+  h.fn_dispatch_collision3d = nil
+  h.fn_shutdown = nil
+end
+
+@[nogc]
+@[export("osmium_h_dotnet_destroy")]
+def osmium_h_dotnet_destroy(host: Ptr[OsmiumDotNetHost]?) -> Void
+  if host == nil return end
+  osmium_h_dotnet_shutdown(host)
+  osm_dn_free(bitcast[Ptr[U8]?](host))
+end
+
+@[nogc]
+@[export("osmium_h_dotnet_is_loaded")]
+def osmium_h_dotnet_is_loaded(host: Ptr[OsmiumDotNetHost]?) -> I32
+  if host == nil return 0 end
+  h: Ptr[OsmiumDotNetHost] = host
+  h.initialized
+end
+
+@[nogc]
+@[export("osmium_h_dotnet_last_error")]
+def osmium_h_dotnet_last_error(host: Ptr[OsmiumDotNetHost]?) -> Ptr[U8]
+  if host == nil return "".cstr end
+  h: Ptr[OsmiumDotNetHost] = host
+  &h.last_error[0]
+end
+
+@[cfg(windows)]
+@[nogc]
+def dn_ensure_load_asm_delegate(h: Ptr[OsmiumDotNetHost], rt_cfg_utf8: Ptr[U8]) -> Ptr[Void]?
+  dn_cache_lock()
+  if g_fxr_load_asm != nil
+    res = g_fxr_load_asm
+    dn_cache_unlock()
+    return res
+  end
+
+  fxr_path = StaticArray[U8, 1024].zero()
+  if osmium_h_dotnet_find_hostfxr(&fxr_path[0], 1024) == 0
+    dn_cache_unlock()
+    dn_set_error(h, "Could not locate hostfxr.dll under DOTNET_ROOT or ProgramFiles/dotnet".cstr)
+    return nil
+  end
+  lib_opt = osmium_dynlib_open(&fxr_path[0])
+  if lib_opt == nil
+    dn_cache_unlock()
+    dn_set_error(h, "Failed to load hostfxr.dll".cstr)
+    return nil
+  end
+  init_sym = osmium_dynlib_symbol(lib_opt, "hostfxr_initialize_for_runtime_config".cstr)
+  del_sym = osmium_dynlib_symbol(lib_opt, "hostfxr_get_runtime_delegate".cstr)
+  cls_sym = osmium_dynlib_symbol(lib_opt, "hostfxr_close".cstr)
+  if init_sym == nil or del_sym == nil or cls_sym == nil
+    osmium_dynlib_close(lib_opt)
+    dn_cache_unlock()
+    dn_set_error(h, "Missing hostfxr entry points".cstr)
+    return nil
+  end
+
+  wrt = StaticArray[U16, 1024].zero()
+  if dn_w32_mb_to_wc(65001, 0, rt_cfg_utf8, -1, &wrt[0], 1024) <= 0
+    osmium_dynlib_close(lib_opt)
+    dn_cache_unlock()
+    dn_set_error(h, "Invalid runtimeconfig.json path".cstr)
+    return nil
+  end
+
+  init_fn = bitcast[FxrInitConfigFn](init_sym)
+  get_del = bitcast[FxrGetDelegateFn](del_sym)
+  close_fn = bitcast[FxrCloseFn](cls_sym)
+
+  ctx_opt: Ptr[Void]? = nil
+  rc = init_fn(&wrt[0], nil, &ctx_opt)
+  if (rc != 0 and rc != 1) or ctx_opt == nil
+    osmium_dynlib_close(lib_opt)
+    dn_cache_unlock()
+    dn_set_error(h, "hostfxr_initialize_for_runtime_config failed".cstr)
+    return nil
+  end
+  ctx = bitcast[Ptr[Void]]((&ctx_opt).volatile_load())
+  resolved: Ptr[Void]? = nil
+  rc = get_del(ctx, osm_hdt_load_asm_and_get_fn, &resolved)
+  _ = close_fn(ctx)
+  if rc != 0 or resolved == nil
+    osmium_dynlib_close(lib_opt)
+    dn_cache_unlock()
+    dn_set_error(h, "hostfxr_get_runtime_delegate failed".cstr)
+    return nil
+  end
+  g_fxr_lib = lib_opt
+  g_fxr_load_asm = resolved
+  dn_cache_unlock()
+  resolved
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def dn_ensure_load_asm_delegate(h: Ptr[OsmiumDotNetHost], rt_cfg_utf8: Ptr[U8]) -> Ptr[Void]?
+  dn_cache_lock()
+  if g_fxr_load_asm != nil
+    res = g_fxr_load_asm
+    dn_cache_unlock()
+    return res
+  end
+
+  fxr_path = StaticArray[U8, 1024].zero()
+  if osmium_h_dotnet_find_hostfxr(&fxr_path[0], 1024) == 0
+    dn_cache_unlock()
+    dn_set_error(h, "Could not locate libhostfxr.so under DOTNET_ROOT or /usr/share/dotnet".cstr)
+    return nil
+  end
+  lib_opt = osmium_dynlib_open(&fxr_path[0])
+  if lib_opt == nil
+    dn_cache_unlock()
+    dn_set_error(h, "Failed to load libhostfxr.so".cstr)
+    return nil
+  end
+  init_sym = osmium_dynlib_symbol(lib_opt, "hostfxr_initialize_for_runtime_config".cstr)
+  del_sym = osmium_dynlib_symbol(lib_opt, "hostfxr_get_runtime_delegate".cstr)
+  cls_sym = osmium_dynlib_symbol(lib_opt, "hostfxr_close".cstr)
+  if init_sym == nil or del_sym == nil or cls_sym == nil
+    osmium_dynlib_close(lib_opt)
+    dn_cache_unlock()
+    dn_set_error(h, "Missing hostfxr entry points".cstr)
+    return nil
+  end
+
+  init_fn = bitcast[FxrInitConfigFn](init_sym)
+  get_del = bitcast[FxrGetDelegateFn](del_sym)
+  close_fn = bitcast[FxrCloseFn](cls_sym)
+
+  ctx_opt: Ptr[Void]? = nil
+  rc = init_fn(rt_cfg_utf8, nil, &ctx_opt)
+  if (rc != 0 and rc != 1) or ctx_opt == nil
+    osmium_dynlib_close(lib_opt)
+    dn_cache_unlock()
+    dn_set_error(h, "hostfxr_initialize_for_runtime_config failed".cstr)
+    return nil
+  end
+  ctx = bitcast[Ptr[Void]]((&ctx_opt).volatile_load())
+  resolved: Ptr[Void]? = nil
+  rc = get_del(ctx, osm_hdt_load_asm_and_get_fn, &resolved)
+  _ = close_fn(ctx)
+  if rc != 0 or resolved == nil
+    osmium_dynlib_close(lib_opt)
+    dn_cache_unlock()
+    dn_set_error(h, "hostfxr_get_runtime_delegate failed".cstr)
+    return nil
+  end
+  g_fxr_lib = lib_opt
+  g_fxr_load_asm = resolved
+  dn_cache_unlock()
+  resolved
+end
+
+@[cfg(windows)]
+@[nogc]
+def dn_bind_entry_points(h: Ptr[OsmiumDotNetHost], load_asm_ptr: Ptr[Void], host_dll_utf8: Ptr[U8]) -> Bool
+  wasm = StaticArray[U16, 1024].zero()
+  if dn_w32_mb_to_wc(65001, 0, host_dll_utf8, -1, &wasm[0], 1024) <= 0
+    return false
+  end
+  load_asm = bitcast[FxrLoadAsmFn](load_asm_ptr)
+  type_w: Ptr[U16] = utf16("Osmium.RuntimeHost.HostEntry, Osmium.RuntimeHost")
+  unmanaged = bitcast[Ptr[U16]?](-1.to_isize)
+
+  if load_asm(&wasm[0], type_w, utf16("Init"), unmanaged, nil, &h.fn_init) != 0 return false end
+  if load_asm(&wasm[0], type_w, utf16("LoadScripts"), unmanaged, nil, &h.fn_load_scripts) != 0 return false end
+  if load_asm(&wasm[0], type_w, utf16("AttachScript"), unmanaged, nil, &h.fn_attach_script) != 0 return false end
+  if load_asm(&wasm[0], type_w, utf16("Tick"), unmanaged, nil, &h.fn_tick) != 0 return false end
+  if load_asm(&wasm[0], type_w, utf16("Shutdown"), unmanaged, nil, &h.fn_shutdown) != 0 return false end
+
+  if load_asm(&wasm[0], type_w, utf16("DispatchCollision"), unmanaged, nil, &h.fn_dispatch_collision) != 0
+    h.fn_dispatch_collision = nil
+  end
+  if load_asm(&wasm[0], type_w, utf16("DispatchCollision3D"), unmanaged, nil, &h.fn_dispatch_collision3d) != 0
+    h.fn_dispatch_collision3d = nil
+  end
+  if load_asm(&wasm[0], type_w, utf16("ClearScripts"), unmanaged, nil, &h.fn_clear_scripts) != 0
+    h.fn_clear_scripts = nil
+  end
+  true
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def dn_bind_entry_points(h: Ptr[OsmiumDotNetHost], load_asm_ptr: Ptr[Void], host_dll_utf8: Ptr[U8]) -> Bool
+  load_asm = bitcast[FxrLoadAsmFn](load_asm_ptr)
+  type_s = "Osmium.RuntimeHost.HostEntry, Osmium.RuntimeHost".cstr
+  unmanaged = bitcast[Ptr[U8]?](-1.to_isize)
+
+  if load_asm(host_dll_utf8, type_s, "Init".cstr, unmanaged, nil, &h.fn_init) != 0 return false end
+  if load_asm(host_dll_utf8, type_s, "LoadScripts".cstr, unmanaged, nil, &h.fn_load_scripts) != 0 return false end
+  if load_asm(host_dll_utf8, type_s, "AttachScript".cstr, unmanaged, nil, &h.fn_attach_script) != 0 return false end
+  if load_asm(host_dll_utf8, type_s, "Tick".cstr, unmanaged, nil, &h.fn_tick) != 0 return false end
+  if load_asm(host_dll_utf8, type_s, "Shutdown".cstr, unmanaged, nil, &h.fn_shutdown) != 0 return false end
+
+  if load_asm(host_dll_utf8, type_s, "DispatchCollision".cstr, unmanaged, nil, &h.fn_dispatch_collision) != 0
+    h.fn_dispatch_collision = nil
+  end
+  if load_asm(host_dll_utf8, type_s, "DispatchCollision3D".cstr, unmanaged, nil, &h.fn_dispatch_collision3d) != 0
+    h.fn_dispatch_collision3d = nil
+  end
+  if load_asm(host_dll_utf8, type_s, "ClearScripts".cstr, unmanaged, nil, &h.fn_clear_scripts) != 0
+    h.fn_clear_scripts = nil
+  end
+  true
+end
+
+@[nogc]
+@[export("osmium_h_dotnet_init")]
+def osmium_h_dotnet_init(
+  host: Ptr[OsmiumDotNetHost]?,
+  host_dll_path_utf8: Ptr[U8]?,
+  engine: Ptr[Void]?,
+  api: Ptr[Void]?
+) -> I32
+  if host == nil return 0 end
+  h: Ptr[OsmiumDotNetHost] = host
+  if h.initialized != 0 return 1 end
+  h.last_error[0] = 0
+
+  if host_dll_path_utf8 == nil
+    dn_set_error(h, "Osmium.RuntimeHost.dll not found".cstr)
+    return 0
+  end
+  dll_p: Ptr[U8] = host_dll_path_utf8
+  if dll_p[0] == 0 or !dn_file_exists_utf8(dll_p)
+    dn_set_error(h, "Osmium.RuntimeHost.dll not found".cstr)
+    return 0
+  end
+
+  rt_cfg = StaticArray[U8, 1024].zero()
+  if !dn_build_runtimeconfig_path(dll_p, &rt_cfg[0], 1024)
+    dn_set_error(h, "Failed to derive runtimeconfig.json path".cstr)
+    return 0
+  end
+
+  load_asm_opt = dn_ensure_load_asm_delegate(h, &rt_cfg[0])
+  if load_asm_opt == nil
+    return 0
+  end
+  load_asm_p: Ptr[Void] = load_asm_opt
+
+  if !dn_bind_entry_points(h, load_asm_p, dll_p)
+    dn_set_error(h, "Failed to bind Osmium.RuntimeHost.HostEntry methods".cstr)
+    osmium_h_dotnet_shutdown(h)
+    return 0
+  end
+
+  init_opt = h.fn_init
+  if init_opt == nil
+    osmium_h_dotnet_shutdown(h)
+    return 0
+  end
+  init_fn = bitcast[DnHostInitFn](init_opt)
+  if init_fn(engine, api) == 0
+    dn_set_error(h, "Osmium.RuntimeHost.HostEntry.Init returned false".cstr)
+    osmium_h_dotnet_shutdown(h)
+    return 0
+  end
+  h.initialized = 1
+  1
+end
+
+@[nogc]
+@[export("osmium_h_dotnet_load_scripts")]
+def osmium_h_dotnet_load_scripts(host: Ptr[OsmiumDotNetHost]?, scripts_dll_utf8: Ptr[U8]?) -> I32
+  if host == nil return 0 end
+  h: Ptr[OsmiumDotNetHost] = host
+  ls_opt = h.fn_load_scripts
+  if h.initialized == 0 or ls_opt == nil
+    dn_set_error(h, "DotNetHost not initialized".cstr)
+    return 0
+  end
+  if scripts_dll_utf8 == nil return 1 end
+  sp: Ptr[U8] = scripts_dll_utf8
+  if sp[0] == 0 return 1 end
+  ls_fn = bitcast[DnHostLoadScriptsFn](ls_opt)
+  if ls_fn(sp) == 0
+    dn_set_error(h, "Failed to load C# script assembly".cstr)
+    return 0
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_dotnet_clear_scripts")]
+def osmium_h_dotnet_clear_scripts(host: Ptr[OsmiumDotNetHost]?) -> Void
+  if host == nil return end
+  h: Ptr[OsmiumDotNetHost] = host
+  if h.initialized == 0 return end
+  cs_opt = h.fn_clear_scripts
+  if cs_opt != nil
+    cs_fn = bitcast[DnHostClearScriptsFn](cs_opt)
+    cs_fn()
+  end
+end
+
+@[nogc]
+@[export("osmium_h_dotnet_attach_script")]
+def osmium_h_dotnet_attach_script(host: Ptr[OsmiumDotNetHost]?, entity: U64, type_name_utf8: Ptr[U8]?) -> Void
+  if host == nil or type_name_utf8 == nil return end
+  h: Ptr[OsmiumDotNetHost] = host
+  if h.initialized == 0 return end
+  tp: Ptr[U8] = type_name_utf8
+  if tp[0] == 0 return end
+  at_opt = h.fn_attach_script
+  if at_opt != nil
+    at_fn = bitcast[DnHostAttachScriptFn](at_opt)
+    _ = at_fn(entity, tp)
+  end
+end
+
+@[nogc]
+@[export("osmium_h_dotnet_tick")]
+def osmium_h_dotnet_tick(host: Ptr[OsmiumDotNetHost]?, dt_sec: F32, fixed_step: I32) -> Void
+  if host == nil return end
+  h: Ptr[OsmiumDotNetHost] = host
+  if h.initialized == 0 return end
+  tk_opt = h.fn_tick
+  if tk_opt != nil
+    tk_fn = bitcast[DnHostTickFn](tk_opt)
+    tk_fn(dt_sec, fixed_step)
+  end
+end
+
+@[nogc]
+@[export("osmium_h_dotnet_dispatch_collision")]
+def osmium_h_dotnet_dispatch_collision(host: Ptr[OsmiumDotNetHost]?, evt: Ptr[Void]?) -> Void
+  if host == nil or evt == nil return end
+  h: Ptr[OsmiumDotNetHost] = host
+  if h.initialized == 0 return end
+  dc_opt = h.fn_dispatch_collision
+  if dc_opt != nil
+    dc_fn = bitcast[DnHostDispatchColFn](dc_opt)
+    dc_fn(evt)
+  end
+end
+
+@[nogc]
+@[export("osmium_h_dotnet_dispatch_collision3d")]
+def osmium_h_dotnet_dispatch_collision3d(host: Ptr[OsmiumDotNetHost]?, evt: Ptr[Void]?) -> Void
+  if host == nil or evt == nil return end
+  h: Ptr[OsmiumDotNetHost] = host
+  if h.initialized == 0 return end
+  dc_opt = h.fn_dispatch_collision3d
+  if dc_opt != nil
+    dc_fn = bitcast[DnHostDispatchColFn](dc_opt)
+    dc_fn(evt)
+  end
+end

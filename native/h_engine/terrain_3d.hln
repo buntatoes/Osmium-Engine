@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Terrain heightfield sampling and chunk mesh generation in @[nogc] H
+# (replaces native/cpp_engine/terrain_3d.cpp logic).
+
+import "math_3d"
+
+@[nogc]
+def osm_clamp_i32(v: I32, lo: I32, hi: I32) -> I32
+  if v < lo
+    return lo
+  end
+  if v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+@[export("osmium_h_terrain_sample_height")]
+def osmium_h_terrain_sample_height(
+  desc: Ptr[OsmiumTerrainChunk3D]?,
+  heights: Ptr[F32]?,
+  height_count: Usize,
+  local_x: F32,
+  local_z: F32
+) -> F32
+  if desc == nil or heights == nil
+    return 0.0.to_f32
+  end
+  d: Ptr[OsmiumTerrainChunk3D] = desc
+  h: Ptr[F32] = heights
+  n = d.grid_size
+  if n < 2 or height_count < (n.to_usize * n.to_usize)
+    return 0.0.to_f32
+  end
+  gs = (n - 1).to_f32
+  cm = osm_f32_max(d.cell_meters, 0.1.to_f32)
+  gx = osm_f32_clamp(local_x / cm + gs * 0.5.to_f32, 0.0.to_f32, gs)
+  gz = osm_f32_clamp(local_z / cm + gs * 0.5.to_f32, 0.0.to_f32, gs)
+
+  x0 = osm_floorf(gx).to_u32
+  z0 = osm_floorf(gz).to_u32
+  x1 = x0 + 1
+  if x1 > n - 1
+    x1 = n - 1
+  end
+  z1 = z0 + 1
+  if z1 > n - 1
+    z1 = n - 1
+  end
+  tx = gx - x0.to_f32
+  tz = gz - z0.to_f32
+
+  stride = n.to_usize
+  h00 = h[z0.to_usize * stride + x0.to_usize]
+  h10 = h[z0.to_usize * stride + x1.to_usize]
+  h01 = h[z1.to_usize * stride + x0.to_usize]
+  h11 = h[z1.to_usize * stride + x1.to_usize]
+  hx0 = h00 + (h10 - h00) * tx
+  hx1 = h01 + (h11 - h01) * tx
+  (hx0 + (hx1 - hx0) * tz) * d.height_scale
+end
+
+@[nogc]
+def osm_terrain_h_at(heights: Ptr[F32], n: I32, height_scale: F32, x: I32, z: I32) -> F32
+  cx = osm_clamp_i32(x, 0, n - 1)
+  cz = osm_clamp_i32(z, 0, n - 1)
+  heights[(cz * n + cx).to_usize] * height_scale
+end
+
+# Populates pre-sized out_verts[n*n] and out_indices[(n-1)*(n-1)*6].
+# Returns 1 on success, 0 on invalid arguments.
+@[nogc]
+@[export("osmium_h_terrain_build_mesh")]
+def osmium_h_terrain_build_mesh(
+  desc: Ptr[OsmiumTerrainChunk3D]?,
+  heights: Ptr[F32]?,
+  height_count: Usize,
+  out_verts: Ptr[OsmiumVertex3D]?,
+  out_indices: Ptr[U32]?
+) -> I32
+  if desc == nil or heights == nil or out_verts == nil or out_indices == nil
+    return 0
+  end
+  d: Ptr[OsmiumTerrainChunk3D] = desc
+  h: Ptr[F32] = heights
+  ov: Ptr[OsmiumVertex3D] = out_verts
+  oi: Ptr[U32] = out_indices
+
+  n = d.grid_size
+  if n < 2 or height_count < (n.to_usize * n.to_usize)
+    return 0
+  end
+
+  ni = n.to_i32
+  cm = d.cell_meters
+  hs = d.height_scale
+  half_span = (n - 1).to_f32 * cm * 0.5.to_f32
+  inv_nm1 = 1.0.to_f32 / (n - 1).to_f32
+  up_fb = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  tan_fb = OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+
+  vi: Usize = 0
+  z: U32 = 0
+  while z < n
+    x: U32 = 0
+    while x < n
+      xi = x.to_i32
+      zi = z.to_i32
+      wx = x.to_f32 * cm - half_span
+      wz = z.to_f32 * cm - half_span
+      wy = osm_terrain_h_at(h, ni, hs, xi, zi)
+
+      hL = osm_terrain_h_at(h, ni, hs, xi - 1, zi)
+      hR = osm_terrain_h_at(h, ni, hs, xi + 1, zi)
+      hD = osm_terrain_h_at(h, ni, hs, xi, zi - 1)
+      hU = osm_terrain_h_at(h, ni, hs, xi, zi + 1)
+
+      norm = osm_vec3_normalize(OsmiumVec3 { x: hL - hR, y: 2.0.to_f32 * cm, z: hD - hU }, up_fb)
+      tan = osm_vec3_normalize(OsmiumVec3 { x: 2.0.to_f32 * cm, y: hR - hL, z: 0.0.to_f32 }, tan_fb)
+
+      v = OsmiumVertex3D.zero()
+      v.pos = OsmiumVec3 { x: wx, y: wy, z: wz }
+      v.normal = norm
+      v.tangent = OsmiumVec4 { x: tan.x, y: tan.y, z: tan.z, w: 1.0.to_f32 }
+      v.u = x.to_f32 * inv_nm1
+      v.v = z.to_f32 * inv_nm1
+      ov[vi] = v
+      vi += 1
+      x += 1
+    end
+    z += 1
+  end
+
+  ii: Usize = 0
+  z = 0
+  while z < n - 1
+    x: U32 = 0
+    while x < n - 1
+      i00 = z * n + x
+      i10 = i00 + 1
+      i01 = i00 + n
+      i11 = i01 + 1
+      oi[ii] = i00; oi[ii + 1] = i01; oi[ii + 2] = i10
+      oi[ii + 3] = i10; oi[ii + 4] = i01; oi[ii + 5] = i11
+      ii += 6
+      x += 1
+    end
+    z += 1
+  end
+  1
+end

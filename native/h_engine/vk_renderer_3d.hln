@@ -1,0 +1,3566 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Vulkan 3D PBR, Skinned Mesh, Terrain, Water, Skybox, CSM Shadow,
+# Projected Decal, Forward+ Tiled Lighting, Debug/Gizmo & ACES Tonemap Renderer
+# in @[nogc] H (replaces native/cpp_engine/vk_renderer_3d.cpp).
+
+import "math_3d"
+import "vk_context"
+import "vk_renderer_2d"
+
+extern "C" def vkr3d_tanf(x: F32) -> F32 = "tanf"
+extern "C" def vkr3d_floor(x: F64) -> F64 = "floor"
+extern "C" def vkr3d_fmod(x: F64, y: F64) -> F64 = "fmod"
+extern "C" def vkr3d_llround(x: F64) -> I64 = "llround"
+
+extern "C" def vkr3d_mesh_build_primitive(
+  kind: U32,
+  out_verts: Ptr[OsmiumVertex3D]?,
+  max_verts: U32,
+  out_vcount: Ptr[U32]?,
+  out_indices: Ptr[U32]?,
+  max_indices: U32,
+  out_icount: Ptr[U32]?
+) -> I32 = "osmium_h_mesh_build_primitive"
+
+extern "C" def vkr3d_mesh_finalize_bounds_and_tangents(
+  verts: Ptr[OsmiumVertex3D]?,
+  vcount: U32,
+  indices: Ptr[U32]?,
+  icount: U32,
+  out_min: Ptr[OsmiumVec3]?,
+  out_max: Ptr[OsmiumVec3]?
+) -> Void = "osmium_h_mesh_finalize_bounds_and_tangents"
+
+extern "C" def vkr3d_terrain_build_mesh(
+  desc: Ptr[OsmiumTerrainChunk3D]?,
+  heights: Ptr[F32]?,
+  height_count: Usize,
+  out_verts: Ptr[OsmiumVertex3D]?,
+  out_indices: Ptr[U32]?
+) -> I32 = "osmium_h_terrain_build_mesh"
+
+extern "C" def vkr3d_render_build_cascades(
+  cam: Ptr[OsmiumCamera3D]?,
+  sun_dir: Ptr[OsmiumVec3]?,
+  aspect: F32,
+  shadow_map_size: U32,
+  cascade_dist: Ptr[F32]?,
+  out_vp: Ptr[OsmiumMat4]?
+) -> Void = "osmium_h_render_build_cascades"
+
+extern "C" def vkr3d_render_bin_lights_tiles(
+  lights: Ptr[Void]?,
+  lcnt: U32,
+  cam_fwd: Ptr[OsmiumVec3]?,
+  cam_right: Ptr[OsmiumVec3]?,
+  cam_up: Ptr[OsmiumVec3]?,
+  tan_half_y: F32,
+  aspect: F32,
+  near_z: F32,
+  tile_cols: U32,
+  tile_rows: U32,
+  out_tiles: Ptr[Void]?,
+  jobs: Ptr[Void]?
+) -> Void = "osmium_h_render_bin_lights_tiles"
+
+# ── Constants ──────────────────────────────────────────────────────────────────
+const vkr3d_shadow_map_size: U32 = 2048
+const vkr3d_cascade_count: U32 = 4
+const vkr3d_max_objects: U32 = 65536
+const vkr3d_max_lights: U32 = 1024
+const vkr3d_light_tile_size_px: U32 = 32
+const vkr3d_max_light_tiles: U32 = 9216
+const vkr3d_max_skin_bones: U32 = 16384
+const vkr3d_max_decals: U32 = 2048
+const vkr3d_max_debug_verts: U32 = 65536
+const vkr3d_max_frames: U32 = 2
+const vkr3d_u32_max: U32 = 0xFFFFFFFF
+const vkr3d_u64_max: U64 = 0xFFFFFFFFFFFFFFFF
+const vkr3d_mesh_box_id: U32 = 0
+const vkr3d_mesh_octahedron_id: U32 = 8
+const vkr3d_weather_rain: U8 = 2
+const vkr3d_weather_snow: U8 = 3
+
+const vkr3d_vk_success: I32 = 0
+const vkr3d_vk_subpass_external: U32 = 0xFFFFFFFF
+const vkr3d_vk_queue_family_ignored: U32 = 0xFFFFFFFF
+
+const vkr3d_vk_stype_img_view_ci: U32 = 15
+const vkr3d_vk_stype_pipe_stage_ci: U32 = 18
+const vkr3d_vk_stype_pipe_vi_ci: U32 = 19
+const vkr3d_vk_stype_pipe_ia_ci: U32 = 20
+const vkr3d_vk_stype_pipe_vp_ci: U32 = 22
+const vkr3d_vk_stype_pipe_rs_ci: U32 = 23
+const vkr3d_vk_stype_pipe_ms_ci: U32 = 24
+const vkr3d_vk_stype_pipe_ds_ci: U32 = 25
+const vkr3d_vk_stype_pipe_cb_ci: U32 = 26
+const vkr3d_vk_stype_pipe_dyn_ci: U32 = 27
+const vkr3d_vk_stype_gfx_pipe_ci: U32 = 28
+const vkr3d_vk_stype_pipe_layout_ci: U32 = 30
+const vkr3d_vk_stype_sampler_ci: U32 = 31
+const vkr3d_vk_stype_dsl_ci: U32 = 32
+const vkr3d_vk_stype_dp_ci: U32 = 33
+const vkr3d_vk_stype_ds_ai: U32 = 34
+const vkr3d_vk_stype_write_ds: U32 = 35
+const vkr3d_vk_stype_fb_ci: U32 = 37
+const vkr3d_vk_stype_rp_ci: U32 = 38
+const vkr3d_vk_stype_rp_begin: U32 = 43
+const vkr3d_vk_stype_img_barrier: U32 = 45
+
+const vkr3d_vk_fmt_r16g16b16a16_unorm: U32 = 91
+const vkr3d_vk_fmt_r16g16b16a16_uint: U32 = 95
+const vkr3d_vk_fmt_r32g32_sfloat: U32 = 103
+const vkr3d_vk_fmt_r32g32b32_sfloat: U32 = 106
+const vkr3d_vk_fmt_r32g32b32a32_sfloat: U32 = 109
+const vkr3d_vk_fmt_d16_unorm: U32 = 124
+const vkr3d_vk_fmt_d32_sfloat: U32 = 126
+const vkr3d_vk_fmt_d24_unorm_s8_uint: U32 = 129
+const vkr3d_vk_fmt_feat_ds_att: U32 = 512
+
+const vkr3d_vk_img_view_2d: U32 = 1
+const vkr3d_vk_sample_1: U32 = 1
+const vkr3d_vk_img_layout_undef: U32 = 0
+const vkr3d_vk_img_layout_color_att: U32 = 2
+const vkr3d_vk_img_layout_ds_att: U32 = 3
+const vkr3d_vk_img_layout_ds_ro: U32 = 4
+const vkr3d_vk_img_layout_shader_ro: U32 = 5
+const vkr3d_vk_img_usage_sampled: U32 = 4
+const vkr3d_vk_img_usage_ds_att: U32 = 32
+const vkr3d_vk_aspect_depth: U32 = 2
+const vkr3d_vk_buf_usage_ubo: U32 = 16
+const vkr3d_vk_buf_usage_ssbo: U32 = 32
+const vkr3d_vk_buf_usage_ib: U32 = 64
+const vkr3d_vk_buf_usage_vb: U32 = 128
+const vkr3d_vk_mem_host_vis_coh: U32 = 6
+
+const vkr3d_vk_load_load: U32 = 0
+const vkr3d_vk_load_clear: U32 = 1
+const vkr3d_vk_load_dont_care: U32 = 2
+const vkr3d_vk_store_store: U32 = 0
+const vkr3d_vk_store_dont_care: U32 = 1
+const vkr3d_vk_bind_graphics: U32 = 0
+const vkr3d_vk_dep_by_region: U32 = 1
+
+const vkr3d_vk_stage_top: U32 = 1
+const vkr3d_vk_stage_frag: U32 = 128
+const vkr3d_vk_stage_early_z: U32 = 256
+const vkr3d_vk_stage_late_z: U32 = 512
+const vkr3d_vk_stage_color_out: U32 = 1024
+const vkr3d_vk_access_shader_r: U32 = 32
+const vkr3d_vk_access_color_r: U32 = 128
+const vkr3d_vk_access_color_w: U32 = 256
+const vkr3d_vk_access_ds_w: U32 = 1024
+
+const vkr3d_vk_desc_sampler: U32 = 1
+const vkr3d_vk_desc_ubo: U32 = 6
+const vkr3d_vk_desc_ssbo: U32 = 7
+const vkr3d_vk_sh_vert: U32 = 1
+const vkr3d_vk_sh_frag: U32 = 16
+const vkr3d_vk_filter_nearest: U32 = 0
+const vkr3d_vk_mip_nearest: U32 = 0
+const vkr3d_vk_addr_clamp_border: U32 = 3
+const vkr3d_vk_border_white: U32 = 4
+
+const vkr3d_vk_topo_line_list: U32 = 1
+const vkr3d_vk_topo_tri_list: U32 = 3
+const vkr3d_vk_poly_fill: U32 = 0
+const vkr3d_vk_cull_none: U32 = 0
+const vkr3d_vk_cull_front: U32 = 1
+const vkr3d_vk_cull_back: U32 = 2
+const vkr3d_vk_front_ccw: U32 = 0
+const vkr3d_vk_cmp_less: U32 = 1
+const vkr3d_vk_cmp_lequal: U32 = 3
+const vkr3d_vk_cmp_always: U32 = 7
+const vkr3d_vk_blend_one: U32 = 1
+const vkr3d_vk_blend_src_alpha: U32 = 6
+const vkr3d_vk_blend_one_minus_src_alpha: U32 = 7
+const vkr3d_vk_blend_op_add: U32 = 0
+const vkr3d_vk_color_rgba: U32 = 15
+const vkr3d_vk_dyn_viewport: U32 = 0
+const vkr3d_vk_dyn_scissor: U32 = 1
+const vkr3d_vk_dyn_depth_bias: U32 = 3
+const vkr3d_vk_vi_rate_vertex: U32 = 0
+
+# ── C-ABI Engine & GPU Structs ─────────────────────────────────────────────────
+@[repr(C)]
+struct VkR3dTransform3D
+  world_position: OsmiumVec3d
+  rotation: OsmiumQuat
+  scale: OsmiumVec3
+  pad0: F32
+end
+static_assert(sizeof[VkR3dTransform3D]() == 56, "VkR3dTransform3D must be 56 bytes")
+
+@[repr(C)]
+struct VkR3dMaterialPbr
+  base_color: OsmiumColorRgba8
+  emissive_color: OsmiumColorRgba8
+  metallic: F32
+  roughness: F32
+  emissive_intensity: F32
+  alpha_cutoff: F32
+  uv_scale_x: F32
+  uv_scale_y: F32
+  albedo_tex: U32
+  normal_tex: U32
+  metallic_roughness_tex: U32
+  emissive_tex: U32
+  surface_type: U8
+  double_sided: U8
+  alpha_mode: U8
+  reserved: U8
+end
+static_assert(sizeof[VkR3dMaterialPbr]() == 52, "VkR3dMaterialPbr must be 52 bytes")
+
+@[repr(C)]
+struct VkR3dMeshRenderer3D
+  mesh_id: U32
+  material: VkR3dMaterialPbr
+  cast_shadows: U8
+  receive_shadows: U8
+  visible: U8
+  use_skinning: U8
+end
+static_assert(sizeof[VkR3dMeshRenderer3D]() == 60, "VkR3dMeshRenderer3D must be 60 bytes")
+
+@[repr(C)]
+struct VkR3dDirectionalLight3D
+  direction: OsmiumVec3
+  intensity: F32
+  color: OsmiumColorRgba8
+  ambient_color: OsmiumColorRgba8
+  ambient_intensity: F32
+  shadow_bias: F32
+  shadow_distance: F32
+  shadows_enabled: U8
+  cascade_count: U8
+  reserved: StaticArray[U8, 2]
+end
+static_assert(sizeof[VkR3dDirectionalLight3D]() == 40, "VkR3dDirectionalLight3D must be 40 bytes")
+
+@[repr(C)]
+struct VkR3dPointLight3D
+  offset: OsmiumVec3
+  color: OsmiumColorRgba8
+  intensity: F32
+  radius: F32
+  spot_inner_deg: F32
+  spot_outer_deg: F32
+  is_spot: U8
+  enabled: U8
+  cast_shadows: U8
+  reserved: U8
+end
+static_assert(sizeof[VkR3dPointLight3D]() == 36, "VkR3dPointLight3D must be 36 bytes")
+
+@[repr(C)]
+struct VkR3dWaterVolume3D
+  surface_y: F64
+  half_extents: OsmiumVec3
+  buoyancy: F32
+  linear_drag: F32
+  angular_drag: F32
+  flow_velocity: OsmiumVec3
+  enabled: U32
+end
+static_assert(sizeof[VkR3dWaterVolume3D]() == 48, "VkR3dWaterVolume3D must be 48 bytes")
+
+@[repr(C)]
+struct VkR3dEnvironment3D
+  time_of_day_hours: F32
+  day_length_sec: F32
+  weather_intensity: F32
+  wind_x: F32
+  wind_z: F32
+  fog_base_density: F32
+  ambient_ao_strength: F32
+  exposure_override: F32
+  weather_kind: U8
+  auto_cycle: U8
+  enabled: U8
+  reserved: StaticArray[U8, 5]
+end
+static_assert(sizeof[VkR3dEnvironment3D]() == 40, "VkR3dEnvironment3D must be 40 bytes")
+
+@[repr(C)]
+struct VkR3dAtmosphereQuality3D
+  ssao_radius: F32
+  ssao_strength: F32
+  cloud_coverage: F32
+  cloud_speed: F32
+  weather_particle_density: F32
+  star_intensity: F32
+  ssao_enabled: U8
+  clouds_enabled: U8
+  weather_particles_enabled: U8
+  stars_enabled: U8
+  reserved: U32
+end
+static_assert(sizeof[VkR3dAtmosphereQuality3D]() == 32, "VkR3dAtmosphereQuality3D must be 32 bytes")
+
+@[repr(C)]
+struct VkR3dGizmo3DState
+  mode: U32
+  hovered_axis: U32
+  active_axis: U32
+  snap_step: F32
+  draw_colliders: U8
+  draw_grid: U8
+  draw_ragdolls: U8
+  local_space: U8
+end
+static_assert(sizeof[VkR3dGizmo3DState]() == 20, "VkR3dGizmo3DState must be 20 bytes")
+
+@[repr(C)]
+struct VkR3dWorldStats3D
+  camera_world_pos: OsmiumVec3d
+  active_cells: U32
+  loaded_meshes: U32
+  physics_bodies_3d: U32
+  active_vehicles: U32
+  active_ragdolls: U32
+  broken_constraints: U32
+  draw_calls_3d: U32
+  triangles_3d: U32
+end
+static_assert(sizeof[VkR3dWorldStats3D]() == 56, "VkR3dWorldStats3D must be 56 bytes")
+
+@[repr(C)]
+struct VkR3dDebugLine3D
+  a: OsmiumVec3d
+  b: OsmiumVec3d
+  color: OsmiumColorRgba8
+  pad: U32
+end
+static_assert(sizeof[VkR3dDebugLine3D]() == 56, "VkR3dDebugLine3D must be 56 bytes")
+
+@[repr(C)]
+struct VkR3dInstancedBatch3D
+  mesh_id: U32
+  first_instance: U32
+  instance_count: U32
+  albedo_tex: U32
+  cast_shadows: U8
+  double_sided: U8
+  pad: StaticArray[U8, 2]
+end
+static_assert(sizeof[VkR3dInstancedBatch3D]() == 20, "VkR3dInstancedBatch3D must be 20 bytes")
+
+@[repr(C)]
+struct VkR3dGpuObject3D
+  model: StaticArray[F32, 16]
+  base_color: StaticArray[F32, 4]
+  emissive_color: StaticArray[F32, 4]
+  pbr_params: StaticArray[F32, 4]
+  extra_params: StaticArray[F32, 4]
+end
+static_assert(sizeof[VkR3dGpuObject3D]() == 128, "VkR3dGpuObject3D must be 128 bytes")
+
+@[repr(C)]
+struct VkR3dGpuPointLight3D
+  pos_rad: StaticArray[F32, 4]
+  col_int: StaticArray[F32, 4]
+  dir_spot: StaticArray[F32, 4]
+  params: StaticArray[F32, 4]
+end
+static_assert(sizeof[VkR3dGpuPointLight3D]() == 64, "VkR3dGpuPointLight3D must be 64 bytes")
+
+@[repr(C)]
+struct VkR3dGpuLightTile3D
+  count: U32
+  indices: StaticArray[U32, 63]
+end
+static_assert(sizeof[VkR3dGpuLightTile3D]() == 256, "VkR3dGpuLightTile3D must be 256 bytes")
+
+@[repr(C)]
+struct VkR3dFrameUbo3D
+  view_proj: StaticArray[F32, 16]
+  inv_view_proj_rot: StaticArray[F32, 16]
+  cascade_vp: StaticArray[F32, 64]
+  cascade_splits: StaticArray[F32, 4]
+  cam_world_time: StaticArray[F32, 4]
+  sun_dir_int: StaticArray[F32, 4]
+  sun_col_amb: StaticArray[F32, 4]
+  amb_col_fog_start: StaticArray[F32, 4]
+  fog_col_density: StaticArray[F32, 4]
+  sky_zenith_exp: StaticArray[F32, 4]
+  sky_horizon_cnt: StaticArray[F32, 4]
+  flags: StaticArray[F32, 4]
+  weather_params: StaticArray[F32, 4]
+  tile_params: StaticArray[F32, 4]
+end
+static_assert(sizeof[VkR3dFrameUbo3D]() == 560, "VkR3dFrameUbo3D must be 560 bytes")
+
+@[repr(C)]
+struct VkR3dDebugVertex3D
+  x: F32
+  y: F32
+  z: F32
+  r: F32
+  g: F32
+  b: F32
+  a: F32
+end
+static_assert(sizeof[VkR3dDebugVertex3D]() == 28, "VkR3dDebugVertex3D must be 28 bytes")
+
+# Bridge input structs passed from C++ EcsWorld to H render_world_3d / pick_entity
+@[repr(C)]
+struct VkR3dPointLightEntity
+  transform: VkR3dTransform3D
+  light: VkR3dPointLight3D
+  pad: U32
+end
+static_assert(sizeof[VkR3dPointLightEntity]() == 96, "VkR3dPointLightEntity must be 96 bytes")
+
+@[repr(C)]
+struct VkR3dMeshEntity
+  transform: VkR3dTransform3D
+  mesh: VkR3dMeshRenderer3D
+  lod1_mesh_id: U32
+  lod1_distance: F32
+  lod_max_draw_distance: F32
+  bone_offset_plus_1: U32
+  pad: U32
+end
+static_assert(sizeof[VkR3dMeshEntity]() == 136, "VkR3dMeshEntity must be 136 bytes")
+
+@[repr(C)]
+struct VkR3dTerrainEntity
+  entity_id: U64
+  transform: VkR3dTransform3D
+  terrain: OsmiumTerrainChunk3D
+  heights: Ptr[F32]?
+  height_count: U32
+  pad: U32
+end
+static_assert(sizeof[VkR3dTerrainEntity]() == 144, "VkR3dTerrainEntity must be 144 bytes")
+
+@[repr(C)]
+struct VkR3dWaterEntity
+  transform: VkR3dTransform3D
+  water: VkR3dWaterVolume3D
+end
+static_assert(sizeof[VkR3dWaterEntity]() == 104, "VkR3dWaterEntity must be 104 bytes")
+
+@[repr(C)]
+struct VkR3dPickEntity
+  entity_id: U64
+  transform: VkR3dTransform3D
+  mesh_id: U32
+  has_mesh3d: U8
+  pad: StaticArray[U8, 3]
+end
+static_assert(sizeof[VkR3dPickEntity]() == 72, "VkR3dPickEntity must be 72 bytes")
+
+@[repr(C)]
+struct VkR3dFrameDesc
+  camera: OsmiumCamera3D
+  sun: VkR3dDirectionalLight3D
+  gizmo: VkR3dGizmo3DState
+  environment: VkR3dEnvironment3D
+  atmosphere: VkR3dAtmosphereQuality3D
+  time_seconds: F64
+
+  point_lights: Ptr[VkR3dPointLightEntity]?
+  point_light_count: U32
+  mesh_entities_count: U32
+  mesh_entities: Ptr[VkR3dMeshEntity]?
+
+  terrain_entities: Ptr[VkR3dTerrainEntity]?
+  terrain_entity_count: U32
+  water_entity_count: U32
+  water_entities: Ptr[VkR3dWaterEntity]?
+
+  decals: Ptr[OsmiumGpuDecal3D]?
+  decal_count: U32
+  extra_instance_count: U32
+  extra_instances: Ptr[VkR3dGpuObject3D]?
+
+  extra_batches: Ptr[VkR3dInstancedBatch3D]?
+  extra_batch_count: U32
+  skin_bone_count: U32
+  skin_bones: Ptr[OsmiumMat4]?
+
+  debug_lines: Ptr[VkR3dDebugLine3D]?
+  debug_line_count: U32
+  custom_debug_line_count: U32
+  custom_debug_lines: Ptr[VkR3dDebugLine3D]?
+
+  ui_list: Ptr[VkR2dSortedDrawSprite]?
+  ui_count: U32
+  selected_mesh_id: U32
+  selected_transform: VkR3dTransform3D
+
+  jobs: Ptr[Void]?
+  has_selected: U8
+  selected_has_mesh3d: U8
+  force_headless_offscreen: U8
+  pad0: StaticArray[U8, 5]
+end
+static_assert(sizeof[VkR3dFrameDesc]() == 456, "VkR3dFrameDesc must be 456 bytes")
+
+# ── Internal Renderer Structures ───────────────────────────────────────────────
+@[repr(C)]
+struct VkR3dMeshGpu
+  vb: U64
+  vb_mem: U64
+  ib: U64
+  ib_mem: U64
+  vertex_count: U32
+  index_count: U32
+  aabb_min: OsmiumVec3
+  aabb_max: OsmiumVec3
+  uploaded: U8
+  pad: StaticArray[U8, 7]
+end
+
+@[repr(C)]
+struct VkR3dCacheEntryU32
+  key: U64
+  val: U32
+  used: U8
+  pad: StaticArray[U8, 3]
+end
+
+@[repr(C)]
+struct VkR3dCacheEntryU64
+  key: U64
+  val: U64
+  used: U8
+  pad: StaticArray[U8, 7]
+end
+
+@[repr(C)]
+struct VkR3dDrawBatch
+  mesh_id: U32
+  obj_idx: U32
+  albedo_tex: U32
+  normal_tex: U32
+  mr_tex: U32
+  emissive_tex: U32
+  double_sided: U8
+  cast_shadows: U8
+  pad: StaticArray[U8, 6]
+  mat_set: U64
+end
+
+@[repr(C)]
+struct VkR3dTerrainDraw
+  mesh_id: U32
+  obj_idx: U32
+  splat_tex: U32
+  layer_tex: StaticArray[U32, 4]
+  cast_shadows: U8
+  pad: StaticArray[U8, 3]
+  mat_set: U64
+end
+
+@[repr(C)]
+struct OsmiumVkRenderer3D
+  ctx: Ptr[OsmiumVkContext]?
+  initialized: U8
+  pad0: StaticArray[U8, 3]
+  flat_normal_tex_id: U32
+
+  depth_format: U32
+  water_mesh_id: U32
+  depth_img: U64
+  depth_mem: U64
+  depth_view: U64
+  hdr_depth_fb: U64
+  decal_fb: U64
+  cached_swapchain_gen: U64
+
+  shadow_img: U64
+  shadow_mem: U64
+  shadow_array_view: U64
+  shadow_layer_views: StaticArray[U64, 4]
+  shadow_fbs: StaticArray[U64, 4]
+  shadow_sampler: U64
+
+  shadow_pass: U64
+  hdr_depth_pass: U64
+  decal_pass: U64
+
+  desc_pool_3d: U64
+  mat_desc_pool_3d: U64
+  cached_texture_gen: U64
+  global_desc_layout: U64
+  pbr_mat_desc_layout: U64
+  terrain_mat_desc_layout: U64
+  decal_desc_layout: U64
+  tonemap_desc_layout: U64
+  tonemap_set: U64
+
+  shadow_pipeline_layout: U64
+  skybox_pipeline_layout: U64
+  pbr_pipeline_layout: U64
+  terrain_pipeline_layout: U64
+  water_pipeline_layout: U64
+  decal_pipeline_layout: U64
+  debug_pipeline_layout: U64
+  tonemap_pipeline_layout: U64
+
+  shadow_pipeline: U64
+  skybox_pipeline: U64
+  pbr_pipeline: U64
+  pbr_twosided_pipeline: U64
+  terrain_pipeline: U64
+  water_pipeline: U64
+  decal_pipeline: U64
+  debug_pipeline: U64
+  debug_overlay_pipeline: U64
+  tonemap_pipeline: U64
+
+  ubo_buf: StaticArray[U64, 2]
+  ubo_mem: StaticArray[U64, 2]
+  ubo_mapped: StaticArray[Ptr[Void]?, 2]
+
+  ssbo_buf: StaticArray[U64, 2]
+  ssbo_mem: StaticArray[U64, 2]
+  ssbo_mapped: StaticArray[Ptr[Void]?, 2]
+
+  bones_buf: StaticArray[U64, 2]
+  bones_mem: StaticArray[U64, 2]
+  bones_mapped: StaticArray[Ptr[Void]?, 2]
+
+  lights_buf: StaticArray[U64, 2]
+  lights_mem: StaticArray[U64, 2]
+  lights_mapped: StaticArray[Ptr[Void]?, 2]
+
+  light_tiles_buf: StaticArray[U64, 2]
+  light_tiles_mem: StaticArray[U64, 2]
+  light_tiles_mapped: StaticArray[Ptr[Void]?, 2]
+
+  decals_buf: StaticArray[U64, 2]
+  decals_mem: StaticArray[U64, 2]
+  decals_mapped: StaticArray[Ptr[Void]?, 2]
+
+  global_sets: StaticArray[U64, 2]
+  decal_sets: StaticArray[U64, 2]
+
+  debug_vb: StaticArray[U64, 2]
+  debug_vb_mem: StaticArray[U64, 2]
+  debug_vb_mapped: StaticArray[Ptr[Void]?, 2]
+
+  meshes: Ptr[VkR3dMeshGpu]?
+  mesh_count: U32
+  mesh_cap: U32
+
+  terrain_cache: Ptr[VkR3dCacheEntryU32]?
+  terrain_cache_count: U32
+  terrain_cache_cap: U32
+
+  pbr_set_cache: Ptr[VkR3dCacheEntryU64]?
+  pbr_set_cache_count: U32
+  pbr_set_cache_cap: U32
+
+  terrain_set_cache: Ptr[VkR3dCacheEntryU64]?
+  terrain_set_cache_count: U32
+  terrain_set_cache_cap: U32
+end
+
+# ── Math & Color Helpers ───────────────────────────────────────────────────────
+@[nogc]
+def vkr3d_srgb_to_linear(c: F32) -> F32
+  osm_powf(osm_f32_clamp(c, 0.0, 1.0), 2.2)
+end
+
+@[nogc]
+def vkr3d_rgba8_to_linear4(c: OsmiumColorRgba8, out4: Ptr[F32]) -> Void
+  out4[0] = vkr3d_srgb_to_linear(c.r.to_f32 / 255.0)
+  out4[1] = vkr3d_srgb_to_linear(c.g.to_f32 / 255.0)
+  out4[2] = vkr3d_srgb_to_linear(c.b.to_f32 / 255.0)
+  out4[3] = c.a.to_f32 / 255.0
+end
+
+@[nogc]
+def vkr3d_rgba8_to_srgb4(c: OsmiumColorRgba8, out4: Ptr[F32]) -> Void
+  out4[0] = c.r.to_f32 / 255.0
+  out4[1] = c.g.to_f32 / 255.0
+  out4[2] = c.b.to_f32 / 255.0
+  out4[3] = c.a.to_f32 / 255.0
+end
+
+@[nogc]
+def vkr3d_vec3_add(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+def vkr3d_vec3_sub(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+def vkr3d_vec3_scale(a: OsmiumVec3, s: F32) -> OsmiumVec3
+  OsmiumVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+def vkr3d_vec3_len(a: OsmiumVec3) -> F32
+  osm_sqrtf(a.x * a.x + a.y * a.y + a.z * a.z)
+end
+
+@[nogc]
+def vkr3d_quat_conj(q: OsmiumQuat) -> OsmiumQuat
+  OsmiumQuat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+end
+
+@[nogc]
+def vkr3d_mat4_inverse(src: Ptr[OsmiumMat4], dst: Ptr[OsmiumMat4]) -> Bool
+  m = &src.m[0]
+  inv = StaticArray[F32, 16].zero()
+
+  inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10]
+  inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10]
+  inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9]
+  inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9]
+
+  inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10]
+  inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10]
+  inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9]
+  inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9]
+
+  inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6]
+  inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6]
+  inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5]
+  inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5]
+
+  inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6]
+  inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6]
+  inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5]
+  inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5]
+
+  det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12]
+  if osm_fabsf(det) < 0.000000000001
+    osm_mat4_identity(dst)
+    return false
+  end
+  inv_det: F32 = 1.0 / det
+  i: Usize = 0
+  while i < 16
+    dst.m[i] = inv[i] * inv_det
+    i = i + 1
+  end
+  true
+end
+
+@[nogc]
+def vkr3d_hash_pbr(a: U32, n: U32, m: U32, e: U32) -> U64
+  h: U64 = 1469598103934665603
+  h = (h ^ a.to_u64) * 1099511628211
+  h = (h ^ n.to_u64) * 1099511628211
+  h = (h ^ m.to_u64) * 1099511628211
+  h = (h ^ e.to_u64) * 1099511628211
+  h
+end
+
+@[nogc]
+def vkr3d_hash_terrain(splat: U32, l0: U32, l1: U32, l2: U32, l3: U32) -> U64
+  h: U64 = 1469598103934665603
+  h = (h ^ splat.to_u64) * 1099511628211
+  h = (h ^ l0.to_u64) * 1099511628211
+  h = (h ^ l1.to_u64) * 1099511628211
+  h = (h ^ l2.to_u64) * 1099511628211
+  h = (h ^ l3.to_u64) * 1099511628211
+  h
+end
+
+@[nogc]
+def vkr3d_cache_u64_find(arr_opt: Ptr[VkR3dCacheEntryU64]?, cnt: U32, key: U64) -> U64
+  if arr_opt == nil return 0 end
+  arr: Ptr[VkR3dCacheEntryU64] = arr_opt
+  i: U32 = 0
+  while i < cnt
+    if arr[i.to_usize].key == key return arr[i.to_usize].val end
+    i = i + 1
+  end
+  0
+end
+
+@[nogc]
+def vkr3d_cache_u64_put(
+  arr_ptr: Ptr[Ptr[VkR3dCacheEntryU64]?],
+  cnt_ptr: Ptr[U32],
+  cap_ptr: Ptr[U32],
+  key: U64,
+  val: U64
+) -> Void
+  cnt = cnt_ptr[0]
+  cap = cap_ptr[0]
+  if cnt >= cap
+    ncap = cap * 2
+    if ncap < 64 ncap = 64 end
+    np_opt = vkctx_realloc(bitcast[Ptr[U8]?](arr_ptr[0]), ncap.to_usize * sizeof[VkR3dCacheEntryU64]())
+    if np_opt == nil return end
+    arr_ptr[0] = bitcast[Ptr[VkR3dCacheEntryU64]?](np_opt)
+    cap_ptr[0] = ncap
+  end
+  arr_opt = arr_ptr[0]
+  if arr_opt == nil return end
+  arr: Ptr[VkR3dCacheEntryU64] = arr_opt
+  arr[cnt.to_usize] = VkR3dCacheEntryU64 { key: key, val: val, used: 1, pad: StaticArray[U8, 7].zero() }
+  cnt_ptr[0] = cnt + 1
+end
+
+@[nogc]
+def vkr3d_push_dbg_line(
+  buf: Ptr[VkR3dDebugVertex3D],
+  io_cnt: Ptr[U32],
+  max_verts: U32,
+  a: OsmiumVec3,
+  b: OsmiumVec3,
+  r: F32,
+  g: F32,
+  bl: F32,
+  al: F32
+) -> Void
+  c = io_cnt[0]
+  if c + 2 > max_verts return end
+  buf[c.to_usize] = VkR3dDebugVertex3D { x: a.x, y: a.y, z: a.z, r: r, g: g, b: bl, a: al }
+  buf[(c + 1).to_usize] = VkR3dDebugVertex3D { x: b.x, y: b.y, z: b.z, r: r, g: g, b: bl, a: al }
+  io_cnt[0] = c + 2
+end
+
+@[nogc]
+def vkr3d_push_aabb_wire(
+  buf: Ptr[VkR3dDebugVertex3D],
+  io_cnt: Ptr[U32],
+  max_verts: U32,
+  center_rel: OsmiumVec3,
+  rot: OsmiumQuat,
+  h: OsmiumVec3,
+  r: F32,
+  g: F32,
+  b: F32,
+  a: F32
+) -> Void
+  p: StaticArray[OsmiumVec3, 8] = [
+    vkr3d_vec3_add(center_rel, osm_quat_rotate_vec3(rot, OsmiumVec3 { x: -h.x, y: -h.y, z: -h.z })),
+    vkr3d_vec3_add(center_rel, osm_quat_rotate_vec3(rot, OsmiumVec3 { x:  h.x, y: -h.y, z: -h.z })),
+    vkr3d_vec3_add(center_rel, osm_quat_rotate_vec3(rot, OsmiumVec3 { x:  h.x, y:  h.y, z: -h.z })),
+    vkr3d_vec3_add(center_rel, osm_quat_rotate_vec3(rot, OsmiumVec3 { x: -h.x, y:  h.y, z: -h.z })),
+    vkr3d_vec3_add(center_rel, osm_quat_rotate_vec3(rot, OsmiumVec3 { x: -h.x, y: -h.y, z:  h.z })),
+    vkr3d_vec3_add(center_rel, osm_quat_rotate_vec3(rot, OsmiumVec3 { x:  h.x, y: -h.y, z:  h.z })),
+    vkr3d_vec3_add(center_rel, osm_quat_rotate_vec3(rot, OsmiumVec3 { x:  h.x, y:  h.y, z:  h.z })),
+    vkr3d_vec3_add(center_rel, osm_quat_rotate_vec3(rot, OsmiumVec3 { x: -h.x, y:  h.y, z:  h.z }))
+  ]
+  vkr3d_push_dbg_line(buf, io_cnt, max_verts, p[0], p[1], r, g, b, a)
+  vkr3d_push_dbg_line(buf, io_cnt, max_verts, p[1], p[2], r, g, b, a)
+  vkr3d_push_dbg_line(buf, io_cnt, max_verts, p[2], p[3], r, g, b, a)
+  vkr3d_push_dbg_line(buf, io_cnt, max_verts, p[3], p[0], r, g, b, a)
+  vkr3d_push_dbg_line(buf, io_cnt, max_verts, p[4], p[5], r, g, b, a)
+  vkr3d_push_dbg_line(buf, io_cnt, max_verts, p[5], p[6], r, g, b, a)
+  vkr3d_push_dbg_line(buf, io_cnt, max_verts, p[6], p[7], r, g, b, a)
+  vkr3d_push_dbg_line(buf, io_cnt, max_verts, p[7], p[4], r, g, b, a)
+  vkr3d_push_dbg_line(buf, io_cnt, max_verts, p[0], p[4], r, g, b, a)
+  vkr3d_push_dbg_line(buf, io_cnt, max_verts, p[1], p[5], r, g, b, a)
+  vkr3d_push_dbg_line(buf, io_cnt, max_verts, p[2], p[6], r, g, b, a)
+  vkr3d_push_dbg_line(buf, io_cnt, max_verts, p[3], p[7], r, g, b, a)
+end
+
+@[nogc]
+def vkr3d_wrap_f(v: F64, span: F32) -> F32
+  sd = span.to_f64
+  m = vkr3d_fmod(v, sd)
+  if m < 0.0 m = m + sd end
+  m.to_f32 - span * 0.5
+end
+
+# ── GPU Mesh Upload / Destroy / Registry ───────────────────────────────────────
+@[nogc]
+def vkr3d_destroy_mesh_gpu(r: Ptr[OsmiumVkRenderer3D], m: Ptr[VkR3dMeshGpu]) -> Void
+  ctx_opt = r.ctx
+  if ctx_opt != nil
+    ctx: Ptr[OsmiumVkContext] = ctx_opt
+    if ctx.device != 0
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, m.vb)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, m.vb_mem)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, m.ib)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, m.ib_mem)
+    end
+  end
+  m.vb = 0
+  m.vb_mem = 0
+  m.ib = 0
+  m.ib_mem = 0
+  m.uploaded = 0
+end
+
+@[nogc]
+def vkr3d_upload_mesh_gpu(
+  r: Ptr[OsmiumVkRenderer3D],
+  verts_opt: Ptr[OsmiumVertex3D]?,
+  vcount: U32,
+  indices_opt: Ptr[U32]?,
+  icount: U32,
+  aabb_min: OsmiumVec3,
+  aabb_max: OsmiumVec3,
+  dst: Ptr[VkR3dMeshGpu]
+) -> Bool
+  dst.vb = 0
+  dst.vb_mem = 0
+  dst.ib = 0
+  dst.ib_mem = 0
+  dst.vertex_count = vcount
+  dst.index_count = icount
+  dst.aabb_min = aabb_min
+  dst.aabb_max = aabb_max
+  dst.uploaded = 0
+
+  ctx_opt = r.ctx
+  if ctx_opt == nil or verts_opt == nil or indices_opt == nil or vcount == 0 or icount == 0
+    return true
+  end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  if ctx.vulkan_active == 0 return true end
+
+  vb_bytes: U64 = vcount.to_u64 * sizeof[OsmiumVertex3D]().to_u64
+  ib_bytes: U64 = icount.to_u64 * 4
+  if !vkctx_create_buffer(ctx, vb_bytes, vkr3d_vk_buf_usage_vb, vkr3d_vk_mem_host_vis_coh, &dst.vb, &dst.vb_mem)
+    return false
+  end
+  p: Ptr[Void]? = nil
+  if vkctx_map_memory(ctx, dst.vb_mem, 0, vb_bytes, &p) == vkr3d_vk_success and p != nil
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](p), bitcast[Ptr[U8]](verts_opt), vb_bytes.to_usize)
+    vkctx_unmap_memory(ctx, dst.vb_mem)
+  end
+
+  if !vkctx_create_buffer(ctx, ib_bytes, vkr3d_vk_buf_usage_ib, vkr3d_vk_mem_host_vis_coh, &dst.ib, &dst.ib_mem)
+    vkr3d_destroy_mesh_gpu(r, dst)
+    return false
+  end
+  p = nil
+  if vkctx_map_memory(ctx, dst.ib_mem, 0, ib_bytes, &p) == vkr3d_vk_success and p != nil
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](p), bitcast[Ptr[U8]](indices_opt), ib_bytes.to_usize)
+    vkctx_unmap_memory(ctx, dst.ib_mem)
+  end
+  dst.uploaded = 1
+  true
+end
+
+@[nogc]
+def vkr3d_register_mesh_internal(
+  r: Ptr[OsmiumVkRenderer3D],
+  verts_opt: Ptr[OsmiumVertex3D]?,
+  vcount: U32,
+  indices_opt: Ptr[U32]?,
+  icount: U32,
+  aabb_min: OsmiumVec3,
+  aabb_max: OsmiumVec3
+) -> U32
+  if r.mesh_count >= r.mesh_cap or r.meshes == nil
+    ncap = r.mesh_cap * 2
+    if ncap < 64 ncap = 64 end
+    np_opt = vkctx_realloc(bitcast[Ptr[U8]?](r.meshes), ncap.to_usize * sizeof[VkR3dMeshGpu]())
+    if np_opt == nil return 0 end
+    r.meshes = bitcast[Ptr[VkR3dMeshGpu]?](np_opt)
+    r.mesh_cap = ncap
+  end
+  ms_opt = r.meshes
+  if ms_opt == nil return 0 end
+  ms: Ptr[VkR3dMeshGpu] = ms_opt
+  id = r.mesh_count
+  _ = vkctx_memset(bitcast[Ptr[Void]](&ms[id.to_usize]), 0, sizeof[VkR3dMeshGpu]())
+  _ = vkr3d_upload_mesh_gpu(r, verts_opt, vcount, indices_opt, icount, aabb_min, aabb_max, &ms[id.to_usize])
+  r.mesh_count = id + 1
+  id
+end
+
+@[nogc]
+def vkr3d_ensure_terrain_mesh_internal(
+  r: Ptr[OsmiumVkRenderer3D],
+  cache_key: U64,
+  desc: Ptr[OsmiumTerrainChunk3D],
+  heights: Ptr[F32]?,
+  height_count: U32
+) -> U32
+  tc_opt = r.terrain_cache
+  if tc_opt != nil
+    tc: Ptr[VkR3dCacheEntryU32] = tc_opt
+    i: U32 = 0
+    while i < r.terrain_cache_count
+      if tc[i.to_usize].key == cache_key
+        return tc[i.to_usize].val
+      end
+      i = i + 1
+    end
+  end
+
+  n = desc.grid_size
+  if n < 2 return 0 end
+  vc = n * n
+  ic = (n - 1) * (n - 1) * 6
+  vmem_opt = vkctx_calloc(vc.to_usize, sizeof[OsmiumVertex3D]())
+  imem_opt = vkctx_calloc(ic.to_usize, 4)
+  if vmem_opt == nil or imem_opt == nil
+    if vmem_opt != nil vkctx_free(vmem_opt) end
+    if imem_opt != nil vkctx_free(imem_opt) end
+    return 0
+  end
+  verts = bitcast[Ptr[OsmiumVertex3D]](vmem_opt)
+  idxs = bitcast[Ptr[U32]](imem_opt)
+  aabb_min = OsmiumVec3 { x: -0.5, y: -0.5, z: -0.5 }
+  aabb_max = OsmiumVec3 { x: 0.5, y: 0.5, z: 0.5 }
+  if vkr3d_terrain_build_mesh(desc, heights, height_count.to_usize, verts, idxs) != 0
+    vkr3d_mesh_finalize_bounds_and_tangents(verts, vc, idxs, ic, &aabb_min, &aabb_max)
+  end
+  mid = vkr3d_register_mesh_internal(r, verts, vc, idxs, ic, aabb_min, aabb_max)
+  vkctx_free(vmem_opt)
+  vkctx_free(imem_opt)
+
+  if r.terrain_cache_count >= r.terrain_cache_cap or r.terrain_cache == nil
+    ncap = r.terrain_cache_cap * 2
+    if ncap < 64 ncap = 64 end
+    np_opt = vkctx_realloc(bitcast[Ptr[U8]?](r.terrain_cache), ncap.to_usize * sizeof[VkR3dCacheEntryU32]())
+    if np_opt != nil
+      r.terrain_cache = bitcast[Ptr[VkR3dCacheEntryU32]?](np_opt)
+      r.terrain_cache_cap = ncap
+    end
+  end
+  tc2_opt = r.terrain_cache
+  if tc2_opt != nil and r.terrain_cache_count < r.terrain_cache_cap
+    tc2: Ptr[VkR3dCacheEntryU32] = tc2_opt
+    tc2[r.terrain_cache_count.to_usize] = VkR3dCacheEntryU32 { key: cache_key, val: mid, used: 1, pad: [0, 0, 0] }
+    r.terrain_cache_count = r.terrain_cache_count + 1
+  end
+  mid
+end
+
+# ── Depth, Shadow & HDR Framebuffer Resources ──────────────────────────────────
+@[nogc]
+def vkr3d_destroy_depth_and_shadow(r: Ptr[OsmiumVkRenderer3D]) -> Void
+  ctx_opt = r.ctx
+  if ctx_opt == nil return end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  if ctx.device == 0 return end
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_framebuffer, r.decal_fb)
+  r.decal_fb = 0
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_framebuffer, r.hdr_depth_fb)
+  r.hdr_depth_fb = 0
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, r.depth_view)
+  r.depth_view = 0
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, r.depth_img)
+  r.depth_img = 0
+  vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.depth_mem)
+  r.depth_mem = 0
+  c: U32 = 0
+  while c < vkr3d_cascade_count
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_framebuffer, r.shadow_fbs[c.to_usize])
+    r.shadow_fbs[c.to_usize] = 0
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, r.shadow_layer_views[c.to_usize])
+    r.shadow_layer_views[c.to_usize] = 0
+    c = c + 1
+  end
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, r.shadow_array_view)
+  r.shadow_array_view = 0
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, r.shadow_img)
+  r.shadow_img = 0
+  vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.shadow_mem)
+  r.shadow_mem = 0
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_sampler, r.shadow_sampler)
+  r.shadow_sampler = 0
+end
+
+@[nogc]
+def vkr3d_create_depth_and_shadow(r: Ptr[OsmiumVkRenderer3D]) -> Bool
+  ctx_opt = r.ctx
+  if ctx_opt == nil return false end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+
+  # 1. Shadow RenderPass (depth only)
+  s_att = VkAttachmentDescription {
+    flags: 0, format: r.depth_format, samples: vkr3d_vk_sample_1,
+    load_op: vkr3d_vk_load_clear, store_op: vkr3d_vk_store_store,
+    stencil_load_op: vkr3d_vk_load_dont_care, stencil_store_op: vkr3d_vk_store_dont_care,
+    initial_layout: vkr3d_vk_img_layout_undef, final_layout: vkr3d_vk_img_layout_ds_ro
+  }
+  s_dref = VkAttachmentReference { attachment: 0, layout: vkr3d_vk_img_layout_ds_att }
+  s_sp = VkSubpassDescription {
+    flags: 0, pipeline_bind_point: vkr3d_vk_bind_graphics,
+    input_attachment_count: 0, pad0: 0, p_input_attachments: nil,
+    color_attachment_count: 0, pad1: 0, p_color_attachments: nil,
+    p_resolve_attachments: nil, p_depth_stencil_attachment: &s_dref,
+    preserve_attachment_count: 0, pad2: 0, p_preserve_attachments: nil
+  }
+  s_deps: StaticArray[VkSubpassDependency, 2] = [
+    VkSubpassDependency {
+      src_subpass: vkr3d_vk_subpass_external, dst_subpass: 0,
+      src_stage_mask: vkr3d_vk_stage_frag, dst_stage_mask: vkr3d_vk_stage_early_z,
+      src_access_mask: vkr3d_vk_access_shader_r, dst_access_mask: vkr3d_vk_access_ds_w,
+      dependency_flags: vkr3d_vk_dep_by_region
+    },
+    VkSubpassDependency {
+      src_subpass: 0, dst_subpass: vkr3d_vk_subpass_external,
+      src_stage_mask: vkr3d_vk_stage_late_z, dst_stage_mask: vkr3d_vk_stage_frag,
+      src_access_mask: vkr3d_vk_access_ds_w, dst_access_mask: vkr3d_vk_access_shader_r,
+      dependency_flags: vkr3d_vk_dep_by_region
+    }
+  ]
+  s_rpci = VkRenderPassCreateInfo {
+    s_type: vkr3d_vk_stype_rp_ci, pad0: 0, p_next: nil, flags: 0,
+    attachment_count: 1, p_attachments: &s_att,
+    subpass_count: 1, pad1: 0, p_subpasses: &s_sp,
+    dependency_count: 2, pad2: 0, p_dependencies: &s_deps[0]
+  }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_render_pass, bitcast[Ptr[Void]](&s_rpci), &r.shadow_pass) != vkr3d_vk_success
+    return false
+  end
+
+  # 2. HDR Scene + Depth RenderPass
+  h_atts: StaticArray[VkAttachmentDescription, 2] = [
+    VkAttachmentDescription {
+      flags: 0, format: ctx.hdr_format, samples: vkr3d_vk_sample_1,
+      load_op: vkr3d_vk_load_clear, store_op: vkr3d_vk_store_store,
+      stencil_load_op: vkr3d_vk_load_dont_care, stencil_store_op: vkr3d_vk_store_dont_care,
+      initial_layout: vkr3d_vk_img_layout_undef, final_layout: vkr3d_vk_img_layout_shader_ro
+    },
+    VkAttachmentDescription {
+      flags: 0, format: r.depth_format, samples: vkr3d_vk_sample_1,
+      load_op: vkr3d_vk_load_clear, store_op: vkr3d_vk_store_store,
+      stencil_load_op: vkr3d_vk_load_dont_care, stencil_store_op: vkr3d_vk_store_dont_care,
+      initial_layout: vkr3d_vk_img_layout_undef, final_layout: vkr3d_vk_img_layout_ds_ro
+    }
+  ]
+  h_cref = VkAttachmentReference { attachment: 0, layout: vkr3d_vk_img_layout_color_att }
+  h_dref = VkAttachmentReference { attachment: 1, layout: vkr3d_vk_img_layout_ds_att }
+  h_sp = VkSubpassDescription {
+    flags: 0, pipeline_bind_point: vkr3d_vk_bind_graphics,
+    input_attachment_count: 0, pad0: 0, p_input_attachments: nil,
+    color_attachment_count: 1, pad1: 0, p_color_attachments: &h_cref,
+    p_resolve_attachments: nil, p_depth_stencil_attachment: &h_dref,
+    preserve_attachment_count: 0, pad2: 0, p_preserve_attachments: nil
+  }
+  h_deps: StaticArray[VkSubpassDependency, 2] = [
+    VkSubpassDependency {
+      src_subpass: vkr3d_vk_subpass_external, dst_subpass: 0,
+      src_stage_mask: vkr3d_vk_stage_frag | vkr3d_vk_stage_late_z,
+      dst_stage_mask: vkr3d_vk_stage_color_out | vkr3d_vk_stage_early_z,
+      src_access_mask: vkr3d_vk_access_shader_r,
+      dst_access_mask: vkr3d_vk_access_color_w | vkr3d_vk_access_ds_w,
+      dependency_flags: vkr3d_vk_dep_by_region
+    },
+    VkSubpassDependency {
+      src_subpass: 0, dst_subpass: vkr3d_vk_subpass_external,
+      src_stage_mask: vkr3d_vk_stage_color_out | vkr3d_vk_stage_late_z,
+      dst_stage_mask: vkr3d_vk_stage_frag,
+      src_access_mask: vkr3d_vk_access_color_w | vkr3d_vk_access_ds_w,
+      dst_access_mask: vkr3d_vk_access_shader_r,
+      dependency_flags: vkr3d_vk_dep_by_region
+    }
+  ]
+  h_rpci = VkRenderPassCreateInfo {
+    s_type: vkr3d_vk_stype_rp_ci, pad0: 0, p_next: nil, flags: 0,
+    attachment_count: 2, p_attachments: &h_atts[0],
+    subpass_count: 1, pad1: 0, p_subpasses: &h_sp,
+    dependency_count: 2, pad2: 0, p_dependencies: &h_deps[0]
+  }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_render_pass, bitcast[Ptr[Void]](&h_rpci), &r.hdr_depth_pass) != vkr3d_vk_success
+    return false
+  end
+
+  # 2b. Projected 3D Decal RenderPass (LOAD HDR color)
+  d_att = VkAttachmentDescription {
+    flags: 0, format: ctx.hdr_format, samples: vkr3d_vk_sample_1,
+    load_op: vkr3d_vk_load_load, store_op: vkr3d_vk_store_store,
+    stencil_load_op: vkr3d_vk_load_dont_care, stencil_store_op: vkr3d_vk_store_dont_care,
+    initial_layout: vkr3d_vk_img_layout_shader_ro, final_layout: vkr3d_vk_img_layout_shader_ro
+  }
+  d_cref = VkAttachmentReference { attachment: 0, layout: vkr3d_vk_img_layout_color_att }
+  d_sp = VkSubpassDescription {
+    flags: 0, pipeline_bind_point: vkr3d_vk_bind_graphics,
+    input_attachment_count: 0, pad0: 0, p_input_attachments: nil,
+    color_attachment_count: 1, pad1: 0, p_color_attachments: &d_cref,
+    p_resolve_attachments: nil, p_depth_stencil_attachment: nil,
+    preserve_attachment_count: 0, pad2: 0, p_preserve_attachments: nil
+  }
+  d_deps: StaticArray[VkSubpassDependency, 2] = [
+    VkSubpassDependency {
+      src_subpass: vkr3d_vk_subpass_external, dst_subpass: 0,
+      src_stage_mask: vkr3d_vk_stage_color_out | vkr3d_vk_stage_late_z,
+      dst_stage_mask: vkr3d_vk_stage_color_out | vkr3d_vk_stage_frag,
+      src_access_mask: vkr3d_vk_access_color_w | vkr3d_vk_access_ds_w,
+      dst_access_mask: vkr3d_vk_access_color_r | vkr3d_vk_access_color_w | vkr3d_vk_access_shader_r,
+      dependency_flags: vkr3d_vk_dep_by_region
+    },
+    VkSubpassDependency {
+      src_subpass: 0, dst_subpass: vkr3d_vk_subpass_external,
+      src_stage_mask: vkr3d_vk_stage_color_out,
+      dst_stage_mask: vkr3d_vk_stage_frag,
+      src_access_mask: vkr3d_vk_access_color_w,
+      dst_access_mask: vkr3d_vk_access_shader_r,
+      dependency_flags: vkr3d_vk_dep_by_region
+    }
+  ]
+  d_rpci = VkRenderPassCreateInfo {
+    s_type: vkr3d_vk_stype_rp_ci, pad0: 0, p_next: nil, flags: 0,
+    attachment_count: 1, p_attachments: &d_att,
+    subpass_count: 1, pad1: 0, p_subpasses: &d_sp,
+    dependency_count: 2, pad2: 0, p_dependencies: &d_deps[0]
+  }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_render_pass, bitcast[Ptr[Void]](&d_rpci), &r.decal_pass) != vkr3d_vk_success
+    return false
+  end
+
+  # 3. Shadow Map 2D Array (2048x2048 x 4 cascades)
+  if !vkctx_create_image_2d(
+    ctx, vkr3d_shadow_map_size, vkr3d_shadow_map_size, r.depth_format,
+    vkr3d_vk_img_usage_ds_att | vkr3d_vk_img_usage_sampled,
+    vkr3d_vk_aspect_depth, vkr3d_cascade_count, 1,
+    &r.shadow_img, &r.shadow_mem, &r.shadow_array_view
+  )
+    return false
+  end
+
+  ci: U32 = 0
+  while ci < vkr3d_cascade_count
+    ivci = VkImageViewCreateInfo {
+      s_type: vkr3d_vk_stype_img_view_ci, pad0: 0, p_next: nil, flags: 0, pad1: 0,
+      image: r.shadow_img, view_type: vkr3d_vk_img_view_2d, format: r.depth_format,
+      components: VkComponentMapping { r: 0, g: 0, b: 0, a: 0 },
+      subresource_range: VkImageSubresourceRange {
+        aspect_mask: vkr3d_vk_aspect_depth, base_mip_level: 0, level_count: 1, base_array_layer: ci, layer_count: 1
+      },
+      pad2: 0
+    }
+    if vkctx_create_device_obj(ctx, ctx.pfn_create_image_view, bitcast[Ptr[Void]](&ivci), &r.shadow_layer_views[ci.to_usize]) != vkr3d_vk_success
+      return false
+    end
+    att_v: U64 = r.shadow_layer_views[ci.to_usize]
+    fbi = VkFramebufferCreateInfo {
+      s_type: vkr3d_vk_stype_fb_ci, pad0: 0, p_next: nil, flags: 0, pad1: 0,
+      render_pass: r.shadow_pass, attachment_count: 1, pad2: 0, p_attachments: &att_v,
+      width: vkr3d_shadow_map_size, height: vkr3d_shadow_map_size, layers: 1, pad3: 0
+    }
+    if vkctx_create_device_obj(ctx, ctx.pfn_create_framebuffer, bitcast[Ptr[Void]](&fbi), &r.shadow_fbs[ci.to_usize]) != vkr3d_vk_success
+      return false
+    end
+    ci = ci + 1
+  end
+
+  oneshot = vkctx_begin_one_shot(ctx)
+  if oneshot != 0
+    bar = VkImageMemoryBarrier {
+      s_type: vkr3d_vk_stype_img_barrier, pad0: 0, p_next: nil,
+      src_access_mask: 0, dst_access_mask: vkr3d_vk_access_shader_r,
+      old_layout: vkr3d_vk_img_layout_undef, new_layout: vkr3d_vk_img_layout_ds_ro,
+      src_queue_family_index: vkr3d_vk_queue_family_ignored, dst_queue_family_index: vkr3d_vk_queue_family_ignored,
+      image: r.shadow_img,
+      subresource_range: VkImageSubresourceRange {
+        aspect_mask: vkr3d_vk_aspect_depth, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: vkr3d_cascade_count
+      },
+      pad1: 0
+    }
+    vkctx_cmd_image_barrier(ctx, oneshot, vkr3d_vk_stage_top, vkr3d_vk_stage_frag, &bar)
+    vkctx_end_one_shot(ctx, oneshot)
+  end
+
+  sci = VkSamplerCreateInfo {
+    s_type: vkr3d_vk_stype_sampler_ci, pad0: 0, p_next: nil, flags: 0,
+    mag_filter: vkr3d_vk_filter_nearest, min_filter: vkr3d_vk_filter_nearest,
+    mipmap_mode: vkr3d_vk_mip_nearest,
+    address_mode_u: vkr3d_vk_addr_clamp_border,
+    address_mode_v: vkr3d_vk_addr_clamp_border,
+    address_mode_w: vkr3d_vk_addr_clamp_border,
+    mip_lod_bias: 0.0, anisotropy_enable: 0, max_anisotropy: 1.0,
+    compare_enable: 0, compare_op: 0, min_lod: 0.0, max_lod: 0.0,
+    border_color: vkr3d_vk_border_white, unnormalized_coordinates: 0
+  }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_sampler, bitcast[Ptr[Void]](&sci), &r.shadow_sampler) != vkr3d_vk_success
+    return false
+  end
+  true
+end
+
+@[nogc]
+def vkr3d_rebuild_hdr_depth_fb(r: Ptr[OsmiumVkRenderer3D]) -> Bool
+  ctx_opt = r.ctx
+  if ctx_opt == nil return true end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  if ctx.vulkan_active == 0 return true end
+  if r.cached_swapchain_gen == ctx.swapchain_generation and r.hdr_depth_fb != 0
+    return true
+  end
+
+  vkctx_device_wait_idle(ctx)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_framebuffer, r.decal_fb)
+  r.decal_fb = 0
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_framebuffer, r.hdr_depth_fb)
+  r.hdr_depth_fb = 0
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, r.depth_view)
+  r.depth_view = 0
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, r.depth_img)
+  r.depth_img = 0
+  vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.depth_mem)
+  r.depth_mem = 0
+
+  w = ctx.swapchain_extent.width
+  if w < 1 w = 1 end
+  h = ctx.swapchain_extent.height
+  if h < 1 h = 1 end
+  if ctx.rt_scene.view == 0 or r.hdr_depth_pass == 0
+    r.cached_swapchain_gen = ctx.swapchain_generation
+    return true
+  end
+
+  if !vkctx_create_image_2d(
+    ctx, w, h, r.depth_format,
+    vkr3d_vk_img_usage_ds_att | vkr3d_vk_img_usage_sampled,
+    vkr3d_vk_aspect_depth, 1, 1,
+    &r.depth_img, &r.depth_mem, &r.depth_view
+  )
+    return false
+  end
+
+  views: StaticArray[U64, 2] = [ctx.rt_scene.view, r.depth_view]
+  fbi = VkFramebufferCreateInfo {
+    s_type: vkr3d_vk_stype_fb_ci, pad0: 0, p_next: nil, flags: 0, pad1: 0,
+    render_pass: r.hdr_depth_pass, attachment_count: 2, pad2: 0, p_attachments: &views[0],
+    width: w, height: h, layers: 1, pad3: 0
+  }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_framebuffer, bitcast[Ptr[Void]](&fbi), &r.hdr_depth_fb) != vkr3d_vk_success
+    return false
+  end
+
+  if r.decal_pass != 0 and ctx.rt_scene.view != 0
+    sv: U64 = ctx.rt_scene.view
+    dfbi = VkFramebufferCreateInfo {
+      s_type: vkr3d_vk_stype_fb_ci, pad0: 0, p_next: nil, flags: 0, pad1: 0,
+      render_pass: r.decal_pass, attachment_count: 1, pad2: 0, p_attachments: &sv,
+      width: w, height: h, layers: 1, pad3: 0
+    }
+    if vkctx_create_device_obj(ctx, ctx.pfn_create_framebuffer, bitcast[Ptr[Void]](&dfbi), &r.decal_fb) != vkr3d_vk_success
+      return false
+    end
+  end
+
+  if r.tonemap_set != 0 and ctx.rt_scene.view != 0 and ctx.rt_bloom_a.view != 0 and r.depth_view != 0
+    imgs: StaticArray[VkDescriptorImageInfo, 3] = [
+      VkDescriptorImageInfo { sampler: ctx.linear_sampler, image_view: ctx.rt_scene.view, image_layout: vkr3d_vk_img_layout_shader_ro, pad0: 0 },
+      VkDescriptorImageInfo { sampler: ctx.linear_sampler, image_view: ctx.rt_bloom_a.view, image_layout: vkr3d_vk_img_layout_shader_ro, pad0: 0 },
+      VkDescriptorImageInfo { sampler: r.shadow_sampler, image_view: r.depth_view, image_layout: vkr3d_vk_img_layout_ds_ro, pad0: 0 }
+    ]
+    writes: StaticArray[VkWriteDescriptorSet, 3] = [
+      VkWriteDescriptorSet {
+        s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: r.tonemap_set,
+        dst_binding: 0, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_sampler,
+        p_image_info: &imgs[0], p_buffer_info: nil, p_texel_buffer_view: nil
+      },
+      VkWriteDescriptorSet {
+        s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: r.tonemap_set,
+        dst_binding: 1, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_sampler,
+        p_image_info: &imgs[1], p_buffer_info: nil, p_texel_buffer_view: nil
+      },
+      VkWriteDescriptorSet {
+        s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: r.tonemap_set,
+        dst_binding: 2, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_sampler,
+        p_image_info: &imgs[2], p_buffer_info: nil, p_texel_buffer_view: nil
+      }
+    ]
+    vkctx_update_desc_sets(ctx, 3, &writes[0])
+  end
+
+  if r.depth_view != 0
+    di: U32 = 0
+    while di < vkr3d_max_frames
+      if r.decal_sets[di.to_usize] != 0
+        dii = VkDescriptorImageInfo { sampler: r.shadow_sampler, image_view: r.depth_view, image_layout: vkr3d_vk_img_layout_ds_ro, pad0: 0 }
+        dw = VkWriteDescriptorSet {
+          s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: r.decal_sets[di.to_usize],
+          dst_binding: 0, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_sampler,
+          p_image_info: &dii, p_buffer_info: nil, p_texel_buffer_view: nil
+        }
+        vkctx_update_desc_sets(ctx, 1, &dw)
+      end
+      di = di + 1
+    end
+  end
+
+  r.cached_swapchain_gen = ctx.swapchain_generation
+  true
+end
+
+# ── Pipeline & Descriptor Builder Helpers ──────────────────────────────────────
+@[nogc]
+def vkr3d_make_pipeline_layout(
+  ctx: Ptr[OsmiumVkContext],
+  dsls: Ptr[U64]?,
+  dsl_cnt: U32,
+  pcr: Ptr[VkPushConstantRange]?,
+  pcr_cnt: U32,
+  out_pl: Ptr[U64]
+) -> Bool
+  ci = VkPipelineLayoutCreateInfo {
+    s_type: vkr3d_vk_stype_pipe_layout_ci, pad0: 0, p_next: nil, flags: 0,
+    set_layout_count: dsl_cnt, p_set_layouts: dsls,
+    push_constant_range_count: pcr_cnt, pad1: 0, p_push_constant_ranges: pcr
+  }
+  vkctx_create_device_obj(ctx, ctx.pfn_create_pipeline_layout, bitcast[Ptr[Void]](&ci), out_pl) == vkr3d_vk_success
+end
+
+@[nogc]
+def vkr3d_build_pipe(
+  ctx: Ptr[OsmiumVkContext],
+  vs: U64,
+  fs: U64,
+  vi_mode: U32,
+  line_list: U8,
+  cull: U32,
+  depth_test: U8,
+  depth_write: U8,
+  depth_op: U32,
+  depth_bias: U8,
+  color_att: U8,
+  alpha_blend: U8,
+  rp: U64,
+  layout: U64,
+  out_pipe: Ptr[U64]
+) -> Bool
+  stages: StaticArray[VkPipelineShaderStageCreateInfo, 2] = [
+    VkPipelineShaderStageCreateInfo {
+      s_type: vkr3d_vk_stype_pipe_stage_ci, pad0: 0, p_next: nil, flags: 0,
+      stage: vkr3d_vk_sh_vert, module: vs, p_name: "main", p_specialization_info: nil
+    },
+    VkPipelineShaderStageCreateInfo {
+      s_type: vkr3d_vk_stype_pipe_stage_ci, pad0: 0, p_next: nil, flags: 0,
+      stage: vkr3d_vk_sh_frag, module: fs, p_name: "main", p_specialization_info: nil
+    }
+  ]
+  st_cnt: U32 = 1
+  if fs != 0 st_cnt = 2 end
+
+  mesh_bind = VkVertexInputBindingDescription { binding: 0, stride: 64, input_rate: vkr3d_vk_vi_rate_vertex }
+  mesh_attrs: StaticArray[VkVertexInputAttributeDescription, 6] = [
+    VkVertexInputAttributeDescription { location: 0, binding: 0, format: vkr3d_vk_fmt_r32g32b32_sfloat, offset: 0 },
+    VkVertexInputAttributeDescription { location: 1, binding: 0, format: vkr3d_vk_fmt_r32g32b32_sfloat, offset: 12 },
+    VkVertexInputAttributeDescription { location: 2, binding: 0, format: vkr3d_vk_fmt_r32g32b32a32_sfloat, offset: 24 },
+    VkVertexInputAttributeDescription { location: 3, binding: 0, format: vkr3d_vk_fmt_r32g32_sfloat, offset: 40 },
+    VkVertexInputAttributeDescription { location: 4, binding: 0, format: vkr3d_vk_fmt_r16g16b16a16_uint, offset: 48 },
+    VkVertexInputAttributeDescription { location: 5, binding: 0, format: vkr3d_vk_fmt_r16g16b16a16_unorm, offset: 56 }
+  ]
+  dbg_bind = VkVertexInputBindingDescription { binding: 0, stride: 28, input_rate: vkr3d_vk_vi_rate_vertex }
+  dbg_attrs: StaticArray[VkVertexInputAttributeDescription, 2] = [
+    VkVertexInputAttributeDescription { location: 0, binding: 0, format: vkr3d_vk_fmt_r32g32b32_sfloat, offset: 0 },
+    VkVertexInputAttributeDescription { location: 1, binding: 0, format: vkr3d_vk_fmt_r32g32b32a32_sfloat, offset: 12 }
+  ]
+
+  vi = VkPipelineVertexInputStateCreateInfo {
+    s_type: vkr3d_vk_stype_pipe_vi_ci, pad0: 0, p_next: nil, flags: 0,
+    vertex_binding_description_count: 0, p_vertex_binding_descriptions: nil,
+    vertex_attribute_description_count: 0, pad1: 0, p_vertex_attribute_descriptions: nil
+  }
+  if vi_mode == 1
+    vi.vertex_binding_description_count = 1
+    vi.p_vertex_binding_descriptions = &mesh_bind
+    vi.vertex_attribute_description_count = 6
+    vi.p_vertex_attribute_descriptions = &mesh_attrs[0]
+  elsif vi_mode == 2
+    vi.vertex_binding_description_count = 1
+    vi.p_vertex_binding_descriptions = &dbg_bind
+    vi.vertex_attribute_description_count = 2
+    vi.p_vertex_attribute_descriptions = &dbg_attrs[0]
+  end
+
+  topo = vkr3d_vk_topo_tri_list
+  if line_list != 0 topo = vkr3d_vk_topo_line_list end
+  ia = VkPipelineInputAssemblyStateCreateInfo {
+    s_type: vkr3d_vk_stype_pipe_ia_ci, pad0: 0, p_next: nil, flags: 0,
+    topology: topo, primitive_restart_enable: 0, pad1: 0
+  }
+  vp = VkPipelineViewportStateCreateInfo {
+    s_type: vkr3d_vk_stype_pipe_vp_ci, pad0: 0, p_next: nil, flags: 0,
+    viewport_count: 1, p_viewports: nil, scissor_count: 1, pad1: 0, p_scissors: nil
+  }
+  db_en: U32 = 0
+  if depth_bias != 0 db_en = 1 end
+  rs = VkPipelineRasterizationStateCreateInfo {
+    s_type: vkr3d_vk_stype_pipe_rs_ci, pad0: 0, p_next: nil, flags: 0,
+    depth_clamp_enable: 0, rasterizer_discard_enable: 0,
+    polygon_mode: vkr3d_vk_poly_fill, cull_mode: cull,
+    front_face: vkr3d_vk_front_ccw, depth_bias_enable: db_en,
+    depth_bias_constant_factor: 0.0, depth_bias_clamp: 0.0, depth_bias_slope_factor: 0.0,
+    line_width: 1.0, pad1: 0
+  }
+  ms = VkPipelineMultisampleStateCreateInfo {
+    s_type: vkr3d_vk_stype_pipe_ms_ci, pad0: 0, p_next: nil, flags: 0,
+    rasterization_samples: vkr3d_vk_sample_1, sample_shading_enable: 0,
+    min_sample_shading: 0.0, p_sample_mask: nil, alpha_to_coverage_enable: 0, alpha_to_one_enable: 0
+  }
+  dt_en: U32 = 0
+  if depth_test != 0 dt_en = 1 end
+  dw_en: U32 = 0
+  if depth_write != 0 dw_en = 1 end
+  zero_st = VkStencilOpState { fail_op: 0, pass_op: 0, depth_fail_op: 0, compare_op: 0, compare_mask: 0, write_mask: 0, reference: 0 }
+  ds = VkPipelineDepthStencilStateCreateInfo {
+    s_type: vkr3d_vk_stype_pipe_ds_ci, pad0: 0, p_next: nil, flags: 0,
+    depth_test_enable: dt_en, depth_write_enable: dw_en, depth_compare_op: depth_op,
+    depth_bounds_test_enable: 0, stencil_test_enable: 0,
+    front: zero_st, back: zero_st, min_depth_bounds: 0.0, max_depth_bounds: 0.0
+  }
+  cba_opaque = VkPipelineColorBlendAttachmentState {
+    blend_enable: 0, src_color_blend_factor: 0, dst_color_blend_factor: 0, color_blend_op: 0,
+    src_alpha_blend_factor: 0, dst_alpha_blend_factor: 0, alpha_blend_op: 0,
+    color_write_mask: vkr3d_vk_color_rgba
+  }
+  cba_alpha = VkPipelineColorBlendAttachmentState {
+    blend_enable: 1,
+    src_color_blend_factor: vkr3d_vk_blend_src_alpha,
+    dst_color_blend_factor: vkr3d_vk_blend_one_minus_src_alpha,
+    color_blend_op: vkr3d_vk_blend_op_add,
+    src_alpha_blend_factor: vkr3d_vk_blend_one,
+    dst_alpha_blend_factor: vkr3d_vk_blend_one_minus_src_alpha,
+    alpha_blend_op: vkr3d_vk_blend_op_add,
+    color_write_mask: vkr3d_vk_color_rgba
+  }
+  cb = VkPipelineColorBlendStateCreateInfo {
+    s_type: vkr3d_vk_stype_pipe_cb_ci, pad0: 0, p_next: nil, flags: 0,
+    logic_op_enable: 0, logic_op: 0, attachment_count: 0, p_attachments: nil,
+    blend_constants: [0.0, 0.0, 0.0, 0.0]
+  }
+  if color_att != 0
+    cb.attachment_count = 1
+    if alpha_blend != 0
+      cb.p_attachments = &cba_alpha
+    else
+      cb.p_attachments = &cba_opaque
+    end
+  end
+
+  dyn_states: StaticArray[U32, 3] = [vkr3d_vk_dyn_viewport, vkr3d_vk_dyn_scissor, vkr3d_vk_dyn_depth_bias]
+  dyn_cnt: U32 = 2
+  if depth_bias != 0 dyn_cnt = 3 end
+  dyn = VkPipelineDynamicStateCreateInfo {
+    s_type: vkr3d_vk_stype_pipe_dyn_ci, pad0: 0, p_next: nil, flags: 0,
+    dynamic_state_count: dyn_cnt, p_dynamic_states: &dyn_states[0]
+  }
+
+  pci = VkGraphicsPipelineCreateInfo {
+    s_type: vkr3d_vk_stype_gfx_pipe_ci, pad0: 0, p_next: nil, flags: 0,
+    stage_count: st_cnt, p_stages: &stages[0],
+    p_vertex_input_state: &vi, p_input_assembly_state: &ia, p_tessellation_state: nil,
+    p_viewport_state: &vp, p_rasterization_state: &rs, p_multisample_state: &ms,
+    p_depth_stencil_state: &ds, p_color_blend_state: &cb, p_dynamic_state: &dyn,
+    layout: layout, render_pass: rp, subpass: 0, pad1: 0,
+    base_pipeline_handle: 0, base_pipeline_index: -1, pad2: 0
+  }
+  vkctx_create_graphics_pipeline(ctx, &pci, out_pipe) == vkr3d_vk_success
+end
+
+@[nogc]
+def vkr3d_create_descriptors_and_pipelines(r: Ptr[OsmiumVkRenderer3D]) -> Bool
+  ctx_opt = r.ctx
+  if ctx_opt == nil return false end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+
+  # Pools
+  ps: StaticArray[VkDescriptorPoolSize, 3] = [
+    VkDescriptorPoolSize { desc_type: vkr3d_vk_desc_ubo, descriptor_count: 64 },
+    VkDescriptorPoolSize { desc_type: vkr3d_vk_desc_ssbo, descriptor_count: 128 },
+    VkDescriptorPoolSize { desc_type: vkr3d_vk_desc_sampler, descriptor_count: 128 }
+  ]
+  dpci = VkDescriptorPoolCreateInfo {
+    s_type: vkr3d_vk_stype_dp_ci, pad0: 0, p_next: nil, flags: 0,
+    max_sets: 64, pool_size_count: 3, pad1: 0, p_pool_sizes: &ps[0]
+  }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_desc_pool, bitcast[Ptr[Void]](&dpci), &r.desc_pool_3d) != vkr3d_vk_success
+    return false
+  end
+
+  mps = VkDescriptorPoolSize { desc_type: vkr3d_vk_desc_sampler, descriptor_count: 8192 }
+  mdpci = VkDescriptorPoolCreateInfo {
+    s_type: vkr3d_vk_stype_dp_ci, pad0: 0, p_next: nil, flags: 0,
+    max_sets: 2048, pool_size_count: 1, pad1: 0, p_pool_sizes: &mps
+  }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_desc_pool, bitcast[Ptr[Void]](&mdpci), &r.mat_desc_pool_3d) != vkr3d_vk_success
+    return false
+  end
+  r.cached_texture_gen = ctx.texture_generation
+
+  # Set 0 Global Layout
+  gb: StaticArray[VkDescriptorSetLayoutBinding, 6] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vkr3d_vk_desc_ubo, descriptor_count: 1, stage_flags: vkr3d_vk_sh_vert | vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vkr3d_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkr3d_vk_sh_vert | vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vkr3d_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkr3d_vk_sh_vert, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: vkr3d_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 5, descriptor_type: vkr3d_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil }
+  ]
+  gdsl = VkDescriptorSetLayoutCreateInfo { s_type: vkr3d_vk_stype_dsl_ci, pad0: 0, p_next: nil, flags: 0, binding_count: 6, p_bindings: &gb[0] }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&gdsl), &r.global_desc_layout) != vkr3d_vk_success
+    return false
+  end
+
+  # Set 1 Decal Layout
+  db: StaticArray[VkDescriptorSetLayoutBinding, 2] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vkr3d_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkr3d_vk_sh_vert | vkr3d_vk_sh_frag, p_immutable_samplers: nil }
+  ]
+  ddsl = VkDescriptorSetLayoutCreateInfo { s_type: vkr3d_vk_stype_dsl_ci, pad0: 0, p_next: nil, flags: 0, binding_count: 2, p_bindings: &db[0] }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&ddsl), &r.decal_desc_layout) != vkr3d_vk_success
+    return false
+  end
+
+  # Tonemap Layout (3 samplers) + allocate tonemap_set
+  tb: StaticArray[VkDescriptorSetLayoutBinding, 3] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil }
+  ]
+  tdsl = VkDescriptorSetLayoutCreateInfo { s_type: vkr3d_vk_stype_dsl_ci, pad0: 0, p_next: nil, flags: 0, binding_count: 3, p_bindings: &tb[0] }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&tdsl), &r.tonemap_desc_layout) != vkr3d_vk_success
+    return false
+  end
+  tdsl_l: U64 = r.tonemap_desc_layout
+  tai = VkDescriptorSetAllocateInfo {
+    s_type: vkr3d_vk_stype_ds_ai, pad0: 0, p_next: nil,
+    descriptor_pool: r.desc_pool_3d, descriptor_set_count: 1, pad1: 0, p_set_layouts: &tdsl_l
+  }
+  if vkctx_alloc_desc_sets(ctx, &tai, &r.tonemap_set) != vkr3d_vk_success
+    return false
+  end
+
+  # PBR Material Layout (4 samplers)
+  pb: StaticArray[VkDescriptorSetLayoutBinding, 4] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil }
+  ]
+  pdsl = VkDescriptorSetLayoutCreateInfo { s_type: vkr3d_vk_stype_dsl_ci, pad0: 0, p_next: nil, flags: 0, binding_count: 4, p_bindings: &pb[0] }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&pdsl), &r.pbr_mat_desc_layout) != vkr3d_vk_success
+    return false
+  end
+
+  # Terrain Material Layout (5 samplers)
+  terb: StaticArray[VkDescriptorSetLayoutBinding, 5] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: vkr3d_vk_desc_sampler, descriptor_count: 1, stage_flags: vkr3d_vk_sh_frag, p_immutable_samplers: nil }
+  ]
+  terdsl = VkDescriptorSetLayoutCreateInfo { s_type: vkr3d_vk_stype_dsl_ci, pad0: 0, p_next: nil, flags: 0, binding_count: 5, p_bindings: &terb[0] }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&terdsl), &r.terrain_mat_desc_layout) != vkr3d_vk_success
+    return false
+  end
+
+  # Per-frame buffers & descriptor sets
+  ssbo_bytes: U64 = vkr3d_max_objects.to_u64 * 128
+  bones_bytes: U64 = vkr3d_max_skin_bones.to_u64 * 64
+  lights_bytes: U64 = vkr3d_max_lights.to_u64 * 64
+  tiles_bytes: U64 = vkr3d_max_light_tiles.to_u64 * 256
+  decals_bytes: U64 = vkr3d_max_decals.to_u64 * 176
+  dbg_bytes: U64 = vkr3d_max_debug_verts.to_u64 * 28
+
+  fi: U32 = 0
+  while fi < vkr3d_max_frames
+    fu = fi.to_usize
+    if !vkctx_create_buffer(ctx, 560, vkr3d_vk_buf_usage_ubo, vkr3d_vk_mem_host_vis_coh, &r.ubo_buf[fu], &r.ubo_mem[fu]) return false end
+    _ = vkctx_map_memory(ctx, r.ubo_mem[fu], 0, 560, &r.ubo_mapped[fu])
+
+    if !vkctx_create_buffer(ctx, ssbo_bytes, vkr3d_vk_buf_usage_ssbo, vkr3d_vk_mem_host_vis_coh, &r.ssbo_buf[fu], &r.ssbo_mem[fu]) return false end
+    _ = vkctx_map_memory(ctx, r.ssbo_mem[fu], 0, ssbo_bytes, &r.ssbo_mapped[fu])
+
+    if !vkctx_create_buffer(ctx, bones_bytes, vkr3d_vk_buf_usage_ssbo, vkr3d_vk_mem_host_vis_coh, &r.bones_buf[fu], &r.bones_mem[fu]) return false end
+    _ = vkctx_map_memory(ctx, r.bones_mem[fu], 0, bones_bytes, &r.bones_mapped[fu])
+    bm_opt = r.bones_mapped[fu]
+    if bm_opt != nil
+      id_mat = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
+      osm_mat4_identity(&id_mat)
+      _ = vkctx_memcpy(bitcast[Ptr[U8]](bm_opt), bitcast[Ptr[U8]](&id_mat), 64)
+    end
+
+    if !vkctx_create_buffer(ctx, lights_bytes, vkr3d_vk_buf_usage_ssbo, vkr3d_vk_mem_host_vis_coh, &r.lights_buf[fu], &r.lights_mem[fu]) return false end
+    _ = vkctx_map_memory(ctx, r.lights_mem[fu], 0, lights_bytes, &r.lights_mapped[fu])
+    lm_opt = r.lights_mapped[fu]
+    if lm_opt != nil
+      lp: Ptr[Void] = lm_opt
+      _ = vkctx_memset(lp, 0, lights_bytes.to_usize)
+    end
+
+    if !vkctx_create_buffer(ctx, tiles_bytes, vkr3d_vk_buf_usage_ssbo, vkr3d_vk_mem_host_vis_coh, &r.light_tiles_buf[fu], &r.light_tiles_mem[fu]) return false end
+    _ = vkctx_map_memory(ctx, r.light_tiles_mem[fu], 0, tiles_bytes, &r.light_tiles_mapped[fu])
+    tm_opt = r.light_tiles_mapped[fu]
+    if tm_opt != nil
+      tp: Ptr[Void] = tm_opt
+      _ = vkctx_memset(tp, 0, tiles_bytes.to_usize)
+    end
+
+    if !vkctx_create_buffer(ctx, decals_bytes, vkr3d_vk_buf_usage_ssbo, vkr3d_vk_mem_host_vis_coh, &r.decals_buf[fu], &r.decals_mem[fu]) return false end
+    _ = vkctx_map_memory(ctx, r.decals_mem[fu], 0, decals_bytes, &r.decals_mapped[fu])
+    dm_opt = r.decals_mapped[fu]
+    if dm_opt != nil
+      dp: Ptr[Void] = dm_opt
+      _ = vkctx_memset(dp, 0, decals_bytes.to_usize)
+    end
+
+    if !vkctx_create_buffer(ctx, dbg_bytes, vkr3d_vk_buf_usage_vb, vkr3d_vk_mem_host_vis_coh, &r.debug_vb[fu], &r.debug_vb_mem[fu]) return false end
+    _ = vkctx_map_memory(ctx, r.debug_vb_mem[fu], 0, dbg_bytes, &r.debug_vb_mapped[fu])
+
+    gdsl_l: U64 = r.global_desc_layout
+    gai = VkDescriptorSetAllocateInfo {
+      s_type: vkr3d_vk_stype_ds_ai, pad0: 0, p_next: nil,
+      descriptor_pool: r.desc_pool_3d, descriptor_set_count: 1, pad1: 0, p_set_layouts: &gdsl_l
+    }
+    if vkctx_alloc_desc_sets(ctx, &gai, &r.global_sets[fu]) != vkr3d_vk_success return false end
+
+    ubi = VkDescriptorBufferInfo { buffer: r.ubo_buf[fu], offset: 0, range: 560 }
+    sbi = VkDescriptorBufferInfo { buffer: r.ssbo_buf[fu], offset: 0, range: ssbo_bytes }
+    sii = VkDescriptorImageInfo { sampler: r.shadow_sampler, image_view: r.shadow_array_view, image_layout: vkr3d_vk_img_layout_ds_ro, pad0: 0 }
+    bbi = VkDescriptorBufferInfo { buffer: r.bones_buf[fu], offset: 0, range: bones_bytes }
+    lbi = VkDescriptorBufferInfo { buffer: r.lights_buf[fu], offset: 0, range: lights_bytes }
+    tbi = VkDescriptorBufferInfo { buffer: r.light_tiles_buf[fu], offset: 0, range: tiles_bytes }
+    gset = r.global_sets[fu]
+    gw: StaticArray[VkWriteDescriptorSet, 6] = [
+      VkWriteDescriptorSet { s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: gset, dst_binding: 0, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_ubo, p_image_info: nil, p_buffer_info: &ubi, p_texel_buffer_view: nil },
+      VkWriteDescriptorSet { s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: gset, dst_binding: 1, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_ssbo, p_image_info: nil, p_buffer_info: &sbi, p_texel_buffer_view: nil },
+      VkWriteDescriptorSet { s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: gset, dst_binding: 2, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_sampler, p_image_info: &sii, p_buffer_info: nil, p_texel_buffer_view: nil },
+      VkWriteDescriptorSet { s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: gset, dst_binding: 3, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_ssbo, p_image_info: nil, p_buffer_info: &bbi, p_texel_buffer_view: nil },
+      VkWriteDescriptorSet { s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: gset, dst_binding: 4, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_ssbo, p_image_info: nil, p_buffer_info: &lbi, p_texel_buffer_view: nil },
+      VkWriteDescriptorSet { s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: gset, dst_binding: 5, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_ssbo, p_image_info: nil, p_buffer_info: &tbi, p_texel_buffer_view: nil }
+    ]
+    vkctx_update_desc_sets(ctx, 6, &gw[0])
+
+    ddsl_l: U64 = r.decal_desc_layout
+    dai = VkDescriptorSetAllocateInfo {
+      s_type: vkr3d_vk_stype_ds_ai, pad0: 0, p_next: nil,
+      descriptor_pool: r.desc_pool_3d, descriptor_set_count: 1, pad1: 0, p_set_layouts: &ddsl_l
+    }
+    if vkctx_alloc_desc_sets(ctx, &dai, &r.decal_sets[fu]) != vkr3d_vk_success return false end
+    dbi = VkDescriptorBufferInfo { buffer: r.decals_buf[fu], offset: 0, range: decals_bytes }
+    dw = VkWriteDescriptorSet {
+      s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: r.decal_sets[fu],
+      dst_binding: 1, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_ssbo,
+      p_image_info: nil, p_buffer_info: &dbi, p_texel_buffer_view: nil
+    }
+    vkctx_update_desc_sets(ctx, 1, &dw)
+    fi = fi + 1
+  end
+
+  # Pipeline Layouts
+  shadow_pcr = VkPushConstantRange { stage_flags: vkr3d_vk_sh_vert, offset: 0, size: 16 }
+  debug_pcr = VkPushConstantRange { stage_flags: vkr3d_vk_sh_vert, offset: 0, size: 64 }
+  tonemap_pcr = VkPushConstantRange { stage_flags: vkr3d_vk_sh_frag, offset: 0, size: 80 }
+  pbr_sets: StaticArray[U64, 2] = [r.global_desc_layout, r.pbr_mat_desc_layout]
+  ter_sets: StaticArray[U64, 2] = [r.global_desc_layout, r.terrain_mat_desc_layout]
+  dec_sets: StaticArray[U64, 2] = [r.global_desc_layout, r.decal_desc_layout]
+  g_dsl_1: U64 = r.global_desc_layout
+  t_dsl_1: U64 = r.tonemap_desc_layout
+
+  if !vkr3d_make_pipeline_layout(ctx, &g_dsl_1, 1, &shadow_pcr, 1, &r.shadow_pipeline_layout) return false end
+  if !vkr3d_make_pipeline_layout(ctx, &g_dsl_1, 1, nil, 0, &r.skybox_pipeline_layout) return false end
+  if !vkr3d_make_pipeline_layout(ctx, &pbr_sets[0], 2, nil, 0, &r.pbr_pipeline_layout) return false end
+  if !vkr3d_make_pipeline_layout(ctx, &ter_sets[0], 2, nil, 0, &r.terrain_pipeline_layout) return false end
+  if !vkr3d_make_pipeline_layout(ctx, &g_dsl_1, 1, nil, 0, &r.water_pipeline_layout) return false end
+  if !vkr3d_make_pipeline_layout(ctx, &dec_sets[0], 2, nil, 0, &r.decal_pipeline_layout) return false end
+  if !vkr3d_make_pipeline_layout(ctx, nil, 0, &debug_pcr, 1, &r.debug_pipeline_layout) return false end
+  if !vkr3d_make_pipeline_layout(ctx, &t_dsl_1, 1, &tonemap_pcr, 1, &r.tonemap_pipeline_layout) return false end
+
+  # Load all 15 SPIR-V shader modules
+  shadow_v = vkctx_create_shader_module(ctx, "shadow3d.vert.spv")
+  sky_v = vkctx_create_shader_module(ctx, "skybox3d.vert.spv")
+  sky_f = vkctx_create_shader_module(ctx, "skybox3d.frag.spv")
+  pbr_v = vkctx_create_shader_module(ctx, "pbr3d.vert.spv")
+  pbr_f = vkctx_create_shader_module(ctx, "pbr3d.frag.spv")
+  ter_v = vkctx_create_shader_module(ctx, "terrain3d.vert.spv")
+  ter_f = vkctx_create_shader_module(ctx, "terrain3d.frag.spv")
+  wat_v = vkctx_create_shader_module(ctx, "water3d.vert.spv")
+  wat_f = vkctx_create_shader_module(ctx, "water3d.frag.spv")
+  dec_v = vkctx_create_shader_module(ctx, "decal3d.vert.spv")
+  dec_f = vkctx_create_shader_module(ctx, "decal3d.frag.spv")
+  dbg_v = vkctx_create_shader_module(ctx, "debug3d.vert.spv")
+  dbg_f = vkctx_create_shader_module(ctx, "debug3d.frag.spv")
+  post_v = vkctx_create_shader_module(ctx, "bloom_post.vert.spv")
+  tone_f = vkctx_create_shader_module(ctx, "tonemap3d.frag.spv")
+
+  ok = true
+  if shadow_v == 0 or sky_v == 0 or sky_f == 0 or pbr_v == 0 or pbr_f == 0 or ter_v == 0 or ter_f == 0 or wat_v == 0 or wat_f == 0 or dec_v == 0 or dec_f == 0 or dbg_v == 0 or dbg_f == 0 or post_v == 0 or tone_f == 0
+    ok = false
+  end
+
+  if ok
+    ok = ok and vkr3d_build_pipe(ctx, shadow_v, 0, 1, 0, vkr3d_vk_cull_back, 1, 1, vkr3d_vk_cmp_lequal, 1, 0, 0, r.shadow_pass, r.shadow_pipeline_layout, &r.shadow_pipeline)
+    ok = ok and vkr3d_build_pipe(ctx, sky_v, sky_f, 0, 0, vkr3d_vk_cull_none, 1, 0, vkr3d_vk_cmp_lequal, 0, 1, 0, r.hdr_depth_pass, r.skybox_pipeline_layout, &r.skybox_pipeline)
+    ok = ok and vkr3d_build_pipe(ctx, pbr_v, pbr_f, 1, 0, vkr3d_vk_cull_back, 1, 1, vkr3d_vk_cmp_less, 0, 1, 0, r.hdr_depth_pass, r.pbr_pipeline_layout, &r.pbr_pipeline)
+    ok = ok and vkr3d_build_pipe(ctx, pbr_v, pbr_f, 1, 0, vkr3d_vk_cull_none, 1, 1, vkr3d_vk_cmp_less, 0, 1, 0, r.hdr_depth_pass, r.pbr_pipeline_layout, &r.pbr_twosided_pipeline)
+    ok = ok and vkr3d_build_pipe(ctx, ter_v, ter_f, 1, 0, vkr3d_vk_cull_back, 1, 1, vkr3d_vk_cmp_less, 0, 1, 0, r.hdr_depth_pass, r.terrain_pipeline_layout, &r.terrain_pipeline)
+    ok = ok and vkr3d_build_pipe(ctx, wat_v, wat_f, 1, 0, vkr3d_vk_cull_none, 1, 0, vkr3d_vk_cmp_lequal, 0, 1, 1, r.hdr_depth_pass, r.water_pipeline_layout, &r.water_pipeline)
+    ok = ok and vkr3d_build_pipe(ctx, dec_v, dec_f, 1, 0, vkr3d_vk_cull_front, 0, 0, vkr3d_vk_cmp_always, 0, 1, 1, r.decal_pass, r.decal_pipeline_layout, &r.decal_pipeline)
+    ok = ok and vkr3d_build_pipe(ctx, dbg_v, dbg_f, 2, 1, vkr3d_vk_cull_none, 1, 0, vkr3d_vk_cmp_lequal, 0, 1, 0, r.hdr_depth_pass, r.debug_pipeline_layout, &r.debug_pipeline)
+    ok = ok and vkr3d_build_pipe(ctx, dbg_v, dbg_f, 2, 1, vkr3d_vk_cull_none, 0, 0, vkr3d_vk_cmp_always, 0, 1, 0, r.hdr_depth_pass, r.debug_pipeline_layout, &r.debug_overlay_pipeline)
+    target_tone_rp: U64 = ctx.capture_render_pass
+    if ctx.headless == 0 and ctx.render_pass != 0
+      target_tone_rp = ctx.render_pass
+    end
+    if target_tone_rp != 0
+      ok = ok and vkr3d_build_pipe(ctx, post_v, tone_f, 0, 0, vkr3d_vk_cull_none, 0, 0, vkr3d_vk_cmp_always, 0, 1, 0, target_tone_rp, r.tonemap_pipeline_layout, &r.tonemap_pipeline)
+    end
+  end
+
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, shadow_v)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, sky_v)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, sky_f)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, pbr_v)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, pbr_f)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, ter_v)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, ter_f)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, wat_v)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, wat_f)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, dec_v)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, dec_f)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, dbg_v)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, dbg_f)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, post_v)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, tone_f)
+  ok
+end
+
+# ── Material Descriptor Set Caches ─────────────────────────────────────────────
+@[nogc]
+def vkr3d_safe_tex_id(ctx: Ptr[OsmiumVkContext], id: U32, fallback: U32) -> U32
+  texs_opt = ctx.textures
+  if texs_opt == nil return 0 end
+  texs: Ptr[VkCtxTextureGpu] = texs_opt
+  if id < ctx.texture_count and texs[id.to_usize].view != 0
+    return id
+  end
+  if fallback < ctx.texture_count return fallback end
+  0
+end
+
+@[nogc]
+def vkr3d_get_or_create_pbr_set(r: Ptr[OsmiumVkRenderer3D], alb_in: U32, nrm_in: U32, mr_in: U32, em_in: U32) -> U64
+  ctx_opt = r.ctx
+  if ctx_opt == nil return 0 end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  texs_opt = ctx.textures
+  if texs_opt == nil or ctx.texture_count == 0 return 0 end
+  texs: Ptr[VkCtxTextureGpu] = texs_opt
+
+  albedo_id = vkr3d_safe_tex_id(ctx, alb_in, 0)
+  raw_nrm = nrm_in
+  if raw_nrm == 0 raw_nrm = r.flat_normal_tex_id end
+  normal_id = vkr3d_safe_tex_id(ctx, raw_nrm, r.flat_normal_tex_id)
+  mr_id = vkr3d_safe_tex_id(ctx, mr_in, 0)
+  emissive_id = vkr3d_safe_tex_id(ctx, em_in, 0)
+
+  key = vkr3d_hash_pbr(albedo_id, normal_id, mr_id, emissive_id)
+  cached = vkr3d_cache_u64_find(r.pbr_set_cache, r.pbr_set_cache_count, key)
+  if cached != 0 return cached end
+
+  dsl_l: U64 = r.pbr_mat_desc_layout
+  ai = VkDescriptorSetAllocateInfo {
+    s_type: vkr3d_vk_stype_ds_ai, pad0: 0, p_next: nil,
+    descriptor_pool: r.mat_desc_pool_3d, descriptor_set_count: 1, pad1: 0, p_set_layouts: &dsl_l
+  }
+  dset: U64 = 0
+  if vkctx_alloc_desc_sets(ctx, &ai, &dset) != vkr3d_vk_success or dset == 0
+    return 0
+  end
+
+  ids: StaticArray[U32, 4] = [albedo_id, normal_id, mr_id, emissive_id]
+  imgs = StaticArray[VkDescriptorImageInfo, 4].zero()
+  writes = StaticArray[VkWriteDescriptorSet, 4].zero()
+  i: U32 = 0
+  while i < 4
+    iu = i.to_usize
+    imgs[iu] = VkDescriptorImageInfo {
+      sampler: vkctx_get_sampler_for_texture(ctx, ids[iu], 0),
+      image_view: texs[ids[iu].to_usize].view,
+      image_layout: vkr3d_vk_img_layout_shader_ro,
+      pad0: 0
+    }
+    writes[iu] = VkWriteDescriptorSet {
+      s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: dset,
+      dst_binding: i, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_sampler,
+      p_image_info: &imgs[iu], p_buffer_info: nil, p_texel_buffer_view: nil
+    }
+    i = i + 1
+  end
+  vkctx_update_desc_sets(ctx, 4, &writes[0])
+  vkr3d_cache_u64_put(&r.pbr_set_cache, &r.pbr_set_cache_count, &r.pbr_set_cache_cap, key, dset)
+  dset
+end
+
+@[nogc]
+def vkr3d_get_or_create_terrain_set(r: Ptr[OsmiumVkRenderer3D], splat_in: U32, layer_ids: Ptr[U32]) -> U64
+  ctx_opt = r.ctx
+  if ctx_opt == nil return 0 end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  texs_opt = ctx.textures
+  if texs_opt == nil or ctx.texture_count == 0 return 0 end
+  texs: Ptr[VkCtxTextureGpu] = texs_opt
+
+  s_id = vkr3d_safe_tex_id(ctx, splat_in, 0)
+  l0 = vkr3d_safe_tex_id(ctx, layer_ids[0], 0)
+  l1 = vkr3d_safe_tex_id(ctx, layer_ids[1], 0)
+  l2 = vkr3d_safe_tex_id(ctx, layer_ids[2], 0)
+  l3 = vkr3d_safe_tex_id(ctx, layer_ids[3], 0)
+  key = vkr3d_hash_terrain(s_id, l0, l1, l2, l3)
+  cached = vkr3d_cache_u64_find(r.terrain_set_cache, r.terrain_set_cache_count, key)
+  if cached != 0 return cached end
+
+  dsl_l: U64 = r.terrain_mat_desc_layout
+  ai = VkDescriptorSetAllocateInfo {
+    s_type: vkr3d_vk_stype_ds_ai, pad0: 0, p_next: nil,
+    descriptor_pool: r.mat_desc_pool_3d, descriptor_set_count: 1, pad1: 0, p_set_layouts: &dsl_l
+  }
+  dset: U64 = 0
+  if vkctx_alloc_desc_sets(ctx, &ai, &dset) != vkr3d_vk_success or dset == 0
+    return 0
+  end
+
+  l_arr: StaticArray[U32, 4] = [l0, l1, l2, l3]
+  imgs = StaticArray[VkDescriptorImageInfo, 5].zero()
+  writes = StaticArray[VkWriteDescriptorSet, 5].zero()
+  imgs[0] = VkDescriptorImageInfo { sampler: ctx.linear_sampler, image_view: texs[s_id.to_usize].view, image_layout: vkr3d_vk_img_layout_shader_ro, pad0: 0 }
+  writes[0] = VkWriteDescriptorSet {
+    s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: dset,
+    dst_binding: 0, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_sampler,
+    p_image_info: &imgs[0], p_buffer_info: nil, p_texel_buffer_view: nil
+  }
+  i: U32 = 0
+  while i < 4
+    iu = i.to_usize
+    imgs[iu + 1] = VkDescriptorImageInfo {
+      sampler: vkctx_get_sampler_for_texture(ctx, l_arr[iu], 0),
+      image_view: texs[l_arr[iu].to_usize].view,
+      image_layout: vkr3d_vk_img_layout_shader_ro,
+      pad0: 0
+    }
+    writes[iu + 1] = VkWriteDescriptorSet {
+      s_type: vkr3d_vk_stype_write_ds, pad0: 0, p_next: nil, dst_set: dset,
+      dst_binding: i + 1, dst_array_element: 0, descriptor_count: 1, descriptor_type: vkr3d_vk_desc_sampler,
+      p_image_info: &imgs[iu + 1], p_buffer_info: nil, p_texel_buffer_view: nil
+    }
+    i = i + 1
+  end
+  vkctx_update_desc_sets(ctx, 5, &writes[0])
+  vkr3d_cache_u64_put(&r.terrain_set_cache, &r.terrain_set_cache_count, &r.terrain_set_cache_cap, key, dset)
+  dset
+end
+
+# ── Shutdown & Init ────────────────────────────────────────────────────────────
+@[nogc]
+def vkr3d_shutdown_internal(r: Ptr[OsmiumVkRenderer3D]) -> Void
+  ctx_opt = r.ctx
+  if ctx_opt != nil
+    ctx: Ptr[OsmiumVkContext] = ctx_opt
+    if ctx.device != 0
+      vkctx_device_wait_idle(ctx)
+      ms_opt = r.meshes
+      if ms_opt != nil
+        ms: Ptr[VkR3dMeshGpu] = ms_opt
+        mi: U32 = 0
+        while mi < r.mesh_count
+          vkr3d_destroy_mesh_gpu(r, &ms[mi.to_usize])
+          mi = mi + 1
+        end
+      end
+
+      fi: U32 = 0
+      while fi < vkr3d_max_frames
+        fu = fi.to_usize
+        if r.ubo_mapped[fu] != nil and r.ubo_mem[fu] != 0 vkctx_unmap_memory(ctx, r.ubo_mem[fu]) end
+        if r.ssbo_mapped[fu] != nil and r.ssbo_mem[fu] != 0 vkctx_unmap_memory(ctx, r.ssbo_mem[fu]) end
+        if r.bones_mapped[fu] != nil and r.bones_mem[fu] != 0 vkctx_unmap_memory(ctx, r.bones_mem[fu]) end
+        if r.lights_mapped[fu] != nil and r.lights_mem[fu] != 0 vkctx_unmap_memory(ctx, r.lights_mem[fu]) end
+        if r.light_tiles_mapped[fu] != nil and r.light_tiles_mem[fu] != 0 vkctx_unmap_memory(ctx, r.light_tiles_mem[fu]) end
+        if r.decals_mapped[fu] != nil and r.decals_mem[fu] != 0 vkctx_unmap_memory(ctx, r.decals_mem[fu]) end
+        if r.debug_vb_mapped[fu] != nil and r.debug_vb_mem[fu] != 0 vkctx_unmap_memory(ctx, r.debug_vb_mem[fu]) end
+        r.ubo_mapped[fu] = nil
+        r.ssbo_mapped[fu] = nil
+        r.bones_mapped[fu] = nil
+        r.lights_mapped[fu] = nil
+        r.light_tiles_mapped[fu] = nil
+        r.decals_mapped[fu] = nil
+        r.debug_vb_mapped[fu] = nil
+
+        vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, r.ubo_buf[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.ubo_mem[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, r.ssbo_buf[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.ssbo_mem[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, r.bones_buf[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.bones_mem[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, r.lights_buf[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.lights_mem[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, r.light_tiles_buf[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.light_tiles_mem[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, r.decals_buf[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.decals_mem[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, r.debug_vb[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.debug_vb_mem[fu])
+        r.ubo_buf[fu] = 0
+        r.ubo_mem[fu] = 0
+        r.ssbo_buf[fu] = 0
+        r.ssbo_mem[fu] = 0
+        r.bones_buf[fu] = 0
+        r.bones_mem[fu] = 0
+        r.lights_buf[fu] = 0
+        r.lights_mem[fu] = 0
+        r.light_tiles_buf[fu] = 0
+        r.light_tiles_mem[fu] = 0
+        r.decals_buf[fu] = 0
+        r.decals_mem[fu] = 0
+        r.debug_vb[fu] = 0
+        r.debug_vb_mem[fu] = 0
+        r.global_sets[fu] = 0
+        r.decal_sets[fu] = 0
+        fi = fi + 1
+      end
+
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, r.shadow_pipeline)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, r.skybox_pipeline)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, r.pbr_pipeline)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, r.pbr_twosided_pipeline)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, r.terrain_pipeline)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, r.water_pipeline)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, r.decal_pipeline)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, r.debug_pipeline)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, r.debug_overlay_pipeline)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, r.tonemap_pipeline)
+
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, r.shadow_pipeline_layout)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, r.skybox_pipeline_layout)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, r.pbr_pipeline_layout)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, r.terrain_pipeline_layout)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, r.water_pipeline_layout)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, r.decal_pipeline_layout)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, r.debug_pipeline_layout)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, r.tonemap_pipeline_layout)
+
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, r.global_desc_layout)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, r.pbr_mat_desc_layout)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, r.terrain_mat_desc_layout)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, r.decal_desc_layout)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, r.tonemap_desc_layout)
+
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_pool, r.mat_desc_pool_3d)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_pool, r.desc_pool_3d)
+      vkr3d_destroy_depth_and_shadow(r)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_render_pass, r.shadow_pass)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_render_pass, r.hdr_depth_pass)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_render_pass, r.decal_pass)
+    end
+  end
+
+  r.shadow_pipeline = 0
+  r.skybox_pipeline = 0
+  r.pbr_pipeline = 0
+  r.pbr_twosided_pipeline = 0
+  r.terrain_pipeline = 0
+  r.water_pipeline = 0
+  r.decal_pipeline = 0
+  r.debug_pipeline = 0
+  r.debug_overlay_pipeline = 0
+  r.tonemap_pipeline = 0
+  r.shadow_pipeline_layout = 0
+  r.skybox_pipeline_layout = 0
+  r.pbr_pipeline_layout = 0
+  r.terrain_pipeline_layout = 0
+  r.water_pipeline_layout = 0
+  r.decal_pipeline_layout = 0
+  r.debug_pipeline_layout = 0
+  r.tonemap_pipeline_layout = 0
+  r.global_desc_layout = 0
+  r.pbr_mat_desc_layout = 0
+  r.terrain_mat_desc_layout = 0
+  r.decal_desc_layout = 0
+  r.tonemap_desc_layout = 0
+  r.tonemap_set = 0
+  r.mat_desc_pool_3d = 0
+  r.desc_pool_3d = 0
+  r.shadow_pass = 0
+  r.hdr_depth_pass = 0
+  r.decal_pass = 0
+  r.water_mesh_id = vkr3d_u32_max
+
+  if r.meshes != nil
+    vkctx_free(bitcast[Ptr[U8]?](r.meshes))
+    r.meshes = nil
+  end
+  r.mesh_count = 0
+  r.mesh_cap = 0
+
+  if r.terrain_cache != nil
+    vkctx_free(bitcast[Ptr[U8]?](r.terrain_cache))
+    r.terrain_cache = nil
+  end
+  r.terrain_cache_count = 0
+  r.terrain_cache_cap = 0
+
+  if r.pbr_set_cache != nil
+    vkctx_free(bitcast[Ptr[U8]?](r.pbr_set_cache))
+    r.pbr_set_cache = nil
+  end
+  r.pbr_set_cache_count = 0
+  r.pbr_set_cache_cap = 0
+
+  if r.terrain_set_cache != nil
+    vkctx_free(bitcast[Ptr[U8]?](r.terrain_set_cache))
+    r.terrain_set_cache = nil
+  end
+  r.terrain_set_cache_count = 0
+  r.terrain_set_cache_cap = 0
+
+  r.cached_swapchain_gen = vkr3d_u64_max
+  r.initialized = 0
+  r.ctx = nil
+end
+
+@[nogc]
+def vkr3d_register_builtin_meshes(r: Ptr[OsmiumVkRenderer3D]) -> Void
+  # Standard primitive meshes 0..8
+  kind: U32 = 0
+  while kind <= vkr3d_mesh_octahedron_id
+    vc: U32 = 0
+    ic: U32 = 0
+    if vkr3d_mesh_build_primitive(kind, nil, 0, &vc, nil, 0, &ic) != 0 and vc > 0 and ic > 0
+      vm_opt = vkctx_calloc(vc.to_usize, sizeof[OsmiumVertex3D]())
+      im_opt = vkctx_calloc(ic.to_usize, 4)
+      if vm_opt != nil and im_opt != nil
+        verts = bitcast[Ptr[OsmiumVertex3D]](vm_opt)
+        idxs = bitcast[Ptr[U32]](im_opt)
+        _ = vkr3d_mesh_build_primitive(kind, verts, vc, &vc, idxs, ic, &ic)
+        bmin = OsmiumVec3 { x: -0.5, y: -0.5, z: -0.5 }
+        bmax = OsmiumVec3 { x: 0.5, y: 0.5, z: 0.5 }
+        vkr3d_mesh_finalize_bounds_and_tangents(verts, vc, idxs, ic, &bmin, &bmax)
+        _ = vkr3d_register_mesh_internal(r, verts, vc, idxs, ic, bmin, bmax)
+      end
+      if vm_opt != nil vkctx_free(vm_opt) end
+      if im_opt != nil vkctx_free(im_opt) end
+    else
+      bmin = OsmiumVec3 { x: -0.5, y: -0.5, z: -0.5 }
+      bmax = OsmiumVec3 { x: 0.5, y: 0.5, z: 0.5 }
+      _ = vkr3d_register_mesh_internal(r, nil, 0, nil, 0, bmin, bmax)
+    end
+    kind = kind + 1
+  end
+
+  # Tessellated 32x32 water grid mesh
+  kgrid: U32 = 32
+  wvc: U32 = (kgrid + 1) * (kgrid + 1)
+  wic: U32 = kgrid * kgrid * 6
+  wvm_opt = vkctx_calloc(wvc.to_usize, sizeof[OsmiumVertex3D]())
+  wim_opt = vkctx_calloc(wic.to_usize, 4)
+  if wvm_opt != nil and wim_opt != nil
+    wverts = bitcast[Ptr[OsmiumVertex3D]](wvm_opt)
+    widxs = bitcast[Ptr[U32]](wim_opt)
+    vi: Usize = 0
+    gz: U32 = 0
+    while gz <= kgrid
+      v_coord = gz.to_f32 / kgrid.to_f32
+      gx: U32 = 0
+      while gx <= kgrid
+        u_coord = gx.to_f32 / kgrid.to_f32
+        wverts[vi] = OsmiumVertex3D {
+          pos: OsmiumVec3 { x: u_coord - 0.5, y: 0.0, z: v_coord - 0.5 },
+          normal: OsmiumVec3 { x: 0.0, y: 1.0, z: 0.0 },
+          tangent: OsmiumVec4 { x: 1.0, y: 0.0, z: 0.0, w: 1.0 },
+          u: u_coord,
+          v: v_coord,
+          joints: [0, 0, 0, 0],
+          weights: [0, 0, 0, 0]
+        }
+        vi = vi + 1
+        gx = gx + 1
+      end
+      gz = gz + 1
+    end
+    ii: Usize = 0
+    gz = 0
+    while gz < kgrid
+      gx: U32 = 0
+      while gx < kgrid
+        i0 = gz * (kgrid + 1) + gx
+        i1 = i0 + 1
+        i2 = i0 + kgrid + 1
+        i3 = i2 + 1
+        widxs[ii + 0] = i0
+        widxs[ii + 1] = i2
+        widxs[ii + 2] = i1
+        widxs[ii + 3] = i1
+        widxs[ii + 4] = i2
+        widxs[ii + 5] = i3
+        ii = ii + 6
+        gx = gx + 1
+      end
+      gz = gz + 1
+    end
+    wbmin = OsmiumVec3 { x: -0.5, y: 0.0, z: -0.5 }
+    wbmax = OsmiumVec3 { x: 0.5, y: 0.0, z: 0.5 }
+    vkr3d_mesh_finalize_bounds_and_tangents(wverts, wvc, widxs, wic, &wbmin, &wbmax)
+    r.water_mesh_id = vkr3d_register_mesh_internal(r, wverts, wvc, widxs, wic, wbmin, wbmax)
+  end
+  if wvm_opt != nil vkctx_free(wvm_opt) end
+  if wim_opt != nil vkctx_free(wim_opt) end
+end
+
+# ── Exported C-ABI Functions (osmium_h_vkr3d_*) ────────────────────────────────
+@[export("osmium_h_vkr3d_create")]
+@[nogc]
+def osmium_h_vkr3d_create() -> Ptr[OsmiumVkRenderer3D]?
+  mem_opt = vkctx_calloc(1, sizeof[OsmiumVkRenderer3D]())
+  if mem_opt == nil return nil end
+  r = bitcast[Ptr[OsmiumVkRenderer3D]](mem_opt)
+  r.depth_format = vkr3d_vk_fmt_d32_sfloat
+  r.water_mesh_id = vkr3d_u32_max
+  r.cached_swapchain_gen = vkr3d_u64_max
+  bitcast[Ptr[OsmiumVkRenderer3D]?](r)
+end
+
+@[export("osmium_h_vkr3d_destroy")]
+@[nogc]
+def osmium_h_vkr3d_destroy(r_opt: Ptr[OsmiumVkRenderer3D]?) -> Void
+  if r_opt == nil return end
+  r: Ptr[OsmiumVkRenderer3D] = r_opt
+  vkr3d_shutdown_internal(r)
+  vkctx_free(bitcast[Ptr[U8]?](r))
+end
+
+@[export("osmium_h_vkr3d_shutdown")]
+@[nogc]
+def osmium_h_vkr3d_shutdown(r_opt: Ptr[OsmiumVkRenderer3D]?) -> Void
+  if r_opt == nil return end
+  r: Ptr[OsmiumVkRenderer3D] = r_opt
+  vkr3d_shutdown_internal(r)
+end
+
+@[export("osmium_h_vkr3d_init")]
+@[nogc]
+def osmium_h_vkr3d_init(
+  r_opt: Ptr[OsmiumVkRenderer3D]?,
+  ctx_opt: Ptr[OsmiumVkContext]?,
+  out_info: Ptr[U8]?,
+  out_info_cap: Usize
+) -> I32
+  if r_opt == nil or ctx_opt == nil
+    vkctx_copy_str(out_info, out_info_cap, "Null VkContext")
+    return 0
+  end
+  r: Ptr[OsmiumVkRenderer3D] = r_opt
+  vkr3d_shutdown_internal(r)
+  r.ctx = ctx_opt
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+
+  flat_nrm: StaticArray[U8, 4] = [128, 128, 255, 255]
+  r.flat_normal_tex_id = vkctx_upload_texture_internal(ctx, 1, 1, &flat_nrm[0], nil, 0)
+  vkr3d_register_builtin_meshes(r)
+
+  if ctx.vulkan_active == 0
+    r.initialized = 1
+    vkctx_copy_str(out_info, out_info_cap, "VkRenderer3D headless/CPU fallback active")
+    return 1
+  end
+
+  r.depth_format = vkr3d_vk_fmt_d32_sfloat
+  fmt_fp_opt = ctx.pfn_get_phys_dev_fmt_props
+  if fmt_fp_opt != nil and ctx.physical_device != 0
+    fp_fmt = bitcast[PfnVkGetPhysDevFmtProps](fmt_fp_opt)
+    props = VkFormatProperties { linear_tiling_features: 0, optimal_tiling_features: 0, buffer_features: 0 }
+    fp_fmt(ctx.physical_device, vkr3d_vk_fmt_d32_sfloat, &props)
+    if (props.optimal_tiling_features & vkr3d_vk_fmt_feat_ds_att) == 0
+      fp_fmt(ctx.physical_device, vkr3d_vk_fmt_d24_unorm_s8_uint, &props)
+      if (props.optimal_tiling_features & vkr3d_vk_fmt_feat_ds_att) != 0
+        r.depth_format = vkr3d_vk_fmt_d24_unorm_s8_uint
+      else
+        r.depth_format = vkr3d_vk_fmt_d16_unorm
+      end
+    end
+  end
+
+  if !vkr3d_create_depth_and_shadow(r) or !vkr3d_create_descriptors_and_pipelines(r)
+    vkctx_copy_str(out_info, out_info_cap, "VkRenderer3D pipeline/resource initialization failed")
+    vkr3d_shutdown_internal(r)
+    return 0
+  end
+
+  if !vkr3d_rebuild_hdr_depth_fb(r)
+    vkctx_copy_str(out_info, out_info_cap, "VkRenderer3D framebuffer initialization failed")
+    vkr3d_shutdown_internal(r)
+    return 0
+  end
+
+  r.initialized = 1
+  vkctx_copy_str(out_info, out_info_cap, "VkRenderer3D Vulkan PBR + CSM active")
+  1
+end
+
+@[export("osmium_h_vkr3d_register_mesh")]
+@[nogc]
+def osmium_h_vkr3d_register_mesh(
+  r_opt: Ptr[OsmiumVkRenderer3D]?,
+  verts: Ptr[OsmiumVertex3D]?,
+  vcount: U32,
+  indices: Ptr[U32]?,
+  icount: U32,
+  aabb_min_opt: Ptr[OsmiumVec3]?,
+  aabb_max_opt: Ptr[OsmiumVec3]?
+) -> U32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumVkRenderer3D] = r_opt
+  bmin = OsmiumVec3 { x: -0.5, y: -0.5, z: -0.5 }
+  bmax = OsmiumVec3 { x: 0.5, y: 0.5, z: 0.5 }
+  if aabb_min_opt != nil
+    p: Ptr[OsmiumVec3] = aabb_min_opt
+    bmin = p[0]
+  end
+  if aabb_max_opt != nil
+    p: Ptr[OsmiumVec3] = aabb_max_opt
+    bmax = p[0]
+  end
+  vkr3d_register_mesh_internal(r, verts, vcount, indices, icount, bmin, bmax)
+end
+
+@[export("osmium_h_vkr3d_update_mesh")]
+@[nogc]
+def osmium_h_vkr3d_update_mesh(
+  r_opt: Ptr[OsmiumVkRenderer3D]?,
+  mesh_id: U32,
+  verts: Ptr[OsmiumVertex3D]?,
+  vcount: U32,
+  indices: Ptr[U32]?,
+  icount: U32,
+  aabb_min_opt: Ptr[OsmiumVec3]?,
+  aabb_max_opt: Ptr[OsmiumVec3]?
+) -> I32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumVkRenderer3D] = r_opt
+  ms_opt = r.meshes
+  if ms_opt == nil or mesh_id >= r.mesh_count return 0 end
+  ms: Ptr[VkR3dMeshGpu] = ms_opt
+  ctx_opt = r.ctx
+  if ctx_opt != nil
+    ctx: Ptr[OsmiumVkContext] = ctx_opt
+    vkctx_device_wait_idle(ctx)
+  end
+  vkr3d_destroy_mesh_gpu(r, &ms[mesh_id.to_usize])
+  bmin = OsmiumVec3 { x: -0.5, y: -0.5, z: -0.5 }
+  bmax = OsmiumVec3 { x: 0.5, y: 0.5, z: 0.5 }
+  if aabb_min_opt != nil
+    p: Ptr[OsmiumVec3] = aabb_min_opt
+    bmin = p[0]
+  end
+  if aabb_max_opt != nil
+    p: Ptr[OsmiumVec3] = aabb_max_opt
+    bmax = p[0]
+  end
+  if vkr3d_upload_mesh_gpu(r, verts, vcount, indices, icount, bmin, bmax, &ms[mesh_id.to_usize])
+    return 1
+  end
+  0
+end
+
+@[export("osmium_h_vkr3d_get_mesh_bounds")]
+@[nogc]
+def osmium_h_vkr3d_get_mesh_bounds(
+  r_opt: Ptr[OsmiumVkRenderer3D]?,
+  mesh_id: U32,
+  out_min_opt: Ptr[OsmiumVec3]?,
+  out_max_opt: Ptr[OsmiumVec3]?
+) -> I32
+  if r_opt == nil or out_min_opt == nil or out_max_opt == nil return 0 end
+  r: Ptr[OsmiumVkRenderer3D] = r_opt
+  ms_opt = r.meshes
+  if ms_opt == nil or mesh_id >= r.mesh_count return 0 end
+  ms: Ptr[VkR3dMeshGpu] = ms_opt
+  omin: Ptr[OsmiumVec3] = out_min_opt
+  omax: Ptr[OsmiumVec3] = out_max_opt
+  omin[0] = ms[mesh_id.to_usize].aabb_min
+  omax[0] = ms[mesh_id.to_usize].aabb_max
+  1
+end
+
+@[export("osmium_h_vkr3d_loaded_mesh_count")]
+@[nogc]
+def osmium_h_vkr3d_loaded_mesh_count(r_opt: Ptr[OsmiumVkRenderer3D]?) -> U32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumVkRenderer3D] = r_opt
+  r.mesh_count
+end
+
+@[export("osmium_h_vkr3d_ensure_terrain_chunk_mesh")]
+@[nogc]
+def osmium_h_vkr3d_ensure_terrain_chunk_mesh(
+  r_opt: Ptr[OsmiumVkRenderer3D]?,
+  cache_key: U64,
+  desc_opt: Ptr[OsmiumTerrainChunk3D]?,
+  heights: Ptr[F32]?,
+  height_count: U32
+) -> U32
+  if r_opt == nil or desc_opt == nil return 0 end
+  r: Ptr[OsmiumVkRenderer3D] = r_opt
+  desc: Ptr[OsmiumTerrainChunk3D] = desc_opt
+  vkr3d_ensure_terrain_mesh_internal(r, cache_key, desc, heights, height_count)
+end
+
+@[export("osmium_h_vkr3d_invalidate_terrain_cache")]
+@[nogc]
+def osmium_h_vkr3d_invalidate_terrain_cache(r_opt: Ptr[OsmiumVkRenderer3D]?) -> Void
+  if r_opt == nil return end
+  r: Ptr[OsmiumVkRenderer3D] = r_opt
+  r.terrain_cache_count = 0
+end
+
+@[export("osmium_h_vkr3d_is_vulkan_active")]
+@[nogc]
+def osmium_h_vkr3d_is_vulkan_active(r_opt: Ptr[OsmiumVkRenderer3D]?) -> I32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumVkRenderer3D] = r_opt
+  if r.initialized == 0 return 0 end
+  ctx_opt = r.ctx
+  if ctx_opt == nil return 0 end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  if ctx.vulkan_active != 0 return 1 end
+  0
+end
+
+# ── 3D Picking (Ray-AABB in Entity Local Space) ────────────────────────────────
+@[export("osmium_h_vkr3d_pick_entity")]
+@[nogc]
+def osmium_h_vkr3d_pick_entity(
+  r_opt: Ptr[OsmiumVkRenderer3D]?,
+  cam_opt: Ptr[OsmiumCamera3D]?,
+  items_opt: Ptr[VkR3dPickEntity]?,
+  item_count: U32,
+  norm_x: F32,
+  norm_y: F32,
+  out_entity_opt: Ptr[U64]?,
+  out_dist_opt: Ptr[F32]?
+) -> I32
+  if out_entity_opt != nil
+    pe: Ptr[U64] = out_entity_opt
+    pe[0] = 0
+  end
+  if out_dist_opt != nil
+    pd: Ptr[F32] = out_dist_opt
+    pd[0] = 0.0
+  end
+  if r_opt == nil or cam_opt == nil or items_opt == nil or item_count == 0 or out_entity_opt == nil or out_dist_opt == nil
+    return 0
+  end
+  r: Ptr[OsmiumVkRenderer3D] = r_opt
+  cam: Ptr[OsmiumCamera3D] = cam_opt
+  items: Ptr[VkR3dPickEntity] = items_opt
+
+  vp_w: U32 = 1280
+  vp_h: U32 = 720
+  ctx_opt = r.ctx
+  if ctx_opt != nil
+    ctx: Ptr[OsmiumVkContext] = ctx_opt
+    if ctx.width > 0 vp_w = ctx.width end
+    if ctx.height > 0 vp_h = ctx.height end
+  end
+  aspect: F32 = vp_w.to_f32 / vp_h.to_f32
+
+  fwd = osm_camera3d_forward(cam.yaw_rad, cam.pitch_rad)
+  right = OsmiumVec3 { x: 1.0, y: 0.0, z: 0.0 }
+  osmium_h_camera3d_right(cam.yaw_rad, &right)
+  up = osm_vec3_cross(right, fwd)
+  fov_rad = osm_f32_clamp(cam.fov_y_deg, 15.0, 120.0) * (3.14159265359 / 180.0)
+  tan_half_y = vkr3d_tanf(fov_rad * 0.5)
+  tan_half_x = tan_half_y * aspect
+
+  ndc_x = norm_x * 2.0 - 1.0
+  ndc_y = norm_y * 2.0 - 1.0
+  ray_raw = vkr3d_vec3_add(fwd, vkr3d_vec3_sub(vkr3d_vec3_scale(right, ndc_x * tan_half_x), vkr3d_vec3_scale(up, ndc_y * tan_half_y)))
+  ray_dir = osm_vec3_normalize(ray_raw, fwd)
+
+  best_t: F32 = 1000.0
+  if cam.far_z > best_t best_t = cam.far_z end
+  best_ent: U64 = 0
+  ms_opt = r.meshes
+
+  i: U32 = 0
+  while i < item_count
+    it = &items[i.to_usize]
+    bmin = OsmiumVec3 { x: -0.5, y: -0.5, z: -0.5 }
+    bmax = OsmiumVec3 { x: 0.5, y: 0.5, z: 0.5 }
+    if it.has_mesh3d != 0 and ms_opt != nil and it.mesh_id < r.mesh_count
+      ms: Ptr[VkR3dMeshGpu] = ms_opt
+      bmin = ms[it.mesh_id.to_usize].aabb_min
+      bmax = ms[it.mesh_id.to_usize].aabb_max
+    end
+    rel_center = osm_vec3d_diff_f32(it.transform.world_position, cam.position)
+    inv_q = vkr3d_quat_conj(it.transform.rotation)
+    unscaled_origin = osm_quat_rotate_vec3(inv_q, vkr3d_vec3_scale(rel_center, -1.0))
+    unscaled_dir = osm_quat_rotate_vec3(inv_q, ray_dir)
+    sx: F32 = 1.0
+    if osm_fabsf(it.transform.scale.x) > 0.0001 sx = it.transform.scale.x end
+    sy: F32 = 1.0
+    if osm_fabsf(it.transform.scale.y) > 0.0001 sy = it.transform.scale.y end
+    sz: F32 = 1.0
+    if osm_fabsf(it.transform.scale.z) > 0.0001 sz = it.transform.scale.z end
+    local_origin = OsmiumVec3 { x: unscaled_origin.x / sx, y: unscaled_origin.y / sy, z: unscaled_origin.z / sz }
+    local_dir = OsmiumVec3 { x: unscaled_dir.x / sx, y: unscaled_dir.y / sy, z: unscaled_dir.z / sz }
+    t: F32 = 0.0
+    if osmium_h_ray_aabb_intersect(&local_origin, &local_dir, &bmin, &bmax, best_t, &t) != 0
+      if t >= 0.0 and t < best_t
+        best_t = t
+        best_ent = it.entity_id
+      end
+    end
+    i = i + 1
+  end
+
+  if best_ent != 0
+    pe: Ptr[U64] = out_entity_opt
+    pd: Ptr[F32] = out_dist_opt
+    pe[0] = best_ent
+    pd[0] = best_t
+    return 1
+  end
+  0
+end
+
+# ── Main 3D Frame Render Pipeline ──────────────────────────────────────────────
+@[export("osmium_h_vkr3d_render_world_3d")]
+@[nogc]
+def osmium_h_vkr3d_render_world_3d(
+  r_opt: Ptr[OsmiumVkRenderer3D]?,
+  hud_opt: Ptr[OsmiumVkRenderer2D]?,
+  fd_opt: Ptr[VkR3dFrameDesc]?,
+  out_stats_opt: Ptr[VkR3dWorldStats3D]?
+) -> Void
+  if out_stats_opt == nil return end
+  out_s: Ptr[VkR3dWorldStats3D] = out_stats_opt
+  _ = vkctx_memset(bitcast[Ptr[Void]](out_s), 0, sizeof[VkR3dWorldStats3D]())
+  if r_opt == nil or fd_opt == nil return end
+  r: Ptr[OsmiumVkRenderer3D] = r_opt
+  fd: Ptr[VkR3dFrameDesc] = fd_opt
+
+  cam = fd.camera
+  sun = fd.sun
+  out_s.camera_world_pos = cam.position
+  out_s.loaded_meshes = r.mesh_count
+
+  vp_w: U32 = 1280
+  vp_h: U32 = 720
+  ctx_opt = r.ctx
+  if ctx_opt != nil
+    ctx0: Ptr[OsmiumVkContext] = ctx_opt
+    if ctx0.width > 0 vp_w = ctx0.width end
+    if ctx0.height > 0 vp_h = ctx0.height end
+  end
+  aspect: F32 = vp_w.to_f32 / vp_h.to_f32
+
+  forward = osm_camera3d_forward(cam.yaw_rad, cam.pitch_rad)
+  eye0 = OsmiumVec3 { x: 0.0, y: 0.0, z: 0.0 }
+  up_world = OsmiumVec3 { x: 0.0, y: 1.0, z: 0.0 }
+  view = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
+  osmium_h_mat4_look_at(&eye0, &forward, &up_world, &view)
+  fov_rad = osm_f32_clamp(cam.fov_y_deg, 15.0, 120.0) * (3.14159265359 / 180.0)
+  near_z = osm_f32_max(cam.near_z, 0.05)
+  far_z = osm_f32_max(cam.far_z, 100.0)
+  proj = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
+  osmium_h_mat4_perspective_vk(fov_rad, aspect, near_z, far_z, &proj)
+  view_proj = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
+  osm_mat4_mul(&proj, &view, &view_proj)
+  inv_vp = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
+  osm_mat4_identity(&inv_vp)
+  _ = vkr3d_mat4_inverse(&view_proj, &inv_vp)
+
+  sun_dir_raw = OsmiumVec3 { x: -sun.direction.x, y: -sun.direction.y, z: -sun.direction.z }
+  sun_dir = osm_vec3_normalize(sun_dir_raw, OsmiumVec3 { x: 0.45, y: 0.82, z: 0.35 })
+  shadow_dist = osm_f32_max(sun.shadow_distance, 60.0)
+  csplits: StaticArray[F32, 4] = [shadow_dist * 0.09, shadow_dist * 0.24, shadow_dist * 0.54, shadow_dist]
+  cascade_vp = StaticArray[OsmiumMat4, 4].zero()
+  vkr3d_render_build_cascades(&cam, &sun_dir, aspect, vkr3d_shadow_map_size, &csplits[0], &cascade_vp[0])
+
+  rain_wetness: F32 = 0.0
+  if fd.environment.enabled != 0 and fd.environment.weather_kind == vkr3d_weather_rain
+    rain_wetness = osm_f32_clamp(fd.environment.weather_intensity, 0.0, 1.0)
+  end
+  snow_coverage: F32 = 0.0
+  if fd.environment.enabled != 0 and fd.environment.weather_kind == vkr3d_weather_snow
+    snow_coverage = osm_f32_clamp(fd.environment.weather_intensity, 0.0, 1.0)
+  end
+  wind_spd = osm_sqrtf(fd.environment.wind_x * fd.environment.wind_x + fd.environment.wind_z * fd.environment.wind_z)
+
+  ubo = VkR3dFrameUbo3D {
+    view_proj: view_proj.m,
+    inv_view_proj_rot: inv_vp.m,
+    cascade_vp: StaticArray[F32, 64].zero(),
+    cascade_splits: [csplits[0], csplits[1], csplits[2], csplits[3]],
+    cam_world_time: [cam.position.x.to_f32, cam.position.y.to_f32, cam.position.z.to_f32, fd.time_seconds.to_f32],
+    sun_dir_int: [sun_dir.x, sun_dir.y, sun_dir.z, osm_f32_max(sun.intensity, 0.0)],
+    sun_col_amb: [0.0, 0.0, 0.0, 0.0],
+    amb_col_fog_start: [0.0, 0.0, 0.0, 0.0],
+    fog_col_density: [0.0, 0.0, 0.0, 0.0],
+    sky_zenith_exp: [0.0, 0.0, 0.0, 0.0],
+    sky_horizon_cnt: [0.0, 0.0, 0.0, 0.0],
+    flags: [0.0, 0.0, 0.0, 0.0],
+    weather_params: [rain_wetness, snow_coverage, osm_f32_max(sun.shadow_bias, 0.0012), wind_spd],
+    tile_params: [0.0, 0.0, 0.0, 0.0]
+  }
+  ci: U32 = 0
+  while ci < vkr3d_cascade_count
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](&ubo.cascade_vp[(ci * 16).to_usize]), bitcast[Ptr[U8]](&cascade_vp[ci.to_usize].m[0]), 64)
+    ci = ci + 1
+  end
+  vkr3d_rgba8_to_linear4(sun.color, &ubo.sun_col_amb[0])
+  ubo.sun_col_amb[3] = osm_f32_max(sun.ambient_intensity, 0.0)
+  vkr3d_rgba8_to_linear4(sun.ambient_color, &ubo.amb_col_fog_start[0])
+  ubo.amb_col_fog_start[3] = osm_f32_max(cam.fog_start, 20.0)
+  vkr3d_rgba8_to_linear4(cam.fog_color, &ubo.fog_col_density[0])
+  ubo.fog_col_density[3] = osm_f32_max(cam.fog_density, 0.0)
+  vkr3d_rgba8_to_linear4(cam.sky_zenith, &ubo.sky_zenith_exp[0])
+  ubo.sky_zenith_exp[3] = osm_f32_max(cam.exposure, 0.1)
+  vkr3d_rgba8_to_linear4(cam.sky_horizon, &ubo.sky_horizon_cnt[0])
+  if sun.shadows_enabled != 0 and sun.cascade_count > 0 ubo.flags[0] = 1.0 end
+  if fd.atmosphere.clouds_enabled != 0 ubo.flags[1] = osm_f32_clamp(fd.atmosphere.cloud_coverage, 0.0, 1.0) end
+  ubo.flags[2] = osm_f32_max(fd.atmosphere.cloud_speed, 0.05)
+  if fd.atmosphere.stars_enabled != 0 ubo.flags[3] = osm_f32_clamp(fd.atmosphere.star_intensity, 0.0, 2.0) end
+
+  # Scratch buffers for frame gathering
+  max_l = fd.point_light_count
+  if max_l > vkr3d_max_lights max_l = vkr3d_max_lights end
+  gpu_lights_mem: Ptr[U8]? = nil
+  if max_l > 0 gpu_lights_mem = vkctx_calloc(max_l.to_usize, sizeof[VkR3dGpuPointLight3D]()) end
+  gpu_light_count: U32 = 0
+
+  pls_opt = fd.point_lights
+  if gpu_lights_mem != nil and pls_opt != nil
+    glights = bitcast[Ptr[VkR3dGpuPointLight3D]](gpu_lights_mem)
+    pls: Ptr[VkR3dPointLightEntity] = pls_opt
+    li: U32 = 0
+    while li < fd.point_light_count and gpu_light_count < max_l
+      pl = &pls[li.to_usize]
+      if pl.light.enabled != 0
+        woff = osm_quat_rotate_vec3(pl.transform.rotation, pl.light.offset)
+        rel = vkr3d_vec3_add(osm_vec3d_diff_f32(pl.transform.world_position, cam.position), woff)
+        gl = &glights[gpu_light_count.to_usize]
+        gl.pos_rad[0] = rel.x
+        gl.pos_rad[1] = rel.y
+        gl.pos_rad[2] = rel.z
+        gl.pos_rad[3] = osm_f32_max(pl.light.radius, 0.25)
+        vkr3d_rgba8_to_linear4(pl.light.color, &gl.col_int[0])
+        gl.col_int[3] = osm_f32_max(pl.light.intensity, 0.0)
+        ldir = osm_quat_rotate_vec3(pl.transform.rotation, OsmiumVec3 { x: 0.0, y: 0.0, z: -1.0 })
+        outer_cos: F32 = 2.0
+        inner_cos: F32 = 2.0
+        if pl.light.is_spot != 0
+          outer_cos = osm_cosf(osm_f32_clamp(pl.light.spot_outer_deg, 1.0, 89.0) * (3.14159265359 / 180.0))
+          inner_cos = osm_cosf(osm_f32_clamp(pl.light.spot_inner_deg, 0.5, pl.light.spot_outer_deg) * (3.14159265359 / 180.0))
+        end
+        gl.dir_spot[0] = ldir.x
+        gl.dir_spot[1] = ldir.y
+        gl.dir_spot[2] = ldir.z
+        gl.dir_spot[3] = outer_cos
+        gl.params[0] = inner_cos
+        gl.params[1] = 1.0
+        if pl.light.is_spot != 0 gl.params[2] = 1.0 else gl.params[2] = 0.0 end
+        gl.params[3] = 0.0
+        gpu_light_count = gpu_light_count + 1
+      end
+      li = li + 1
+    end
+  end
+  ubo.sky_horizon_cnt[3] = gpu_light_count.to_f32
+
+  obj_cap: U32 = fd.mesh_entities_count + fd.terrain_entity_count + fd.water_entity_count + fd.extra_instance_count
+  if obj_cap > vkr3d_max_objects obj_cap = vkr3d_max_objects end
+  objs_mem: Ptr[U8]? = nil
+  if obj_cap > 0 objs_mem = vkctx_calloc(obj_cap.to_usize, sizeof[VkR3dGpuObject3D]()) end
+  obj_count: U32 = 0
+
+  mesh_draws_mem: Ptr[U8]? = nil
+  if fd.mesh_entities_count > 0 mesh_draws_mem = vkctx_calloc(fd.mesh_entities_count.to_usize, sizeof[VkR3dDrawBatch]()) end
+  mesh_draw_count: U32 = 0
+
+  ter_draws_mem: Ptr[U8]? = nil
+  if fd.terrain_entity_count > 0 ter_draws_mem = vkctx_calloc(fd.terrain_entity_count.to_usize, sizeof[VkR3dTerrainDraw]()) end
+  ter_draw_count: U32 = 0
+
+  water_idx_mem: Ptr[U8]? = nil
+  if fd.water_entity_count > 0 water_idx_mem = vkctx_calloc(fd.water_entity_count.to_usize, 4) end
+  water_count: U32 = 0
+  underwater_factor: F32 = 0.0
+
+  inst_batches_mem: Ptr[U8]? = nil
+  if fd.extra_batch_count > 0 inst_batches_mem = vkctx_calloc(fd.extra_batch_count.to_usize, sizeof[VkR3dInstancedBatch3D]()) end
+  inst_batch_count: U32 = 0
+
+  # Gather PBR mesh entities
+  ments_opt = fd.mesh_entities
+  if objs_mem != nil and mesh_draws_mem != nil and ments_opt != nil
+    objs = bitcast[Ptr[VkR3dGpuObject3D]](objs_mem)
+    mdraws = bitcast[Ptr[VkR3dDrawBatch]](mesh_draws_mem)
+    ments: Ptr[VkR3dMeshEntity] = ments_opt
+    mi: U32 = 0
+    while mi < fd.mesh_entities_count and obj_count < obj_cap
+      me = &ments[mi.to_usize]
+      if me.mesh.visible != 0
+        rel_pos = osm_vec3d_diff_f32(me.transform.world_position, cam.position)
+        cam_dist = vkr3d_vec3_len(rel_pos)
+        culled = false
+        if me.lod_max_draw_distance > 0.0 and cam_dist > me.lod_max_draw_distance
+          culled = true
+        end
+        if !culled
+          raw_mid = me.mesh.mesh_id
+          if me.lod1_distance > 0.0 and cam_dist >= me.lod1_distance and me.lod1_mesh_id < r.mesh_count
+            raw_mid = me.lod1_mesh_id
+          end
+          mid: U32 = 0
+          if raw_mid < r.mesh_count mid = raw_mid end
+          model = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
+          osm_mat4_trs(rel_pos, me.transform.rotation, me.transform.scale, &model)
+
+          o = &objs[obj_count.to_usize]
+          o.model = model.m
+          vkr3d_rgba8_to_srgb4(me.mesh.material.base_color, &o.base_color[0])
+          vkr3d_rgba8_to_linear4(me.mesh.material.emissive_color, &o.emissive_color[0])
+          o.pbr_params[0] = osm_f32_clamp(me.mesh.material.metallic, 0.0, 1.0)
+          o.pbr_params[1] = osm_f32_clamp(me.mesh.material.roughness, 0.04, 1.0)
+          uvx: F32 = 1.0
+          if osm_fabsf(me.mesh.material.uv_scale_x) > 0.0001 uvx = me.mesh.material.uv_scale_x end
+          uvy: F32 = 1.0
+          if osm_fabsf(me.mesh.material.uv_scale_y) > 0.0001 uvy = me.mesh.material.uv_scale_y end
+          o.pbr_params[2] = uvx
+          o.pbr_params[3] = uvy
+          o.extra_params[0] = me.mesh.material.alpha_cutoff
+          o.extra_params[1] = me.mesh.material.alpha_mode.to_f32
+          o.extra_params[2] = me.mesh.material.emissive_intensity
+          o.extra_params[3] = me.bone_offset_plus_1.to_f32
+
+          mdraws[mesh_draw_count.to_usize] = VkR3dDrawBatch {
+            mesh_id: mid,
+            obj_idx: obj_count,
+            albedo_tex: me.mesh.material.albedo_tex,
+            normal_tex: me.mesh.material.normal_tex,
+            mr_tex: me.mesh.material.metallic_roughness_tex,
+            emissive_tex: me.mesh.material.emissive_tex,
+            double_sided: me.mesh.material.double_sided,
+            cast_shadows: me.mesh.cast_shadows,
+            pad: StaticArray[U8, 6].zero(),
+            mat_set: 0
+          }
+          mesh_draw_count = mesh_draw_count + 1
+          obj_count = obj_count + 1
+          ms_opt = r.meshes
+          if ms_opt != nil and mid < r.mesh_count
+            ms: Ptr[VkR3dMeshGpu] = ms_opt
+            out_s.triangles_3d = out_s.triangles_3d + (ms[mid.to_usize].index_count / 3)
+          end
+        end
+      end
+      mi = mi + 1
+    end
+  end
+
+  # Gather terrain chunks
+  tents_opt = fd.terrain_entities
+  if objs_mem != nil and ter_draws_mem != nil and tents_opt != nil
+    objs = bitcast[Ptr[VkR3dGpuObject3D]](objs_mem)
+    tdraws = bitcast[Ptr[VkR3dTerrainDraw]](ter_draws_mem)
+    tents: Ptr[VkR3dTerrainEntity] = tents_opt
+    ti: U32 = 0
+    while ti < fd.terrain_entity_count and obj_count < obj_cap
+      te = &tents[ti.to_usize]
+      if te.heights != nil and te.height_count > 0
+        tkey: U64 = (te.entity_id << 32) | (te.height_count.to_u64 ^ (te.terrain.grid_size.to_u64 * 2654435761))
+        mid = vkr3d_ensure_terrain_mesh_internal(r, tkey, &te.terrain, te.heights, te.height_count)
+        rel_pos = osm_vec3d_diff_f32(te.transform.world_position, cam.position)
+        model = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
+        osm_mat4_trs(rel_pos, te.transform.rotation, OsmiumVec3 { x: 1.0, y: 1.0, z: 1.0 }, &model)
+
+        o = &objs[obj_count.to_usize]
+        o.model = model.m
+        o.base_color = [1.0, 1.0, 1.0, 1.0]
+        o.emissive_color = [0.0, 0.0, 0.0, 0.0]
+        o.pbr_params = [0.0, 0.88, osm_f32_max(te.terrain.layer_uv_scale, 1.0), osm_f32_max(te.terrain.layer_uv_scale, 1.0)]
+        o.extra_params = [osm_f32_max(te.terrain.height_scale, 1.0), 0.0, 0.0, 0.0]
+
+        tdraws[ter_draw_count.to_usize] = VkR3dTerrainDraw {
+          mesh_id: mid,
+          obj_idx: obj_count,
+          splat_tex: te.terrain.splat_map_tex,
+          layer_tex: te.terrain.layer_albedo_tex,
+          cast_shadows: 1,
+          pad: [0, 0, 0],
+          mat_set: 0
+        }
+        ter_draw_count = ter_draw_count + 1
+        obj_count = obj_count + 1
+        ms_opt = r.meshes
+        if ms_opt != nil and mid < r.mesh_count
+          ms: Ptr[VkR3dMeshGpu] = ms_opt
+          out_s.triangles_3d = out_s.triangles_3d + (ms[mid.to_usize].index_count / 3)
+        end
+      end
+      ti = ti + 1
+    end
+  end
+
+  # Gather water volumes
+  wents_opt = fd.water_entities
+  if objs_mem != nil and water_idx_mem != nil and wents_opt != nil and r.water_mesh_id < r.mesh_count
+    objs = bitcast[Ptr[VkR3dGpuObject3D]](objs_mem)
+    widxs = bitcast[Ptr[U32]](water_idx_mem)
+    wents: Ptr[VkR3dWaterEntity] = wents_opt
+    wi: U32 = 0
+    while wi < fd.water_entity_count and obj_count < obj_cap
+      we = &wents[wi.to_usize]
+      if we.water.enabled != 0
+        wx = we.transform.world_position.x
+        wy = we.water.surface_y
+        wz = we.transform.world_position.z
+        sx = osm_f32_max(we.water.half_extents.x * 2.0, 1.0)
+        sz = osm_f32_max(we.water.half_extents.z * 2.0, 1.0)
+        rel_pos = osm_vec3d_diff_f32(OsmiumVec3d { x: wx, y: wy, z: wz }, cam.position)
+        model = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
+        osm_mat4_trs(rel_pos, OsmiumQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, OsmiumVec3 { x: sx, y: 1.0, z: sz }, &model)
+
+        o = &objs[obj_count.to_usize]
+        o.model = model.m
+        o.base_color = [0.65, 0.90, 1.00, 0.85]
+        o.emissive_color = [0.0, 0.0, 0.0, 0.0]
+        o.pbr_params = [0.0, 0.0, 0.0, 0.0]
+        o.extra_params = [0.0, 0.0, 0.0, 0.0]
+        widxs[water_count.to_usize] = obj_count
+        water_count = water_count + 1
+        obj_count = obj_count + 1
+        ms_opt = r.meshes
+        if ms_opt != nil
+          ms: Ptr[VkR3dMeshGpu] = ms_opt
+          out_s.triangles_3d = out_s.triangles_3d + (ms[r.water_mesh_id.to_usize].index_count / 3)
+        end
+
+        dx_w = cam.position.x - wx
+        if dx_w < 0.0 dx_w = -dx_w end
+        dz_w = cam.position.z - wz
+        if dz_w < 0.0 dz_w = -dz_w end
+        min_y_w = wy - osm_f32_max(we.water.half_extents.y * 2.0, 2.0).to_f64
+        if dx_w <= we.water.half_extents.x.to_f64 and dz_w <= we.water.half_extents.z.to_f64 and cam.position.y < wy and cam.position.y > min_y_w
+          depth = (wy - cam.position.y).to_f32
+          uf = osm_f32_clamp(0.35 + depth * 0.45, 0.0, 1.0)
+          if uf > underwater_factor underwater_factor = uf end
+        end
+      end
+      wi = wi + 1
+    end
+  end
+
+  # Append hardware-instanced extra batches
+  src_b_opt = fd.extra_batches
+  if objs_mem != nil and inst_batches_mem != nil and fd.extra_instances != nil and src_b_opt != nil and fd.extra_instance_count > 0 and fd.extra_batch_count > 0 and obj_count < obj_cap
+    objs = bitcast[Ptr[VkR3dGpuObject3D]](objs_mem)
+    ibatches = bitcast[Ptr[VkR3dInstancedBatch3D]](inst_batches_mem)
+    base_obj = obj_count
+    avail = obj_cap - obj_count
+    copy_cnt = fd.extra_instance_count
+    if copy_cnt > avail copy_cnt = avail end
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](&objs[base_obj.to_usize]), bitcast[Ptr[U8]](fd.extra_instances), copy_cnt.to_usize * 128)
+    obj_count = obj_count + copy_cnt
+
+    src_b: Ptr[VkR3dInstancedBatch3D] = src_b_opt
+    bi: U32 = 0
+    while bi < fd.extra_batch_count
+      b = &src_b[bi.to_usize]
+      if b.instance_count > 0 and b.first_instance < copy_cnt
+        clamped = copy_cnt - b.first_instance
+        if b.instance_count < clamped clamped = b.instance_count end
+        if clamped > 0
+          mid: U32 = 0
+          if b.mesh_id < r.mesh_count mid = b.mesh_id end
+          ibatches[inst_batch_count.to_usize] = VkR3dInstancedBatch3D {
+            mesh_id: mid,
+            first_instance: base_obj + b.first_instance,
+            instance_count: clamped,
+            albedo_tex: b.albedo_tex,
+            cast_shadows: b.cast_shadows,
+            double_sided: b.double_sided,
+            pad: [0, 0]
+          }
+          inst_batch_count = inst_batch_count + 1
+          ms_opt = r.meshes
+          if ms_opt != nil and mid < r.mesh_count
+            ms: Ptr[VkR3dMeshGpu] = ms_opt
+            out_s.triangles_3d = out_s.triangles_3d + (ms[mid.to_usize].index_count / 3) * clamped
+          end
+        end
+      end
+      bi = bi + 1
+    end
+  end
+
+  # Headless accounting shortcut (unless explicit GPU offscreen capture requested)
+  is_gpu_render = false
+  offscreen_only = false
+  if ctx_opt != nil
+    ctx_chk: Ptr[OsmiumVkContext] = ctx_opt
+    if ctx_chk.vulkan_active != 0
+      if ctx_chk.headless == 0
+        is_gpu_render = true
+      elsif fd.force_headless_offscreen != 0
+        is_gpu_render = true
+        offscreen_only = true
+      end
+    end
+  end
+
+  if !is_gpu_render
+    draws: U32 = 1
+    total_batch = mesh_draw_count + ter_draw_count + inst_batch_count
+    if sun.shadows_enabled != 0 and sun.cascade_count > 0
+      cc = sun.cascade_count.to_u32
+      if cc > vkr3d_cascade_count cc = vkr3d_cascade_count end
+      draws = draws + total_batch * cc
+    end
+    draws = draws + total_batch + 4
+    out_s.draw_calls_3d = draws
+    if gpu_lights_mem != nil vkctx_free(gpu_lights_mem) end
+    if objs_mem != nil vkctx_free(objs_mem) end
+    if mesh_draws_mem != nil vkctx_free(mesh_draws_mem) end
+    if ter_draws_mem != nil vkctx_free(ter_draws_mem) end
+    if water_idx_mem != nil vkctx_free(water_idx_mem) end
+    if inst_batches_mem != nil vkctx_free(inst_batches_mem) end
+    return
+  end
+
+  if ctx_opt == nil
+    if gpu_lights_mem != nil vkctx_free(gpu_lights_mem) end
+    if objs_mem != nil vkctx_free(objs_mem) end
+    if mesh_draws_mem != nil vkctx_free(mesh_draws_mem) end
+    if ter_draws_mem != nil vkctx_free(ter_draws_mem) end
+    if water_idx_mem != nil vkctx_free(water_idx_mem) end
+    if inst_batches_mem != nil vkctx_free(inst_batches_mem) end
+    return
+  end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  if !offscreen_only and !vkctx_ensure_swapchain(ctx)
+    if gpu_lights_mem != nil vkctx_free(gpu_lights_mem) end
+    if objs_mem != nil vkctx_free(objs_mem) end
+    if mesh_draws_mem != nil vkctx_free(mesh_draws_mem) end
+    if ter_draws_mem != nil vkctx_free(ter_draws_mem) end
+    if water_idx_mem != nil vkctx_free(water_idx_mem) end
+    if inst_batches_mem != nil vkctx_free(inst_batches_mem) end
+    return
+  end
+
+  if r.cached_texture_gen != ctx.texture_generation and r.mat_desc_pool_3d != 0
+    vkctx_device_wait_idle(ctx)
+    vkctx_reset_desc_pool(ctx, r.mat_desc_pool_3d)
+    r.pbr_set_cache_count = 0
+    r.terrain_set_cache_count = 0
+    r.cached_texture_gen = ctx.texture_generation
+  end
+
+  if !vkr3d_rebuild_hdr_depth_fb(r)
+    if gpu_lights_mem != nil vkctx_free(gpu_lights_mem) end
+    if objs_mem != nil vkctx_free(objs_mem) end
+    if mesh_draws_mem != nil vkctx_free(mesh_draws_mem) end
+    if ter_draws_mem != nil vkctx_free(ter_draws_mem) end
+    if water_idx_mem != nil vkctx_free(water_idx_mem) end
+    if inst_batches_mem != nil vkctx_free(inst_batches_mem) end
+    return
+  end
+
+  frame_idx: U32 = 0
+  img_idx: U32 = 0
+  cmd: U64 = 0
+  frame_ok = false
+  if offscreen_only
+    cmd = vkctx_begin_one_shot(ctx)
+    if cmd != 0 frame_ok = true end
+  else
+    frame_ok = vkctx_begin_frame(ctx, &frame_idx, &img_idx, &cmd)
+  end
+  if !frame_ok
+    if gpu_lights_mem != nil vkctx_free(gpu_lights_mem) end
+    if objs_mem != nil vkctx_free(objs_mem) end
+    if mesh_draws_mem != nil vkctx_free(mesh_draws_mem) end
+    if ter_draws_mem != nil vkctx_free(ter_draws_mem) end
+    if water_idx_mem != nil vkctx_free(water_idx_mem) end
+    if inst_batches_mem != nil vkctx_free(inst_batches_mem) end
+    return
+  end
+
+  # Resolve material descriptors for mesh & terrain draws
+  if mesh_draws_mem != nil
+    mdraws = bitcast[Ptr[VkR3dDrawBatch]](mesh_draws_mem)
+    mi2: U32 = 0
+    while mi2 < mesh_draw_count
+      db = &mdraws[mi2.to_usize]
+      db.mat_set = vkr3d_get_or_create_pbr_set(r, db.albedo_tex, db.normal_tex, db.mr_tex, db.emissive_tex)
+      mi2 = mi2 + 1
+    end
+  end
+  if ter_draws_mem != nil
+    tdraws = bitcast[Ptr[VkR3dTerrainDraw]](ter_draws_mem)
+    ti2: U32 = 0
+    while ti2 < ter_draw_count
+      td = &tdraws[ti2.to_usize]
+      td.mat_set = vkr3d_get_or_create_terrain_set(r, td.splat_tex, &td.layer_tex[0])
+      ti2 = ti2 + 1
+    end
+  end
+
+  ext_w = ctx.swapchain_extent.width
+  ext_h = ctx.swapchain_extent.height
+  if offscreen_only
+    ext_w = ctx.rt_scene.width
+    ext_h = ctx.rt_scene.height
+  end
+  if ext_w < 1 ext_w = 1 end
+  if ext_h < 1 ext_h = 1 end
+
+  tile_cols = (ext_w + vkr3d_light_tile_size_px - 1) / vkr3d_light_tile_size_px
+  tile_rows = (ext_h + vkr3d_light_tile_size_px - 1) / vkr3d_light_tile_size_px
+  if tile_cols * tile_rows > vkr3d_max_light_tiles
+    if tile_cols > 128 tile_cols = 128 end
+    tc_safe = tile_cols
+    if tc_safe < 1 tc_safe = 1 end
+    max_r = vkr3d_max_light_tiles / tc_safe
+    if tile_rows > max_r tile_rows = max_r end
+  end
+  ubo.tile_params = [tile_cols.to_f32, tile_rows.to_f32, ext_w.to_f32, ext_h.to_f32]
+
+  fu = frame_idx.to_usize
+  ubo_m_opt = r.ubo_mapped[fu]
+  if ubo_m_opt != nil
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](ubo_m_opt), bitcast[Ptr[U8]](&ubo), 560)
+  end
+  ssbo_m_opt = r.ssbo_mapped[fu]
+  if obj_count > 0 and objs_mem != nil and ssbo_m_opt != nil
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](ssbo_m_opt), objs_mem, obj_count.to_usize * 128)
+  end
+  bones_m_opt = r.bones_mapped[fu]
+  if fd.skin_bones != nil and fd.skin_bone_count > 0 and bones_m_opt != nil
+    cb = fd.skin_bone_count
+    if cb > vkr3d_max_skin_bones cb = vkr3d_max_skin_bones end
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](bones_m_opt), bitcast[Ptr[U8]](fd.skin_bones), cb.to_usize * 64)
+  end
+  lights_m_opt = r.lights_mapped[fu]
+  if gpu_light_count > 0 and gpu_lights_mem != nil and lights_m_opt != nil
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](lights_m_opt), gpu_lights_mem, gpu_light_count.to_usize * 64)
+  end
+  tiles_m_opt = r.light_tiles_mapped[fu]
+  if tiles_m_opt != nil
+    cam_r = OsmiumVec3 { x: 1.0, y: 0.0, z: 0.0 }
+    osmium_h_camera3d_right(cam.yaw_rad, &cam_r)
+    cam_u = osm_vec3_cross(cam_r, forward)
+    ext_aspect: F32 = ext_w.to_f32 / ext_h.to_f32
+    vkr3d_render_bin_lights_tiles(
+      bitcast[Ptr[Void]?](gpu_lights_mem), gpu_light_count,
+      &forward, &cam_r, &cam_u,
+      vkr3d_tanf(fov_rad * 0.5), ext_aspect, near_z,
+      tile_cols, tile_rows, tiles_m_opt, fd.jobs
+    )
+  end
+  decals_m_opt = r.decals_mapped[fu]
+  dec_cnt = fd.decal_count
+  if dec_cnt > vkr3d_max_decals dec_cnt = vkr3d_max_decals end
+  if dec_cnt > 0 and fd.decals != nil and decals_m_opt != nil
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](decals_m_opt), bitcast[Ptr[U8]](fd.decals), dec_cnt.to_usize * 176)
+  end
+
+  # Build debug lines (grid, physics/custom lines, weather streaks) + gizmo directly into mapped debug VB
+  world_dbg_cnt: U32 = 0
+  gizmo_dbg_cnt: U32 = 0
+  dbg_m_opt = r.debug_vb_mapped[fu]
+  if dbg_m_opt != nil
+    dbg_buf = bitcast[Ptr[VkR3dDebugVertex3D]](dbg_m_opt)
+    if fd.gizmo.draw_grid != 0
+      step: F64 = 10.0
+      cx = vkr3d_floor(cam.position.x / step) * step
+      cz = vkr3d_floor(cam.position.z / step) * step
+      gi: I32 = -12
+      while gi <= 12
+        gf = gi.to_f64
+        x = ((cx + gf * step) - cam.position.x).to_f32
+        z = ((cz + gf * step) - cam.position.z).to_f32
+        y = (0.02 - cam.position.y).to_f32
+        z_min = ((cz - 12.0 * step) - cam.position.z).to_f32
+        z_max = ((cz + 12.0 * step) - cam.position.z).to_f32
+        x_min = ((cx - 12.0 * step) - cam.position.x).to_f32
+        x_max = ((cx + 12.0 * step) - cam.position.x).to_f32
+        grid_idx = vkr3d_llround((cx + gf * step) / step)
+        al: F32 = 0.22
+        if (grid_idx % 5) == 0 al = 0.45 end
+        vkr3d_push_dbg_line(dbg_buf, &world_dbg_cnt, vkr3d_max_debug_verts, OsmiumVec3 { x: x, y: y, z: z_min }, OsmiumVec3 { x: x, y: y, z: z_max }, 0.35, 0.42, 0.52, al)
+        vkr3d_push_dbg_line(dbg_buf, &world_dbg_cnt, vkr3d_max_debug_verts, OsmiumVec3 { x: x_min, y: y, z: z }, OsmiumVec3 { x: x_max, y: y, z: z }, 0.35, 0.42, 0.52, al)
+        gi = gi + 1
+      end
+    end
+
+    dl_opt = fd.debug_lines
+    if dl_opt != nil and fd.debug_line_count > 0
+      dl: Ptr[VkR3dDebugLine3D] = dl_opt
+      di: U32 = 0
+      while di < fd.debug_line_count and world_dbg_cnt + 2 <= vkr3d_max_debug_verts
+        l = &dl[di.to_usize]
+        a = osm_vec3d_diff_f32(l.a, cam.position)
+        b = osm_vec3d_diff_f32(l.b, cam.position)
+        vkr3d_push_dbg_line(dbg_buf, &world_dbg_cnt, vkr3d_max_debug_verts, a, b, l.color.r.to_f32 / 255.0, l.color.g.to_f32 / 255.0, l.color.b.to_f32 / 255.0, l.color.a.to_f32 / 255.0)
+        di = di + 1
+      end
+    end
+
+    cdl_opt = fd.custom_debug_lines
+    if cdl_opt != nil and fd.custom_debug_line_count > 0
+      cdl: Ptr[VkR3dDebugLine3D] = cdl_opt
+      cdi: U32 = 0
+      while cdi < fd.custom_debug_line_count and world_dbg_cnt + 2 <= vkr3d_max_debug_verts
+        l = &cdl[cdi.to_usize]
+        a = osm_vec3d_diff_f32(l.a, cam.position)
+        b = osm_vec3d_diff_f32(l.b, cam.position)
+        vkr3d_push_dbg_line(dbg_buf, &world_dbg_cnt, vkr3d_max_debug_verts, a, b, l.color.r.to_f32 / 255.0, l.color.g.to_f32 / 255.0, l.color.b.to_f32 / 255.0, l.color.a.to_f32 / 255.0)
+        cdi = cdi + 1
+      end
+    end
+
+    if fd.atmosphere.weather_particles_enabled != 0 and fd.environment.enabled != 0 and (fd.environment.weather_kind == vkr3d_weather_rain or fd.environment.weather_kind == vkr3d_weather_snow)
+      is_snow = (fd.environment.weather_kind == vkr3d_weather_snow)
+      inten = osm_f32_clamp(fd.environment.weather_intensity, 0.05, 1.0)
+      dens = osm_f32_clamp(fd.atmosphere.weather_particle_density, 0.1, 3.0)
+      pcount = (520.0 * inten * dens).to_u32
+      if pcount > 1800 pcount = 1800 end
+      box_xz: F32 = 34.0
+      box_y: F32 = 20.0
+      fall_spd: F32 = 18.5
+      streak_len: F32 = 0.72
+      wx_spd: F32 = fd.environment.wind_x + 1.2
+      pr: F32 = 0.68
+      pg: F32 = 0.78
+      pb: F32 = 0.92
+      pa: F32 = 0.48
+      if is_snow
+        fall_spd = 2.4
+        streak_len = 0.14
+        wx_spd = fd.environment.wind_x + 0.6
+        pr = 0.94
+        pg = 0.97
+        pb = 1.00
+        pa = 0.80
+      end
+      wz_spd = fd.environment.wind_z
+      tsec = fd.time_seconds
+      dx = (wx_spd / fall_spd) * streak_len
+      dz = (wz_spd / fall_spd) * streak_len
+      pi: U32 = 0
+      while pi < pcount and world_dbg_cnt + 2 <= vkr3d_max_debug_verts
+        hv: U32 = (pi + 1) * 747796405 + 2891336453
+        sh = ((hv >> 28) + 4) & 31
+        hv = ((hv >> sh) ^ hv) * 277803737
+        rx = (hv & 0xFFFF).to_f32 / 65535.0
+        ry = ((hv >> 16) & 0xFFFF).to_f32 / 65535.0
+        rz = ((hv * 1664525 + 1013904223) >> 16).to_f32 / 65535.0
+        ox = rx.to_f64 * box_xz.to_f64 + wx_spd.to_f64 * tsec - cam.position.x
+        oy = ry.to_f64 * box_y.to_f64 - fall_spd.to_f64 * tsec - cam.position.y
+        oz = rz.to_f64 * box_xz.to_f64 + wz_spd.to_f64 * tsec - cam.position.z
+        px = vkr3d_wrap_f(ox, box_xz)
+        py = vkr3d_wrap_f(oy, box_y) + 2.0
+        pz = vkr3d_wrap_f(oz, box_xz)
+        vkr3d_push_dbg_line(dbg_buf, &world_dbg_cnt, vkr3d_max_debug_verts, OsmiumVec3 { x: px, y: py, z: pz }, OsmiumVec3 { x: px + dx, y: py - streak_len, z: pz + dz }, pr, pg, pb, pa)
+        pi = pi + 1
+      end
+    end
+
+    if fd.has_selected != 0 and world_dbg_cnt + 30 <= vkr3d_max_debug_verts
+      total_v = world_dbg_cnt
+      rel = osm_vec3d_diff_f32(fd.selected_transform.world_position, cam.position)
+      bmin = OsmiumVec3 { x: -0.5, y: -0.5, z: -0.5 }
+      bmax = OsmiumVec3 { x: 0.5, y: 0.5, z: 0.5 }
+      ms_opt = r.meshes
+      if fd.selected_has_mesh3d != 0 and ms_opt != nil and fd.selected_mesh_id < r.mesh_count
+        ms: Ptr[VkR3dMeshGpu] = ms_opt
+        bmin = ms[fd.selected_mesh_id.to_usize].aabb_min
+        bmax = ms[fd.selected_mesh_id.to_usize].aabb_max
+      end
+      half = OsmiumVec3 {
+        x: (bmax.x - bmin.x) * 0.5 * osm_f32_max(fd.selected_transform.scale.x, 0.05),
+        y: (bmax.y - bmin.y) * 0.5 * osm_f32_max(fd.selected_transform.scale.y, 0.05),
+        z: (bmax.z - bmin.z) * 0.5 * osm_f32_max(fd.selected_transform.scale.z, 0.05)
+      }
+      vkr3d_push_aabb_wire(dbg_buf, &total_v, vkr3d_max_debug_verts, rel, fd.selected_transform.rotation, half, 1.0, 0.78, 0.18, 0.95)
+      axis_len = osm_f32_clamp(vkr3d_vec3_len(rel) * 0.16, 0.9, 5.5)
+      gq = OsmiumQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+      if fd.gizmo.local_space != 0 gq = fd.selected_transform.rotation end
+      ax = vkr3d_vec3_scale(osm_quat_rotate_vec3(gq, OsmiumVec3 { x: 1.0, y: 0.0, z: 0.0 }), axis_len)
+      ay = vkr3d_vec3_scale(osm_quat_rotate_vec3(gq, OsmiumVec3 { x: 0.0, y: 1.0, z: 0.0 }), axis_len)
+      az = vkr3d_vec3_scale(osm_quat_rotate_vec3(gq, OsmiumVec3 { x: 0.0, y: 0.0, z: 1.0 }), axis_len)
+      hx = (fd.gizmo.hovered_axis == 1 or fd.gizmo.active_axis == 1)
+      hy = (fd.gizmo.hovered_axis == 2 or fd.gizmo.active_axis == 2)
+      hz = (fd.gizmo.hovered_axis == 3 or fd.gizmo.active_axis == 3)
+      xg: F32 = 0.22
+      xb: F32 = 0.22
+      if hx
+        xg = 0.9
+        xb = 0.5
+      end
+      yr: F32 = 0.25
+      yb: F32 = 0.25
+      if hy
+        yr = 0.9
+        yb = 0.5
+      end
+      zr: F32 = 0.25
+      zg: F32 = 0.55
+      if hz
+        zr = 0.5
+        zg = 0.85
+      end
+      vkr3d_push_dbg_line(dbg_buf, &total_v, vkr3d_max_debug_verts, rel, vkr3d_vec3_add(rel, ax), 1.0, xg, xb, 1.0)
+      vkr3d_push_dbg_line(dbg_buf, &total_v, vkr3d_max_debug_verts, rel, vkr3d_vec3_add(rel, ay), yr, 1.0, yb, 1.0)
+      vkr3d_push_dbg_line(dbg_buf, &total_v, vkr3d_max_debug_verts, rel, vkr3d_vec3_add(rel, az), zr, zg, 1.0, 1.0)
+      gizmo_dbg_cnt = total_v - world_dbg_cnt
+    end
+  end
+
+  ms_arr_opt = r.meshes
+  gset_cur: U64 = r.global_sets[fu]
+  dc: U32 = 0
+
+  # 1. Directional CSM Shadow Passes
+  if sun.shadows_enabled != 0 and sun.cascade_count > 0 and r.shadow_pipeline != 0 and ms_arr_opt != nil
+    ms: Ptr[VkR3dMeshGpu] = ms_arr_opt
+    cascades = sun.cascade_count.to_u32
+    if cascades > vkr3d_cascade_count cascades = vkr3d_cascade_count end
+    c_i: U32 = 0
+    while c_i < cascades
+      sclear = VkClearValue { f0: 1.0, f1: 0.0, f2: 0.0, f3: 0.0 }
+      srp = VkRenderPassBeginInfo {
+        s_type: vkr3d_vk_stype_rp_begin, pad0: 0, p_next: nil,
+        render_pass: r.shadow_pass, framebuffer: r.shadow_fbs[c_i.to_usize],
+        render_area: VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: vkr3d_shadow_map_size, height: vkr3d_shadow_map_size } },
+        clear_value_count: 1, pad1: 0, p_clear_values: &sclear
+      }
+      vkctx_cmd_begin_render_pass(ctx, cmd, &srp)
+      vkctx_cmd_bind_pipeline(ctx, cmd, r.shadow_pipeline)
+      vkctx_set_viewport_scissor(ctx, cmd, vkr3d_shadow_map_size, vkr3d_shadow_map_size)
+      vkctx_cmd_set_depth_bias(ctx, cmd, 1.35, 0.0, 1.85)
+      vkctx_cmd_bind_desc_sets(ctx, cmd, r.shadow_pipeline_layout, 0, 1, &gset_cur)
+      push_c: StaticArray[I32, 4] = [c_i.to_i32, 0, 0, 0]
+      vkctx_cmd_push_constants(ctx, cmd, r.shadow_pipeline_layout, vkr3d_vk_sh_vert, 0, 16, bitcast[Ptr[Void]](&push_c[0]))
+
+      if ter_draws_mem != nil
+        tdraws = bitcast[Ptr[VkR3dTerrainDraw]](ter_draws_mem)
+        ti3: U32 = 0
+        while ti3 < ter_draw_count
+          td = &tdraws[ti3.to_usize]
+          m = &ms[td.mesh_id.to_usize]
+          if m.uploaded != 0
+            vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
+            vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+            vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, 1, 0, 0, td.obj_idx)
+            dc = dc + 1
+          end
+          ti3 = ti3 + 1
+        end
+      end
+      if mesh_draws_mem != nil
+        mdraws = bitcast[Ptr[VkR3dDrawBatch]](mesh_draws_mem)
+        mi3: U32 = 0
+        while mi3 < mesh_draw_count
+          db = &mdraws[mi3.to_usize]
+          if db.cast_shadows != 0
+            m = &ms[db.mesh_id.to_usize]
+            if m.uploaded != 0
+              vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
+              vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+              vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, 1, 0, 0, db.obj_idx)
+              dc = dc + 1
+            end
+          end
+          mi3 = mi3 + 1
+        end
+      end
+      if inst_batches_mem != nil
+        ibatches = bitcast[Ptr[VkR3dInstancedBatch3D]](inst_batches_mem)
+        bi3: U32 = 0
+        while bi3 < inst_batch_count
+          ib = &ibatches[bi3.to_usize]
+          if ib.cast_shadows != 0
+            m = &ms[ib.mesh_id.to_usize]
+            if m.uploaded != 0
+              vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
+              vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+              vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, ib.instance_count, 0, 0, ib.first_instance)
+              dc = dc + 1
+            end
+          end
+          bi3 = bi3 + 1
+        end
+      end
+      vkctx_cmd_end_render_pass(ctx, cmd)
+      c_i = c_i + 1
+    end
+  end
+
+  # 2. HDR 3D Scene Pass
+  if r.hdr_depth_fb != 0 and ms_arr_opt != nil
+    ms: Ptr[VkR3dMeshGpu] = ms_arr_opt
+    clears: StaticArray[VkClearValue, 2] = [
+      VkClearValue { f0: 0.02, f1: 0.03, f2: 0.05, f3: 1.0 },
+      VkClearValue { f0: 1.0, f1: 0.0, f2: 0.0, f3: 0.0 }
+    ]
+    hrp = VkRenderPassBeginInfo {
+      s_type: vkr3d_vk_stype_rp_begin, pad0: 0, p_next: nil,
+      render_pass: r.hdr_depth_pass, framebuffer: r.hdr_depth_fb,
+      render_area: VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: ext_w, height: ext_h } },
+      clear_value_count: 2, pad1: 0, p_clear_values: &clears[0]
+    }
+    vkctx_cmd_begin_render_pass(ctx, cmd, &hrp)
+    vkctx_set_viewport_scissor(ctx, cmd, ext_w, ext_h)
+
+    # Skybox
+    vkctx_cmd_bind_pipeline(ctx, cmd, r.skybox_pipeline)
+    vkctx_cmd_bind_desc_sets(ctx, cmd, r.skybox_pipeline_layout, 0, 1, &gset_cur)
+    vkctx_cmd_draw(ctx, cmd, 3, 1, 0, 0)
+    dc = dc + 1
+
+    # Terrain
+    if ter_draw_count > 0 and r.terrain_pipeline != 0 and ter_draws_mem != nil
+      tdraws = bitcast[Ptr[VkR3dTerrainDraw]](ter_draws_mem)
+      vkctx_cmd_bind_pipeline(ctx, cmd, r.terrain_pipeline)
+      ti4: U32 = 0
+      while ti4 < ter_draw_count
+        td = &tdraws[ti4.to_usize]
+        m = &ms[td.mesh_id.to_usize]
+        if m.uploaded != 0 and td.mat_set != 0
+          tsets: StaticArray[U64, 2] = [gset_cur, td.mat_set]
+          vkctx_cmd_bind_desc_sets(ctx, cmd, r.terrain_pipeline_layout, 0, 2, &tsets[0])
+          vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
+          vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+          vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, 1, 0, 0, td.obj_idx)
+          dc = dc + 1
+        end
+        ti4 = ti4 + 1
+      end
+    end
+
+    # PBR Meshes + Instanced Batches
+    if (mesh_draw_count > 0 or inst_batch_count > 0) and r.pbr_pipeline != 0
+      cur_two_sided: U8 = 0
+      vkctx_cmd_bind_pipeline(ctx, cmd, r.pbr_pipeline)
+      if mesh_draws_mem != nil
+        mdraws = bitcast[Ptr[VkR3dDrawBatch]](mesh_draws_mem)
+        mi4: U32 = 0
+        while mi4 < mesh_draw_count
+          db = &mdraws[mi4.to_usize]
+          m = &ms[db.mesh_id.to_usize]
+          if m.uploaded != 0 and db.mat_set != 0
+            ds_flag: U8 = 0
+            if db.double_sided != 0 ds_flag = 1 end
+            if ds_flag != cur_two_sided
+              cur_two_sided = ds_flag
+              if cur_two_sided != 0
+                vkctx_cmd_bind_pipeline(ctx, cmd, r.pbr_twosided_pipeline)
+              else
+                vkctx_cmd_bind_pipeline(ctx, cmd, r.pbr_pipeline)
+              end
+            end
+            psets: StaticArray[U64, 2] = [gset_cur, db.mat_set]
+            vkctx_cmd_bind_desc_sets(ctx, cmd, r.pbr_pipeline_layout, 0, 2, &psets[0])
+            vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
+            vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+            vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, 1, 0, 0, db.obj_idx)
+            dc = dc + 1
+          end
+          mi4 = mi4 + 1
+        end
+      end
+      if inst_batches_mem != nil
+        ibatches = bitcast[Ptr[VkR3dInstancedBatch3D]](inst_batches_mem)
+        bi4: U32 = 0
+        while bi4 < inst_batch_count
+          ib = &ibatches[bi4.to_usize]
+          m = &ms[ib.mesh_id.to_usize]
+          if m.uploaded != 0
+            mset = vkr3d_get_or_create_pbr_set(r, ib.albedo_tex, 0, 0, 0)
+            if mset != 0
+              ds_flag: U8 = 0
+              if ib.double_sided != 0 ds_flag = 1 end
+              if ds_flag != cur_two_sided
+                cur_two_sided = ds_flag
+                if cur_two_sided != 0
+                  vkctx_cmd_bind_pipeline(ctx, cmd, r.pbr_twosided_pipeline)
+                else
+                  vkctx_cmd_bind_pipeline(ctx, cmd, r.pbr_pipeline)
+                end
+              end
+              psets: StaticArray[U64, 2] = [gset_cur, mset]
+              vkctx_cmd_bind_desc_sets(ctx, cmd, r.pbr_pipeline_layout, 0, 2, &psets[0])
+              vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
+              vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+              vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, ib.instance_count, 0, 0, ib.first_instance)
+              dc = dc + 1
+            end
+          end
+          bi4 = bi4 + 1
+        end
+      end
+    end
+
+    # Water surfaces
+    if water_count > 0 and r.water_pipeline != 0 and r.water_mesh_id < r.mesh_count and water_idx_mem != nil
+      wm = &ms[r.water_mesh_id.to_usize]
+      if wm.uploaded != 0
+        widxs = bitcast[Ptr[U32]](water_idx_mem)
+        vkctx_cmd_bind_pipeline(ctx, cmd, r.water_pipeline)
+        vkctx_cmd_bind_desc_sets(ctx, cmd, r.water_pipeline_layout, 0, 1, &gset_cur)
+        vkctx_cmd_bind_vertex_buf(ctx, cmd, wm.vb)
+        vkctx_cmd_bind_index_buf(ctx, cmd, wm.ib)
+        wi2: U32 = 0
+        while wi2 < water_count
+          vkctx_cmd_draw_indexed(ctx, cmd, wm.index_count, 1, 0, 0, widxs[wi2.to_usize])
+          dc = dc + 1
+          wi2 = wi2 + 1
+        end
+      end
+    end
+
+    # Debug lines & Gizmos
+    if (world_dbg_cnt + gizmo_dbg_cnt) > 0 and r.debug_pipeline != 0
+      vkctx_cmd_bind_vertex_buf(ctx, cmd, r.debug_vb[fu])
+      if world_dbg_cnt > 0
+        vkctx_cmd_bind_pipeline(ctx, cmd, r.debug_pipeline)
+        vkctx_cmd_push_constants(ctx, cmd, r.debug_pipeline_layout, vkr3d_vk_sh_vert, 0, 64, bitcast[Ptr[Void]](&view_proj.m[0]))
+        vkctx_cmd_draw(ctx, cmd, world_dbg_cnt, 1, 0, 0)
+        dc = dc + 1
+      end
+      if gizmo_dbg_cnt > 0 and r.debug_overlay_pipeline != 0
+        vkctx_cmd_bind_pipeline(ctx, cmd, r.debug_overlay_pipeline)
+        vkctx_cmd_push_constants(ctx, cmd, r.debug_pipeline_layout, vkr3d_vk_sh_vert, 0, 64, bitcast[Ptr[Void]](&view_proj.m[0]))
+        vkctx_cmd_draw(ctx, cmd, gizmo_dbg_cnt, 1, world_dbg_cnt, 0)
+        dc = dc + 1
+      end
+    end
+
+    vkctx_cmd_end_render_pass(ctx, cmd)
+  end
+
+  # 2b. Projected 3D Decal Pass
+  if dec_cnt > 0 and r.decal_pipeline != 0 and r.decal_fb != 0 and r.decal_sets[fu] != 0 and ms_arr_opt != nil and vkr3d_mesh_box_id < r.mesh_count
+    ms: Ptr[VkR3dMeshGpu] = ms_arr_opt
+    box_m = &ms[vkr3d_mesh_box_id.to_usize]
+    if box_m.uploaded != 0
+      drp = VkRenderPassBeginInfo {
+        s_type: vkr3d_vk_stype_rp_begin, pad0: 0, p_next: nil,
+        render_pass: r.decal_pass, framebuffer: r.decal_fb,
+        render_area: VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: ext_w, height: ext_h } },
+        clear_value_count: 0, pad1: 0, p_clear_values: nil
+      }
+      vkctx_cmd_begin_render_pass(ctx, cmd, &drp)
+      vkctx_set_viewport_scissor(ctx, cmd, ext_w, ext_h)
+      vkctx_cmd_bind_pipeline(ctx, cmd, r.decal_pipeline)
+      dsets: StaticArray[U64, 2] = [gset_cur, r.decal_sets[fu]]
+      vkctx_cmd_bind_desc_sets(ctx, cmd, r.decal_pipeline_layout, 0, 2, &dsets[0])
+      vkctx_cmd_bind_vertex_buf(ctx, cmd, box_m.vb)
+      vkctx_cmd_bind_index_buf(ctx, cmd, box_m.ib)
+      vkctx_cmd_draw_indexed(ctx, cmd, box_m.index_count, dec_cnt, 0, 0, 0)
+      dc = dc + 1
+      vkctx_cmd_end_render_pass(ctx, cmd)
+    end
+  end
+
+  # 3. HDR Bloom Extract + Blur Passes
+  vkctx_run_bloom_passes(ctx, cmd, 0.86, 0.48, &dc)
+
+  # 4. Final Tonemap Pass (Swapchain or WYSIWYG Offscreen Capture) + Optional 2D HUD Overlay
+  run_tone_cap = offscreen_only and ctx.rt_capture.fb != 0 and ctx.capture_render_pass != 0 and r.tonemap_pipeline != 0
+  run_tone_swap = (!offscreen_only) and img_idx < ctx.swapchain_image_count and r.tonemap_pipeline != 0
+  if run_tone_cap or run_tone_swap
+    tclear = VkClearValue { f0: 0.0, f1: 0.0, f2: 0.0, f3: 1.0 }
+    tone_rp = ctx.render_pass
+    tone_fb = ctx.framebuffers[img_idx.to_usize]
+    if run_tone_cap
+      tone_rp = ctx.capture_render_pass
+      tone_fb = ctx.rt_capture.fb
+    end
+    trp = VkRenderPassBeginInfo {
+      s_type: vkr3d_vk_stype_rp_begin, pad0: 0, p_next: nil,
+      render_pass: tone_rp, framebuffer: tone_fb,
+      render_area: VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: ext_w, height: ext_h } },
+      clear_value_count: 1, pad1: 0, p_clear_values: &tclear
+    }
+    vkctx_cmd_begin_render_pass(ctx, cmd, &trp)
+    vkctx_set_viewport_scissor(ctx, cmd, ext_w, ext_h)
+    vkctx_cmd_bind_pipeline(ctx, cmd, r.tonemap_pipeline)
+
+    t_aspect: F32 = ext_w.to_f32 / ext_h.to_f32
+    tan_half = vkr3d_tanf(fov_rad * 0.5)
+    cam_r2 = OsmiumVec3 { x: 1.0, y: 0.0, z: 0.0 }
+    osmium_h_camera3d_right(cam.yaw_rad, &cam_r2)
+    cam_u2 = osm_vec3_cross(cam_r2, forward)
+    sun_z = osm_vec3_dot(sun_dir, forward)
+    sun_x = osm_vec3_dot(sun_dir, cam_r2)
+    sun_y = osm_vec3_dot(sun_dir, cam_u2)
+    z_safe = osm_f32_max(sun_z, 0.18)
+    sun_u = 0.5 + 0.5 * (sun_x / (z_safe * tan_half * t_aspect))
+    sun_v = 0.5 - 0.5 * (sun_y / (z_safe * tan_half))
+    sun_vis = osm_f32_clamp((sun_z + 0.15) / 0.65, 0.0, 1.0) * osm_f32_clamp(sun_dir.y * 2.4 + 0.35, 0.0, 1.0)
+
+    ssao_rad: F32 = 1.15
+    if fd.atmosphere.ssao_radius > 0.0 ssao_rad = fd.atmosphere.ssao_radius end
+    ssao_on: F32 = 0.0
+    if fd.atmosphere.ssao_enabled != 0 ssao_on = 1.0 end
+    clouds_v: F32 = 0.25
+    if fd.atmosphere.clouds_enabled != 0 clouds_v = 0.52 end
+    cshad_v: F32 = 0.0
+    if sun.shadows_enabled != 0 and sun.intensity > 0.1 cshad_v = 0.85 end
+
+    push_t: StaticArray[F32, 20] = [
+      osm_f32_max(cam.exposure, 0.1),
+      0.48,
+      osm_f32_clamp(ssao_rad, 0.1, 8.0),
+      osm_f32_clamp(fd.atmosphere.ssao_strength, 0.0, 2.0),
+      near_z,
+      far_z,
+      ssao_on,
+      underwater_factor,
+      sun_u,
+      sun_v,
+      sun_vis,
+      t_aspect,
+      tan_half,
+      clouds_v,
+      0.58,
+      rain_wetness,
+      sun_x,
+      sun_y,
+      sun_z,
+      cshad_v
+    ]
+    vkctx_cmd_push_constants(ctx, cmd, r.tonemap_pipeline_layout, vkr3d_vk_sh_frag, 0, 80, bitcast[Ptr[Void]](&push_t[0]))
+    tset = r.tonemap_set
+    if tset == 0 tset = ctx.bloom_set_comp end
+    vkctx_cmd_bind_desc_sets(ctx, cmd, r.tonemap_pipeline_layout, 0, 1, &tset)
+    vkctx_cmd_draw(ctx, cmd, 3, 1, 0, 0)
+    dc = dc + 1
+
+    if (!run_tone_cap) and hud_opt != nil and fd.ui_list != nil and fd.ui_count > 0
+      hud: Ptr[OsmiumVkRenderer2D] = hud_opt
+      hud_draws: U32 = 0
+      hud_sprites: U32 = 0
+      vkr2d_draw_ui_overlay_in_pass_raw(hud, cmd, fd.ui_list, fd.ui_count, &hud_draws, &hud_sprites)
+      dc = dc + hud_draws
+    end
+
+    vkctx_cmd_end_render_pass(ctx, cmd)
+    if run_tone_cap
+      ctx.capture_rt_valid = 1
+    end
+  end
+
+  if gpu_lights_mem != nil vkctx_free(gpu_lights_mem) end
+  if objs_mem != nil vkctx_free(objs_mem) end
+  if mesh_draws_mem != nil vkctx_free(mesh_draws_mem) end
+  if ter_draws_mem != nil vkctx_free(ter_draws_mem) end
+  if water_idx_mem != nil vkctx_free(water_idx_mem) end
+  if inst_batches_mem != nil vkctx_free(inst_batches_mem) end
+
+  if offscreen_only
+    vkctx_end_one_shot(ctx, cmd)
+    if dc < 1 dc = 1 end
+    out_s.draw_calls_3d = dc
+    return
+  end
+
+  out_s.draw_calls_3d = dc
+  vkctx_end_frame_and_present(ctx, frame_idx, img_idx, cmd)
+end

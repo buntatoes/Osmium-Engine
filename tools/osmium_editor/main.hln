@@ -1,0 +1,276 @@
+# Osmium Scene Editor CLI entry point (cross-platform hlwin native window + headless CI/PNG mode).
+
+import "std/env" as env
+import "std/process" as process
+import "std/str" as str
+import "std/time" as time
+import "hlgraphics/color"
+import "hlgraphics/font"
+import "hlgraphics/canvas"
+import "hlwin/events"
+import "hlwin/window"
+import "hlgui/ui"
+import "scene_doc" as sd
+import "viewport_canvas" as vc
+import "editor_app" as ea
+
+extern "C" def ed_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def ed_free(ptr: Ptr[U8]?) -> Void = "free"
+
+def editor_version_str() -> String
+  "osmium_editor 0.2.0 (Osmium Engine Pure-H 2D/3D Scene Editor)"
+end
+
+def print_help() -> Void
+  puts(editor_version_str())
+  puts("")
+  puts("Usage:")
+  puts("  osmium_editor [scene-or-project-path] [options]")
+  puts("")
+  puts("Options:")
+  puts("  --scene <path>            Initial .osmium.json scene or project folder to open")
+  puts("  --headless-frames <N>     Render N full UI + viewport frames offscreen without an OS window")
+  puts("  --export-png <path.png>   Export rendered ARGB8888 editor framebuffer to a PNG file")
+  puts("  --width <px>              Initial window / headless canvas width (default: 1440)")
+  puts("  --height <px>             Initial window / headless canvas height (default: 900)")
+  puts("  --backend <name>          Display backend: auto | wayland | x11 | win32 | cocoa")
+  puts("  -V, --version             Print version information and exit")
+  puts("  -h, --help                Print this help message and exit")
+end
+
+priv def parse_pos_i32(raw: String, fallback: I32) -> I32
+  v = str.parse_i64(str.trim(raw))
+  if v == nil
+    return fallback
+  end
+  if v <= 0 or v > 16384
+    return fallback
+  end
+  v.to_i32
+end
+
+priv def run_headless_session(
+    app: ea.EditorApp,
+    fe: Ptr[FontEngine],
+    width: I32,
+    height: I32,
+    frames: I32,
+    export_png: String
+  ) -> I32
+  raw_opt = ed_calloc((width * height).to_usize, 4)
+  if raw_opt == nil
+    process.eputs("osmium_editor: failed allocating #{width}x#{height} offscreen framebuffer")
+    return 1
+  end
+  defer ed_free(raw_opt)
+
+  app.backend_label = "Headless Offscreen"
+  c = canvas_init(bitcast[Ptr[U32]](raw_opt), width, height)
+  canvas_set_font(&c, fe)
+  inp = InputState.new()
+  # Position pointer inside center viewport so world coordinate HUD updates cleanly
+  inp.mouse_x = width / 2
+  inp.mouse_y = height / 2
+  u = Ui.new(c, app.active_theme(), inp)
+
+  n_frames = frames
+  if n_frames < 1
+    n_frames = 1
+  end
+  fi: I32 = 0
+  while fi < n_frames
+    t0 = time.monotonic_ns()
+    u.begin_frame(c, app.active_theme(), inp)
+    _ = ea.render_editor_frame(u, app, 0.016.to_f32)
+    u.end_frame()
+    inp.clear_frame_edges()
+    dt_ns = time.monotonic_ns() - t0
+    ms = dt_ns.to_f32 / 1000000.0.to_f32
+    app.vp_state.push_frame_ms(ms)
+    fi += 1
+  end
+
+  if export_png.len > 0
+    match vc.export_canvas_png(&u.canvas, export_png)
+    when .ok(_)
+      puts("osmium_editor: rendered #{n_frames} headless frame(s) (#{width}x#{height}) -> #{export_png}")
+    when .err(e)
+      process.eputs("osmium_editor: PNG export failed: #{e}")
+      return 1
+    end
+  else
+    puts("osmium_editor: rendered #{n_frames} headless frame(s) (#{width}x#{height}) scene=#{app.doc.name} mode=#{app.doc.mode}")
+  end
+  0
+end
+
+def main() -> I32
+  args = env.args()
+  scene_arg = ""
+  explicit_scene = false
+  headless_frames: I32 = 0
+  export_png = ""
+  win_w: I32 = 1440
+  win_h: I32 = 900
+  requested_backend = DisplayBackend.auto
+
+  i: Usize = 1
+  while i < args.len
+    a = args[i]
+    if a == "--help" or a == "-h"
+      print_help()
+      return 0
+    elsif a == "--version" or a == "-V"
+      puts(editor_version_str())
+      return 0
+    elsif a == "--scene" and i + 1 < args.len
+      scene_arg = args[i + 1]
+      explicit_scene = true
+      i += 1
+    elsif str.starts_with(a, "--scene=")
+      scene_arg = a.slice(8, a.len).to_string
+      explicit_scene = true
+    elsif a == "--headless-frames" and i + 1 < args.len
+      headless_frames = parse_pos_i32(args[i + 1], 1)
+      i += 1
+    elsif str.starts_with(a, "--headless-frames=")
+      headless_frames = parse_pos_i32(a.slice(18, a.len).to_string, 1)
+    elsif a == "--export-png" and i + 1 < args.len
+      export_png = args[i + 1]
+      i += 1
+    elsif str.starts_with(a, "--export-png=")
+      export_png = a.slice(13, a.len).to_string
+    elsif a == "--width" and i + 1 < args.len
+      win_w = parse_pos_i32(args[i + 1], 1440)
+      i += 1
+    elsif str.starts_with(a, "--width=")
+      win_w = parse_pos_i32(a.slice(8, a.len).to_string, 1440)
+    elsif a == "--height" and i + 1 < args.len
+      win_h = parse_pos_i32(args[i + 1], 900)
+      i += 1
+    elsif str.starts_with(a, "--height=")
+      win_h = parse_pos_i32(a.slice(9, a.len).to_string, 900)
+    elsif a == "--backend" and i + 1 < args.len
+      requested_backend = parse_backend_name(args[i + 1])
+      i += 1
+    elsif str.starts_with(a, "--backend=")
+      requested_backend = parse_backend_name(a.slice(10, a.len).to_string)
+    elsif a.len > 0 and a[0] != '-' and scene_arg.len == 0
+      scene_arg = a
+      explicit_scene = true
+    else
+      process.eputs("osmium_editor: unknown option '#{a}' (use --help)")
+      return 1
+    end
+    i += 1
+  end
+
+  if win_w < 320
+    win_w = 320
+  end
+  if win_h < 240
+    win_h = 240
+  end
+
+  app = ea.EditorApp.new()
+  if scene_arg.len == 0
+    auto_sc = ea.discover_default_startup_scene()
+    if auto_sc.len > 0
+      _ = app.open_scene_file(auto_sc)
+    end
+  else
+    if !app.open_scene_file(scene_arg) and explicit_scene
+      process.eputs("osmium_editor: failed loading scene '#{scene_arg}'")
+      return 1
+    end
+  end
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  if headless_frames > 0
+    return run_headless_session(app, &fe, win_w, win_h, headless_frames, export_png)
+  end
+
+  win = window_empty()
+  if !window_open(&win, "Osmium Editor — 2D/3D Scene Studio", win_w, win_h, requested_backend)
+    if export_png.len > 0
+      return run_headless_session(app, &fe, win_w, win_h, 2, export_png)
+    end
+    process.eputs("osmium_editor: no display server available (use --headless-frames N --export-png out.png)")
+    return 1
+  end
+  defer window_close(&win)
+
+  app.backend_label = window_backend_label(&win)
+  pb0 = window_pixel_buffer(&win)
+  px0_opt = pb0.pixels
+  if px0_opt == nil
+    process.eputs("osmium_editor: failed acquiring window pixel buffer")
+    return 1
+  end
+
+  inp = InputState.new()
+  c0 = canvas_init(px0_opt, pb0.width, pb0.height)
+  canvas_set_font(&c0, &fe)
+  u = Ui.new(c0, app.active_theme(), inp)
+
+  win_ptr = &win
+  u.set_clipboard_hooks(
+    fn(s: String) -> Void do
+      _ = window_set_clipboard(win_ptr, s)
+    end,
+    fn() -> String do
+      window_get_clipboard(win_ptr)
+    end
+  )
+
+  last_ns = time.monotonic_ns()
+  frames_done: I64 = 0
+
+  while !window_is_closed(&win)
+    now = time.monotonic_ns()
+    dt_ns = now - last_ns
+    last_ns = now
+    dt_sec = dt_ns.to_f32 / 1000000000.0.to_f32
+    if dt_sec < 0.001.to_f32
+      dt_sec = 0.001.to_f32
+    elsif dt_sec > 0.05.to_f32
+      dt_sec = 0.05.to_f32
+    end
+
+    scale_pct = window_scale_percent(&win)
+    u.set_scale(scale_pct.to_f32 / 100.0.to_f32)
+    inp.sync_from_win(window_input(&win))
+
+    pb = window_pixel_buffer(&win)
+    px_opt = pb.pixels
+    animating = false
+    if px_opt != nil and pb.width > 0 and pb.height > 0
+      t_render0 = time.monotonic_ns()
+      c = canvas_init(px_opt, pb.width, pb.height)
+      canvas_set_font(&c, &fe)
+      u.begin_frame(c, app.active_theme(), inp)
+      animating = ea.render_editor_frame(u, app, dt_sec)
+      u.end_frame()
+      window_set_cursor(&win, u.cursor_hint)
+      _ = window_present(&win)
+      render_ms = (time.monotonic_ns() - t_render0).to_f32 / 1000000.0.to_f32
+      app.vp_state.push_frame_ms(render_ms)
+      frames_done += 1
+    end
+
+    window_begin_frame_input(&win)
+    wait_ms: I32 = 16
+    if animating
+      wait_ms = 8
+    end
+    _ = window_pump_events(&win, wait_ms)
+  end
+
+  if export_png.len > 0 and frames_done > 0
+    _ = vc.export_canvas_png(&u.canvas, export_png)
+  end
+  0
+end

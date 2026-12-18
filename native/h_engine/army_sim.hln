@@ -1,0 +1,2890 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Massive-scale SoA army simulation, spatial hash grid,
+# parallel crowd separation, combat, ballistic projectiles, paintable terrain,
+# and GPU instanced batch packing in @[nogc] H.
+
+import "math_3d"
+
+extern "C" def osm_ceilf(x: F32) -> F32 = "ceilf"
+extern "C" def osm_army_atan2f(y: F32, x: F32) -> F32 = "atan2f"
+extern "C" def osm_army_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_army_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def osm_army_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_army_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def osm_army_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8] = "memset"
+extern "C" def osm_army_jobs_pfor(js: Ptr[Void]?, count: U32, grain: U32, cb: Ptr[Void]?, user: Ptr[Void]?) -> Void = "osmium_h_jobs_parallel_for"
+extern "C" def osm_army_nav_has_flow(nav: Ptr[Void]?) -> I32 = "osmium_h_nav_has_flow"
+extern "C" def osm_army_nav_sample_flow(nav: Ptr[Void]?, world_x: F32, world_z: F32, out_dir: Ptr[OsmArmyVec2]?) -> I32 = "osmium_h_nav_sample_flow"
+
+const osm_terrain_plain: U8 = 0
+const osm_terrain_wall: U8 = 1
+const osm_terrain_mud: U8 = 2
+const osm_terrain_high_ground: U8 = 3
+const osm_terrain_water: U8 = 4
+
+const osm_army_order_march: U8 = 0
+const osm_army_order_hold: U8 = 1
+const osm_army_order_charge: U8 = 2
+const osm_army_order_skirmish: U8 = 3
+const osm_army_order_flank_left: U8 = 4
+const osm_army_order_flank_right: U8 = 5
+
+const osm_army_outcome_none: U8 = 0
+const osm_army_outcome_team0_win: U8 = 1
+const osm_army_outcome_team1_win: U8 = 2
+const osm_army_outcome_draw: U8 = 3
+
+const osm_army_mesh_box: U32 = 0
+const osm_army_mesh_sphere: U32 = 1
+const osm_army_mesh_cone: U32 = 6
+const osm_army_mesh_pyramid: U32 = 7
+const osm_army_mesh_octahedron: U32 = 8
+
+const osm_army_max_archetypes: U32 = 64
+const osm_army_abs_max_units: U32 = 60000
+const osm_army_abs_max_projectiles: U32 = 32768
+const osm_army_pi: F32 = 3.14159265359.to_f32
+const osm_army_gravity: F32 = 22.0.to_f32
+
+@[repr(C)]
+struct OsmArmyVec2
+  x: F32
+  y: F32
+end
+
+static_assert(sizeof[OsmArmyVec2]() == 8, "OsmArmyVec2 must be 8 bytes")
+
+@[repr(C)]
+struct OsmiumUnitArchetype
+  mesh_id: U32
+  scale: OsmiumVec3
+  team0_color: OsmiumColorRgba8
+  team1_color: OsmiumColorRgba8
+  max_hp: F32
+  armor: F32
+  move_speed: F32
+  radius: F32
+  mass: F32
+  attack_damage: F32
+  attack_range: F32
+  attack_cooldown: F32
+  knockback_force: F32
+  projectile_speed: F32
+  projectile_arc: F32
+  splash_radius: F32
+  aggro_range: F32
+  gold_bounty: U32
+  recruit_cost: U32
+  is_ranged: U8
+  pierce_count: U8
+  reserved: StaticArray[U8, 2]
+end
+
+static_assert(sizeof[OsmiumUnitArchetype]() == 88, "OsmiumUnitArchetype must be 88 bytes")
+
+@[repr(C)]
+struct OsmiumArmyUnitDesc
+  x: F32
+  z: F32
+  facing_rad: F32
+  group_id: U32
+  archetype_id: U16
+  team: U8
+  order: U8
+end
+
+static_assert(sizeof[OsmiumArmyUnitDesc]() == 20, "OsmiumArmyUnitDesc must be 20 bytes")
+
+@[repr(C)]
+struct OsmiumArmyUnitSnapshot
+  unit_id: U32
+  group_id: U32
+  x: F32
+  y: F32
+  z: F32
+  vx: F32
+  vz: F32
+  facing_rad: F32
+  hp: F32
+  max_hp: F32
+  archetype_id: U16
+  team: U8
+  order: U8
+  alive: U8
+  selected: U8
+  reserved: StaticArray[U8, 2]
+end
+
+static_assert(sizeof[OsmiumArmyUnitSnapshot]() == 48, "OsmiumArmyUnitSnapshot must be 48 bytes")
+
+@[repr(C)]
+struct OsmiumArmyConfig
+  field_half_w: F32
+  field_half_h: F32
+  deploy_min_x: F32
+  deploy_max_x: F32
+  max_units: U32
+  max_projectiles: U32
+  grid_cell_size: F32
+  separation_strength: F32
+  pressure_push_scale: F32
+  time_scale: F32
+  terrain_cols: U32
+  terrain_rows: U32
+end
+
+static_assert(sizeof[OsmiumArmyConfig]() == 48, "OsmiumArmyConfig must be 48 bytes")
+
+@[repr(C)]
+struct OsmiumArmyStats
+  team0_gold_earned: U64
+  team1_gold_earned: U64
+  team0_alive: U32
+  team1_alive: U32
+  team0_total_spawned: U32
+  team1_total_spawned: U32
+  team0_kills: U32
+  team1_kills: U32
+  active_projectiles: U32
+  selected_count: U32
+  battle_time_sec: F32
+  battle_running: U8
+  battle_outcome: U8
+  reserved: StaticArray[U8, 2]
+end
+
+static_assert(sizeof[OsmiumArmyStats]() == 56, "OsmiumArmyStats must be 56 bytes")
+
+@[repr(C)]
+struct OsmiumBrushPaintDesc
+  center_x: F32
+  center_z: F32
+  radius: F32
+  spacing: F32
+  group_id: U32
+  max_to_spawn: U32
+  archetype_id: U16
+  team: U8
+  order: U8
+  respect_deploy_zone: U8
+  reserved: StaticArray[U8, 3]
+end
+
+static_assert(sizeof[OsmiumBrushPaintDesc]() == 32, "OsmiumBrushPaintDesc must be 32 bytes")
+
+@[repr(C)]
+struct OsmArmyBatch3D
+  mesh_id: U32
+  first_instance: U32
+  instance_count: U32
+  albedo_tex: U32
+  cast_shadows: U8
+  double_sided: U8
+  pad: StaticArray[U8, 2]
+end
+
+static_assert(sizeof[OsmArmyBatch3D]() == 20, "OsmArmyBatch3D must be 20 bytes")
+
+struct OsmArmyTeamMult
+  hp: F32
+  dmg: F32
+  speed: F32
+  gold: F32
+end
+
+type OsmArmyNavSampleFn = @[nogc] Fn(Ptr[Void]?, F32, F32, Ptr[OsmArmyVec2]?) -> I32
+
+struct OsmiumArmySim
+  # SoA unit buffers
+  u_id: Ptr[U32]?
+  u_group: Ptr[U32]?
+  u_x: Ptr[F32]?
+  u_z: Ptr[F32]?
+  u_vx: Ptr[F32]?
+  u_vz: Ptr[F32]?
+  u_facing: Ptr[F32]?
+  u_hp: Ptr[F32]?
+  u_max_hp: Ptr[F32]?
+  u_cooldown: Ptr[F32]?
+  u_hit_flash: Ptr[F32]?
+  u_anim_phase: Ptr[F32]?
+  u_arch: Ptr[U16]?
+  u_team: Ptr[U8]?
+  u_order: Ptr[U8]?
+  u_alive: Ptr[U8]?
+  u_selected: Ptr[U8]?
+  sep_fx: Ptr[F32]?
+  sep_fz: Ptr[F32]?
+  unit_len: U32
+  unit_cap: U32
+
+  # SoA ballistic projectile buffers
+  p_x: Ptr[F32]?
+  p_y: Ptr[F32]?
+  p_z: Ptr[F32]?
+  p_vx: Ptr[F32]?
+  p_vy: Ptr[F32]?
+  p_vz: Ptr[F32]?
+  p_damage: Ptr[F32]?
+  p_knockback: Ptr[F32]?
+  p_splash: Ptr[F32]?
+  p_life: Ptr[F32]?
+  p_bounty_hint: Ptr[U32]?
+  p_team: Ptr[U8]?
+  p_pierce: Ptr[U8]?
+  p_color: Ptr[OsmiumColorRgba8]?
+  proj_len: U32
+  proj_cap: U32
+
+  # Flat counting-sort spatial hash grid
+  grid_cols: U32
+  grid_rows: U32
+  inv_cell_size: F32
+  cell_counts: Ptr[U32]?
+  cell_offsets: Ptr[U32]?
+  cell_cursor: Ptr[U32]?
+  grid_cell_cap: U32
+  sorted_units: Ptr[U32]?
+  sorted_units_len: U32
+  sorted_units_cap: U32
+
+  # Paintable battlefield terrain grid
+  terrain_cells: Ptr[U8]?
+  terrain_len: Usize
+
+  # Unit archetypes & team modifiers
+  archetypes: StaticArray[OsmiumUnitArchetype, 64]
+  archetype_valid: StaticArray[U8, 64]
+  team_mult: StaticArray[OsmArmyTeamMult, 2]
+
+  cfg: OsmiumArmyConfig
+  next_unit_id: U32
+  rng_state: U32
+  battle_running: U8
+  battle_outcome: U8
+  battle_time_sec: F32
+
+  team_spawned: StaticArray[U32, 2]
+  team_kills: StaticArray[U32, 2]
+  team_gold: StaticArray[U64, 2]
+
+  # Reusable render batch buffers
+  out_objs: Ptr[OsmiumGpuObject3D]?
+  out_objs_cap: U32
+  out_batches: Ptr[OsmArmyBatch3D]?
+  out_batches_cap: U32
+end
+
+struct OsmArmySepCtx
+  sim: Ptr[OsmiumArmySim]
+end
+
+@[nogc]
+def osm_clamp_i32_army(v: I32, lo: I32, hi: I32) -> I32
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def osm_clamp_u32_army(v: U32, lo: U32, hi: U32) -> U32
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def osm_army_is_finite(x: F32) -> Bool
+  bits = bitcast[U32](x)
+  (bits & 0x7F800000) != 0x7F800000
+end
+
+@[nogc]
+def osm_world_to_tcell(
+  wx: F32, wz: F32,
+  field_half_w: F32, field_half_h: F32,
+  tcols: U32, trows: U32,
+  out_cx: Ptr[I32], out_cz: Ptr[I32]
+) -> Void
+  u = (wx + field_half_w) / (field_half_w * 2.0.to_f32)
+  v = (wz + field_half_h) / (field_half_h * 2.0.to_f32)
+  out_cx.* = osm_clamp_i32_army(osm_floorf(u * tcols.to_f32).to_i32, 0, tcols.to_i32 - 1)
+  out_cz.* = osm_clamp_i32_army(osm_floorf(v * trows.to_f32).to_i32, 0, trows.to_i32 - 1)
+end
+
+@[nogc]
+@[export("osmium_h_army_rebuild_grid")]
+def osmium_h_army_rebuild_grid(
+  u_x: Ptr[F32]?,
+  u_z: Ptr[F32]?,
+  u_alive: Ptr[U8]?,
+  unit_count: U32,
+  field_half_w: F32,
+  field_half_h: F32,
+  inv_cell_size: F32,
+  grid_cols: U32,
+  grid_rows: U32,
+  cell_counts: Ptr[U32]?,
+  cell_offsets: Ptr[U32]?,
+  cell_cursor: Ptr[U32]?,
+  sorted_units: Ptr[U32]?
+) -> U32
+  if cell_counts == nil or cell_offsets == nil or cell_cursor == nil or grid_cols == 0 or grid_rows == 0
+    return 0
+  end
+  cc: Ptr[U32] = cell_counts
+  co: Ptr[U32] = cell_offsets
+  cur: Ptr[U32] = cell_cursor
+  total_cells = (grid_cols * grid_rows).to_usize
+
+  c: Usize = 0
+  while c < total_cells
+    cc[c] = 0
+    c += 1
+  end
+
+  alive_cnt: U32 = 0
+  if u_x != nil and u_z != nil and u_alive != nil and unit_count > 0
+    px: Ptr[F32] = u_x
+    pz: Ptr[F32] = u_z
+    pa: Ptr[U8] = u_alive
+    gc_m1 = grid_cols.to_i32 - 1
+    gr_m1 = grid_rows.to_i32 - 1
+    i: U32 = 0
+    while i < unit_count
+      iu = i.to_usize
+      if pa[iu] != 0
+        gx = osm_clamp_i32_army(((px[iu] + field_half_w) * inv_cell_size).to_i32, 0, gc_m1)
+        gz = osm_clamp_i32_army(((pz[iu] + field_half_h) * inv_cell_size).to_i32, 0, gr_m1)
+        cidx = (gz.to_u32 * grid_cols + gx.to_u32).to_usize
+        cc[cidx] = cc[cidx] + 1
+        alive_cnt += 1
+      end
+      i += 1
+    end
+  end
+
+  sum: U32 = 0
+  c = 0
+  while c < total_cells
+    co[c] = sum
+    cur[c] = sum
+    sum += cc[c]
+    c += 1
+  end
+  co[total_cells] = sum
+
+  if sorted_units != nil and u_x != nil and u_z != nil and u_alive != nil and alive_cnt > 0
+    su: Ptr[U32] = sorted_units
+    px: Ptr[F32] = u_x
+    pz: Ptr[F32] = u_z
+    pa: Ptr[U8] = u_alive
+    gc_m1 = grid_cols.to_i32 - 1
+    gr_m1 = grid_rows.to_i32 - 1
+    i: U32 = 0
+    while i < unit_count
+      iu = i.to_usize
+      if pa[iu] != 0
+        gx = osm_clamp_i32_army(((px[iu] + field_half_w) * inv_cell_size).to_i32, 0, gc_m1)
+        gz = osm_clamp_i32_army(((pz[iu] + field_half_h) * inv_cell_size).to_i32, 0, gr_m1)
+        cidx = (gz.to_u32 * grid_cols + gx.to_u32).to_usize
+        slot = cur[cidx]
+        cur[cidx] = slot + 1
+        su[slot.to_usize] = i
+      end
+      i += 1
+    end
+  end
+  alive_cnt
+end
+
+@[nogc]
+@[export("osmium_h_army_find_nearest_enemy")]
+def osmium_h_army_find_nearest_enemy(
+  idx: U32,
+  u_x: Ptr[F32]?,
+  u_z: Ptr[F32]?,
+  u_team: Ptr[U8]?,
+  u_alive: Ptr[U8]?,
+  cell_offsets: Ptr[U32]?,
+  sorted_units: Ptr[U32]?,
+  grid_cols: U32,
+  grid_rows: U32,
+  field_half_w: F32,
+  field_half_h: F32,
+  grid_cell_size: F32,
+  inv_cell_size: F32,
+  max_search_dist: F32,
+  out_dist_sq: Ptr[F32]?
+) -> I32
+  best_d2 = max_search_dist * max_search_dist
+  if out_dist_sq != nil
+    out_dist_sq.* = best_d2
+  end
+  if u_x == nil or u_z == nil or u_team == nil or u_alive == nil or \
+     cell_offsets == nil or sorted_units == nil or grid_cols == 0 or grid_rows == 0
+    return -1
+  end
+  px: Ptr[F32] = u_x
+  pz: Ptr[F32] = u_z
+  pt: Ptr[U8] = u_team
+  pa: Ptr[U8] = u_alive
+  co: Ptr[U32] = cell_offsets
+  su: Ptr[U32] = sorted_units
+
+  iu = idx.to_usize
+  ux = px[iu]
+  uz = pz[iu]
+  my_team = pt[iu]
+  gc_i = grid_cols.to_i32
+  gr_i = grid_rows.to_i32
+  gx = osm_clamp_i32_army(((ux + field_half_w) * inv_cell_size).to_i32, 0, gc_i - 1)
+  gz = osm_clamp_i32_army(((uz + field_half_h) * inv_cell_size).to_i32, 0, gr_i - 1)
+
+  max_rings = osm_ceilf(max_search_dist * inv_cell_size).to_i32
+  if max_rings < 1 max_rings = 1 end
+  if max_rings > 12 max_rings = 12 end
+
+  best_idx: I32 = -1
+  r: I32 = 0
+  while r <= max_rings
+    x0 = gx - r
+    if x0 < 0 x0 = 0 end
+    x1 = gx + r
+    if x1 >= gc_i x1 = gc_i - 1 end
+    z0 = gz - r
+    if z0 < 0 z0 = 0 end
+    z1 = gz + r
+    if z1 >= gr_i z1 = gr_i - 1 end
+
+    cz = z0
+    while cz <= z1
+      cx = x0
+      while cx <= x1
+        if r > 0 and cx > x0 and cx < x1 and cz > z0 and cz < z1
+          cx += 1
+          next
+        end
+        cidx = (cz.to_u32 * grid_cols + cx.to_u32).to_usize
+        beg = co[cidx]
+        end_i = co[cidx + 1]
+        k = beg
+        while k < end_i
+          other = su[k.to_usize]
+          ou = other.to_usize
+          if pt[ou] != my_team and pa[ou] != 0
+            dx = px[ou] - ux
+            dz = pz[ou] - uz
+            d2 = dx * dx + dz * dz
+            if d2 < best_d2
+              best_d2 = d2
+              best_idx = other.to_i32
+            end
+          end
+          k += 1
+        end
+        cx += 1
+      end
+      cz += 1
+    end
+
+    if best_idx >= 0
+      ring_min = osm_f32_max(0.0.to_f32, r.to_f32 * grid_cell_size)
+      if best_d2 <= ring_min * ring_min + grid_cell_size * grid_cell_size
+        break
+      end
+    end
+    r += 1
+  end
+
+  if out_dist_sq != nil
+    out_dist_sq.* = best_d2
+  end
+  best_idx
+end
+
+@[nogc]
+@[export("osmium_h_army_resolve_terrain_bounds")]
+def osmium_h_army_resolve_terrain_bounds(
+  x: Ptr[F32]?,
+  z: Ptr[F32]?,
+  vx: Ptr[F32]?,
+  vz: Ptr[F32]?,
+  radius: F32,
+  field_half_w: F32,
+  field_half_h: F32,
+  terrain_cells: Ptr[U8]?,
+  tcols: U32,
+  trows: U32
+) -> Void
+  if x == nil or z == nil or vx == nil or vz == nil
+    return
+  end
+  max_x = field_half_w - radius
+  max_z = field_half_h - radius
+  if x.* < -max_x
+    x.* = -max_x
+    if vx.* < 0.0.to_f32 vx.* = -vx.* * 0.25.to_f32 end
+  end
+  if x.* > max_x
+    x.* = max_x
+    if vx.* > 0.0.to_f32 vx.* = -vx.* * 0.25.to_f32 end
+  end
+  if z.* < -max_z
+    z.* = -max_z
+    if vz.* < 0.0.to_f32 vz.* = -vz.* * 0.25.to_f32 end
+  end
+  if z.* > max_z
+    z.* = max_z
+    if vz.* > 0.0.to_f32 vz.* = -vz.* * 0.25.to_f32 end
+  end
+
+  if terrain_cells == nil or tcols == 0 or trows == 0
+    return
+  end
+  tc: Ptr[U8] = terrain_cells
+  cx: I32 = 0
+  cz: I32 = 0
+  osm_world_to_tcell(x.*, z.*, field_half_w, field_half_h, tcols, trows, &cx, &cz)
+  cell = tc[(cz.to_u32 * tcols + cx.to_u32).to_usize]
+  if cell == osm_terrain_wall or cell == osm_terrain_water
+    cw = (field_half_w * 2.0.to_f32) / tcols.to_f32
+    ch = (field_half_h * 2.0.to_f32) / trows.to_f32
+    cell_cx = -field_half_w + (cx.to_f32 + 0.5.to_f32) * cw
+    cell_cz = -field_half_h + (cz.to_f32 + 0.5.to_f32) * ch
+    dx = x.* - cell_cx
+    dz = z.* - cell_cz
+    ox = (cw * 0.5.to_f32 + radius) - osm_fabsf(dx)
+    oz = (ch * 0.5.to_f32 + radius) - osm_fabsf(dz)
+    if ox < oz
+      if dx >= 0.0.to_f32
+        x.* = x.* + ox
+      else
+        x.* = x.* - ox
+      end
+      vx.* = vx.* * -0.2.to_f32
+    else
+      if dz >= 0.0.to_f32
+        z.* = z.* + oz
+      else
+        z.* = z.* - oz
+      end
+      vz.* = vz.* * -0.2.to_f32
+    end
+    x.* = osm_f32_clamp(x.*, -max_x, max_x)
+    z.* = osm_f32_clamp(z.*, -max_z, max_z)
+  end
+end
+
+@[nogc]
+@[export("osmium_h_army_paint_terrain")]
+def osmium_h_army_paint_terrain(
+  terrain_cells: Ptr[U8]?,
+  tcols: U32,
+  trows: U32,
+  field_half_w: F32,
+  field_half_h: F32,
+  center_x: F32,
+  center_z: F32,
+  radius: F32,
+  cell_type: U8
+) -> I32
+  if terrain_cells == nil or tcols == 0 or trows == 0 or cell_type > osm_terrain_water
+    return 0
+  end
+  tc: Ptr[U8] = terrain_cells
+  r = osm_f32_max(radius, 0.25.to_f32)
+  r_sq = r * r
+  cw = (field_half_w * 2.0.to_f32) / tcols.to_f32
+  ch = (field_half_h * 2.0.to_f32) / trows.to_f32
+  rz: U32 = 0
+  while rz < trows
+    wz = -field_half_h + (rz.to_f32 + 0.5.to_f32) * ch
+    dz = wz - center_z
+    if osm_fabsf(dz) <= r + ch
+      cx: U32 = 0
+      while cx < tcols
+        wx = -field_half_w + (cx.to_f32 + 0.5.to_f32) * cw
+        dx = wx - center_x
+        if dx * dx + dz * dz <= r_sq
+          tc[(rz * tcols + cx).to_usize] = cell_type
+        end
+        cx += 1
+      end
+    end
+    rz += 1
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_army_pack_yaw_object")]
+def osmium_h_army_pack_yaw_object(
+  rel_x: F32, rel_y: F32, rel_z: F32,
+  yaw_rad: F32,
+  sx: F32, sy: F32, sz: F32,
+  col: OsmiumColorRgba8,
+  selected: U8,
+  hit_flash: F32,
+  out_obj: Ptr[OsmiumGpuObject3D]?
+) -> Void
+  if out_obj == nil
+    return
+  end
+  o: Ptr[OsmiumGpuObject3D] = out_obj
+  c = osm_cosf(yaw_rad)
+  s = osm_sinf(yaw_rad)
+  o.model[0] = c * sx;  o.model[1] = 0.0.to_f32; o.model[2] = -s * sx; o.model[3] = 0.0.to_f32
+  o.model[4] = 0.0.to_f32; o.model[5] = sy; o.model[6] = 0.0.to_f32; o.model[7] = 0.0.to_f32
+  o.model[8] = s * sz;  o.model[9] = 0.0.to_f32; o.model[10] = c * sz; o.model[11] = 0.0.to_f32
+  o.model[12] = rel_x;  o.model[13] = rel_y;     o.model[14] = rel_z;  o.model[15] = 1.0.to_f32
+
+  cr = col.r.to_i32
+  cg = col.g.to_i32
+  cb = col.b.to_i32
+  if selected != 0
+    cr += 70; if cr > 255 cr = 255 end
+    cg += 85; if cg > 255 cg = 255 end
+    cb += 40; if cb > 255 cb = 255 end
+  end
+  o.base_color[0] = cr.to_f32 / 255.0.to_f32
+  o.base_color[1] = cg.to_f32 / 255.0.to_f32
+  o.base_color[2] = cb.to_f32 / 255.0.to_f32
+  o.base_color[3] = col.a.to_f32 / 255.0.to_f32
+
+  flash: F32 = 0.0.to_f32
+  if hit_flash > 0.0.to_f32
+    flash = hit_flash / 0.16.to_f32
+  end
+  if selected != 0
+    o.emissive_color[0] = 0.9.to_f32
+    o.emissive_color[1] = 0.95.to_f32
+    o.emissive_color[2] = 0.35.to_f32
+  else
+    o.emissive_color[0] = 1.0.to_f32
+    o.emissive_color[1] = 0.9.to_f32
+    o.emissive_color[2] = 0.7.to_f32
+  end
+  o.emissive_color[3] = 1.0.to_f32
+  o.pbr_params[0] = 0.12.to_f32
+  o.pbr_params[1] = 0.52.to_f32
+  o.pbr_params[2] = 1.0.to_f32
+  o.pbr_params[3] = 1.0.to_f32
+  o.extra_params[0] = 0.5.to_f32
+  o.extra_params[1] = 0.0.to_f32
+  sel_glow: F32 = 0.0.to_f32
+  if selected != 0 sel_glow = 0.35.to_f32 end
+  o.extra_params[2] = flash * 1.6.to_f32 + sel_glow
+  o.extra_params[3] = 0.0.to_f32
+end
+
+# ── Internal Stateful ArmySim Helpers ───────────────────────────────────────
+
+@[nogc]
+def osm_army_next_rng(sim: Ptr[OsmiumArmySim]) -> U32
+  x = sim.rng_state
+  x = x ^ (x << 13)
+  x = x ^ (x >> 17)
+  x = x ^ (x << 5)
+  if x == 0
+    sim.rng_state = 0x5A3C91E7
+  else
+    sim.rng_state = x
+  end
+  sim.rng_state
+end
+
+@[nogc]
+def osm_army_next_rng01(sim: Ptr[OsmiumArmySim]) -> F32
+  (osm_army_next_rng(sim) & 0x00FFFFFF).to_f32 / 16777216.0.to_f32
+end
+
+@[nogc]
+def osm_army_terrain_elevation(cell: U8) -> F32
+  if cell == osm_terrain_high_ground return 0.72.to_f32 end
+  if cell == osm_terrain_mud return -0.04.to_f32 end
+  0.0.to_f32
+end
+
+@[nogc]
+def osm_army_get_terrain_cell(sim: Ptr[OsmiumArmySim], wx: F32, wz: F32) -> U8
+  tc_opt = sim.terrain_cells
+  if tc_opt == nil or sim.terrain_len == 0 or sim.cfg.terrain_cols == 0 or sim.cfg.terrain_rows == 0
+    return osm_terrain_plain
+  end
+  tc: Ptr[U8] = tc_opt
+  cx: I32 = 0
+  cz: I32 = 0
+  osm_world_to_tcell(wx, wz, sim.cfg.field_half_w, sim.cfg.field_half_h,
+                     sim.cfg.terrain_cols, sim.cfg.terrain_rows, &cx, &cz)
+  tc[(cz.to_u32 * sim.cfg.terrain_cols + cx.to_u32).to_usize]
+end
+
+@[nogc]
+def osm_army_reserve_units(sim: Ptr[OsmiumArmySim], needed: U32) -> Bool
+  if needed <= sim.unit_cap return true end
+  nc = sim.unit_cap * 2
+  if nc < 256 nc = 256 end
+  if nc < needed nc = needed end
+  if nc > osm_army_abs_max_units nc = osm_army_abs_max_units end
+  if nc < needed return false end
+  nu = nc.to_usize
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_id), nu * sizeof[U32]())
+  if p == nil return false end
+  sim.u_id = bitcast[Ptr[U32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_group), nu * sizeof[U32]())
+  if p == nil return false end
+  sim.u_group = bitcast[Ptr[U32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_x), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.u_x = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_z), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.u_z = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_vx), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.u_vx = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_vz), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.u_vz = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_facing), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.u_facing = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_hp), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.u_hp = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_max_hp), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.u_max_hp = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_cooldown), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.u_cooldown = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_hit_flash), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.u_hit_flash = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_anim_phase), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.u_anim_phase = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_arch), nu * sizeof[U16]())
+  if p == nil return false end
+  sim.u_arch = bitcast[Ptr[U16]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_team), nu * sizeof[U8]())
+  if p == nil return false end
+  sim.u_team = bitcast[Ptr[U8]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_order), nu * sizeof[U8]())
+  if p == nil return false end
+  sim.u_order = bitcast[Ptr[U8]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_alive), nu * sizeof[U8]())
+  if p == nil return false end
+  sim.u_alive = bitcast[Ptr[U8]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.u_selected), nu * sizeof[U8]())
+  if p == nil return false end
+  sim.u_selected = bitcast[Ptr[U8]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.sep_fx), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.sep_fx = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.sep_fz), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.sep_fz = bitcast[Ptr[F32]?](p)
+
+  sim.unit_cap = nc
+  true
+end
+
+@[nogc]
+def osm_army_reserve_projectiles(sim: Ptr[OsmiumArmySim], needed: U32) -> Bool
+  if needed <= sim.proj_cap return true end
+  nc = sim.proj_cap * 2
+  if nc < 256 nc = 256 end
+  if nc < needed nc = needed end
+  if nc > osm_army_abs_max_projectiles nc = osm_army_abs_max_projectiles end
+  if nc < needed return false end
+  nu = nc.to_usize
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_x), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.p_x = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_y), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.p_y = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_z), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.p_z = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_vx), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.p_vx = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_vy), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.p_vy = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_vz), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.p_vz = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_damage), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.p_damage = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_knockback), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.p_knockback = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_splash), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.p_splash = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_life), nu * sizeof[F32]())
+  if p == nil return false end
+  sim.p_life = bitcast[Ptr[F32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_bounty_hint), nu * sizeof[U32]())
+  if p == nil return false end
+  sim.p_bounty_hint = bitcast[Ptr[U32]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_team), nu * sizeof[U8]())
+  if p == nil return false end
+  sim.p_team = bitcast[Ptr[U8]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_pierce), nu * sizeof[U8]())
+  if p == nil return false end
+  sim.p_pierce = bitcast[Ptr[U8]?](p)
+
+  p = osm_army_realloc(bitcast[Ptr[U8]?](sim.p_color), nu * sizeof[OsmiumColorRgba8]())
+  if p == nil return false end
+  sim.p_color = bitcast[Ptr[OsmiumColorRgba8]?](p)
+
+  sim.proj_cap = nc
+  true
+end
+
+@[nogc]
+def osm_army_rebuild_grid_internal(sim: Ptr[OsmiumArmySim]) -> Void
+  n = sim.unit_len
+  if n > sim.sorted_units_cap
+    nc = sim.sorted_units_cap * 2
+    if nc < 256 nc = 256 end
+    if nc < n nc = n end
+    p = osm_army_realloc(bitcast[Ptr[U8]?](sim.sorted_units), nc.to_usize * sizeof[U32]())
+    if p == nil
+      sim.sorted_units_len = 0
+      return
+    end
+    sim.sorted_units = bitcast[Ptr[U32]?](p)
+    sim.sorted_units_cap = nc
+  end
+  sim.sorted_units_len = osmium_h_army_rebuild_grid(
+    sim.u_x, sim.u_z, sim.u_alive, n,
+    sim.cfg.field_half_w, sim.cfg.field_half_h, sim.inv_cell_size,
+    sim.grid_cols, sim.grid_rows,
+    sim.cell_counts, sim.cell_offsets, sim.cell_cursor,
+    sim.sorted_units
+  )
+end
+
+@[nogc]
+def osm_army_apply_damage(
+  sim: Ptr[OsmiumArmySim],
+  target_idx: U32,
+  attacker_team: U8,
+  raw_damage: F32,
+  kx: F32,
+  kz: F32
+) -> Void
+  ua_opt = sim.u_alive
+  uarch_opt = sim.u_arch
+  uhp_opt = sim.u_hp
+  uhf_opt = sim.u_hit_flash
+  uord_opt = sim.u_order
+  uvx_opt = sim.u_vx
+  uvz_opt = sim.u_vz
+  usel_opt = sim.u_selected
+  if ua_opt == nil or uarch_opt == nil or uhp_opt == nil or uhf_opt == nil or \
+     uord_opt == nil or uvx_opt == nil or uvz_opt == nil or usel_opt == nil
+    return
+  end
+  ua: Ptr[U8] = ua_opt
+  ti = target_idx.to_usize
+  if ua[ti] == 0 return end
+
+  uarch: Ptr[U16] = uarch_opt
+  uhp: Ptr[F32] = uhp_opt
+  uhf: Ptr[F32] = uhf_opt
+  uord: Ptr[U8] = uord_opt
+  uvx: Ptr[F32] = uvx_opt
+  uvz: Ptr[F32] = uvz_opt
+  usel: Ptr[U8] = usel_opt
+
+  tarch = sim.archetypes[uarch[ti].to_usize]
+  dmg = osm_f32_max(1.0.to_f32, raw_damage - tarch.armor)
+  uhp[ti] = uhp[ti] - dmg
+  uhf[ti] = 0.16.to_f32
+
+  brace: F32 = 1.0.to_f32
+  if uord[ti] == osm_army_order_hold brace = 2.0.to_f32 end
+  inv_mass = 1.0.to_f32 / osm_f32_max(tarch.mass * brace, 0.25.to_f32)
+  uvx[ti] = uvx[ti] + kx * inv_mass
+  uvz[ti] = uvz[ti] + kz * inv_mass
+
+  if uhp[ti] <= 0.0.to_f32
+    uhp[ti] = 0.0.to_f32
+    ua[ti] = 0
+    usel[ti] = 0
+    if attacker_team <= 1
+      at = attacker_team.to_usize
+      sim.team_kills[at] = sim.team_kills[at] + 1
+      raw_gold = tarch.gold_bounty.to_f64 * sim.team_mult[at].gold.to_f64
+      rounded_gold = (raw_gold + 0.5).to_i64
+      gold: U64 = 1
+      if rounded_gold > 1 gold = rounded_gold.to_u64 end
+      sim.team_gold[at] = sim.team_gold[at] + gold
+    end
+  end
+end
+
+@[nogc]
+def osm_army_spawn_projectile(
+  sim: Ptr[OsmiumArmySim],
+  sx: F32, sy: F32, sz: F32,
+  tx: F32, ty: F32, tz: F32,
+  arch: Ptr[OsmiumUnitArchetype],
+  team: U8,
+  damage: F32
+) -> Void
+  if sim.proj_len >= sim.cfg.max_projectiles return end
+  if !osm_army_reserve_projectiles(sim, sim.proj_len + 1) return end
+
+  px_opt = sim.p_x; py_opt = sim.p_y; pz_opt = sim.p_z
+  pvx_opt = sim.p_vx; pvy_opt = sim.p_vy; pvz_opt = sim.p_vz
+  pd_opt = sim.p_damage; pk_opt = sim.p_knockback; ps_opt = sim.p_splash
+  pl_opt = sim.p_life; pb_opt = sim.p_bounty_hint
+  pt_opt = sim.p_team; pp_opt = sim.p_pierce; pc_opt = sim.p_color
+  if px_opt == nil or py_opt == nil or pz_opt == nil or \
+     pvx_opt == nil or pvy_opt == nil or pvz_opt == nil or \
+     pd_opt == nil or pk_opt == nil or ps_opt == nil or \
+     pl_opt == nil or pb_opt == nil or pt_opt == nil or pp_opt == nil or pc_opt == nil
+    return
+  end
+
+  dx = tx - sx
+  dz = tz - sz
+  horiz = osm_sqrtf(dx * dx + dz * dz)
+  speed = osm_f32_max(arch.projectile_speed, 6.0.to_f32)
+  flight_t = osm_f32_clamp(horiz / speed, 0.12.to_f32, 4.0.to_f32)
+  vx = dx / flight_t
+  vz = dz / flight_t
+  vy = ((ty - sy) + 0.5.to_f32 * osm_army_gravity * flight_t * flight_t) / flight_t + \
+       osm_f32_min(arch.projectile_arc * 0.35.to_f32, 6.0.to_f32)
+
+  idx = sim.proj_len.to_usize
+  px: Ptr[F32] = px_opt; py: Ptr[F32] = py_opt; pz: Ptr[F32] = pz_opt
+  pvx: Ptr[F32] = pvx_opt; pvy: Ptr[F32] = pvy_opt; pvz: Ptr[F32] = pvz_opt
+  pd: Ptr[F32] = pd_opt; pk: Ptr[F32] = pk_opt; ps: Ptr[F32] = ps_opt
+  pl: Ptr[F32] = pl_opt; pb: Ptr[U32] = pb_opt
+  pt: Ptr[U8] = pt_opt; pp: Ptr[U8] = pp_opt; pc: Ptr[OsmiumColorRgba8] = pc_opt
+
+  px[idx] = sx
+  py[idx] = sy
+  pz[idx] = sz
+  pvx[idx] = vx
+  pvy[idx] = vy
+  pvz[idx] = vz
+  pd[idx] = damage
+  pk[idx] = arch.knockback_force
+  ps[idx] = arch.splash_radius
+  pl[idx] = flight_t + 1.25.to_f32
+  pb[idx] = arch.gold_bounty
+  pt[idx] = team
+  pp[idx] = arch.pierce_count
+  if team == 0
+    pc[idx] = OsmiumColorRgba8 { r: 150, g: 225, b: 255, a: 255 }
+  else
+    pc[idx] = OsmiumColorRgba8 { r: 255, g: 195, b: 115, a: 255 }
+  end
+  sim.proj_len = sim.proj_len + 1
+end
+
+@[nogc]
+def osm_army_sep_job(user: Ptr[Void]?, beg: U32, end_idx: U32) -> Void
+  if user == nil return end
+  ctx = bitcast[Ptr[OsmArmySepCtx]](user)
+  sim = ctx.sim
+
+  ux_opt = sim.u_x; uz_opt = sim.u_z; uvx_opt = sim.u_vx; uvz_opt = sim.u_vz
+  ua_opt = sim.u_alive; uarch_opt = sim.u_arch; ut_opt = sim.u_team; uord_opt = sim.u_order
+  co_opt = sim.cell_offsets; su_opt = sim.sorted_units
+  sfx_opt = sim.sep_fx; sfz_opt = sim.sep_fz
+  if ux_opt == nil or uz_opt == nil or uvx_opt == nil or uvz_opt == nil or \
+     ua_opt == nil or uarch_opt == nil or ut_opt == nil or uord_opt == nil or \
+     co_opt == nil or su_opt == nil or sfx_opt == nil or sfz_opt == nil
+    return
+  end
+
+  ux: Ptr[F32] = ux_opt; uz: Ptr[F32] = uz_opt
+  uvx: Ptr[F32] = uvx_opt; uvz: Ptr[F32] = uvz_opt
+  ua: Ptr[U8] = ua_opt; uarch: Ptr[U16] = uarch_opt
+  ut: Ptr[U8] = ut_opt; uord: Ptr[U8] = uord_opt
+  co: Ptr[U32] = co_opt; su: Ptr[U32] = su_opt
+  sfx: Ptr[F32] = sfx_opt; sfz: Ptr[F32] = sfz_opt
+
+  gc_i = sim.grid_cols.to_i32
+  gr_i = sim.grid_rows.to_i32
+  fhw = sim.cfg.field_half_w
+  fhh = sim.cfg.field_half_h
+  inv_cs = sim.inv_cell_size
+  sep_str = sim.cfg.separation_strength
+  press_scale = sim.cfg.pressure_push_scale
+
+  i = beg
+  while i < end_idx
+    iu = i.to_usize
+    if ua[iu] == 0
+      sfx[iu] = 0.0.to_f32
+      sfz[iu] = 0.0.to_f32
+      i += 1
+      next
+    end
+
+    arch = sim.archetypes[uarch[iu].to_usize]
+    team = ut[iu]
+    order = uord[iu]
+    sx: F32 = 0.0.to_f32
+    sz: F32 = 0.0.to_f32
+
+    gx = osm_clamp_i32_army(((ux[iu] + fhw) * inv_cs).to_i32, 0, gc_i - 1)
+    gz = osm_clamp_i32_army(((uz[iu] + fhh) * inv_cs).to_i32, 0, gr_i - 1)
+    x0 = gx - 1; if x0 < 0 x0 = 0 end
+    x1 = gx + 1; if x1 >= gc_i x1 = gc_i - 1 end
+    z0 = gz - 1; if z0 < 0 z0 = 0 end
+    z1 = gz + 1; if z1 >= gr_i z1 = gr_i - 1 end
+
+    my_r = arch.radius
+    my_hold: F32 = 1.0.to_f32
+    if order == osm_army_order_hold my_hold = 1.8.to_f32 end
+    my_mass = arch.mass * my_hold
+
+    cz = z0
+    while cz <= z1
+      cx = x0
+      while cx <= x1
+        cidx = (cz.to_u32 * sim.grid_cols + cx.to_u32).to_usize
+        cbeg = co[cidx]
+        cend = co[cidx + 1]
+        k = cbeg
+        while k < cend
+          other = su[k.to_usize]
+          ou = other.to_usize
+          if other != i and ua[ou] != 0
+            oarch = sim.archetypes[uarch[ou].to_usize]
+            min_d = my_r + oarch.radius
+            dx = ux[iu] - ux[ou]
+            dz = uz[iu] - uz[ou]
+            d2 = dx * dx + dz * dz
+            if d2 < min_d * min_d
+              nx: F32 = 0.0.to_f32
+              nz: F32 = 0.0.to_f32
+              dist: F32 = 0.0.to_f32
+              if d2 > 0.000001.to_f32
+                dist = osm_sqrtf(d2)
+                nx = dx / dist
+                nz = dz / dist
+              else
+                h = ((i.to_u64 * 2654435761.to_u64) & 255).to_u32
+                ang = h.to_f32 * (2.0.to_f32 * osm_army_pi / 256.0.to_f32)
+                nx = osm_cosf(ang)
+                nz = osm_sinf(ang)
+              end
+              overlap = min_d - dist
+              ohold: F32 = 1.0.to_f32
+              if uord[ou] == osm_army_order_hold ohold = 1.8.to_f32 end
+              omass = oarch.mass * ohold
+              weight = omass / osm_f32_max(my_mass + omass, 0.1.to_f32)
+              push = overlap * sep_str * weight
+              sx += nx * push
+              sz += nz * push
+              if ut[ou] != team and press_scale > 0.0.to_f32
+                sx += uvx[ou] * weight * press_scale
+                sz += uvz[ou] * weight * press_scale
+              end
+            end
+          end
+          k += 1
+        end
+        cx += 1
+      end
+      cz += 1
+    end
+    sfx[iu] = sx
+    sfz[iu] = sz
+    i += 1
+  end
+end
+
+@[nogc]
+def osm_army_step_once(
+  sim: Ptr[OsmiumArmySim],
+  dt: F32,
+  jobs_opt: Ptr[Void]?,
+  nav_opt: Ptr[Void]?,
+  nav_cb_opt: Ptr[Void]?,
+  nav_user: Ptr[Void]?
+) -> Void
+  sim.battle_time_sec = sim.battle_time_sec + dt
+  osm_army_rebuild_grid_internal(sim)
+
+  n = sim.unit_len
+  com_x = StaticArray[F64, 2].zero()
+  com_z = StaticArray[F64, 2].zero()
+  alive_by_team = StaticArray[U32, 2].zero()
+
+  ux_opt = sim.u_x; uz_opt = sim.u_z; uvx_opt = sim.u_vx; uvz_opt = sim.u_vz
+  uf_opt = sim.u_facing; ucd_opt = sim.u_cooldown; uhf_opt = sim.u_hit_flash
+  uanim_opt = sim.u_anim_phase; uarch_opt = sim.u_arch; ut_opt = sim.u_team
+  uord_opt = sim.u_order; ua_opt = sim.u_alive; sfx_opt = sim.sep_fx; sfz_opt = sim.sep_fz
+
+  if n > 0 and ux_opt != nil and uz_opt != nil and ut_opt != nil and ua_opt != nil
+    ux: Ptr[F32] = ux_opt; uz: Ptr[F32] = uz_opt
+    ut: Ptr[U8] = ut_opt; ua: Ptr[U8] = ua_opt
+    i: U32 = 0
+    while i < n
+      iu = i.to_usize
+      if ua[iu] != 0
+        t = ut[iu].to_usize
+        com_x[t] = com_x[t] + ux[iu].to_f64
+        com_z[t] = com_z[t] + uz[iu].to_f64
+        alive_by_team[t] = alive_by_team[t] + 1
+      end
+      i += 1
+    end
+  end
+
+  if alive_by_team[0] == 0 or alive_by_team[1] == 0
+    if alive_by_team[0] == 0 and alive_by_team[1] == 0
+      sim.battle_outcome = osm_army_outcome_draw
+    elsif alive_by_team[1] == 0
+      sim.battle_outcome = osm_army_outcome_team0_win
+    else
+      sim.battle_outcome = osm_army_outcome_team1_win
+    end
+    sim.battle_running = 0
+    return
+  end
+
+  enemy_com_x = StaticArray[F32, 2].zero()
+  enemy_com_z = StaticArray[F32, 2].zero()
+  enemy_com_x[0] = (com_x[1] / alive_by_team[1].to_f64).to_f32
+  enemy_com_x[1] = (com_x[0] / alive_by_team[0].to_f64).to_f32
+  enemy_com_z[0] = (com_z[1] / alive_by_team[1].to_f64).to_f32
+  enemy_com_z[1] = (com_z[0] / alive_by_team[0].to_f64).to_f32
+
+  # 1a. Parallel crowd separation & line-pressure force computation
+  sep_ctx = OsmArmySepCtx { sim: sim }
+  if jobs_opt != nil and n >= 256
+    osm_army_jobs_pfor(jobs_opt, n, 128, bitcast[Ptr[Void]?](&osm_army_sep_job), bitcast[Ptr[Void]?](&sep_ctx))
+  else
+    osm_army_sep_job(bitcast[Ptr[Void]?](&sep_ctx), 0, n)
+  end
+
+  has_nav_flow = false
+  if nav_cb_opt != nil
+    has_nav_flow = true
+  elsif nav_opt != nil
+    if osm_army_nav_has_flow(nav_opt) != 0
+      has_nav_flow = true
+    end
+  end
+
+  # 1b. Tactical movement, melee/ranged combat, and integration
+  if ux_opt != nil and uz_opt != nil and uvx_opt != nil and uvz_opt != nil and \
+     uf_opt != nil and ucd_opt != nil and uhf_opt != nil and uanim_opt != nil and \
+     uarch_opt != nil and ut_opt != nil and uord_opt != nil and ua_opt != nil and \
+     sfx_opt != nil and sfz_opt != nil
+    ux: Ptr[F32] = ux_opt; uz: Ptr[F32] = uz_opt
+    uvx: Ptr[F32] = uvx_opt; uvz: Ptr[F32] = uvz_opt
+    uf: Ptr[F32] = uf_opt; ucd: Ptr[F32] = ucd_opt
+    uhf: Ptr[F32] = uhf_opt; uanim: Ptr[F32] = uanim_opt
+    uarch: Ptr[U16] = uarch_opt; ut: Ptr[U8] = ut_opt
+    uord: Ptr[U8] = uord_opt; ua: Ptr[U8] = ua_opt
+    sfx: Ptr[F32] = sfx_opt; sfz: Ptr[F32] = sfz_opt
+
+    i: U32 = 0
+    while i < n
+      iu = i.to_usize
+      if ua[iu] == 0
+        i += 1
+        next
+      end
+      arch = sim.archetypes[uarch[iu].to_usize]
+      team = ut[iu]
+      tu = team.to_usize
+      order = uord[iu]
+      cell = osm_army_get_terrain_cell(sim, ux[iu], uz[iu])
+
+      if ucd[iu] > 0.0.to_f32 ucd[iu] = osm_f32_max(0.0.to_f32, ucd[iu] - dt) end
+      if uhf[iu] > 0.0.to_f32 uhf[iu] = osm_f32_max(0.0.to_f32, uhf[iu] - dt) end
+
+      terrain_speed: F32 = 1.0.to_f32
+      if cell == osm_terrain_mud terrain_speed = 0.48.to_f32 end
+      high_ground_range: F32 = 1.0.to_f32
+      if cell == osm_terrain_high_ground and arch.is_ranged != 0 high_ground_range = 1.25.to_f32 end
+      high_ground_dmg: F32 = 1.0.to_f32
+      if cell == osm_terrain_high_ground high_ground_dmg = 1.15.to_f32 end
+      charge_speed: F32 = 1.0.to_f32
+      if order == osm_army_order_charge charge_speed = 1.28.to_f32 end
+
+      move_speed = arch.move_speed * sim.team_mult[tu].speed * terrain_speed * charge_speed
+      eff_range = arch.attack_range * high_ground_range
+
+      target_d2: F32 = 0.0.to_f32
+      search_dist = osm_f32_max(arch.aggro_range, eff_range + 4.0.to_f32)
+      target_idx = osmium_h_army_find_nearest_enemy(
+        i, sim.u_x, sim.u_z, sim.u_team, sim.u_alive,
+        sim.cell_offsets, sim.sorted_units,
+        sim.grid_cols, sim.grid_rows,
+        sim.cfg.field_half_w, sim.cfg.field_half_h,
+        sim.cfg.grid_cell_size, sim.inv_cell_size,
+        search_dist, &target_d2
+      )
+
+      desired_vx: F32 = 0.0.to_f32
+      desired_vz: F32 = 0.0.to_f32
+      attacked = false
+
+      if target_idx >= 0
+        tidx = target_idx.to_usize
+        dx = ux[tidx] - ux[iu]
+        dz = uz[tidx] - uz[iu]
+        dist = osm_sqrtf(osm_f32_max(target_d2, 0.000001.to_f32))
+        inv_d = 1.0.to_f32 / dist
+        nx = dx * inv_d
+        nz = dz * inv_d
+        uf[iu] = osm_army_atan2f(-nz, nx)
+
+        combined_reach = eff_range + sim.archetypes[uarch[tidx].to_usize].radius
+        if dist <= combined_reach
+          if ucd[iu] <= 0.0.to_f32
+            ucd[iu] = arch.attack_cooldown
+            dmg = arch.attack_damage * sim.team_mult[tu].dmg * high_ground_dmg
+            if arch.is_ranged != 0
+              sy = osm_army_terrain_elevation(cell) + arch.scale.y * 0.75.to_f32
+              ty = osm_army_terrain_elevation(osm_army_get_terrain_cell(sim, ux[tidx], uz[tidx])) + 0.45.to_f32
+              lead_t = osm_f32_clamp(dist / osm_f32_max(arch.projectile_speed, 8.0.to_f32), 0.0.to_f32, 0.7.to_f32)
+              lx = ux[tidx] + uvx[tidx] * lead_t * 0.5.to_f32
+              lz = uz[tidx] + uvz[tidx] * lead_t * 0.5.to_f32
+              osm_army_spawn_projectile(sim, ux[iu], sy, uz[iu], lx, ty, lz, &arch, team, dmg)
+            else
+              osm_army_apply_damage(sim, target_idx.to_u32, team, dmg,
+                                    nx * arch.knockback_force, nz * arch.knockback_force)
+            end
+            attacked = true
+          end
+          if order == osm_army_order_skirmish and arch.is_ranged != 0 and dist < eff_range * 0.55.to_f32
+            desired_vx = -nx * move_speed * 0.85.to_f32
+            desired_vz = -nz * move_speed * 0.85.to_f32
+          end
+        else
+          hold_engage = (order != osm_army_order_hold) or (dist <= osm_f32_max(eff_range + 2.5.to_f32, 4.5.to_f32))
+          if hold_engage
+            desired_vx = nx * move_speed
+            desired_vz = nz * move_speed
+          end
+        end
+      elsif order != osm_army_order_hold
+        goal_x = enemy_com_x[tu]
+        goal_z = enemy_com_z[tu]
+        if order == osm_army_order_flank_left or order == osm_army_order_flank_right
+          side: F32 = 1.0.to_f32
+          if order == osm_army_order_flank_left side = -1.0.to_f32 end
+          dist_to_com_x = osm_fabsf(goal_x - ux[iu])
+          if dist_to_com_x > 10.0.to_f32
+            goal_z = osm_f32_clamp(
+              goal_z + side * osm_f32_min(dist_to_com_x * 0.7.to_f32, sim.cfg.field_half_h * 0.75.to_f32),
+              -sim.cfg.field_half_h + 3.0.to_f32, sim.cfg.field_half_h - 3.0.to_f32
+            )
+          end
+        end
+        dx = goal_x - ux[iu]
+        dz = goal_z - uz[iu]
+        len = osm_sqrtf(dx * dx + dz * dz)
+        if len > 0.25.to_f32
+          inv_l = 1.0.to_f32 / len
+          dir_x = dx * inv_l
+          dir_z = dz * inv_l
+          if has_nav_flow
+            fdir = OsmArmyVec2 { x: 0.0.to_f32, y: 0.0.to_f32 }
+            got_flow: I32 = 0
+            if nav_cb_opt != nil
+              cb = bitcast[OsmArmyNavSampleFn](nav_cb_opt)
+              got_flow = cb(nav_user, ux[iu], uz[iu], &fdir)
+            elsif nav_opt != nil
+              got_flow = osm_army_nav_sample_flow(nav_opt, ux[iu], uz[iu], &fdir)
+            end
+            if got_flow != 0
+              dir_x = dir_x * 0.45.to_f32 + fdir.x * 0.55.to_f32
+              dir_z = dir_z * 0.45.to_f32 + fdir.y * 0.55.to_f32
+              fl = osm_sqrtf(dir_x * dir_x + dir_z * dir_z)
+              if fl > 0.0001.to_f32
+                dir_x = dir_x / fl
+                dir_z = dir_z / fl
+              end
+            end
+          end
+          desired_vx = dir_x * move_speed
+          desired_vz = dir_z * move_speed
+          uf[iu] = osm_army_atan2f(-dir_z, dir_x)
+        end
+      end
+
+      my_r = arch.radius
+      sep_x = sfx[iu]
+      sep_z = sfz[iu]
+
+      steer_alpha = osm_f32_min(1.0.to_f32, dt * 8.5.to_f32)
+      uvx[iu] = uvx[iu] + (desired_vx - uvx[iu]) * steer_alpha + sep_x * dt
+      uvz[iu] = uvz[iu] + (desired_vz - uvz[iu]) * steer_alpha + sep_z * dt
+
+      max_v = osm_f32_max(move_speed * 2.2.to_f32, 16.0.to_f32)
+      v2 = uvx[iu] * uvx[iu] + uvz[iu] * uvz[iu]
+      if v2 > max_v * max_v
+        inv_v = max_v / osm_sqrtf(v2)
+        uvx[iu] = uvx[iu] * inv_v
+        uvz[iu] = uvz[iu] * inv_v
+      end
+
+      px_v = ux[iu] + uvx[iu] * dt
+      pz_v = uz[iu] + uvz[iu] * dt
+      vx_v = uvx[iu]
+      vz_v = uvz[iu]
+      osmium_h_army_resolve_terrain_bounds(
+        &px_v, &pz_v, &vx_v, &vz_v, my_r,
+        sim.cfg.field_half_w, sim.cfg.field_half_h,
+        sim.terrain_cells, sim.cfg.terrain_cols, sim.cfg.terrain_rows
+      )
+      ux[iu] = px_v
+      uz[iu] = pz_v
+      uvx[iu] = vx_v
+      uvz[iu] = vz_v
+
+      if v2 > 0.25.to_f32 or attacked
+        rate: F32 = 9.0.to_f32
+        if attacked rate = 18.0.to_f32 end
+        uanim[iu] = uanim[iu] + dt * rate
+      end
+      i += 1
+    end
+  end
+
+  # 2. Step ballistic projectiles & spatial-hash impact detection
+  if sim.proj_len > 0
+    px_opt = sim.p_x; py_opt = sim.p_y; pz_opt = sim.p_z
+    pvx_opt = sim.p_vx; pvy_opt = sim.p_vy; pvz_opt = sim.p_vz
+    pd_opt = sim.p_damage; pk_opt = sim.p_knockback; ps_opt = sim.p_splash
+    pl_opt = sim.p_life; pb_opt = sim.p_bounty_hint
+    pt_opt = sim.p_team; pp_opt = sim.p_pierce; pc_opt = sim.p_color
+    co_opt = sim.cell_offsets; su_opt = sim.sorted_units
+    if px_opt == nil or py_opt == nil or pz_opt == nil or \
+       pvx_opt == nil or pvy_opt == nil or pvz_opt == nil or \
+       pd_opt == nil or pk_opt == nil or ps_opt == nil or \
+       pl_opt == nil or pb_opt == nil or pt_opt == nil or pp_opt == nil or pc_opt == nil or \
+       co_opt == nil or su_opt == nil or ux_opt == nil or uz_opt == nil or \
+       ua_opt == nil or ut_opt == nil or uarch_opt == nil
+      return
+    end
+    px: Ptr[F32] = px_opt; py: Ptr[F32] = py_opt; pz: Ptr[F32] = pz_opt
+    pvx: Ptr[F32] = pvx_opt; pvy: Ptr[F32] = pvy_opt; pvz: Ptr[F32] = pvz_opt
+    pd: Ptr[F32] = pd_opt; pk: Ptr[F32] = pk_opt; ps: Ptr[F32] = ps_opt
+    pl: Ptr[F32] = pl_opt; pb: Ptr[U32] = pb_opt
+    pt: Ptr[U8] = pt_opt; pp: Ptr[U8] = pp_opt; pc: Ptr[OsmiumColorRgba8] = pc_opt
+    co: Ptr[U32] = co_opt; su: Ptr[U32] = su_opt
+    ux: Ptr[F32] = ux_opt; uz: Ptr[F32] = uz_opt
+    ua: Ptr[U8] = ua_opt; ut: Ptr[U8] = ut_opt; uarch: Ptr[U16] = uarch_opt
+
+    gc_i = sim.grid_cols.to_i32
+    gr_i = sim.grid_rows.to_i32
+    fhw = sim.cfg.field_half_w
+    fhh = sim.cfg.field_half_h
+    inv_cs = sim.inv_cell_size
+
+    pi: U32 = 0
+    while pi < sim.proj_len
+      pu = pi.to_usize
+      pl[pu] = pl[pu] - dt
+      pvy[pu] = pvy[pu] - osm_army_gravity * dt
+      px[pu] = px[pu] + pvx[pu] * dt
+      py[pu] = py[pu] + pvy[pu] * dt
+      pz[pu] = pz[pu] + pvz[pu] * dt
+
+      remove_proj = (pl[pu] <= 0.0.to_f32) or \
+                    (osm_fabsf(px[pu]) > fhw + 4.0.to_f32) or \
+                    (osm_fabsf(pz[pu]) > fhh + 4.0.to_f32)
+
+      pcell = osm_army_get_terrain_cell(sim, px[pu], pz[pu])
+      if !remove_proj and py[pu] < 2.2.to_f32 and pcell == osm_terrain_wall
+        remove_proj = true
+      end
+
+      ground_y = osm_army_terrain_elevation(pcell)
+      if !remove_proj and py[pu] <= ground_y + 1.15.to_f32
+        pteam = pt[pu]
+        splash = ps[pu]
+        ppx = px[pu]
+        ppz = pz[pu]
+        hlen = osm_sqrtf(pvx[pu] * pvx[pu] + pvz[pu] * pvz[pu] + 0.00001.to_f32)
+        kdir_x = pvx[pu] / hlen
+        kdir_z = pvz[pu] / hlen
+
+        gx = osm_clamp_i32_army(((ppx + fhw) * inv_cs).to_i32, 0, gc_i - 1)
+        gz = osm_clamp_i32_army(((ppz + fhh) * inv_cs).to_i32, 0, gr_i - 1)
+        check_rad = osm_f32_max(splash, 0.85.to_f32)
+        cr = osm_ceilf(check_rad * inv_cs).to_i32
+        if cr < 1 cr = 1 end
+        if cr > 4 cr = 4 end
+
+        hit_any = false
+        z0 = gz - cr; if z0 < 0 z0 = 0 end
+        z1 = gz + cr; if z1 >= gr_i z1 = gr_i - 1 end
+        x0 = gx - cr; if x0 < 0 x0 = 0 end
+        x1 = gx + cr; if x1 >= gc_i x1 = gc_i - 1 end
+
+        cz = z0
+        while cz <= z1 and !remove_proj
+          cx = x0
+          while cx <= x1 and !remove_proj
+            cidx = (cz.to_u32 * sim.grid_cols + cx.to_u32).to_usize
+            beg = co[cidx]
+            end_i = co[cidx + 1]
+            k = beg
+            while k < end_i
+              u = su[k.to_usize]
+              uu = u.to_usize
+              if ua[uu] != 0 and ut[uu] != pteam
+                dx = ux[uu] - ppx
+                dz = uz[uu] - ppz
+                urad = sim.archetypes[uarch[uu].to_usize].radius
+                hr: F32 = urad + 0.35.to_f32
+                if splash > 0.1.to_f32 hr = splash + urad end
+                d2 = dx * dx + dz * dz
+                if d2 <= hr * hr
+                  hit_any = true
+                  if splash > 0.1.to_f32
+                    falloff = 1.0.to_f32 - 0.55.to_f32 * (osm_sqrtf(d2) / osm_f32_max(hr, 0.1.to_f32))
+                    inv_d = 1.0.to_f32 / osm_sqrtf(d2 + 0.0001.to_f32)
+                    osm_army_apply_damage(
+                      sim, u, pteam, pd[pu] * falloff,
+                      dx * inv_d * pk[pu] * falloff,
+                      dz * inv_d * pk[pu] * falloff
+                    )
+                  else
+                    osm_army_apply_damage(
+                      sim, u, pteam, pd[pu],
+                      kdir_x * pk[pu], kdir_z * pk[pu]
+                    )
+                    if pp[pu] > 0
+                      pp[pu] = pp[pu] - 1
+                    else
+                      remove_proj = true
+                    end
+                    break
+                  end
+                end
+              end
+              k += 1
+            end
+            cx += 1
+          end
+          cz += 1
+        end
+        if hit_any and splash > 0.1.to_f32
+          remove_proj = true
+        end
+        if py[pu] <= ground_y
+          remove_proj = true
+        end
+      end
+
+      if remove_proj
+        last_idx = sim.proj_len - 1
+        lu = last_idx.to_usize
+        if pi != last_idx
+          px[pu] = px[lu]; py[pu] = py[lu]; pz[pu] = pz[lu]
+          pvx[pu] = pvx[lu]; pvy[pu] = pvy[lu]; pvz[pu] = pvz[lu]
+          pd[pu] = pd[lu]; pk[pu] = pk[lu]; ps[pu] = ps[lu]
+          pl[pu] = pl[lu]; pb[pu] = pb[lu]
+          pt[pu] = pt[lu]; pp[pu] = pp[lu]; pc[pu] = pc[lu]
+        end
+        sim.proj_len = last_idx
+      else
+        pi += 1
+      end
+    end
+  end
+end
+
+@[nogc]
+def osm_army_step_impl(
+  sim: Ptr[OsmiumArmySim],
+  fixed_dt: F32,
+  jobs_opt: Ptr[Void]?,
+  nav_opt: Ptr[Void]?,
+  nav_cb_opt: Ptr[Void]?,
+  nav_user: Ptr[Void]?
+) -> Void
+  if sim.battle_running == 0 or sim.cfg.time_scale <= 0.0.to_f32 return end
+  scaled = osm_f32_clamp(fixed_dt * sim.cfg.time_scale, 0.0.to_f32, 0.12.to_f32)
+  substeps = osm_ceilf(scaled / (1.0.to_f32 / 60.0.to_f32)).to_i32
+  if substeps < 1 substeps = 1 end
+  sub_dt = scaled / substeps.to_f32
+  s: I32 = 0
+  while s < substeps
+    if sim.battle_running == 0 break end
+    osm_army_step_once(sim, sub_dt, jobs_opt, nav_opt, nav_cb_opt, nav_user)
+    s += 1
+  end
+end
+
+@[nogc]
+def osm_army_register_defaults(sim: Ptr[OsmiumArmySim]) -> Void
+  # 0: Infantry (Cube)
+  a0 = OsmiumUnitArchetype.zero()
+  a0.mesh_id = osm_army_mesh_box
+  a0.scale = OsmiumVec3 { x: 0.68.to_f32, y: 0.78.to_f32, z: 0.68.to_f32 }
+  a0.team0_color = OsmiumColorRgba8 { r: 56, g: 148, b: 245, a: 255 }
+  a0.team1_color = OsmiumColorRgba8 { r: 235, g: 68, b: 62, a: 255 }
+  a0.max_hp = 100.0.to_f32; a0.armor = 2.0.to_f32; a0.move_speed = 6.2.to_f32
+  a0.radius = 0.44.to_f32; a0.mass = 1.0.to_f32
+  a0.attack_damage = 16.0.to_f32; a0.attack_range = 1.15.to_f32; a0.attack_cooldown = 0.75.to_f32
+  a0.knockback_force = 3.2.to_f32; a0.aggro_range = 14.0.to_f32
+  a0.gold_bounty = 2; a0.recruit_cost = 10
+  osmium_h_army_register_archetype(sim, 0, &a0)
+
+  # 1: Shieldbearer (Heavy Wide Block)
+  a1 = OsmiumUnitArchetype.zero()
+  a1.mesh_id = osm_army_mesh_box
+  a1.scale = OsmiumVec3 { x: 0.85.to_f32, y: 1.12.to_f32, z: 0.92.to_f32 }
+  a1.team0_color = OsmiumColorRgba8 { r: 34, g: 96, b: 205, a: 255 }
+  a1.team1_color = OsmiumColorRgba8 { r: 188, g: 38, b: 46, a: 255 }
+  a1.max_hp = 260.0.to_f32; a1.armor = 8.0.to_f32; a1.move_speed = 4.4.to_f32
+  a1.radius = 0.56.to_f32; a1.mass = 3.2.to_f32
+  a1.attack_damage = 14.0.to_f32; a1.attack_range = 1.25.to_f32; a1.attack_cooldown = 0.95.to_f32
+  a1.knockback_force = 5.0.to_f32; a1.aggro_range = 12.0.to_f32
+  a1.gold_bounty = 4; a1.recruit_cost = 25
+  osmium_h_army_register_archetype(sim, 1, &a1)
+
+  # 2: Archer (Cone)
+  a2 = OsmiumUnitArchetype.zero()
+  a2.mesh_id = osm_army_mesh_cone
+  a2.scale = OsmiumVec3 { x: 0.65.to_f32, y: 1.05.to_f32, z: 0.65.to_f32 }
+  a2.team0_color = OsmiumColorRgba8 { r: 76, g: 198, b: 245, a: 255 }
+  a2.team1_color = OsmiumColorRgba8 { r: 248, g: 124, b: 64, a: 255 }
+  a2.max_hp = 60.0.to_f32; a2.armor = 0.0.to_f32; a2.move_speed = 5.8.to_f32
+  a2.radius = 0.40.to_f32; a2.mass = 0.75.to_f32
+  a2.attack_damage = 18.0.to_f32; a2.attack_range = 24.0.to_f32; a2.attack_cooldown = 1.35.to_f32
+  a2.knockback_force = 1.8.to_f32; a2.projectile_speed = 28.0.to_f32; a2.projectile_arc = 5.5.to_f32
+  a2.splash_radius = 0.0.to_f32; a2.aggro_range = 28.0.to_f32
+  a2.gold_bounty = 3; a2.recruit_cost = 20; a2.is_ranged = 1
+  osmium_h_army_register_archetype(sim, 2, &a2)
+
+  # 3: Cavalry (Pyramid)
+  a3 = OsmiumUnitArchetype.zero()
+  a3.mesh_id = osm_army_mesh_pyramid
+  a3.scale = OsmiumVec3 { x: 0.95.to_f32, y: 0.95.to_f32, z: 1.35.to_f32 }
+  a3.team0_color = OsmiumColorRgba8 { r: 108, g: 168, b: 255, a: 255 }
+  a3.team1_color = OsmiumColorRgba8 { r: 255, g: 86, b: 112, a: 255 }
+  a3.max_hp = 160.0.to_f32; a3.armor = 3.0.to_f32; a3.move_speed = 11.8.to_f32
+  a3.radius = 0.62.to_f32; a3.mass = 2.6.to_f32
+  a3.attack_damage = 28.0.to_f32; a3.attack_range = 1.55.to_f32; a3.attack_cooldown = 0.85.to_f32
+  a3.knockback_force = 11.5.to_f32; a3.aggro_range = 22.0.to_f32
+  a3.gold_bounty = 6; a3.recruit_cost = 40
+  osmium_h_army_register_archetype(sim, 3, &a3)
+
+  # 4: Siege / Artillery (Octahedron)
+  a4 = OsmiumUnitArchetype.zero()
+  a4.mesh_id = osm_army_mesh_octahedron
+  a4.scale = OsmiumVec3 { x: 1.15.to_f32, y: 1.15.to_f32, z: 1.15.to_f32 }
+  a4.team0_color = OsmiumColorRgba8 { r: 142, g: 224, b: 255, a: 255 }
+  a4.team1_color = OsmiumColorRgba8 { r: 255, g: 166, b: 62, a: 255 }
+  a4.max_hp = 140.0.to_f32; a4.armor = 4.0.to_f32; a4.move_speed = 3.2.to_f32
+  a4.radius = 0.68.to_f32; a4.mass = 4.0.to_f32
+  a4.attack_damage = 42.0.to_f32; a4.attack_range = 36.0.to_f32; a4.attack_cooldown = 2.6.to_f32
+  a4.knockback_force = 14.0.to_f32; a4.projectile_speed = 24.0.to_f32; a4.projectile_arc = 10.5.to_f32
+  a4.splash_radius = 3.2.to_f32; a4.aggro_range = 42.0.to_f32
+  a4.gold_bounty = 10; a4.recruit_cost = 80; a4.is_ranged = 1
+  osmium_h_army_register_archetype(sim, 4, &a4)
+end
+
+@[nogc]
+def osm_army_find_or_add_bucket(
+  mesh_ids: Ptr[U32],
+  mesh_counts: Ptr[U32],
+  bucket_count: Ptr[U32],
+  mesh_id: U32
+) -> I32
+  bc = bucket_count.*
+  i: U32 = 0
+  while i < bc
+    if mesh_ids[i.to_usize] == mesh_id
+      return i.to_i32
+    end
+    i += 1
+  end
+  if bc >= 68 return -1 end
+  mesh_ids[bc.to_usize] = mesh_id
+  mesh_counts[bc.to_usize] = 0
+  bucket_count.* = bc + 1
+  bc.to_i32
+end
+
+@[nogc]
+def osm_army_pack_axis_aligned_obj(
+  rel_x: F32, rel_y: F32, rel_z: F32,
+  sx: F32, sy: F32, sz: F32,
+  col: OsmiumColorRgba8,
+  out_obj: Ptr[OsmiumGpuObject3D]
+) -> Void
+  i: Usize = 0
+  while i < 16
+    out_obj.model[i] = 0.0.to_f32
+    i += 1
+  end
+  out_obj.model[0] = sx
+  out_obj.model[5] = sy
+  out_obj.model[10] = sz
+  out_obj.model[12] = rel_x
+  out_obj.model[13] = rel_y
+  out_obj.model[14] = rel_z
+  out_obj.model[15] = 1.0.to_f32
+
+  out_obj.base_color[0] = col.r.to_f32 / 255.0.to_f32
+  out_obj.base_color[1] = col.g.to_f32 / 255.0.to_f32
+  out_obj.base_color[2] = col.b.to_f32 / 255.0.to_f32
+  out_obj.base_color[3] = col.a.to_f32 / 255.0.to_f32
+  out_obj.emissive_color[0] = 0.0.to_f32
+  out_obj.emissive_color[1] = 0.0.to_f32
+  out_obj.emissive_color[2] = 0.0.to_f32
+  out_obj.emissive_color[3] = 0.0.to_f32
+  out_obj.extra_params[0] = 0.0.to_f32
+  out_obj.extra_params[1] = 0.0.to_f32
+  out_obj.extra_params[2] = 0.0.to_f32
+  out_obj.extra_params[3] = 0.0.to_f32
+end
+
+# ── Exported Stateful ArmySim Handle C ABI ──────────────────────────────────
+
+@[export("osmium_h_army_create")]
+@[nogc]
+def osmium_h_army_create() -> Ptr[OsmiumArmySim]?
+  raw = osm_army_calloc(1, sizeof[OsmiumArmySim]())
+  if raw == nil return nil end
+  sim = bitcast[Ptr[OsmiumArmySim]](raw)
+  sim.next_unit_id = 1
+  sim.rng_state = 0x5A3C91E7
+  sim.grid_cols = 1
+  sim.grid_rows = 1
+  sim.inv_cell_size = 0.5.to_f32
+  sim.team_mult[0] = OsmArmyTeamMult { hp: 1.0.to_f32, dmg: 1.0.to_f32, speed: 1.0.to_f32, gold: 1.0.to_f32 }
+  sim.team_mult[1] = OsmArmyTeamMult { hp: 1.0.to_f32, dmg: 1.0.to_f32, speed: 1.0.to_f32, gold: 1.0.to_f32 }
+
+  osm_army_register_defaults(sim)
+
+  def_cfg = OsmiumArmyConfig {
+    field_half_w: 100.0.to_f32,
+    field_half_h: 64.0.to_f32,
+    deploy_min_x: -96.0.to_f32,
+    deploy_max_x: -6.0.to_f32,
+    max_units: 40000,
+    max_projectiles: 16384,
+    grid_cell_size: 2.0.to_f32,
+    separation_strength: 14.0.to_f32,
+    pressure_push_scale: 0.65.to_f32,
+    time_scale: 1.0.to_f32,
+    terrain_cols: 64,
+    terrain_rows: 48
+  }
+  osmium_h_army_configure(sim, &def_cfg)
+  sim
+end
+
+@[export("osmium_h_army_destroy")]
+@[nogc]
+def osmium_h_army_destroy(sim_opt: Ptr[OsmiumArmySim]?) -> Void
+  if sim_opt == nil return end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+
+  if sim.u_id != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_id)) end
+  if sim.u_group != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_group)) end
+  if sim.u_x != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_x)) end
+  if sim.u_z != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_z)) end
+  if sim.u_vx != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_vx)) end
+  if sim.u_vz != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_vz)) end
+  if sim.u_facing != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_facing)) end
+  if sim.u_hp != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_hp)) end
+  if sim.u_max_hp != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_max_hp)) end
+  if sim.u_cooldown != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_cooldown)) end
+  if sim.u_hit_flash != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_hit_flash)) end
+  if sim.u_anim_phase != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_anim_phase)) end
+  if sim.u_arch != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_arch)) end
+  if sim.u_team != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_team)) end
+  if sim.u_order != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_order)) end
+  if sim.u_alive != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_alive)) end
+  if sim.u_selected != nil osm_army_free(bitcast[Ptr[U8]?](sim.u_selected)) end
+  if sim.sep_fx != nil osm_army_free(bitcast[Ptr[U8]?](sim.sep_fx)) end
+  if sim.sep_fz != nil osm_army_free(bitcast[Ptr[U8]?](sim.sep_fz)) end
+
+  if sim.p_x != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_x)) end
+  if sim.p_y != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_y)) end
+  if sim.p_z != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_z)) end
+  if sim.p_vx != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_vx)) end
+  if sim.p_vy != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_vy)) end
+  if sim.p_vz != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_vz)) end
+  if sim.p_damage != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_damage)) end
+  if sim.p_knockback != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_knockback)) end
+  if sim.p_splash != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_splash)) end
+  if sim.p_life != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_life)) end
+  if sim.p_bounty_hint != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_bounty_hint)) end
+  if sim.p_team != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_team)) end
+  if sim.p_pierce != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_pierce)) end
+  if sim.p_color != nil osm_army_free(bitcast[Ptr[U8]?](sim.p_color)) end
+
+  if sim.cell_counts != nil osm_army_free(bitcast[Ptr[U8]?](sim.cell_counts)) end
+  if sim.cell_offsets != nil osm_army_free(bitcast[Ptr[U8]?](sim.cell_offsets)) end
+  if sim.cell_cursor != nil osm_army_free(bitcast[Ptr[U8]?](sim.cell_cursor)) end
+  if sim.sorted_units != nil osm_army_free(bitcast[Ptr[U8]?](sim.sorted_units)) end
+  if sim.terrain_cells != nil osm_army_free(sim.terrain_cells) end
+  if sim.out_objs != nil osm_army_free(bitcast[Ptr[U8]?](sim.out_objs)) end
+  if sim.out_batches != nil osm_army_free(bitcast[Ptr[U8]?](sim.out_batches)) end
+
+  osm_army_free(bitcast[Ptr[U8]?](sim))
+end
+
+@[export("osmium_h_army_configure")]
+@[nogc]
+def osmium_h_army_configure(sim_opt: Ptr[OsmiumArmySim]?, cfg_opt: Ptr[OsmiumArmyConfig]?) -> I32
+  if sim_opt == nil or cfg_opt == nil return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  c = cfg_opt.*
+  c.field_half_w = osm_f32_clamp(c.field_half_w, 12.0.to_f32, 1000.0.to_f32)
+  c.field_half_h = osm_f32_clamp(c.field_half_h, 12.0.to_f32, 1000.0.to_f32)
+  if c.deploy_max_x <= c.deploy_min_x
+    c.deploy_min_x = -c.field_half_w + 2.0.to_f32
+    c.deploy_max_x = -2.0.to_f32
+  end
+  c.max_units = osm_clamp_u32_army(c.max_units, 64, osm_army_abs_max_units)
+  c.max_projectiles = osm_clamp_u32_army(c.max_projectiles, 64, osm_army_abs_max_projectiles)
+  c.grid_cell_size = osm_f32_clamp(c.grid_cell_size, 0.5.to_f32, 16.0.to_f32)
+  c.separation_strength = osm_f32_clamp(c.separation_strength, 0.0.to_f32, 60.0.to_f32)
+  c.pressure_push_scale = osm_f32_clamp(c.pressure_push_scale, 0.0.to_f32, 4.0.to_f32)
+  c.time_scale = osm_f32_clamp(c.time_scale, 0.0.to_f32, 8.0.to_f32)
+  c.terrain_cols = osm_clamp_u32_army(c.terrain_cols, 4, 256)
+  c.terrain_rows = osm_clamp_u32_army(c.terrain_rows, 4, 256)
+  sim.cfg = c
+
+  sim.inv_cell_size = 1.0.to_f32 / c.grid_cell_size
+  gc = osm_ceilf((c.field_half_w * 2.0.to_f32) * sim.inv_cell_size).to_u32
+  if gc < 1 gc = 1 end
+  gr = osm_ceilf((c.field_half_h * 2.0.to_f32) * sim.inv_cell_size).to_u32
+  if gr < 1 gr = 1 end
+  sim.grid_cols = gc
+  sim.grid_rows = gr
+  total_cells = gc * gr
+
+  if total_cells > sim.grid_cell_cap or sim.cell_counts == nil
+    p0 = osm_army_realloc(bitcast[Ptr[U8]?](sim.cell_counts), total_cells.to_usize * sizeof[U32]())
+    if p0 == nil return 0 end
+    sim.cell_counts = bitcast[Ptr[U32]?](p0)
+
+    p1 = osm_army_realloc(bitcast[Ptr[U8]?](sim.cell_offsets), (total_cells + 1).to_usize * sizeof[U32]())
+    if p1 == nil return 0 end
+    sim.cell_offsets = bitcast[Ptr[U32]?](p1)
+
+    p2 = osm_army_realloc(bitcast[Ptr[U8]?](sim.cell_cursor), total_cells.to_usize * sizeof[U32]())
+    if p2 == nil return 0 end
+    sim.cell_cursor = bitcast[Ptr[U32]?](p2)
+    sim.grid_cell_cap = total_cells
+  end
+  if sim.cell_counts != nil
+    osm_army_memset(bitcast[Ptr[U8]](sim.cell_counts), 0, total_cells.to_usize * sizeof[U32]())
+  end
+  if sim.cell_offsets != nil
+    osm_army_memset(bitcast[Ptr[U8]](sim.cell_offsets), 0, (total_cells + 1).to_usize * sizeof[U32]())
+  end
+  if sim.cell_cursor != nil
+    osm_army_memset(bitcast[Ptr[U8]](sim.cell_cursor), 0, total_cells.to_usize * sizeof[U32]())
+  end
+
+  tcount = c.terrain_cols.to_usize * c.terrain_rows.to_usize
+  if sim.terrain_len != tcount or sim.terrain_cells == nil
+    pt = osm_army_realloc(sim.terrain_cells, tcount)
+    if pt == nil return 0 end
+    sim.terrain_cells = pt
+    sim.terrain_len = tcount
+    osm_army_memset(bitcast[Ptr[U8]](pt), 0, tcount)
+  end
+  1
+end
+
+@[export("osmium_h_army_get_config")]
+@[nogc]
+def osmium_h_army_get_config(sim_opt: Ptr[OsmiumArmySim]?) -> Ptr[OsmiumArmyConfig]?
+  if sim_opt == nil return nil end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  &sim.cfg
+end
+
+@[export("osmium_h_army_register_archetype")]
+@[nogc]
+def osmium_h_army_register_archetype(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  archetype_id: U16,
+  arch_opt: Ptr[OsmiumUnitArchetype]?
+) -> I32
+  if sim_opt == nil or arch_opt == nil return 0 end
+  if archetype_id.to_u32 >= osm_army_max_archetypes return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  clean = arch_opt.*
+  clean.max_hp = osm_f32_max(clean.max_hp, 1.0.to_f32)
+  clean.move_speed = osm_f32_max(clean.move_speed, 0.1.to_f32)
+  clean.radius = osm_f32_clamp(clean.radius, 0.15.to_f32, 4.0.to_f32)
+  clean.mass = osm_f32_max(clean.mass, 0.1.to_f32)
+  clean.attack_range = osm_f32_max(clean.attack_range, clean.radius * 1.5.to_f32)
+  clean.attack_cooldown = osm_f32_max(clean.attack_cooldown, 0.08.to_f32)
+  if clean.aggro_range < clean.attack_range
+    clean.aggro_range = clean.attack_range * 1.25.to_f32
+  end
+  if clean.is_ranged != 0 and clean.projectile_speed < 2.0.to_f32
+    clean.projectile_speed = 24.0.to_f32
+  end
+  if clean.scale.x <= 0.01.to_f32 clean.scale.x = 0.6.to_f32 end
+  if clean.scale.y <= 0.01.to_f32 clean.scale.y = 0.7.to_f32 end
+  if clean.scale.z <= 0.01.to_f32 clean.scale.z = 0.6.to_f32 end
+  idx = archetype_id.to_usize
+  sim.archetypes[idx] = clean
+  sim.archetype_valid[idx] = 1
+  1
+end
+
+@[export("osmium_h_army_get_archetype")]
+@[nogc]
+def osmium_h_army_get_archetype(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  archetype_id: U16,
+  out_arch_opt: Ptr[OsmiumUnitArchetype]?
+) -> I32
+  if sim_opt == nil or out_arch_opt == nil return 0 end
+  if archetype_id.to_u32 >= osm_army_max_archetypes return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  idx = archetype_id.to_usize
+  if sim.archetype_valid[idx] == 0 return 0 end
+  out_arch_opt.* = sim.archetypes[idx]
+  1
+end
+
+@[export("osmium_h_army_clear")]
+@[nogc]
+def osmium_h_army_clear(sim_opt: Ptr[OsmiumArmySim]?, clear_terrain: U8) -> Void
+  if sim_opt == nil return end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  sim.unit_len = 0
+  sim.proj_len = 0
+  sim.sorted_units_len = 0
+  sim.battle_running = 0
+  sim.battle_outcome = osm_army_outcome_none
+  sim.battle_time_sec = 0.0.to_f32
+  sim.team_spawned[0] = 0; sim.team_spawned[1] = 0
+  sim.team_kills[0] = 0; sim.team_kills[1] = 0
+  sim.team_gold[0] = 0; sim.team_gold[1] = 0
+  sim.next_unit_id = 1
+  if clear_terrain != 0 and sim.terrain_cells != nil and sim.terrain_len > 0
+    osm_army_memset(bitcast[Ptr[U8]](sim.terrain_cells), 0, sim.terrain_len)
+  end
+end
+
+@[export("osmium_h_army_spawn_unit")]
+@[nogc]
+def osmium_h_army_spawn_unit(sim_opt: Ptr[OsmiumArmySim]?, desc_opt: Ptr[OsmiumArmyUnitDesc]?) -> U32
+  if sim_opt == nil or desc_opt == nil return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  if sim.unit_len >= sim.cfg.max_units return 0 end
+  desc = desc_opt.*
+
+  arch_id: U16 = 0
+  if desc.archetype_id.to_u32 < osm_army_max_archetypes and sim.archetype_valid[desc.archetype_id.to_usize] != 0
+    arch_id = desc.archetype_id
+  end
+  arch = sim.archetypes[arch_id.to_usize]
+  team: U8 = 1
+  if desc.team == 0 team = 0 end
+
+  x = osm_f32_clamp(desc.x, -sim.cfg.field_half_w + arch.radius, sim.cfg.field_half_w - arch.radius)
+  z = osm_f32_clamp(desc.z, -sim.cfg.field_half_h + arch.radius, sim.cfg.field_half_h - arch.radius)
+  cell = osm_army_get_terrain_cell(sim, x, z)
+  if cell == osm_terrain_wall or cell == osm_terrain_water
+    return 0
+  end
+
+  if !osm_army_reserve_units(sim, sim.unit_len + 1) return 0 end
+
+  uid_opt = sim.u_id; ugrp_opt = sim.u_group
+  ux_opt = sim.u_x; uz_opt = sim.u_z; uvx_opt = sim.u_vx; uvz_opt = sim.u_vz
+  uf_opt = sim.u_facing; uhp_opt = sim.u_hp; umhp_opt = sim.u_max_hp
+  ucd_opt = sim.u_cooldown; uhf_opt = sim.u_hit_flash; uanim_opt = sim.u_anim_phase
+  uarch_opt = sim.u_arch; ut_opt = sim.u_team; uord_opt = sim.u_order
+  ua_opt = sim.u_alive; usel_opt = sim.u_selected
+  if uid_opt == nil or ugrp_opt == nil or ux_opt == nil or uz_opt == nil or \
+     uvx_opt == nil or uvz_opt == nil or uf_opt == nil or uhp_opt == nil or \
+     umhp_opt == nil or ucd_opt == nil or uhf_opt == nil or uanim_opt == nil or \
+     uarch_opt == nil or ut_opt == nil or uord_opt == nil or ua_opt == nil or usel_opt == nil
+    return 0
+  end
+
+  tu = team.to_usize
+  max_hp = arch.max_hp * sim.team_mult[tu].hp
+  uid = sim.next_unit_id
+  sim.next_unit_id = uid + 1
+
+  idx = sim.unit_len.to_usize
+  p_uid: Ptr[U32] = uid_opt; p_ugrp: Ptr[U32] = ugrp_opt
+  p_ux: Ptr[F32] = ux_opt; p_uz: Ptr[F32] = uz_opt
+  p_uvx: Ptr[F32] = uvx_opt; p_uvz: Ptr[F32] = uvz_opt
+  p_uf: Ptr[F32] = uf_opt; p_uhp: Ptr[F32] = uhp_opt; p_umhp: Ptr[F32] = umhp_opt
+  p_ucd: Ptr[F32] = ucd_opt; p_uhf: Ptr[F32] = uhf_opt; p_uanim: Ptr[F32] = uanim_opt
+  p_uarch: Ptr[U16] = uarch_opt; p_ut: Ptr[U8] = ut_opt; p_uord: Ptr[U8] = uord_opt
+  p_ua: Ptr[U8] = ua_opt; p_usel: Ptr[U8] = usel_opt
+
+  facing = osm_army_pi
+  if team == 0 facing = 0.0.to_f32 end
+  if osm_army_is_finite(desc.facing_rad) facing = desc.facing_rad end
+
+  order = osm_army_order_march
+  if desc.order <= osm_army_order_flank_right order = desc.order end
+
+  p_uid[idx] = uid
+  p_ugrp[idx] = desc.group_id
+  p_ux[idx] = x
+  p_uz[idx] = z
+  p_uvx[idx] = 0.0.to_f32
+  p_uvz[idx] = 0.0.to_f32
+  p_uf[idx] = facing
+  p_uhp[idx] = max_hp
+  p_umhp[idx] = max_hp
+  p_ucd[idx] = osm_army_next_rng01(sim) * arch.attack_cooldown * 0.5.to_f32
+  p_uhf[idx] = 0.0.to_f32
+  p_uanim[idx] = osm_army_next_rng01(sim) * 2.0.to_f32 * osm_army_pi
+  p_uarch[idx] = arch_id
+  p_ut[idx] = team
+  p_uord[idx] = order
+  p_ua[idx] = 1
+  p_usel[idx] = 0
+
+  sim.unit_len = sim.unit_len + 1
+  sim.team_spawned[tu] = sim.team_spawned[tu] + 1
+  uid
+end
+
+@[export("osmium_h_army_paint_brush")]
+@[nogc]
+def osmium_h_army_paint_brush(sim_opt: Ptr[OsmiumArmySim]?, brush_opt: Ptr[OsmiumBrushPaintDesc]?) -> U32
+  if sim_opt == nil or brush_opt == nil return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  brush = brush_opt.*
+
+  arch_id: U16 = 0
+  if brush.archetype_id.to_u32 < osm_army_max_archetypes and sim.archetype_valid[brush.archetype_id.to_usize] != 0
+    arch_id = brush.archetype_id
+  end
+  arch = sim.archetypes[arch_id.to_usize]
+  radius = osm_f32_clamp(brush.radius, 0.25.to_f32, 200.0.to_f32)
+  spacing = osm_f32_max(brush.spacing, arch.radius * 2.15.to_f32)
+  min_d = spacing * 0.85.to_f32
+  min_dist_sq = min_d * min_d
+  spawn_cap = brush.max_to_spawn
+  if spawn_cap == 0 spawn_cap = sim.cfg.max_units end
+  team: U8 = 1
+  if brush.team == 0 team = 0 end
+
+  osm_army_rebuild_grid_internal(sim)
+
+  steps = osm_ceilf(radius / spacing).to_i32
+  if steps < 1 steps = 1 end
+  r_sq = radius * radius
+  spawned: U32 = 0
+  cell_rad = osm_ceilf(spacing * sim.inv_cell_size).to_i32
+  if cell_rad < 1 cell_rad = 1 end
+
+  gc_i = sim.grid_cols.to_i32
+  gr_i = sim.grid_rows.to_i32
+  fhw = sim.cfg.field_half_w
+  fhh = sim.cfg.field_half_h
+  inv_cs = sim.inv_cell_size
+
+  facing = osm_army_pi
+  if team == 0 facing = 0.0.to_f32 end
+
+  iz = -steps
+  while iz <= steps and spawned < spawn_cap
+    ix = -steps
+    while ix <= steps and spawned < spawn_cap
+      if sim.unit_len >= sim.cfg.max_units return spawned end
+
+      row_shift: F32 = 0.0.to_f32
+      if (iz & 1) != 0 row_shift = spacing * 0.5.to_f32 end
+      px = brush.center_x + ix.to_f32 * spacing + row_shift
+      pz = brush.center_z + iz.to_f32 * spacing
+      dx = px - brush.center_x
+      dz = pz - brush.center_z
+      if dx * dx + dz * dz > r_sq
+        ix += 1
+        next
+      end
+      if px < -fhw + arch.radius or px > fhw - arch.radius or \
+         pz < -fhh + arch.radius or pz > fhh - arch.radius
+        ix += 1
+        next
+      end
+      if brush.respect_deploy_zone != 0 and team == 0
+        if px < sim.cfg.deploy_min_x or px > sim.cfg.deploy_max_x
+          ix += 1
+          next
+        end
+      end
+      cell = osm_army_get_terrain_cell(sim, px, pz)
+      if cell == osm_terrain_wall or cell == osm_terrain_water
+        ix += 1
+        next
+      end
+
+      blocked = false
+      co_opt = sim.cell_offsets
+      su_opt = sim.sorted_units
+      ux_opt = sim.u_x
+      uz_opt = sim.u_z
+      if sim.sorted_units_len > 0 and co_opt != nil and su_opt != nil and ux_opt != nil and uz_opt != nil
+        co: Ptr[U32] = co_opt
+        su: Ptr[U32] = su_opt
+        ux: Ptr[F32] = ux_opt
+        uz: Ptr[F32] = uz_opt
+        gx = osm_clamp_i32_army(((px + fhw) * inv_cs).to_i32, 0, gc_i - 1)
+        gz = osm_clamp_i32_army(((pz + fhh) * inv_cs).to_i32, 0, gr_i - 1)
+        nz0 = gz - cell_rad; if nz0 < 0 nz0 = 0 end
+        nz1 = gz + cell_rad; if nz1 >= gr_i nz1 = gr_i - 1 end
+        nx0 = gx - cell_rad; if nx0 < 0 nx0 = 0 end
+        nx1 = gx + cell_rad; if nx1 >= gc_i nx1 = gc_i - 1 end
+        nz = nz0
+        while nz <= nz1 and !blocked
+          nx = nx0
+          while nx <= nx1 and !blocked
+            cidx = (nz.to_u32 * sim.grid_cols + nx.to_u32).to_usize
+            beg = co[cidx]
+            end_i = co[cidx + 1]
+            k = beg
+            while k < end_i
+              u = su[k.to_usize].to_usize
+              udx = ux[u] - px
+              udz = uz[u] - pz
+              if udx * udx + udz * udz < min_dist_sq
+                blocked = true
+                break
+              end
+              k += 1
+            end
+            nx += 1
+          end
+          nz += 1
+        end
+      end
+      if blocked
+        ix += 1
+        next
+      end
+
+      udesc = OsmiumArmyUnitDesc {
+        x: px,
+        z: pz,
+        facing_rad: facing,
+        group_id: brush.group_id,
+        archetype_id: arch_id,
+        team: team,
+        order: brush.order
+      }
+      if osmium_h_army_spawn_unit(sim, &udesc) != 0
+        spawned += 1
+      end
+      ix += 1
+    end
+    iz += 1
+  end
+  spawned
+end
+
+@[export("osmium_h_army_erase_brush")]
+@[nogc]
+def osmium_h_army_erase_brush(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  center_x: F32,
+  center_z: F32,
+  radius: F32,
+  team_filter: I32
+) -> U32
+  if sim_opt == nil return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  ux_opt = sim.u_x; uz_opt = sim.u_z; ut_opt = sim.u_team; ua_opt = sim.u_alive; usel_opt = sim.u_selected
+  if ux_opt == nil or uz_opt == nil or ut_opt == nil or ua_opt == nil or usel_opt == nil return 0 end
+  ux: Ptr[F32] = ux_opt; uz: Ptr[F32] = uz_opt
+  ut: Ptr[U8] = ut_opt; ua: Ptr[U8] = ua_opt; usel: Ptr[U8] = usel_opt
+
+  r = osm_f32_max(radius, 0.1.to_f32)
+  r_sq = r * r
+  erased: U32 = 0
+  i: U32 = 0
+  while i < sim.unit_len
+    iu = i.to_usize
+    if ua[iu] != 0
+      if team_filter < 0 or ut[iu].to_i32 == team_filter
+        dx = ux[iu] - center_x
+        dz = uz[iu] - center_z
+        if dx * dx + dz * dz <= r_sq
+          ua[iu] = 0
+          usel[iu] = 0
+          erased += 1
+        end
+      end
+    end
+    i += 1
+  end
+  erased
+end
+
+@[export("osmium_h_army_select_rect")]
+@[nogc]
+def osmium_h_army_select_rect(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  min_x_in: F32,
+  min_z_in: F32,
+  max_x_in: F32,
+  max_z_in: F32,
+  team_filter: I32,
+  additive: U8
+) -> U32
+  if sim_opt == nil return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  ux_opt = sim.u_x; uz_opt = sim.u_z; ut_opt = sim.u_team; ua_opt = sim.u_alive; usel_opt = sim.u_selected
+  if ux_opt == nil or uz_opt == nil or ut_opt == nil or ua_opt == nil or usel_opt == nil return 0 end
+  ux: Ptr[F32] = ux_opt; uz: Ptr[F32] = uz_opt
+  ut: Ptr[U8] = ut_opt; ua: Ptr[U8] = ua_opt; usel: Ptr[U8] = usel_opt
+
+  min_x = min_x_in; max_x = max_x_in
+  min_z = min_z_in; max_z = max_z_in
+  if min_x > max_x
+    tmp = min_x; min_x = max_x; max_x = tmp
+  end
+  if min_z > max_z
+    tmp = min_z; min_z = max_z; max_z = tmp
+  end
+
+  sel_count: U32 = 0
+  i: U32 = 0
+  while i < sim.unit_len
+    iu = i.to_usize
+    if ua[iu] == 0
+      usel[iu] = 0
+      i += 1
+      next
+    end
+    if additive == 0
+      usel[iu] = 0
+    end
+    if team_filter >= 0 and ut[iu].to_i32 != team_filter
+      if usel[iu] != 0 sel_count += 1 end
+      i += 1
+      next
+    end
+    if ux[iu] >= min_x and ux[iu] <= max_x and uz[iu] >= min_z and uz[iu] <= max_z
+      usel[iu] = 1
+    end
+    if usel[iu] != 0 sel_count += 1 end
+    i += 1
+  end
+  sel_count
+end
+
+@[export("osmium_h_army_move_selected")]
+@[nogc]
+def osmium_h_army_move_selected(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  dx: F32,
+  dz: F32,
+  clamp_deploy_zone: U8
+) -> U32
+  if sim_opt == nil return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  ux_opt = sim.u_x; uz_opt = sim.u_z; ut_opt = sim.u_team
+  ua_opt = sim.u_alive; usel_opt = sim.u_selected; uarch_opt = sim.u_arch
+  if ux_opt == nil or uz_opt == nil or ut_opt == nil or ua_opt == nil or usel_opt == nil or uarch_opt == nil
+    return 0
+  end
+  ux: Ptr[F32] = ux_opt; uz: Ptr[F32] = uz_opt; ut: Ptr[U8] = ut_opt
+  ua: Ptr[U8] = ua_opt; usel: Ptr[U8] = usel_opt; uarch: Ptr[U16] = uarch_opt
+
+  moved: U32 = 0
+  i: U32 = 0
+  while i < sim.unit_len
+    iu = i.to_usize
+    if ua[iu] != 0 and usel[iu] != 0
+      arch = sim.archetypes[uarch[iu].to_usize]
+      nx = osm_f32_clamp(ux[iu] + dx, -sim.cfg.field_half_w + arch.radius, sim.cfg.field_half_w - arch.radius)
+      nz = osm_f32_clamp(uz[iu] + dz, -sim.cfg.field_half_h + arch.radius, sim.cfg.field_half_h - arch.radius)
+      if clamp_deploy_zone != 0 and ut[iu] == 0
+        nx = osm_f32_clamp(nx, sim.cfg.deploy_min_x, sim.cfg.deploy_max_x)
+      end
+      cell = osm_army_get_terrain_cell(sim, nx, nz)
+      if cell != osm_terrain_wall and cell != osm_terrain_water
+        ux[iu] = nx
+        uz[iu] = nz
+        moved += 1
+      end
+    end
+    i += 1
+  end
+  moved
+end
+
+@[export("osmium_h_army_set_selected_order")]
+@[nogc]
+def osmium_h_army_set_selected_order(sim_opt: Ptr[OsmiumArmySim]?, order: U8) -> U32
+  if sim_opt == nil return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  ua_opt = sim.u_alive; usel_opt = sim.u_selected; uord_opt = sim.u_order
+  if ua_opt == nil or usel_opt == nil or uord_opt == nil return 0 end
+  ua: Ptr[U8] = ua_opt; usel: Ptr[U8] = usel_opt; uord: Ptr[U8] = uord_opt
+
+  clean = osm_army_order_march
+  if order <= osm_army_order_flank_right clean = order end
+  updated: U32 = 0
+  i: U32 = 0
+  while i < sim.unit_len
+    iu = i.to_usize
+    if ua[iu] != 0 and usel[iu] != 0
+      uord[iu] = clean
+      updated += 1
+    end
+    i += 1
+  end
+  updated
+end
+
+@[export("osmium_h_army_set_order_in_radius")]
+@[nogc]
+def osmium_h_army_set_order_in_radius(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  center_x: F32,
+  center_z: F32,
+  radius: F32,
+  team_filter: I32,
+  order: U8
+) -> U32
+  if sim_opt == nil return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  ux_opt = sim.u_x; uz_opt = sim.u_z; ut_opt = sim.u_team; ua_opt = sim.u_alive; uord_opt = sim.u_order
+  if ux_opt == nil or uz_opt == nil or ut_opt == nil or ua_opt == nil or uord_opt == nil return 0 end
+  ux: Ptr[F32] = ux_opt; uz: Ptr[F32] = uz_opt
+  ut: Ptr[U8] = ut_opt; ua: Ptr[U8] = ua_opt; uord: Ptr[U8] = uord_opt
+
+  clean = osm_army_order_march
+  if order <= osm_army_order_flank_right clean = order end
+  r = osm_f32_max(radius, 0.1.to_f32)
+  r_sq = r * r
+  updated: U32 = 0
+  i: U32 = 0
+  while i < sim.unit_len
+    iu = i.to_usize
+    if ua[iu] != 0
+      if team_filter < 0 or ut[iu].to_i32 == team_filter
+        dx = ux[iu] - center_x
+        dz = uz[iu] - center_z
+        if dx * dx + dz * dz <= r_sq
+          uord[iu] = clean
+          updated += 1
+        end
+      end
+    end
+    i += 1
+  end
+  updated
+end
+
+@[export("osmium_h_army_snapshot_units")]
+@[nogc]
+def osmium_h_army_snapshot_units(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  team_filter: I32,
+  selected_only: U8,
+  out_units_opt: Ptr[OsmiumArmyUnitSnapshot]?,
+  max_units: U32
+) -> U32
+  if sim_opt == nil return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  uid_opt = sim.u_id; ugrp_opt = sim.u_group
+  ux_opt = sim.u_x; uz_opt = sim.u_z; uvx_opt = sim.u_vx; uvz_opt = sim.u_vz
+  uf_opt = sim.u_facing; uhp_opt = sim.u_hp; umhp_opt = sim.u_max_hp
+  uarch_opt = sim.u_arch; ut_opt = sim.u_team; uord_opt = sim.u_order
+  ua_opt = sim.u_alive; usel_opt = sim.u_selected
+  if uid_opt == nil or ugrp_opt == nil or ux_opt == nil or uz_opt == nil or \
+     uvx_opt == nil or uvz_opt == nil or uf_opt == nil or uhp_opt == nil or \
+     umhp_opt == nil or uarch_opt == nil or ut_opt == nil or uord_opt == nil or \
+     ua_opt == nil or usel_opt == nil
+    return 0
+  end
+  uid: Ptr[U32] = uid_opt; ugrp: Ptr[U32] = ugrp_opt
+  ux: Ptr[F32] = ux_opt; uz: Ptr[F32] = uz_opt
+  uvx: Ptr[F32] = uvx_opt; uvz: Ptr[F32] = uvz_opt
+  uf: Ptr[F32] = uf_opt; uhp: Ptr[F32] = uhp_opt; umhp: Ptr[F32] = umhp_opt
+  uarch: Ptr[U16] = uarch_opt; ut: Ptr[U8] = ut_opt; uord: Ptr[U8] = uord_opt
+  ua: Ptr[U8] = ua_opt; usel: Ptr[U8] = usel_opt
+
+  count: U32 = 0
+  i: U32 = 0
+  while i < sim.unit_len
+    iu = i.to_usize
+    if ua[iu] == 0
+      i += 1
+      next
+    end
+    if team_filter >= 0 and ut[iu].to_i32 != team_filter
+      i += 1
+      next
+    end
+    if selected_only != 0 and usel[iu] == 0
+      i += 1
+      next
+    end
+    if out_units_opt != nil and count < max_units
+      ou: Ptr[OsmiumArmyUnitSnapshot] = out_units_opt
+      ou[count.to_usize] = OsmiumArmyUnitSnapshot {
+        unit_id: uid[iu],
+        group_id: ugrp[iu],
+        x: ux[iu],
+        y: osm_army_terrain_elevation(osm_army_get_terrain_cell(sim, ux[iu], uz[iu])),
+        z: uz[iu],
+        vx: uvx[iu],
+        vz: uvz[iu],
+        facing_rad: uf[iu],
+        hp: uhp[iu],
+        max_hp: umhp[iu],
+        archetype_id: uarch[iu],
+        team: ut[iu],
+        order: uord[iu],
+        alive: ua[iu],
+        selected: usel[iu],
+        reserved: StaticArray[U8, 2].zero()
+      }
+    end
+    count += 1
+    i += 1
+  end
+  count
+end
+
+@[export("osmium_h_army_set_battle_running")]
+@[nogc]
+def osmium_h_army_set_battle_running(sim_opt: Ptr[OsmiumArmySim]?, running: U8) -> Void
+  if sim_opt == nil return end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  if running != 0
+    sim.battle_running = 1
+    if sim.battle_outcome != osm_army_outcome_none
+      sim.battle_outcome = osm_army_outcome_none
+    end
+  else
+    sim.battle_running = 0
+  end
+end
+
+@[export("osmium_h_army_is_battle_running")]
+@[nogc]
+def osmium_h_army_is_battle_running(sim_opt: Ptr[OsmiumArmySim]?) -> I32
+  if sim_opt == nil return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  sim.battle_running.to_i32
+end
+
+@[export("osmium_h_army_set_time_scale")]
+@[nogc]
+def osmium_h_army_set_time_scale(sim_opt: Ptr[OsmiumArmySim]?, scale: F32) -> Void
+  if sim_opt == nil return end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  sim.cfg.time_scale = osm_f32_clamp(scale, 0.0.to_f32, 8.0.to_f32)
+end
+
+@[export("osmium_h_army_set_team_multipliers")]
+@[nogc]
+def osmium_h_army_set_team_multipliers(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  team: U8,
+  hp_mult: F32,
+  dmg_mult: F32,
+  speed_mult: F32,
+  gold_mult: F32
+) -> I32
+  if sim_opt == nil or team > 1 return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  tu = team.to_usize
+  sim.team_mult[tu] = OsmArmyTeamMult {
+    hp: osm_f32_clamp(hp_mult, 0.1.to_f32, 100.0.to_f32),
+    dmg: osm_f32_clamp(dmg_mult, 0.1.to_f32, 100.0.to_f32),
+    speed: osm_f32_clamp(speed_mult, 0.1.to_f32, 10.0.to_f32),
+    gold: osm_f32_clamp(gold_mult, 0.1.to_f32, 100.0.to_f32)
+  }
+  1
+end
+
+@[export("osmium_h_army_paint_terrain_brush")]
+@[nogc]
+def osmium_h_army_paint_terrain_brush(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  center_x: F32,
+  center_z: F32,
+  radius: F32,
+  cell_type: U8
+) -> I32
+  if sim_opt == nil return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  if sim.terrain_cells == nil or sim.terrain_len == 0 return 0 end
+  osmium_h_army_paint_terrain(
+    sim.terrain_cells, sim.cfg.terrain_cols, sim.cfg.terrain_rows,
+    sim.cfg.field_half_w, sim.cfg.field_half_h,
+    center_x, center_z, radius, cell_type
+  )
+end
+
+@[export("osmium_h_army_get_terrain_at")]
+@[nogc]
+def osmium_h_army_get_terrain_at(sim_opt: Ptr[OsmiumArmySim]?, world_x: F32, world_z: F32) -> U8
+  if sim_opt == nil return osm_terrain_plain end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  osm_army_get_terrain_cell(sim, world_x, world_z)
+end
+
+@[export("osmium_h_army_get_terrain_grid")]
+@[nogc]
+def osmium_h_army_get_terrain_grid(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  out_cells_opt: Ptr[U8]?,
+  max_cells: U32,
+  out_cols_opt: Ptr[U32]?,
+  out_rows_opt: Ptr[U32]?
+) -> I32
+  if sim_opt == nil return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  if out_cols_opt != nil out_cols_opt.* = sim.cfg.terrain_cols end
+  if out_rows_opt != nil out_rows_opt.* = sim.cfg.terrain_rows end
+  if out_cells_opt == nil or max_cells.to_usize < sim.terrain_len return 0 end
+  if sim.terrain_cells != nil and sim.terrain_len > 0
+    osm_army_memcpy(bitcast[Ptr[U8]](out_cells_opt), bitcast[Ptr[U8]](sim.terrain_cells), sim.terrain_len)
+  end
+  1
+end
+
+@[export("osmium_h_army_set_terrain_grid")]
+@[nogc]
+def osmium_h_army_set_terrain_grid(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  cells_opt: Ptr[U8]?,
+  cols: U32,
+  rows: U32
+) -> I32
+  if sim_opt == nil or cells_opt == nil or cols < 4 or cols > 256 or rows < 4 or rows > 256
+    return 0
+  end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  total = cols.to_usize * rows.to_usize
+  pt = osm_army_realloc(sim.terrain_cells, total)
+  if pt == nil return 0 end
+  sim.terrain_cells = pt
+  sim.terrain_len = total
+  sim.cfg.terrain_cols = cols
+  sim.cfg.terrain_rows = rows
+  src: Ptr[U8] = cells_opt
+  dst: Ptr[U8] = bitcast[Ptr[U8]](pt)
+  i: Usize = 0
+  while i < total
+    v = src[i]
+    if v <= osm_terrain_water
+      dst[i] = v
+    else
+      dst[i] = osm_terrain_plain
+    end
+    i += 1
+  end
+  1
+end
+
+@[export("osmium_h_army_step")]
+@[nogc]
+def osmium_h_army_step(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  fixed_dt: F32,
+  jobs_opt: Ptr[Void]?,
+  nav_opt: Ptr[Void]?
+) -> Void
+  if sim_opt == nil return end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  osm_army_step_impl(sim, fixed_dt, jobs_opt, nav_opt, nil, nil)
+end
+
+@[export("osmium_h_army_step_with_nav_cb")]
+@[nogc]
+def osmium_h_army_step_with_nav_cb(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  fixed_dt: F32,
+  jobs_opt: Ptr[Void]?,
+  nav_cb_opt: Ptr[Void]?,
+  nav_user: Ptr[Void]?
+) -> Void
+  if sim_opt == nil return end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  osm_army_step_impl(sim, fixed_dt, jobs_opt, nil, nav_cb_opt, nav_user)
+end
+
+@[export("osmium_h_army_get_stats")]
+@[nogc]
+def osmium_h_army_get_stats(sim_opt: Ptr[OsmiumArmySim]?, out_stats_opt: Ptr[OsmiumArmyStats]?) -> Void
+  if out_stats_opt == nil return end
+  st: Ptr[OsmiumArmyStats] = out_stats_opt
+  st.* = OsmiumArmyStats.zero()
+  if sim_opt == nil return end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+
+  alive0: U32 = 0
+  alive1: U32 = 0
+  sel: U32 = 0
+  ua_opt = sim.u_alive; ut_opt = sim.u_team; usel_opt = sim.u_selected
+  if ua_opt != nil and ut_opt != nil and usel_opt != nil
+    ua: Ptr[U8] = ua_opt; ut: Ptr[U8] = ut_opt; usel: Ptr[U8] = usel_opt
+    i: U32 = 0
+    while i < sim.unit_len
+      iu = i.to_usize
+      if ua[iu] != 0
+        if ut[iu] == 0
+          alive0 += 1
+        else
+          alive1 += 1
+        end
+        if usel[iu] != 0 sel += 1 end
+      end
+      i += 1
+    end
+  end
+
+  st.team0_gold_earned = sim.team_gold[0]
+  st.team1_gold_earned = sim.team_gold[1]
+  st.team0_alive = alive0
+  st.team1_alive = alive1
+  st.team0_total_spawned = sim.team_spawned[0]
+  st.team1_total_spawned = sim.team_spawned[1]
+  st.team0_kills = sim.team_kills[0]
+  st.team1_kills = sim.team_kills[1]
+  st.active_projectiles = sim.proj_len
+  st.selected_count = sel
+  st.battle_time_sec = sim.battle_time_sec
+  st.battle_running = sim.battle_running
+  st.battle_outcome = sim.battle_outcome
+end
+
+@[export("osmium_h_army_has_renderables")]
+@[nogc]
+def osmium_h_army_has_renderables(sim_opt: Ptr[OsmiumArmySim]?) -> I32
+  if sim_opt == nil return 0 end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  if sim.unit_len > 0 or sim.proj_len > 0 return 1 end
+  tc_opt = sim.terrain_cells
+  if tc_opt != nil and sim.terrain_len > 0
+    tc: Ptr[U8] = tc_opt
+    i: Usize = 0
+    while i < sim.terrain_len
+      if tc[i] != osm_terrain_plain return 1 end
+      i += 1
+    end
+  end
+  0
+end
+
+@[export("osmium_h_army_build_render_batches")]
+@[nogc]
+def osmium_h_army_build_render_batches(
+  sim_opt: Ptr[OsmiumArmySim]?,
+  cam_pos_opt: Ptr[OsmiumVec3d]?,
+  out_objs_ptr: Ptr[Ptr[OsmiumGpuObject3D]?]?,
+  out_obj_count: Ptr[U32]?,
+  out_batches_ptr: Ptr[Ptr[OsmArmyBatch3D]?]?,
+  out_batch_count: Ptr[U32]?
+) -> Void
+  if out_objs_ptr != nil out_objs_ptr.* = nil end
+  if out_obj_count != nil out_obj_count.* = 0 end
+  if out_batches_ptr != nil out_batches_ptr.* = nil end
+  if out_batch_count != nil out_batch_count.* = 0 end
+  if sim_opt == nil or cam_pos_opt == nil return end
+  sim: Ptr[OsmiumArmySim] = sim_opt
+  cam = cam_pos_opt.*
+
+  mesh_ids = StaticArray[U32, 68].zero()
+  mesh_counts = StaticArray[U32, 68].zero()
+  mesh_offsets = StaticArray[U32, 68].zero()
+  mesh_cursor = StaticArray[U32, 68].zero()
+  bucket_count: U32 = 0
+
+  # Pass 1: count instances per mesh_id
+  ua_opt = sim.u_alive; uarch_opt = sim.u_arch
+  if sim.unit_len > 0 and ua_opt != nil and uarch_opt != nil
+    ua: Ptr[U8] = ua_opt; uarch: Ptr[U16] = uarch_opt
+    i: U32 = 0
+    while i < sim.unit_len
+      iu = i.to_usize
+      if ua[iu] != 0
+        mid = sim.archetypes[uarch[iu].to_usize].mesh_id
+        b = osm_army_find_or_add_bucket(&mesh_ids[0], &mesh_counts[0], &bucket_count, mid)
+        if b >= 0
+          mesh_counts[b.to_usize] = mesh_counts[b.to_usize] + 1
+        end
+      end
+      i += 1
+    end
+  end
+
+  if sim.proj_len > 0
+    pb = osm_army_find_or_add_bucket(&mesh_ids[0], &mesh_counts[0], &bucket_count, osm_army_mesh_sphere)
+    if pb >= 0
+      mesh_counts[pb.to_usize] = mesh_counts[pb.to_usize] + sim.proj_len
+    end
+  end
+
+  terrain_nonplain: U32 = 0
+  tc_opt = sim.terrain_cells
+  if tc_opt != nil and sim.terrain_len > 0
+    tc: Ptr[U8] = tc_opt
+    ti: Usize = 0
+    while ti < sim.terrain_len
+      if tc[ti] != osm_terrain_plain
+        terrain_nonplain += 1
+      end
+      ti += 1
+    end
+    if terrain_nonplain > 0
+      tb = osm_army_find_or_add_bucket(&mesh_ids[0], &mesh_counts[0], &bucket_count, osm_army_mesh_box)
+      if tb >= 0
+        mesh_counts[tb.to_usize] = mesh_counts[tb.to_usize] + terrain_nonplain
+      end
+    end
+  end
+
+  if bucket_count == 0 return end
+
+  total_objs: U32 = 0
+  bi: U32 = 0
+  while bi < bucket_count
+    bu = bi.to_usize
+    mesh_offsets[bu] = total_objs
+    mesh_cursor[bu] = total_objs
+    total_objs += mesh_counts[bu]
+    bi += 1
+  end
+  if total_objs == 0 return end
+
+  if total_objs > sim.out_objs_cap or sim.out_objs == nil
+    nc = sim.out_objs_cap * 2
+    if nc < 256 nc = 256 end
+    if nc < total_objs nc = total_objs end
+    p = osm_army_realloc(bitcast[Ptr[U8]?](sim.out_objs), nc.to_usize * sizeof[OsmiumGpuObject3D]())
+    if p == nil return end
+    sim.out_objs = bitcast[Ptr[OsmiumGpuObject3D]?](p)
+    sim.out_objs_cap = nc
+  end
+  if bucket_count > sim.out_batches_cap or sim.out_batches == nil
+    nc = sim.out_batches_cap * 2
+    if nc < 16 nc = 16 end
+    if nc < bucket_count nc = bucket_count end
+    p = osm_army_realloc(bitcast[Ptr[U8]?](sim.out_batches), nc.to_usize * sizeof[OsmArmyBatch3D]())
+    if p == nil return end
+    sim.out_batches = bitcast[Ptr[OsmArmyBatch3D]?](p)
+    sim.out_batches_cap = nc
+  end
+
+  oo_opt = sim.out_objs
+  ob_opt = sim.out_batches
+  if oo_opt == nil or ob_opt == nil return end
+  objs: Ptr[OsmiumGpuObject3D] = oo_opt
+  batches: Ptr[OsmArmyBatch3D] = ob_opt
+
+  # Pass 2a: pack alive units
+  ux_opt = sim.u_x; uz_opt = sim.u_z; uf_opt = sim.u_facing
+  ut_opt = sim.u_team; usel_opt = sim.u_selected; uhf_opt = sim.u_hit_flash; uanim_opt = sim.u_anim_phase
+  if sim.unit_len > 0 and ua_opt != nil and uarch_opt != nil and ux_opt != nil and uz_opt != nil and \
+     uf_opt != nil and ut_opt != nil and usel_opt != nil and uhf_opt != nil and uanim_opt != nil
+    ua: Ptr[U8] = ua_opt; uarch: Ptr[U16] = uarch_opt
+    ux: Ptr[F32] = ux_opt; uz: Ptr[F32] = uz_opt; uf: Ptr[F32] = uf_opt
+    ut: Ptr[U8] = ut_opt; usel: Ptr[U8] = usel_opt; uhf: Ptr[F32] = uhf_opt; uanim: Ptr[F32] = uanim_opt
+    i: U32 = 0
+    while i < sim.unit_len
+      iu = i.to_usize
+      if ua[iu] != 0
+        arch = sim.archetypes[uarch[iu].to_usize]
+        b = osm_army_find_or_add_bucket(&mesh_ids[0], &mesh_counts[0], &bucket_count, arch.mesh_id)
+        if b >= 0
+          bu = b.to_usize
+          slot = mesh_cursor[bu]
+          mesh_cursor[bu] = slot + 1
+          cell = osm_army_get_terrain_cell(sim, ux[iu], uz[iu])
+          bob = osm_fabsf(osm_sinf(uanim[iu])) * 0.11.to_f32
+          y = osm_army_terrain_elevation(cell) + arch.scale.y * 0.5.to_f32 + bob
+          rel_x = (ux[iu].to_f64 - cam.x).to_f32
+          rel_y = (y.to_f64 - cam.y).to_f32
+          rel_z = (uz[iu].to_f64 - cam.z).to_f32
+          col = arch.team1_color
+          if ut[iu] == 0 col = arch.team0_color end
+          osmium_h_army_pack_yaw_object(
+            rel_x, rel_y, rel_z, uf[iu],
+            arch.scale.x, arch.scale.y, arch.scale.z,
+            col, usel[iu], uhf[iu], &objs[slot.to_usize]
+          )
+        end
+      end
+      i += 1
+    end
+  end
+
+  # Pass 2b: pack active projectiles
+  if sim.proj_len > 0
+    px_opt = sim.p_x; py_opt = sim.p_y; pz_opt = sim.p_z; ps_opt = sim.p_splash; pc_opt = sim.p_color
+    if px_opt != nil and py_opt != nil and pz_opt != nil and ps_opt != nil and pc_opt != nil
+      px: Ptr[F32] = px_opt; py: Ptr[F32] = py_opt; pz: Ptr[F32] = pz_opt
+      ps: Ptr[F32] = ps_opt; pc: Ptr[OsmiumColorRgba8] = pc_opt
+      pb = osm_army_find_or_add_bucket(&mesh_ids[0], &mesh_counts[0], &bucket_count, osm_army_mesh_sphere)
+      if pb >= 0
+        pbu = pb.to_usize
+        i: U32 = 0
+        while i < sim.proj_len
+          iu = i.to_usize
+          slot = mesh_cursor[pbu]
+          mesh_cursor[pbu] = slot + 1
+          rad: F32 = 0.18.to_f32
+          if ps[iu] > 0.1.to_f32 rad = 0.36.to_f32 end
+          rel_x = (px[iu].to_f64 - cam.x).to_f32
+          rel_y = (py[iu].to_f64 - cam.y).to_f32
+          rel_z = (pz[iu].to_f64 - cam.z).to_f32
+          o = &objs[slot.to_usize]
+          osm_army_pack_axis_aligned_obj(rel_x, rel_y, rel_z, rad, rad, rad, pc[iu], o)
+          o.emissive_color[0] = o.base_color[0]
+          o.emissive_color[1] = o.base_color[1]
+          o.emissive_color[2] = o.base_color[2]
+          o.emissive_color[3] = 1.0.to_f32
+          o.pbr_params[0] = 0.05.to_f32
+          o.pbr_params[1] = 0.35.to_f32
+          o.pbr_params[2] = 1.0.to_f32
+          o.pbr_params[3] = 1.0.to_f32
+          o.extra_params[2] = 1.4.to_f32
+          i += 1
+        end
+      end
+    end
+  end
+
+  # Pass 2c: pack painted terrain blocks
+  if terrain_nonplain > 0 and tc_opt != nil
+    tc: Ptr[U8] = tc_opt
+    tb = osm_army_find_or_add_bucket(&mesh_ids[0], &mesh_counts[0], &bucket_count, osm_army_mesh_box)
+    if tb >= 0
+      tbu = tb.to_usize
+      tcols = sim.cfg.terrain_cols
+      trows = sim.cfg.terrain_rows
+      cw = (sim.cfg.field_half_w * 2.0.to_f32) / tcols.to_f32
+      ch = (sim.cfg.field_half_h * 2.0.to_f32) / trows.to_f32
+      rz: U32 = 0
+      while rz < trows
+        wz = -sim.cfg.field_half_h + (rz.to_f32 + 0.5.to_f32) * ch
+        cx: U32 = 0
+        while cx < tcols
+          cell = tc[(rz * tcols + cx).to_usize]
+          if cell != osm_terrain_plain
+            wx = -sim.cfg.field_half_w + (cx.to_f32 + 0.5.to_f32) * cw
+            sy: F32 = 0.14.to_f32
+            py_v: F32 = 0.07.to_f32
+            col = OsmiumColorRgba8 { r: 120, g: 120, b: 120, a: 255 }
+            if cell == osm_terrain_wall
+              sy = 2.4.to_f32; py_v = 1.2.to_f32
+              col = OsmiumColorRgba8 { r: 108, g: 114, b: 126, a: 255 }
+            elsif cell == osm_terrain_mud
+              sy = 0.08.to_f32; py_v = 0.04.to_f32
+              col = OsmiumColorRgba8 { r: 106, g: 78, b: 52, a: 255 }
+            elsif cell == osm_terrain_high_ground
+              sy = 0.72.to_f32; py_v = 0.36.to_f32
+              col = OsmiumColorRgba8 { r: 164, g: 174, b: 146, a: 255 }
+            elsif cell == osm_terrain_water
+              sy = 0.08.to_f32; py_v = 0.04.to_f32
+              col = OsmiumColorRgba8 { r: 38, g: 126, b: 188, a: 255 }
+            end
+            rel_x = (wx.to_f64 - cam.x).to_f32
+            rel_y = (py_v.to_f64 - cam.y).to_f32
+            rel_z = (wz.to_f64 - cam.z).to_f32
+            slot = mesh_cursor[tbu]
+            mesh_cursor[tbu] = slot + 1
+            o = &objs[slot.to_usize]
+            osm_army_pack_axis_aligned_obj(rel_x, rel_y, rel_z, cw * 0.98.to_f32, sy, ch * 0.98.to_f32, col, o)
+            if cell == osm_terrain_water
+              o.pbr_params[0] = 0.15.to_f32
+              o.pbr_params[1] = 0.16.to_f32
+            else
+              o.pbr_params[0] = 0.04.to_f32
+              o.pbr_params[1] = 0.84.to_f32
+            end
+            o.pbr_params[2] = 1.0.to_f32
+            o.pbr_params[3] = 1.0.to_f32
+          end
+          cx += 1
+        end
+        rz += 1
+      end
+    end
+  end
+
+  # Emit batches
+  bi = 0
+  while bi < bucket_count
+    bu = bi.to_usize
+    batches[bu] = OsmArmyBatch3D {
+      mesh_id: mesh_ids[bu],
+      first_instance: mesh_offsets[bu],
+      instance_count: mesh_counts[bu],
+      albedo_tex: 0,
+      cast_shadows: 1,
+      double_sided: 0,
+      pad: StaticArray[U8, 2].zero()
+    }
+    bi += 1
+  end
+
+  if out_objs_ptr != nil out_objs_ptr.* = sim.out_objs end
+  if out_obj_count != nil out_obj_count.* = total_objs end
+  if out_batches_ptr != nil out_batches_ptr.* = sim.out_batches end
+  if out_batch_count != nil out_batch_count.* = bucket_count end
+end

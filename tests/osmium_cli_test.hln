@@ -1,0 +1,352 @@
+import fs
+import json
+import math
+import path
+import process
+import result
+import str
+import test as t
+
+import abi_verify
+import atlas
+import builder
+import bytes_io
+import mesh_3d
+import png_wav
+import release_gate
+import scene_2d
+import scene_3d
+
+def test_json_line_col_error_diagnostics() -> Void
+  bad = "{\n  \"name\": \"Test\",\n  \"zoom\": @bad\n}\n"
+  res = bytes_io.json_parse_text_with_context(bad, "bad_scene.osmium.json")
+  match res
+  when .ok(_)
+    t.fail("expected JSON parse error for invalid token")
+  when .err(msg)
+    t.assert(str.contains(msg, "bad_scene.osmium.json"), "includes file path")
+    t.assert(str.contains(msg, "line 3, column"), "includes line and column")
+    t.assert(str.contains(msg, "^"), "includes caret pointer")
+  end
+end
+
+def test_png_and_oatlas_roundtrip() -> Void
+  tmp = "build/test_cli_tmp"
+  _ = bytes_io.mkdir_p(tmp)
+
+  w: I32 = 4
+  h: I32 = 4
+  rgba = png_wav.rgba_buf_new(w, h)
+  png_wav.put_px(rgba, w, h, 0, 0, 255, 10, 20, 255)
+  png_wav.put_px(rgba, w, h, 1, 0, 40, 220, 60, 255)
+  png_wav.put_px(rgba, w, h, 2, 1, 10, 90, 250, 200)
+
+  png_p = path.join(tmp, "roundtrip.png")
+  match png_wav.write_png_file(png_p, w, h, rgba.as_slice)
+  when .err(e) t.fail("write_png_file failed: #{e}"); return
+  else end
+
+  match png_wav.read_png_file(png_p)
+  when .err(e) t.fail("read_png_file failed: #{e}"); return
+  when .ok(dec)
+    t.assert_eq_i64(dec.width.to_i64, 4, "PNG width")
+    t.assert_eq_i64(dec.height.to_i64, 4, "PNG height")
+    t.assert_eq_i64(dec.rgba[0].to_i64, 255, "R pixel")
+    t.assert_eq_i64(dec.rgba[1].to_i64, 10, "G pixel")
+    t.assert_eq_i64(dec.rgba[2].to_i64, 20, "B pixel")
+    t.assert_eq_i64(dec.rgba[3].to_i64, 255, "A pixel")
+    t.assert_eq_i64(dec.rgba[(1 * 4 + 2) * 4 + 2].to_i64, 250, "offset pixel B")
+  end
+
+  oat_p = path.join(tmp, "roundtrip.oatlas")
+  match atlas.slice_sheet_to_oatlas(png_p, oat_p, 2, 2, "cell", 0, false)
+  when .err(e) t.fail("slice_sheet_to_oatlas failed: #{e}"); return
+  else end
+
+  match atlas.read_oatlas(oat_p)
+  when .err(e) t.fail("read_oatlas failed: #{e}"); return
+  when .ok(pa)
+    t.assert_eq_i64(pa.width.to_i64, 4, "atlas width")
+    t.assert_eq_i64(pa.height.to_i64, 4, "atlas height")
+    t.assert_eq_i64(pa.regions.len.to_i64, 4, "4 sliced regions")
+    t.assert(pa.regions[0].name == "cell_0", "first region name")
+    t.assert(pa.regions[3].name == "cell_3", "last region name")
+  end
+end
+
+def test_glb_to_omesh_import_and_error_context() -> Void
+  tmp = "build/test_cli_tmp"
+  _ = bytes_io.mkdir_p(tmp)
+
+  # Build a valid minimal GLB with triangle positions + indices, omitting NORMAL to test auto-normal generation.
+  bw = bytes_io.ByteWriter.new()
+  bw.write_f32_le(0.0.to_f32); bw.write_f32_le(0.0.to_f32); bw.write_f32_le(0.0.to_f32)
+  bw.write_f32_le(1.0.to_f32); bw.write_f32_le(0.0.to_f32); bw.write_f32_le(0.0.to_f32)
+  bw.write_f32_le(0.0.to_f32); bw.write_f32_le(1.0.to_f32); bw.write_f32_le(0.0.to_f32)
+  bw.write_u16_le(0); bw.write_u16_le(1); bw.write_u16_le(2)
+  while (bw.len() % 4) != 0 bw.write_u8(0) end
+  bin_sl = bw.as_slice()
+
+  j_str = "{\"asset\":{\"version\":\"2.0\"},\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.0,0.5,0.25,1.0],\"metallicFactor\":0.8,\"roughnessFactor\":0.2}}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":0}]}]}"
+  jb = Array[U8].new()
+  ki: Usize = 0
+  while ki < j_str.len jb.push(j_str[ki]); ki += 1 end
+  while (jb.len % 4) != 0 jb.push(32) end
+
+  glb = bytes_io.ByteWriter.new()
+  total_len = (12 + 8 + jb.len + 8 + bin_sl.len).to_u32
+  glb.write_u32_le(0x46546C67)
+  glb.write_u32_le(2)
+  glb.write_u32_le(total_len)
+  glb.write_u32_le(jb.len.to_u32)
+  glb.write_u32_le(0x4E4F534A)
+  glb.write_bytes(jb.as_slice)
+  glb.write_u32_le(bin_sl.len.to_u32)
+  glb.write_u32_le(0x004E4942)
+  glb.write_bytes(bin_sl)
+
+  glb_p = path.join(tmp, "tri.glb")
+  omesh_p = path.join(tmp, "tri.omesh")
+  _ = bytes_io.write_bytes_checked(glb_p, glb.as_slice())
+
+  match mesh_3d.convert_glb_to_omesh(glb_p, omesh_p)
+  when .err(e) t.fail("convert_glb_to_omesh failed: #{e}"); return
+  when .ok(meta)
+    t.assert_eq_i64(json.obj_get_i64(meta, "vertices") ?? 0, 3, "3 vertices imported")
+    t.assert_eq_i64(json.obj_get_i64(meta, "indices") ?? 0, 3, "3 indices imported")
+  end
+
+  match bytes_io.read_bytes_checked(omesh_p)
+  when .err(e) t.fail("read omesh failed: #{e}")
+  when .ok(ob)
+    t.assert(String.from_bytes(ob.slice(0, 4).ptr, 4) == "ORMS", "ORMS magic written")
+  end
+
+  # Verify invalid GLB produces clear contextual error
+  bad_glb = path.join(tmp, "not_glb.glb")
+  _ = bytes_io.write_text_checked(bad_glb, "definitely not a binary glTF file at all!")
+  match mesh_3d.convert_glb_to_omesh(bad_glb, omesh_p)
+  when .ok(_) t.fail("expected error for invalid GLB magic")
+  when .err(emsg) t.assert(str.contains(emsg, "invalid magic"), "helpful GLB magic error")
+  end
+end
+
+def test_scene2d_and_scene3d_json_validation() -> Void
+  bad_tm = "{\"name\":\"BadTile\",\"entities\":[{\"name\":\"Tiles\",\"tilemap\":{\"cols\":4,\"rows\":2,\"tiles\":[1,2,3]}}]}"
+  match bytes_io.json_parse_text_with_context(bad_tm, "bad.osmium.json")
+  when .err(e) t.fail(e)
+  when .ok(v)
+    match scene_2d.parse_scene2d_json(v, "bad.osmium.json")
+    when .ok(_) t.fail("expected tile count validation error")
+    when .err(emsg)
+      t.assert(str.contains(emsg, "expected 8 tile IDs"), "contextual tile count mismatch message")
+      t.assert(str.contains(emsg, "Tiles"), "names offending entity")
+    end
+  end
+
+  bad_gen = "{\"mode\":\"3d\",\"entities\":[{\"name\":\"T0\",\"terrain3d\":{\"grid_size\":16,\"heights_generator\":\"mars_craters\"}}]}"
+  match bytes_io.json_parse_text_with_context(bad_gen, "bad3d.osmium.json")
+  when .err(e) t.fail(e)
+  when .ok(v)
+    match scene_3d.parse_scene3d_json(v, "bad3d.osmium.json")
+    when .ok(_) t.fail("expected terrain generator error")
+    when .err(emsg)
+      t.assert(str.contains(emsg, "mars_craters"), "includes bad generator name")
+    end
+  end
+end
+
+def test_abi_verify_live_repo_and_drift_detection() -> Void
+  root_res = bytes_io.find_repo_root()
+  match root_res
+  when .err(e)
+    t.fail("find_repo_root failed: #{e}")
+    return
+  when .ok(repo_root)
+    match abi_verify.verify_abi_json(repo_root)
+    when .err(e)
+      t.fail("live ABI v10 parity verification failed: #{e}")
+    when .ok(rep)
+      t.assert_eq_i64(json.obj_get_i64(rep, "abi_version") ?? 0, 10, "ABI v10")
+      t.assert_eq_i64(json.obj_get_i64(rep, "vtable_bytes") ?? 0, 1672, "vtable 1672 bytes")
+      t.assert_eq_i64(json.obj_get_i64(rep, "vtable_words_64") ?? 0, 209, "209 64-bit vtable words")
+      t.assert_eq_i64(json.obj_get_i64(rep, "vtable_fields") ?? 0, 210, "210 vtable fields")
+      t.assert_eq_i64(json.obj_get_i64(rep, "vtable_fn_slots") ?? 0, 208, "208 function slots")
+      t.assert((json.obj_get_i64(rep, "shared_structs") ?? 0) >= 75, "at least 75 shared structs verified")
+    end
+  end
+
+  # Synthetic minimal ABI pair to test drift detection
+  h_good = "@[repr(C)]\nstruct OsmiumVec2\n  x: F32\n  y: F32\nend\nstatic_assert(sizeof[OsmiumVec2]() == 8, \"8B\")\n\n" + \
+    "@[repr(C)]\nstruct OsmiumEngineApi\n  abi_version: U32\n  struct_size: U32\n  spawn_entity: (@[nogc] Fn(Ptr[Void]?, Ptr[U8]?) -> U64)?\n  destroy_entity: (@[nogc] Fn(Ptr[Void]?, U64) -> Void)?\nend\nstatic_assert(sizeof[OsmiumEngineApi]() == 24, \"24B\")\n"
+  cs_good = "[StructLayout(LayoutKind.Sequential)]\npublic struct Vec2\n{\n    public float X;\n    public float Y;\n}\n\n" + \
+    "[StructLayout(LayoutKind.Sequential)]\npublic unsafe struct NativeEngineApi\n{\n    public uint AbiVersion;\n    public uint StructSize;\n    public delegate* unmanaged[Cdecl]<nint, byte*, ulong> SpawnEntity;\n    public delegate* unmanaged[Cdecl]<nint, ulong, void> DestroyEntity;\n}\n"
+
+  match abi_verify.verify_abi_sources(h_good, cs_good)
+  when .err(e) t.fail("expected synthetic matching ABI to pass: #{e}")
+  else end
+
+  # 1. Vtable slot rename drift
+  cs_bad_slot = str.replace_all(cs_good, "SpawnEntity", "SpawnDifferentEntity")
+  match abi_verify.verify_abi_sources(h_good, cs_bad_slot)
+  when .ok(_) t.fail("expected ABI vtable slot name mismatch error")
+  when .err(msg)
+    t.assert(str.contains(msg, "slot 2"), "reports offending vtable slot index")
+    t.assert(str.contains(msg, "+8"), "reports exact byte offset +8")
+    t.assert(str.contains(msg, "spawn_entity"), "reports H field name")
+    t.assert(str.contains(msg, "SpawnDifferentEntity"), "reports C# field name")
+  end
+
+  # 2. Vtable field count drift
+  cs_extra_slot = str.replace_all(cs_good, "DestroyEntity;\n}", "DestroyEntity;\n    public delegate* unmanaged[Cdecl]<nint, void> ExtraSlot;\n}")
+  match abi_verify.verify_abi_sources(h_good, cs_extra_slot)
+  when .ok(_) t.fail("expected ABI vtable count mismatch error")
+  when .err(msg)
+    t.assert(str.contains(msg, "count mismatch"), "reports vtable field count mismatch")
+    t.assert(str.contains(msg, "ExtraSlot"), "names extra trailing C# field")
+  end
+
+  # 3. Shared struct size / field mismatch
+  cs_bad_struct = str.replace_all(cs_good, "public float Y;", "public double Y;")
+  match abi_verify.verify_abi_sources(h_good, cs_bad_struct)
+  when .ok(_) t.fail("expected shared struct byte size mismatch error")
+  when .err(msg)
+    t.assert(str.contains(msg, "OsmiumVec2 <-> Vec2"), "names mismatched H/C# struct pair")
+  end
+end
+
+def test_release_gate_clean_and_leak_detection() -> Void
+  tmp = path.join(fs.temp_dir(), "osmium_cli_gate_test_#{process.pid()}")
+  _ = fs.remove_all(tmp)
+  _ = bytes_io.mkdir_p(tmp)
+
+  clean_dir = path.join(tmp, "clean_pkg")
+  _ = bytes_io.mkdir_p(clean_dir)
+  _ = bytes_io.write_text_checked(path.join(clean_dir, "osmium.manifest.json"), "{\"scene\":\"scenes/arena.oscene\",\"backend\":\"vulkan\"}\n")
+
+  match release_gate.verify_release_artifact(clean_dir)
+  when .err(e)
+    _ = fs.remove_all(tmp)
+    t.fail("expected clean package directory to pass verify_release_artifact: #{e}")
+    return
+  else end
+
+  # Built-in pure-H scanner must permit standard GitHub Actions runner directories
+  ci_file = path.join(tmp, "ci_paths.txt")
+  ci_runner_u = release_gate.join_parts(["/ho", "me/", "runner/work/Osmium/app"])
+  ci_runner_w = release_gate.join_parts(["C:\\", "Us", "ers\\", "runneradmin\\work\\app"])
+  _ = bytes_io.write_text_checked(ci_file, "#{ci_runner_u}\n#{ci_runner_w}\n")
+  match release_gate.scan_artifact_pure_h(ci_file)
+  when .err(e)
+    _ = fs.remove_all(tmp)
+    t.fail("expected pure-H scanner to permit standard CI runner paths: #{e}")
+    return
+  else end
+
+  # 1. API token detection
+  tok_file = path.join(tmp, "leaked_tok.txt")
+  fake_tok = release_gate.join_parts(["gh", "p_"]) + "0123456789abcdef0123456789"
+  _ = bytes_io.write_text_checked(tok_file, "header\nauth=" + fake_tok + "\n")
+  match release_gate.scan_artifact_pure_h(tok_file)
+  when .ok(_)
+    _ = fs.remove_all(tmp)
+    t.fail("expected leaked GitHub token to be rejected")
+    return
+  when .err(msg)
+    t.assert(str.contains(msg, "SECRET"), "flags SECRET category for leaked token")
+  end
+
+  # 2. UTF-16LE local Windows user path embedded in binary payload
+  pe_file = path.join(tmp, "mock_win.dll")
+  bw = bytes_io.ByteWriter.new()
+  bw.write_u8(0x4D); bw.write_u8(0x5A); bw.write_zeros(16)
+  win_leak = release_gate.join_parts(["C:\\", "Us", "ers\\", "localdev\\source\\game.pdb"])
+  wi: Usize = 0
+  while wi < win_leak.len
+    bw.write_u8(win_leak[wi])
+    bw.write_u8(0)
+    wi += 1
+  end
+  bw.write_zeros(8)
+  _ = bytes_io.write_bytes_checked(pe_file, bw.as_slice())
+  match release_gate.scan_artifact_pure_h(pe_file)
+  when .ok(_)
+    _ = fs.remove_all(tmp)
+    t.fail("expected UTF-16LE Windows developer path to be rejected")
+    return
+  when .err(msg)
+    t.assert(str.contains(msg, "LOCAL_PATH"), "flags LOCAL_PATH for UTF-16LE Windows path")
+    t.assert(str.contains(msg, "utf16le"), "identifies utf16le encoding")
+  end
+
+  # 3. Proprietary third-party SDK marker inside a .tar.gz archive
+  bad_stage = path.join(tmp, "bad_stage")
+  _ = bytes_io.mkdir_p(bad_stage)
+  sdk_marker = release_gate.join_parts(["ls", "team", "client"]) + ".so"
+  _ = bytes_io.write_text_checked(path.join(bad_stage, "notes.txt"), "bundled " + sdk_marker + "\n")
+  bad_tgz = path.join(tmp, "bad_pkg.tar.gz")
+  _ = process.capture("tar", ["-czf", bad_tgz, "-C", tmp, "bad_stage"])
+  match release_gate.scan_artifact_pure_h(bad_tgz)
+  when .ok(_)
+    _ = fs.remove_all(tmp)
+    t.fail("expected .tar.gz archive with proprietary SDK marker to fail")
+    return
+  when .err(msg)
+    t.assert(str.contains(msg, "PROPRIETARY_SDK"), "flags PROPRIETARY_SDK inside extracted .tar.gz")
+  end
+
+  _ = fs.remove_all(tmp)
+end
+
+def test_build_script_and_sample_native_script_packaging() -> Void
+  root_res = bytes_io.find_repo_root()
+  repo_root = ""
+  match root_res
+  when .err(e)
+    t.fail("find_repo_root failed: #{e}")
+    return
+  when .ok(r) repo_root = r
+  end
+
+  tmp = path.join(fs.temp_dir(), "osmium_cli_script_test_#{process.pid()}")
+  _ = fs.remove_all(tmp)
+  sample_dir = path.join(tmp, "sample_game")
+  scripts_dir = path.join(sample_dir, "scripts")
+  out_dir = path.join(tmp, "out_pkg")
+  _ = bytes_io.mkdir_p(scripts_dir)
+  _ = bytes_io.mkdir_p(out_dir)
+
+  script_src = "@[export(\"osmium_script_init\")]\n@[nogc]\ndef game_init(eng: Ptr[Void]?, api: Ptr[Void]?) -> I32\n  _ = eng\n  _ = api\n  1\nend\n\n@[export(\"osmium_script_update\")]\n@[nogc]\ndef game_update(eng: Ptr[Void]?, api: Ptr[Void]?, dt: F32) -> Void\n  _ = eng\n  _ = api\n  _ = dt\nend\n"
+  main_script_p = path.join(scripts_dir, "main.hln")
+  _ = bytes_io.write_text_checked(main_script_p, script_src)
+
+  direct_out = path.join(tmp, "custom_gameplay" + builder.shared_lib_ext())
+  match builder.cmd_build_script(repo_root, main_script_p, direct_out)
+  when .err(e)
+    _ = fs.remove_all(tmp)
+    t.fail("cmd_build_script failed: #{e}")
+    return
+  when .ok(built_p)
+    t.assert(fs.is_file(built_p), "compiled shared library exists")
+    match bytes_io.read_bytes_checked(built_p)
+    when .err(e) t.fail("read compiled script lib failed: #{e}")
+    when .ok(raw) t.assert(raw.len > 64, "compiled shared library is non-empty")
+    end
+  end
+
+  match builder.resolve_sample_native_script(repo_root, sample_dir, out_dir)
+  when .err(e)
+    _ = fs.remove_all(tmp)
+    t.fail("resolve_sample_native_script failed: #{e}")
+    return
+  when .ok(ns_name)
+    t.assert(ns_name != "", "produced native_script filename")
+    t.assert(str.contains(ns_name, "main_script"), "named after main_script")
+    t.assert(fs.is_file(path.join(out_dir, ns_name)), "packaged native script exists in out_dir")
+  end
+
+  _ = fs.remove_all(tmp)
+end
+
+
+

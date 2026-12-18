@@ -1,0 +1,4119 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Double-precision 3D rigid body physics, terrain heightfield,
+# static triangle mesh, character controller, buoyancy, breakable constraints,
+# ballistics, and radial shockwave engine in @[nogc] H.
+
+import "math_3d"
+
+extern "C" def osm_p3d_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_p3d_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_p3d_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def osm_p3d_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_p3d_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def osm_p3d_fabs(x: F64) -> F64 = "fabs"
+
+extern "C" def osm_p3d_terrain_sample(
+  desc: Ptr[OsmiumTerrainChunk3D]?,
+  heights: Ptr[F32]?,
+  height_count: Usize,
+  local_x: F32,
+  local_z: F32
+) -> F32 = "osmium_h_terrain_sample_height"
+
+extern "C" def osm_p3d_ballistic_eval(
+  surface_type: U8,
+  cur_vel: F32,
+  mass_kg: F32,
+  is_dynamic: U8,
+  cur_dir_in: Ptr[OsmiumVec3]?,
+  normal_in: Ptr[OsmiumVec3]?,
+  out_vel_after: Ptr[F32]?,
+  out_impulse: Ptr[F32]?,
+  out_penetrated: Ptr[U8]?,
+  out_ricocheted: Ptr[U8]?,
+  out_next_dir: Ptr[OsmiumVec3]?
+) -> Void = "osmium_h_ballistic_eval_impact"
+
+extern "C" def osm_p3d_explosion_eval(
+  delta_in: Ptr[OsmiumVec3]?,
+  radius: F32,
+  peak_impulse: F32,
+  upward_lift: F32,
+  out_impulse: Ptr[OsmiumVec3]?
+) -> I32 = "osmium_h_explosion_body_impulse"
+
+# Shape types matching OsmiumShapeType3D
+const osm_p3d_shape_box: U8         = 0
+const osm_p3d_shape_sphere: U8      = 1
+const osm_p3d_shape_capsule: U8     = 2
+const osm_p3d_shape_convex_hull: U8 = 3
+const osm_p3d_shape_mesh: U8        = 4
+const osm_p3d_shape_heightfield: U8 = 5
+
+# Motion types matching OsmiumMotionType3D
+const osm_p3d_motion_static: U8    = 0
+const osm_p3d_motion_kinematic: U8 = 1
+const osm_p3d_motion_dynamic: U8   = 2
+
+# Constraint kinds matching OsmiumConstraintKind3D
+const osm_p3d_constr_fixed: U32   = 0
+const osm_p3d_constr_hinge: U32   = 1
+const osm_p3d_constr_cone: U32    = 2
+const osm_p3d_constr_six_dof: U32 = 3
+
+const osm_p3d_pi: F32 = 3.14159265.to_f32
+const osm_p3d_deg2rad: F32 = 0.0174532925.to_f32
+
+# C-ABI structs matching include/osmium/osmium_3d.h and osmium_world_ext.h
+@[repr(C)]
+struct OsmP3dDebugLine
+  a: OsmiumVec3d
+  b: OsmiumVec3d
+  color: OsmiumColorRgba8
+  pad: U32
+end
+
+@[repr(C)]
+struct OsmP3dRigidBody3D
+  shape: U8
+  motion_type: U8
+  is_trigger: U8
+  use_ccd: U8
+  lock_rot_x: U8
+  lock_rot_y: U8
+  lock_rot_z: U8
+  surface_type: U8
+  half_extents: OsmiumVec3
+  radius: F32
+  height: F32
+  mass: F32
+  friction: F32
+  restitution: F32
+  linear_damping: F32
+  angular_damping: F32
+  layer_mask: U32
+end
+
+@[repr(C)]
+struct OsmP3dCharacter3D
+  radius: F32
+  height: F32
+  max_slope_deg: F32
+  step_up: F32
+  gravity_scale: F32
+  ground_normal: OsmiumVec3
+  velocity: OsmiumVec3
+  is_grounded: U8
+  is_crouching: U8
+  reserved: StaticArray[U8, 2]
+end
+
+@[repr(C)]
+struct OsmP3dWaterVolume3D
+  surface_y: F64
+  half_extents: OsmiumVec3
+  buoyancy: F32
+  linear_drag: F32
+  angular_drag: F32
+  flow_velocity: OsmiumVec3
+  enabled: U32
+end
+
+@[repr(C)]
+struct OsmP3dConstraint3DDesc
+  entity_a: U64
+  entity_b: U64
+  local_anchor_a: OsmiumVec3
+  local_anchor_b: OsmiumVec3
+  kind: U32
+  break_force: F32
+  break_torque: F32
+  flags: U32
+end
+
+@[repr(C)]
+struct OsmP3dCollisionEvent3D
+  entity_a: U64
+  entity_b: U64
+  contact_point: OsmiumVec3d
+  normal: OsmiumVec3
+  impulse: F32
+  is_trigger: U8
+  is_exit: U8
+  is_break: U8
+  surface_type: U8
+  pad: U32
+end
+
+@[repr(C)]
+struct OsmP3dRaycastHit3D
+  entity: U64
+  point: OsmiumVec3d
+  normal: OsmiumVec3
+  distance: F32
+  fraction: F32
+  hit: U8
+  is_trigger: U8
+  surface_type: U8
+  reserved: U8
+end
+
+@[repr(C)]
+struct OsmP3dBallisticHit3D
+  entity: U64
+  point: OsmiumVec3d
+  normal: OsmiumVec3
+  distance: F32
+  remaining_velocity: F32
+  impulse_applied: F32
+  surface_type: U8
+  penetrated: U8
+  ricocheted: U8
+  limb_zone: U8
+  reserved: U32
+end
+
+@[repr(C)]
+struct OsmP3dExplosionDesc3D
+  center: OsmiumVec3d
+  radius: F32
+  peak_impulse: F32
+  upward_lift: F32
+  break_constraint_radius: F32
+  layer_mask: U32
+  affect_ragdolls: U8
+  affect_vehicles: U8
+  reserved: StaticArray[U8, 2]
+end
+
+static_assert(sizeof[OsmP3dDebugLine]() == 56, "OsmP3dDebugLine must be 56 bytes")
+static_assert(sizeof[OsmP3dRigidBody3D]() == 52, "OsmP3dRigidBody3D must be 52 bytes")
+static_assert(sizeof[OsmP3dCharacter3D]() == 48, "OsmP3dCharacter3D must be 48 bytes")
+static_assert(sizeof[OsmP3dWaterVolume3D]() == 48, "OsmP3dWaterVolume3D must be 48 bytes")
+static_assert(sizeof[OsmP3dConstraint3DDesc]() == 56, "OsmP3dConstraint3DDesc must be 56 bytes")
+static_assert(sizeof[OsmP3dCollisionEvent3D]() == 64, "OsmP3dCollisionEvent3D must be 64 bytes")
+static_assert(sizeof[OsmP3dRaycastHit3D]() == 56, "OsmP3dRaycastHit3D must be 56 bytes")
+static_assert(sizeof[OsmP3dBallisticHit3D]() == 64, "OsmP3dBallisticHit3D must be 64 bytes")
+static_assert(sizeof[OsmP3dExplosionDesc3D]() == 48, "OsmP3dExplosionDesc3D must be 48 bytes")
+
+type OsmP3dEventFn = @[nogc] Fn(Ptr[OsmP3dCollisionEvent3D], Ptr[Void]?) -> Void
+
+# Internal triangle entry for static mesh colliders
+struct OsmP3dTri
+  p0: OsmiumVec3
+  p1: OsmiumVec3
+  p2: OsmiumVec3
+  normal: OsmiumVec3
+  bmin: OsmiumVec3
+  bmax: OsmiumVec3
+end
+
+struct OsmP3dBody
+  body_id: U32
+  alive: U8
+  is_subbody: U8
+  shape: U8
+  motion_type: U8
+  is_trigger: U8
+  surface_type: U8
+  limb_zone: U8
+  lock_rot_x: U8
+  lock_rot_y: U8
+  lock_rot_z: U8
+  pad0: U8
+  pad1: U8
+  owner_entity: U64
+  collision_group: U32
+  layer_mask: U32
+  pos: OsmiumVec3d
+  rot: OsmiumQuat
+  scale: OsmiumVec3
+  half_extents: OsmiumVec3
+  radius: F32
+  half_cyl: F32
+  mass: F32
+  inv_mass: F32
+  inv_inertia: OsmiumVec3
+  friction: F32
+  restitution: F32
+  linear_damping: F32
+  angular_damping: F32
+  lin_vel: OsmiumVec3
+  ang_vel: OsmiumVec3
+  force_acc: OsmiumVec3
+  torque_acc: OsmiumVec3
+  aabb_min: OsmiumVec3d
+  aabb_max: OsmiumVec3d
+  tris: Ptr[OsmP3dTri]?
+  tri_count: U32
+  hf_heights: Ptr[F32]?
+  hf_count: U32
+  hf_desc: OsmiumTerrainChunk3D
+  raw_rb: OsmP3dRigidBody3D
+  recent_impulse: F32
+  recent_imp_dir: OsmiumVec3
+end
+
+struct OsmP3dCharEntry
+  entity: U64
+  pos: OsmiumVec3d
+  vel: OsmiumVec3
+  desc: OsmP3dCharacter3D
+  alive: U8
+  has_crouch: U8
+  pad0: U8
+  pad1: U8
+end
+
+struct OsmP3dWaterEntry
+  entity: U64
+  tx: OsmiumTransform3D
+  desc: OsmP3dWaterVolume3D
+  alive: U8
+  pad: StaticArray[U8, 7]
+end
+
+struct OsmP3dConstraint
+  id: U32
+  alive: U8
+  broken: U8
+  is_subbody: U8
+  pad0: U8
+  body_id_a: U32
+  body_id_b: U32
+  desc: OsmP3dConstraint3DDesc
+  anchor_a: OsmiumVec3
+  anchor_b: OsmiumVec3
+  rel_rot0: OsmiumQuat
+  max_dist: F32
+  accum_pos_imp: F32
+  accum_rot_imp: F32
+end
+
+struct OsmP3dContact
+  idx_a: U32
+  idx_b: U32
+  point: OsmiumVec3d
+  normal: OsmiumVec3
+  depth: F32
+  bias: F32
+  jn_accum: F32
+  jt_accum: F32
+  is_trigger: U8
+  surface_type: U8
+  pad0: U8
+  pad1: U8
+end
+
+struct OsmP3dPairRec
+  key: U64
+  ev: OsmP3dCollisionEvent3D
+end
+
+struct OsmP3dRayInternal
+  hit: U8
+  is_trigger: U8
+  surface_type: U8
+  limb_zone: U8
+  body_idx: U32
+  body_id: U32
+  entity: U64
+  point: OsmiumVec3d
+  normal: OsmiumVec3
+  distance: F32
+  fraction: F32
+end
+
+struct OsmP3dImpulseRec
+  entity: U64
+  max_imp: F32
+  dir: OsmiumVec3
+end
+
+struct OsmiumPhysicsWorld3D
+  gravity: OsmiumVec3
+  next_body_id: U32
+  next_constraint_id: U32
+  broken_constraints_count: U32
+  alive_body_count: U32
+
+  bodies: Ptr[OsmP3dBody]?
+  body_len: U32
+  body_cap: U32
+
+  chars: Ptr[OsmP3dCharEntry]?
+  char_len: U32
+  char_cap: U32
+
+  waters: Ptr[OsmP3dWaterEntry]?
+  water_len: U32
+  water_cap: U32
+
+  constraints: Ptr[OsmP3dConstraint]?
+  constraint_len: U32
+  constraint_cap: U32
+
+  contacts: Ptr[OsmP3dContact]?
+  contact_len: U32
+  contact_cap: U32
+
+  prev_pairs: Ptr[OsmP3dPairRec]?
+  prev_pair_len: U32
+  prev_pair_cap: U32
+
+  curr_pairs: Ptr[OsmP3dPairRec]?
+  curr_pair_len: U32
+  curr_pair_cap: U32
+
+  pending_events: Ptr[OsmP3dCollisionEvent3D]?
+  pending_len: U32
+  pending_cap: U32
+
+  recent_impulses: Ptr[OsmP3dImpulseRec]?
+  recent_imp_len: U32
+  recent_imp_cap: U32
+end
+
+# ---------------------------------------------------------------------------
+# Vector / Quaternion Helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_p3d_v3(x: F32, y: F32, z: F32) -> OsmiumVec3
+  OsmiumVec3 { x: x, y: y, z: z }
+end
+
+@[nogc]
+def osm_p3d_v3_add(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+def osm_p3d_v3_sub(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+def osm_p3d_v3_scale(a: OsmiumVec3, s: F32) -> OsmiumVec3
+  OsmiumVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+def osm_p3d_v3_len(a: OsmiumVec3) -> F32
+  osm_sqrtf(a.x * a.x + a.y * a.y + a.z * a.z)
+end
+
+@[nogc]
+def osm_p3d_q_conj(q: OsmiumQuat) -> OsmiumQuat
+  OsmiumQuat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+end
+
+@[nogc]
+def osm_p3d_q_inv_rot(q: OsmiumQuat, v: OsmiumVec3) -> OsmiumVec3
+  osm_quat_rotate_vec3(osm_p3d_q_conj(q), v)
+end
+
+@[nogc]
+def osm_p3d_f64_min(a: F64, b: F64) -> F64
+  if a < b return a end
+  b
+end
+
+@[nogc]
+def osm_p3d_f64_max(a: F64, b: F64) -> F64
+  if a > b return a end
+  b
+end
+
+@[nogc]
+def osm_p3d_pair_key(a: U32, b: U32) -> U64
+  lo = a
+  hi = b
+  if lo > hi
+    tmp = lo
+    lo = hi
+    hi = tmp
+  end
+  (lo.to_u64 << 32) | hi.to_u64
+end
+
+@[nogc]
+def osm_p3d_world_inv_inertia_vec(b: Ptr[OsmP3dBody], world_v: OsmiumVec3) -> OsmiumVec3
+  loc = osm_p3d_q_inv_rot(b.rot, world_v)
+  scaled = OsmiumVec3 {
+    x: loc.x * b.inv_inertia.x,
+    y: loc.y * b.inv_inertia.y,
+    z: loc.z * b.inv_inertia.z
+  }
+  res = osm_quat_rotate_vec3(b.rot, scaled)
+  if b.lock_rot_x != 0 res.x = 0.0.to_f32 end
+  if b.lock_rot_y != 0 res.y = 0.0.to_f32 end
+  if b.lock_rot_z != 0 res.z = 0.0.to_f32 end
+  res
+end
+
+@[nogc]
+def osm_p3d_update_aabb(b: Ptr[OsmP3dBody]) -> Void
+  if b.shape == osm_p3d_shape_sphere
+    r = b.radius.to_f64
+    b.aabb_min = OsmiumVec3d { x: b.pos.x - r, y: b.pos.y - r, z: b.pos.z - r }
+    b.aabb_max = OsmiumVec3d { x: b.pos.x + r, y: b.pos.y + r, z: b.pos.z + r }
+    return
+  end
+  if b.shape == osm_p3d_shape_capsule
+    axis = osm_quat_rotate_vec3(b.rot, osm_p3d_v3(0.0.to_f32, b.half_cyl, 0.0.to_f32))
+    ex = (osm_fabsf(axis.x) + b.radius).to_f64
+    ey = (osm_fabsf(axis.y) + b.radius).to_f64
+    ez = (osm_fabsf(axis.z) + b.radius).to_f64
+    b.aabb_min = OsmiumVec3d { x: b.pos.x - ex, y: b.pos.y - ey, z: b.pos.z - ez }
+    b.aabb_max = OsmiumVec3d { x: b.pos.x + ex, y: b.pos.y + ey, z: b.pos.z + ez }
+    return
+  end
+  if b.shape == osm_p3d_shape_heightfield
+    n = b.hf_desc.grid_size
+    cm = osm_f32_max(b.hf_desc.cell_meters, 0.1.to_f32)
+    hs = ((n - 1).to_f32 * cm * 0.5.to_f32).to_f64
+    hy_lo = b.half_extents.x.to_f64
+    hy_hi = b.half_extents.y.to_f64
+    b.aabb_min = OsmiumVec3d { x: b.pos.x - hs, y: b.pos.y + hy_lo - 1.0, z: b.pos.z - hs }
+    b.aabb_max = OsmiumVec3d { x: b.pos.x + hs, y: b.pos.y + hy_hi + 1.0, z: b.pos.z + hs }
+    return
+  end
+  if b.shape == osm_p3d_shape_mesh
+    # For static mesh, half_extents holds center offset in scale, or we transform 8 corners of [raw_min..raw_max]
+    # We store local min in scale and local max in half_extents for MESH shape
+    lmin = b.scale
+    lmax = b.half_extents
+    first: U8 = 1
+    mn = OsmiumVec3d.zero()
+    mx = OsmiumVec3d.zero()
+    ci: U32 = 0
+    while ci < 8
+      cx = lmin.x
+      if (ci & 1) != 0 cx = lmax.x end
+      cy = lmin.y
+      if (ci & 2) != 0 cy = lmax.y end
+      cz = lmin.z
+      if (ci & 4) != 0 cz = lmax.z end
+      rw = osm_quat_rotate_vec3(b.rot, osm_p3d_v3(cx, cy, cz))
+      wx = b.pos.x + rw.x.to_f64
+      wy = b.pos.y + rw.y.to_f64
+      wz = b.pos.z + rw.z.to_f64
+      if first != 0
+        mn = OsmiumVec3d { x: wx, y: wy, z: wz }
+        mx = OsmiumVec3d { x: wx, y: wy, z: wz }
+        first = 0
+      else
+        mn.x = osm_p3d_f64_min(mn.x, wx)
+        mn.y = osm_p3d_f64_min(mn.y, wy)
+        mn.z = osm_p3d_f64_min(mn.z, wz)
+        mx.x = osm_p3d_f64_max(mx.x, wx)
+        mx.y = osm_p3d_f64_max(mx.y, wy)
+        mx.z = osm_p3d_f64_max(mx.z, wz)
+      end
+      ci += 1
+    end
+    b.aabb_min = OsmiumVec3d { x: mn.x - 0.02, y: mn.y - 0.02, z: mn.z - 0.02 }
+    b.aabb_max = OsmiumVec3d { x: mx.x + 0.02, y: mx.y + 0.02, z: mx.z + 0.02 }
+    return
+  end
+  # BOX / CONVEX_HULL OBB extents
+  ax = osm_quat_rotate_vec3(b.rot, osm_p3d_v3(b.half_extents.x, 0.0.to_f32, 0.0.to_f32))
+  ay = osm_quat_rotate_vec3(b.rot, osm_p3d_v3(0.0.to_f32, b.half_extents.y, 0.0.to_f32))
+  az = osm_quat_rotate_vec3(b.rot, osm_p3d_v3(0.0.to_f32, 0.0.to_f32, b.half_extents.z))
+  ex = (osm_fabsf(ax.x) + osm_fabsf(ay.x) + osm_fabsf(az.x)).to_f64
+  ey = (osm_fabsf(ax.y) + osm_fabsf(ay.y) + osm_fabsf(az.y)).to_f64
+  ez = (osm_fabsf(ax.z) + osm_fabsf(ay.z) + osm_fabsf(az.z)).to_f64
+  b.aabb_min = OsmiumVec3d { x: b.pos.x - ex, y: b.pos.y - ey, z: b.pos.z - ez }
+  b.aabb_max = OsmiumVec3d { x: b.pos.x + ex, y: b.pos.y + ey, z: b.pos.z + ez }
+end
+
+@[nogc]
+def osm_p3d_aabb_overlap(a: Ptr[OsmP3dBody], b: Ptr[OsmP3dBody]) -> Bool
+  if a.aabb_max.x < b.aabb_min.x or a.aabb_min.x > b.aabb_max.x return false end
+  if a.aabb_max.y < b.aabb_min.y or a.aabb_min.y > b.aabb_max.y return false end
+  if a.aabb_max.z < b.aabb_min.z or a.aabb_min.z > b.aabb_max.z return false end
+  true
+end
+
+# ---------------------------------------------------------------------------
+# Dynamic Buffer Helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_p3d_free_body_payload(b: Ptr[OsmP3dBody]) -> Void
+  if b.tris != nil
+    osm_p3d_free(bitcast[Ptr[U8]?](b.tris))
+    b.tris = nil
+    b.tri_count = 0
+  end
+  if b.hf_heights != nil
+    osm_p3d_free(bitcast[Ptr[U8]?](b.hf_heights))
+    b.hf_heights = nil
+    b.hf_count = 0
+  end
+end
+
+@[nogc]
+def osm_p3d_find_entity_body(w: Ptr[OsmiumPhysicsWorld3D], entity: U64) -> I32
+  if entity == 0 or w.bodies == nil return -1 end
+  bs_opt = w.bodies
+  if bs_opt == nil return -1 end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  i: U32 = 0
+  while i < w.body_len
+    iu = i.to_usize
+    if bs[iu].alive != 0 and bs[iu].is_subbody == 0 and bs[iu].owner_entity == entity
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def osm_p3d_find_body_id(w: Ptr[OsmiumPhysicsWorld3D], bid: U32) -> I32
+  if bid == 0 or w.bodies == nil return -1 end
+  bs_opt = w.bodies
+  if bs_opt == nil return -1 end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  i: U32 = 0
+  while i < w.body_len
+    iu = i.to_usize
+    if bs[iu].alive != 0 and bs[iu].body_id == bid
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def osm_p3d_alloc_body_slot(w: Ptr[OsmiumPhysicsWorld3D]) -> I32
+  if w.bodies != nil
+    bs_opt = w.bodies
+    if bs_opt != nil
+      bs: Ptr[OsmP3dBody] = bs_opt
+      i: U32 = 0
+      while i < w.body_len
+        if bs[i.to_usize].alive == 0
+          return i.to_i32
+        end
+        i += 1
+      end
+    end
+  end
+  if w.body_len >= w.body_cap
+    ncap = w.body_cap * 2
+    if ncap < 64 ncap = 64 end
+    np = osm_p3d_realloc(bitcast[Ptr[U8]?](w.bodies), ncap.to_usize * sizeof[OsmP3dBody]())
+    if np == nil return -1 end
+    w.bodies = bitcast[Ptr[OsmP3dBody]](np)
+    w.body_cap = ncap
+  end
+  idx = w.body_len
+  w.body_len = w.body_len + 1
+  idx.to_i32
+end
+
+@[nogc]
+def osm_p3d_push_contact(w: Ptr[OsmiumPhysicsWorld3D], c: OsmP3dContact) -> Void
+  if w.contact_len >= w.contact_cap
+    ncap = w.contact_cap * 2
+    if ncap < 128 ncap = 128 end
+    np = osm_p3d_realloc(bitcast[Ptr[U8]?](w.contacts), ncap.to_usize * sizeof[OsmP3dContact]())
+    if np == nil return end
+    w.contacts = bitcast[Ptr[OsmP3dContact]](np)
+    w.contact_cap = ncap
+  end
+  cs_opt = w.contacts
+  if cs_opt == nil return end
+  cs: Ptr[OsmP3dContact] = cs_opt
+  cs[w.contact_len.to_usize] = c
+  w.contact_len = w.contact_len + 1
+end
+
+@[nogc]
+def osm_p3d_push_event(w: Ptr[OsmiumPhysicsWorld3D], ev: OsmP3dCollisionEvent3D) -> Void
+  if w.pending_len >= w.pending_cap
+    ncap = w.pending_cap * 2
+    if ncap < 64 ncap = 64 end
+    np = osm_p3d_realloc(bitcast[Ptr[U8]?](w.pending_events), ncap.to_usize * sizeof[OsmP3dCollisionEvent3D]())
+    if np == nil return end
+    w.pending_events = bitcast[Ptr[OsmP3dCollisionEvent3D]](np)
+    w.pending_cap = ncap
+  end
+  es_opt = w.pending_events
+  if es_opt == nil return end
+  es: Ptr[OsmP3dCollisionEvent3D] = es_opt
+  es[w.pending_len.to_usize] = ev
+  w.pending_len = w.pending_len + 1
+end
+
+@[nogc]
+def osm_p3d_record_curr_pair(w: Ptr[OsmiumPhysicsWorld3D], key: U64, ev: OsmP3dCollisionEvent3D) -> Bool
+  # Returns true if newly inserted this step
+  if w.curr_pairs != nil
+    cp_opt = w.curr_pairs
+    if cp_opt != nil
+      cp: Ptr[OsmP3dPairRec] = cp_opt
+      i: U32 = 0
+      while i < w.curr_pair_len
+        if cp[i.to_usize].key == key
+          if ev.impulse > cp[i.to_usize].ev.impulse
+            cp[i.to_usize].ev = ev
+          end
+          return false
+        end
+        i += 1
+      end
+    end
+  end
+  if w.curr_pair_len >= w.curr_pair_cap
+    ncap = w.curr_pair_cap * 2
+    if ncap < 64 ncap = 64 end
+    np = osm_p3d_realloc(bitcast[Ptr[U8]?](w.curr_pairs), ncap.to_usize * sizeof[OsmP3dPairRec]())
+    if np == nil return false end
+    w.curr_pairs = bitcast[Ptr[OsmP3dPairRec]](np)
+    w.curr_pair_cap = ncap
+  end
+  cp2_opt = w.curr_pairs
+  if cp2_opt == nil return false end
+  cp2: Ptr[OsmP3dPairRec] = cp2_opt
+  cp2[w.curr_pair_len.to_usize] = OsmP3dPairRec { key: key, ev: ev }
+  w.curr_pair_len = w.curr_pair_len + 1
+  true
+end
+
+@[nogc]
+def osm_p3d_has_prev_pair(w: Ptr[OsmiumPhysicsWorld3D], key: U64) -> Bool
+  pp_opt = w.prev_pairs
+  if pp_opt == nil return false end
+  pp: Ptr[OsmP3dPairRec] = pp_opt
+  i: U32 = 0
+  while i < w.prev_pair_len
+    if pp[i.to_usize].key == key return true end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def osm_p3d_has_curr_pair(w: Ptr[OsmiumPhysicsWorld3D], key: U64) -> Bool
+  cp_opt = w.curr_pairs
+  if cp_opt == nil return false end
+  cp: Ptr[OsmP3dPairRec] = cp_opt
+  i: U32 = 0
+  while i < w.curr_pair_len
+    if cp[i.to_usize].key == key return true end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def osm_p3d_record_entity_impulse(w: Ptr[OsmiumPhysicsWorld3D], entity: U64, imp: F32, dir: OsmiumVec3) -> Void
+  if entity == 0 or imp <= 0.0.to_f32 return end
+  if w.recent_impulses != nil
+    rp_opt = w.recent_impulses
+    if rp_opt != nil
+      rp: Ptr[OsmP3dImpulseRec] = rp_opt
+      i: U32 = 0
+      while i < w.recent_imp_len
+        if rp[i.to_usize].entity == entity
+          if imp > rp[i.to_usize].max_imp
+            rp[i.to_usize].max_imp = imp
+            rp[i.to_usize].dir = dir
+          end
+          return
+        end
+        i += 1
+      end
+    end
+  end
+  if w.recent_imp_len >= w.recent_imp_cap
+    ncap = w.recent_imp_cap * 2
+    if ncap < 32 ncap = 32 end
+    np = osm_p3d_realloc(bitcast[Ptr[U8]?](w.recent_impulses), ncap.to_usize * sizeof[OsmP3dImpulseRec]())
+    if np == nil return end
+    w.recent_impulses = bitcast[Ptr[OsmP3dImpulseRec]](np)
+    w.recent_imp_cap = ncap
+  end
+  rp2_opt = w.recent_impulses
+  if rp2_opt == nil return end
+  rp2: Ptr[OsmP3dImpulseRec] = rp2_opt
+  rp2[w.recent_imp_len.to_usize] = OsmP3dImpulseRec { entity: entity, max_imp: imp, dir: dir }
+  w.recent_imp_len = w.recent_imp_len + 1
+end
+
+# ---------------------------------------------------------------------------
+# Heightfield Sampling & Normal
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_p3d_hf_sample_world(b: Ptr[OsmP3dBody], wx: F64, wz: F64, out_y: Ptr[F64], out_n: Ptr[OsmiumVec3]) -> Bool
+  if b.hf_heights == nil or b.hf_desc.grid_size < 2 return false end
+  n = b.hf_desc.grid_size
+  cm = osm_f32_max(b.hf_desc.cell_meters, 0.1.to_f32)
+  half_span = (n - 1).to_f32 * cm * 0.5.to_f32
+  lx = (wx - b.pos.x).to_f32
+  lz = (wz - b.pos.z).to_f32
+  if lx < -half_span or lx > half_span or lz < -half_span or lz > half_span
+    return false
+  end
+  h = osm_p3d_terrain_sample(&b.hf_desc, b.hf_heights, b.hf_count.to_usize, lx, lz)
+  out_y.* = b.pos.y + h.to_f64
+  eps = osm_f32_max(0.05.to_f32, cm * 0.25.to_f32)
+  hL = osm_p3d_terrain_sample(&b.hf_desc, b.hf_heights, b.hf_count.to_usize, lx - eps, lz)
+  hR = osm_p3d_terrain_sample(&b.hf_desc, b.hf_heights, b.hf_count.to_usize, lx + eps, lz)
+  hD = osm_p3d_terrain_sample(&b.hf_desc, b.hf_heights, b.hf_count.to_usize, lx, lz - eps)
+  hU = osm_p3d_terrain_sample(&b.hf_desc, b.hf_heights, b.hf_count.to_usize, lx, lz + eps)
+  out_n.* = osm_vec3_normalize(osm_p3d_v3(hL - hR, 2.0.to_f32 * eps, hD - hU), osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  true
+end
+
+# ---------------------------------------------------------------------------
+# Geometry Primitives (Closest Point on Triangle / Segment, Ray Tests)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_p3d_closest_pt_tri(p: OsmiumVec3, a: OsmiumVec3, b: OsmiumVec3, c: OsmiumVec3) -> OsmiumVec3
+  ab = osm_p3d_v3_sub(b, a)
+  ac = osm_p3d_v3_sub(c, a)
+  ap = osm_p3d_v3_sub(p, a)
+  d1 = osm_vec3_dot(ab, ap)
+  d2 = osm_vec3_dot(ac, ap)
+  if d1 <= 0.0.to_f32 and d2 <= 0.0.to_f32 return a end
+
+  bp = osm_p3d_v3_sub(p, b)
+  d3 = osm_vec3_dot(ab, bp)
+  d4 = osm_vec3_dot(ac, bp)
+  if d3 >= 0.0.to_f32 and d4 <= d3 return b end
+
+  vc = d1 * d4 - d3 * d2
+  if vc <= 0.0.to_f32 and d1 >= 0.0.to_f32 and d3 <= 0.0.to_f32
+    v = d1 / (d1 - d3)
+    return osm_p3d_v3_add(a, osm_p3d_v3_scale(ab, v))
+  end
+
+  cp = osm_p3d_v3_sub(p, c)
+  d5 = osm_vec3_dot(ab, cp)
+  d6 = osm_vec3_dot(ac, cp)
+  if d6 >= 0.0.to_f32 and d5 <= d6 return c end
+
+  vb = d5 * d2 - d1 * d6
+  if vb <= 0.0.to_f32 and d2 >= 0.0.to_f32 and d6 <= 0.0.to_f32
+    w = d2 / (d2 - d6)
+    return osm_p3d_v3_add(a, osm_p3d_v3_scale(ac, w))
+  end
+
+  va = d3 * d6 - d5 * d4
+  if va <= 0.0.to_f32 and (d4 - d3) >= 0.0.to_f32 and (d5 - d6) >= 0.0.to_f32
+    w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+    return osm_p3d_v3_add(b, osm_p3d_v3_scale(osm_p3d_v3_sub(c, b), w))
+  end
+
+  denom = 1.0.to_f32 / (va + vb + vc)
+  v2 = vb * denom
+  w2 = vc * denom
+  osm_p3d_v3_add(a, osm_p3d_v3_add(osm_p3d_v3_scale(ab, v2), osm_p3d_v3_scale(ac, w2)))
+end
+
+@[nogc]
+def osm_p3d_closest_pts_seg_seg(
+  p1: OsmiumVec3, q1: OsmiumVec3,
+  p2: OsmiumVec3, q2: OsmiumVec3,
+  out_c1: Ptr[OsmiumVec3], out_c2: Ptr[OsmiumVec3]
+) -> Void
+  d1 = osm_p3d_v3_sub(q1, p1)
+  d2 = osm_p3d_v3_sub(q2, p2)
+  r = osm_p3d_v3_sub(p1, p2)
+  a = osm_vec3_dot(d1, d1)
+  e = osm_vec3_dot(d2, d2)
+  f = osm_vec3_dot(d2, r)
+  s: F32 = 0.0.to_f32
+  t: F32 = 0.0.to_f32
+  eps = 0.000001.to_f32
+  if a <= eps and e <= eps
+    out_c1.* = p1
+    out_c2.* = p2
+    return
+  end
+  if a <= eps
+    t = osm_f32_clamp(f / e, 0.0.to_f32, 1.0.to_f32)
+  else
+    c = osm_vec3_dot(d1, r)
+    if e <= eps
+      s = osm_f32_clamp(-c / a, 0.0.to_f32, 1.0.to_f32)
+    else
+      b = osm_vec3_dot(d1, d2)
+      denom = a * e - b * b
+      if denom != 0.0.to_f32
+        s = osm_f32_clamp((b * f - c * e) / denom, 0.0.to_f32, 1.0.to_f32)
+      else
+        s = 0.0.to_f32
+      end
+      t = (b * s + f) / e
+      if t < 0.0.to_f32
+        t = 0.0.to_f32
+        s = osm_f32_clamp(-c / a, 0.0.to_f32, 1.0.to_f32)
+      elsif t > 1.0.to_f32
+        t = 1.0.to_f32
+        s = osm_f32_clamp((b - c) / a, 0.0.to_f32, 1.0.to_f32)
+      end
+    end
+  end
+  out_c1.* = osm_p3d_v3_add(p1, osm_p3d_v3_scale(d1, s))
+  out_c2.* = osm_p3d_v3_add(p2, osm_p3d_v3_scale(d2, t))
+end
+
+# Ray vs double-precision AABB
+@[nogc]
+def osm_p3d_ray_aabb_d(
+  o: OsmiumVec3d, d: OsmiumVec3,
+  mn: OsmiumVec3d, mx: OsmiumVec3d,
+  max_dist: F32, out_tmin: Ptr[F32], out_tmax: Ptr[F32]
+) -> Bool
+  tmin: F64 = 0.0
+  tmax: F64 = max_dist.to_f64
+  # X
+  if osm_fabsf(d.x) < 0.000001.to_f32
+    if o.x < mn.x or o.x > mx.x return false end
+  else
+    inv = 1.0 / d.x.to_f64
+    t1 = (mn.x - o.x) * inv
+    t2 = (mx.x - o.x) * inv
+    if t1 > t2 tmp = t1; t1 = t2; t2 = tmp end
+    tmin = osm_p3d_f64_max(tmin, t1)
+    tmax = osm_p3d_f64_min(tmax, t2)
+    if tmin > tmax return false end
+  end
+  # Y
+  if osm_fabsf(d.y) < 0.000001.to_f32
+    if o.y < mn.y or o.y > mx.y return false end
+  else
+    inv = 1.0 / d.y.to_f64
+    t1 = (mn.y - o.y) * inv
+    t2 = (mx.y - o.y) * inv
+    if t1 > t2 tmp = t1; t1 = t2; t2 = tmp end
+    tmin = osm_p3d_f64_max(tmin, t1)
+    tmax = osm_p3d_f64_min(tmax, t2)
+    if tmin > tmax return false end
+  end
+  # Z
+  if osm_fabsf(d.z) < 0.000001.to_f32
+    if o.z < mn.z or o.z > mx.z return false end
+  else
+    inv = 1.0 / d.z.to_f64
+    t1 = (mn.z - o.z) * inv
+    t2 = (mx.z - o.z) * inv
+    if t1 > t2 tmp = t1; t1 = t2; t2 = tmp end
+    tmin = osm_p3d_f64_max(tmin, t1)
+    tmax = osm_p3d_f64_min(tmax, t2)
+    if tmin > tmax return false end
+  end
+  out_tmin.* = tmin.to_f32
+  out_tmax.* = tmax.to_f32
+  true
+end
+
+# Ray vs local box [-he, +he]
+@[nogc]
+def osm_p3d_ray_box_local(
+  o: OsmiumVec3, d: OsmiumVec3, he: OsmiumVec3,
+  max_dist: F32, out_t: Ptr[F32], out_n: Ptr[OsmiumVec3]
+) -> Bool
+  tmin: F32 = 0.0.to_f32
+  tmax = max_dist
+  n_hit = osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  # X slab
+  if osm_fabsf(d.x) < 0.000001.to_f32
+    if o.x < -he.x or o.x > he.x return false end
+  else
+    inv = 1.0.to_f32 / d.x
+    t1 = (-he.x - o.x) * inv
+    t2 = (he.x - o.x) * inv
+    nx: F32 = -1.0.to_f32
+    if t1 > t2 tmp = t1; t1 = t2; t2 = tmp; nx = 1.0.to_f32 end
+    if t1 > tmin
+      tmin = t1
+      n_hit = osm_p3d_v3(nx, 0.0.to_f32, 0.0.to_f32)
+    end
+    if t2 < tmax tmax = t2 end
+    if tmin > tmax return false end
+  end
+  # Y slab
+  if osm_fabsf(d.y) < 0.000001.to_f32
+    if o.y < -he.y or o.y > he.y return false end
+  else
+    inv = 1.0.to_f32 / d.y
+    t1 = (-he.y - o.y) * inv
+    t2 = (he.y - o.y) * inv
+    ny: F32 = -1.0.to_f32
+    if t1 > t2 tmp = t1; t1 = t2; t2 = tmp; ny = 1.0.to_f32 end
+    if t1 > tmin
+      tmin = t1
+      n_hit = osm_p3d_v3(0.0.to_f32, ny, 0.0.to_f32)
+    end
+    if t2 < tmax tmax = t2 end
+    if tmin > tmax return false end
+  end
+  # Z slab
+  if osm_fabsf(d.z) < 0.000001.to_f32
+    if o.z < -he.z or o.z > he.z return false end
+  else
+    inv = 1.0.to_f32 / d.z
+    t1 = (-he.z - o.z) * inv
+    t2 = (he.z - o.z) * inv
+    nz: F32 = -1.0.to_f32
+    if t1 > t2 tmp = t1; t1 = t2; t2 = tmp; nz = 1.0.to_f32 end
+    if t1 > tmin
+      tmin = t1
+      n_hit = osm_p3d_v3(0.0.to_f32, 0.0.to_f32, nz)
+    end
+    if t2 < tmax tmax = t2 end
+    if tmin > tmax return false end
+  end
+  if tmin < 0.0.to_f32 or tmin > max_dist return false end
+  out_t.* = tmin
+  out_n.* = n_hit
+  true
+end
+
+# Ray vs sphere centered at c with radius r
+@[nogc]
+def osm_p3d_ray_sphere_local(
+  o: OsmiumVec3, d: OsmiumVec3, c: OsmiumVec3, r: F32,
+  max_dist: F32, out_t: Ptr[F32], out_n: Ptr[OsmiumVec3]
+) -> Bool
+  m = osm_p3d_v3_sub(o, c)
+  b = osm_vec3_dot(m, d)
+  cv = osm_vec3_dot(m, m) - r * r
+  if cv > 0.0.to_f32 and b > 0.0.to_f32 return false end
+  discr = b * b - cv
+  if discr < 0.0.to_f32 return false end
+  t = -b - osm_sqrtf(discr)
+  if t < 0.0.to_f32 t = 0.0.to_f32 end
+  if t > max_dist return false end
+  hp = osm_p3d_v3_add(o, osm_p3d_v3_scale(d, t))
+  out_t.* = t
+  out_n.* = osm_vec3_normalize(osm_p3d_v3_sub(hp, c), osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  true
+end
+
+# Ray vs Y-aligned local capsule (half_cyl, radius)
+@[nogc]
+def osm_p3d_ray_capsule_local(
+  o: OsmiumVec3, d: OsmiumVec3, half_cyl: F32, r: F32,
+  max_dist: F32, out_t: Ptr[F32], out_n: Ptr[OsmiumVec3]
+) -> Bool
+  best_t = max_dist + 1.0.to_f32
+  best_n = osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  hit: U8 = 0
+  # Cylinder body (infinite Y cylinder clipped to [-half_cyl, +half_cyl])
+  a = d.x * d.x + d.z * d.z
+  if a > 0.000001.to_f32
+    b = 2.0.to_f32 * (o.x * d.x + o.z * d.z)
+    c = o.x * o.x + o.z * o.z - r * r
+    discr = b * b - 4.0.to_f32 * a * c
+    if discr >= 0.0.to_f32
+      t = (-b - osm_sqrtf(discr)) / (2.0.to_f32 * a)
+      if t >= 0.0.to_f32 and t <= max_dist
+        hy = o.y + d.y * t
+        if hy >= -half_cyl and hy <= half_cyl
+          best_t = t
+          hx = o.x + d.x * t
+          hz = o.z + d.z * t
+          best_n = osm_vec3_normalize(osm_p3d_v3(hx, 0.0.to_f32, hz), osm_p3d_v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+          hit = 1
+        end
+      end
+    end
+  end
+  # Top & bottom hemisphere caps
+  ct: F32 = 0.0.to_f32
+  cn = OsmiumVec3.zero()
+  if osm_p3d_ray_sphere_local(o, d, osm_p3d_v3(0.0.to_f32, half_cyl, 0.0.to_f32), r, max_dist, &ct, &cn)
+    if ct < best_t
+      best_t = ct
+      best_n = cn
+      hit = 1
+    end
+  end
+  if osm_p3d_ray_sphere_local(o, d, osm_p3d_v3(0.0.to_f32, -half_cyl, 0.0.to_f32), r, max_dist, &ct, &cn)
+    if ct < best_t
+      best_t = ct
+      best_n = cn
+      hit = 1
+    end
+  end
+  if hit == 0 return false end
+  out_t.* = best_t
+  out_n.* = best_n
+  true
+end
+
+# Möller-Trumbore ray vs triangle (double-sided)
+@[nogc]
+def osm_p3d_ray_tri(
+  o: OsmiumVec3, d: OsmiumVec3, tri: Ptr[OsmP3dTri],
+  max_dist: F32, out_t: Ptr[F32], out_n: Ptr[OsmiumVec3]
+) -> Bool
+  e1 = osm_p3d_v3_sub(tri.p1, tri.p0)
+  e2 = osm_p3d_v3_sub(tri.p2, tri.p0)
+  h = osm_vec3_cross(d, e2)
+  a = osm_vec3_dot(e1, h)
+  if osm_fabsf(a) < 0.0000001.to_f32 return false end
+  f = 1.0.to_f32 / a
+  s = osm_p3d_v3_sub(o, tri.p0)
+  u = f * osm_vec3_dot(s, h)
+  if u < 0.0.to_f32 or u > 1.0.to_f32 return false end
+  q = osm_vec3_cross(s, e1)
+  v = f * osm_vec3_dot(d, q)
+  if v < 0.0.to_f32 or (u + v) > 1.0.to_f32 return false end
+  t = f * osm_vec3_dot(e2, q)
+  if t < 0.0.to_f32 or t > max_dist return false end
+  n = tri.normal
+  if osm_vec3_dot(n, d) > 0.0.to_f32
+    n = osm_p3d_v3(-n.x, -n.y, -n.z)
+  end
+  out_t.* = t
+  out_n.* = n
+  true
+end
+
+@[nogc]
+def osm_p3d_ray_body(
+  b: Ptr[OsmP3dBody], origin: OsmiumVec3d, dir: OsmiumVec3,
+  max_dist: F32, out_t: Ptr[F32], out_n: Ptr[OsmiumVec3]
+) -> Bool
+  t_aabb_min: F32 = 0.0.to_f32
+  t_aabb_max: F32 = 0.0.to_f32
+  if !osm_p3d_ray_aabb_d(origin, dir, b.aabb_min, b.aabb_max, max_dist, &t_aabb_min, &t_aabb_max)
+    return false
+  end
+  if b.shape == osm_p3d_shape_heightfield
+    # Vertical fast path
+    if osm_fabsf(dir.x) < 0.0001.to_f32 and osm_fabsf(dir.z) < 0.0001.to_f32 and dir.y < -0.0001.to_f32
+      hy: F64 = 0.0
+      hn = OsmiumVec3.zero()
+      if osm_p3d_hf_sample_world(b, origin.x, origin.z, &hy, &hn)
+        t_v = ((hy - origin.y) / dir.y.to_f64).to_f32
+        if t_v >= 0.0.to_f32 and t_v <= max_dist
+          out_t.* = t_v
+          out_n.* = hn
+          return true
+        end
+      end
+      return false
+    end
+    # March + binary search refinement
+    cm = osm_f32_max(b.hf_desc.cell_meters, 0.1.to_f32)
+    span = osm_f32_max(0.05.to_f32, t_aabb_max - t_aabb_min)
+    step = osm_f32_min(cm * 0.45.to_f32, span / 16.0.to_f32)
+    if step < 0.05.to_f32 step = 0.05.to_f32 end
+    t_prev = t_aabb_min
+    t_cur = t_aabb_min
+    while t_cur <= t_aabb_max + step * 0.5.to_f32
+      tc = osm_f32_min(t_cur, t_aabb_max)
+      wx = origin.x + dir.x.to_f64 * tc.to_f64
+      wy = origin.y + dir.y.to_f64 * tc.to_f64
+      wz = origin.z + dir.z.to_f64 * tc.to_f64
+      hy: F64 = 0.0
+      hn = OsmiumVec3.zero()
+      if osm_p3d_hf_sample_world(b, wx, wz, &hy, &hn)
+        if wy <= hy
+          lo = t_prev
+          hi = tc
+          iter: U32 = 0
+          while iter < 8
+            mid = (lo + hi) * 0.5.to_f32
+            mx = origin.x + dir.x.to_f64 * mid.to_f64
+            my = origin.y + dir.y.to_f64 * mid.to_f64
+            mz = origin.z + dir.z.to_f64 * mid.to_f64
+            mhy: F64 = 0.0
+            mhn = OsmiumVec3.zero()
+            if osm_p3d_hf_sample_world(b, mx, mz, &mhy, &mhn) and my <= mhy
+              hi = mid
+              hn = mhn
+            else
+              lo = mid
+            end
+            iter += 1
+          end
+          if hi >= 0.0.to_f32 and hi <= max_dist
+            out_t.* = hi
+            out_n.* = hn
+            return true
+          end
+          return false
+        end
+      end
+      t_prev = tc
+      t_cur = t_cur + step
+    end
+    return false
+  end
+
+  rel_o = osm_vec3d_diff_f32(origin, b.pos)
+  loc_o = osm_p3d_q_inv_rot(b.rot, rel_o)
+  loc_d = osm_p3d_q_inv_rot(b.rot, dir)
+  lt: F32 = 0.0.to_f32
+  ln = OsmiumVec3.zero()
+  ok = false
+  if b.shape == osm_p3d_shape_sphere
+    ok = osm_p3d_ray_sphere_local(loc_o, loc_d, OsmiumVec3.zero(), b.radius, max_dist, &lt, &ln)
+  elsif b.shape == osm_p3d_shape_capsule
+    ok = osm_p3d_ray_capsule_local(loc_o, loc_d, b.half_cyl, b.radius, max_dist, &lt, &ln)
+  elsif b.shape == osm_p3d_shape_mesh
+    tris_opt = b.tris
+    if tris_opt != nil and b.tri_count > 0
+      tris: Ptr[OsmP3dTri] = tris_opt
+      best_t = max_dist + 1.0.to_f32
+      best_n = osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+      ti: U32 = 0
+      while ti < b.tri_count
+        tp = &tris[ti.to_usize]
+        tt: F32 = 0.0.to_f32
+        tn = OsmiumVec3.zero()
+        if osm_p3d_ray_tri(loc_o, loc_d, tp, best_t, &tt, &tn)
+          if tt < best_t
+            best_t = tt
+            best_n = tn
+            ok = true
+          end
+        end
+        ti += 1
+      end
+      if ok
+        lt = best_t
+        ln = best_n
+      end
+    end
+  else
+    ok = osm_p3d_ray_box_local(loc_o, loc_d, b.half_extents, max_dist, &lt, &ln)
+  end
+  if !ok return false end
+  out_t.* = lt
+  out_n.* = osm_vec3_normalize(osm_quat_rotate_vec3(b.rot, ln), osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  true
+end
+
+@[nogc]
+def osm_p3d_raycast_internal(
+  w: Ptr[OsmiumPhysicsWorld3D],
+  origin: OsmiumVec3d,
+  dir_in: OsmiumVec3,
+  max_dist: F32,
+  layer_mask: U32,
+  ignore_entity: U64,
+  ignore_body_id: U32
+) -> OsmP3dRayInternal
+  res = OsmP3dRayInternal.zero()
+  if max_dist <= 0.0.to_f32 or w.bodies == nil return res end
+  bs_opt = w.bodies
+  if bs_opt == nil return res end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  dir = osm_vec3_normalize(dir_in, osm_p3d_v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  eff_mask = layer_mask
+  if eff_mask == 0 eff_mask = 0xFFFFFFFF end
+  best_t = max_dist + 1.0.to_f32
+  i: U32 = 0
+  while i < w.body_len
+    b = &bs[i.to_usize]
+    if b.alive != 0
+      skip = false
+      if ignore_entity != 0 and b.owner_entity == ignore_entity skip = true end
+      if ignore_body_id != 0 and b.body_id == ignore_body_id skip = true end
+      bmask = b.layer_mask
+      if bmask == 0 bmask = 0xFFFFFFFF end
+      if (bmask & eff_mask) == 0 skip = true end
+      if !skip
+        t: F32 = 0.0.to_f32
+        n = OsmiumVec3.zero()
+        if osm_p3d_ray_body(b, origin, dir, osm_f32_min(max_dist, best_t), &t, &n)
+          if t < best_t
+            best_t = t
+            res.hit = 1
+            res.is_trigger = b.is_trigger
+            res.surface_type = b.surface_type
+            res.limb_zone = b.limb_zone
+            res.body_idx = i
+            res.body_id = b.body_id
+            res.entity = b.owner_entity
+            res.distance = t
+            res.fraction = t / max_dist
+            res.normal = n
+            res.point = OsmiumVec3d {
+              x: origin.x + dir.x.to_f64 * t.to_f64,
+              y: origin.y + dir.y.to_f64 * t.to_f64,
+              z: origin.z + dir.z.to_f64 * t.to_f64
+            }
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  res
+end
+
+# ---------------------------------------------------------------------------
+# Narrowphase Contact Generation
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_p3d_emit_contact(
+  w: Ptr[OsmiumPhysicsWorld3D],
+  ia: U32, ib: U32,
+  ba: Ptr[OsmP3dBody], bb: Ptr[OsmP3dBody],
+  pt: OsmiumVec3d, normal: OsmiumVec3, depth: F32
+) -> Void
+  if depth <= 0.0.to_f32 return end
+  is_trig: U8 = 0
+  if ba.is_trigger != 0 or bb.is_trigger != 0 is_trig = 1 end
+  surf = bb.surface_type
+  if bb.motion_type == osm_p3d_motion_dynamic and ba.motion_type == osm_p3d_motion_static
+    surf = ba.surface_type
+  end
+  osm_p3d_push_contact(w, OsmP3dContact {
+    idx_a: ia,
+    idx_b: ib,
+    point: pt,
+    normal: normal,
+    depth: depth,
+    bias: 0.0.to_f32,
+    jn_accum: 0.0.to_f32,
+    jt_accum: 0.0.to_f32,
+    is_trigger: is_trig,
+    surface_type: surf,
+    pad0: 0,
+    pad1: 0
+  })
+end
+
+# Sphere A vs Sphere B (normal from A -> B)
+@[nogc]
+def osm_p3d_col_sphere_sphere(
+  w: Ptr[OsmiumPhysicsWorld3D], ia: U32, ib: U32, ba: Ptr[OsmP3dBody], bb: Ptr[OsmP3dBody]
+) -> Void
+  d = osm_vec3d_diff_f32(bb.pos, ba.pos)
+  rsum = ba.radius + bb.radius
+  d2 = osm_vec3_dot(d, d)
+  if d2 >= rsum * rsum return end
+  dist = osm_sqrtf(d2)
+  n = osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  if dist > 0.00001.to_f32
+    n = osm_p3d_v3_scale(d, 1.0.to_f32 / dist)
+  end
+  depth = rsum - dist
+  pt = OsmiumVec3d {
+    x: ba.pos.x + (n.x * ba.radius).to_f64,
+    y: ba.pos.y + (n.y * ba.radius).to_f64,
+    z: ba.pos.z + (n.z * ba.radius).to_f64
+  }
+  osm_p3d_emit_contact(w, ia, ib, ba, bb, pt, n, depth)
+end
+
+# Sphere S vs Box B (normal from S -> B if flip==0, else B -> S)
+@[nogc]
+def osm_p3d_col_sphere_box(
+  w: Ptr[OsmiumPhysicsWorld3D], ia: U32, ib: U32,
+  bs: Ptr[OsmP3dBody], bb: Ptr[OsmP3dBody], swap: U8
+) -> Void
+  rel = osm_vec3d_diff_f32(bs.pos, bb.pos)
+  loc = osm_p3d_q_inv_rot(bb.rot, rel)
+  he = bb.half_extents
+  cx = osm_f32_clamp(loc.x, -he.x, he.x)
+  cy = osm_f32_clamp(loc.y, -he.y, he.y)
+  cz = osm_f32_clamp(loc.z, -he.z, he.z)
+  dx = loc.x - cx
+  dy = loc.y - cy
+  dz = loc.z - cz
+  d2 = dx * dx + dy * dy + dz * dz
+  r = bs.radius
+  if d2 >= r * r return end
+  ln = osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  depth: F32 = 0.0.to_f32
+  if d2 > 0.0000001.to_f32
+    dist = osm_sqrtf(d2)
+    ln = osm_p3d_v3_scale(osm_p3d_v3(dx, dy, dz), 1.0.to_f32 / dist)
+    depth = r - dist
+  else
+    # Sphere center inside box -> push out shallowest face
+    px = he.x - osm_fabsf(loc.x)
+    py = he.y - osm_fabsf(loc.y)
+    pz = he.z - osm_fabsf(loc.z)
+    if px <= py and px <= pz
+      sx: F32 = 1.0.to_f32
+      if loc.x < 0.0.to_f32 sx = -1.0.to_f32 end
+      ln = osm_p3d_v3(sx, 0.0.to_f32, 0.0.to_f32)
+      cx = sx * he.x
+      depth = px + r
+    elsif py <= pz
+      sy: F32 = 1.0.to_f32
+      if loc.y < 0.0.to_f32 sy = -1.0.to_f32 end
+      ln = osm_p3d_v3(0.0.to_f32, sy, 0.0.to_f32)
+      cy = sy * he.y
+      depth = py + r
+    else
+      sz: F32 = 1.0.to_f32
+      if loc.z < 0.0.to_f32 sz = -1.0.to_f32 end
+      ln = osm_p3d_v3(0.0.to_f32, 0.0.to_f32, sz)
+      cz = sz * he.z
+      depth = pz + r
+    end
+  end
+  # ln points from Box -> Sphere
+  wn = osm_vec3_normalize(osm_quat_rotate_vec3(bb.rot, ln), osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  cp_off = osm_quat_rotate_vec3(bb.rot, osm_p3d_v3(cx, cy, cz))
+  pt = OsmiumVec3d {
+    x: bb.pos.x + cp_off.x.to_f64,
+    y: bb.pos.y + cp_off.y.to_f64,
+    z: bb.pos.z + cp_off.z.to_f64
+  }
+  if swap == 0
+    # ia=Sphere, ib=Box -> normal should point A->B (Sphere->Box = -wn)
+    osm_p3d_emit_contact(w, ia, ib, bs, bb, pt, osm_p3d_v3(-wn.x, -wn.y, -wn.z), depth)
+  else
+    # ia=Box, ib=Sphere -> normal should point A->B (Box->Sphere = +wn)
+    osm_p3d_emit_contact(w, ia, ib, bb, bs, pt, wn, depth)
+  end
+end
+
+# Capsule C vs Box B
+@[nogc]
+def osm_p3d_col_capsule_box(
+  w: Ptr[OsmiumPhysicsWorld3D], ia: U32, ib: U32,
+  bc: Ptr[OsmP3dBody], bb: Ptr[OsmP3dBody], swap: U8
+) -> Void
+  axis = osm_quat_rotate_vec3(bc.rot, osm_p3d_v3(0.0.to_f32, bc.half_cyl, 0.0.to_f32))
+  # Test 3 sample points along capsule segment (bottom, mid, top) and keep deepest + second deepest for stability
+  he = bb.half_extents
+  r = bc.radius
+  si: I32 = -1
+  while si <= 1
+    sf = si.to_f32
+    sp = OsmiumVec3d {
+      x: bc.pos.x + (axis.x * sf).to_f64,
+      y: bc.pos.y + (axis.y * sf).to_f64,
+      z: bc.pos.z + (axis.z * sf).to_f64
+    }
+    rel = osm_vec3d_diff_f32(sp, bb.pos)
+    loc = osm_p3d_q_inv_rot(bb.rot, rel)
+    cx = osm_f32_clamp(loc.x, -he.x, he.x)
+    cy = osm_f32_clamp(loc.y, -he.y, he.y)
+    cz = osm_f32_clamp(loc.z, -he.z, he.z)
+    dx = loc.x - cx
+    dy = loc.y - cy
+    dz = loc.z - cz
+    d2 = dx * dx + dy * dy + dz * dz
+    if d2 < r * r
+      ln = osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+      depth: F32 = 0.0.to_f32
+      if d2 > 0.0000001.to_f32
+        dist = osm_sqrtf(d2)
+        ln = osm_p3d_v3_scale(osm_p3d_v3(dx, dy, dz), 1.0.to_f32 / dist)
+        depth = r - dist
+      else
+        py = he.y - osm_fabsf(loc.y)
+        sy: F32 = 1.0.to_f32
+        if loc.y < 0.0.to_f32 sy = -1.0.to_f32 end
+        ln = osm_p3d_v3(0.0.to_f32, sy, 0.0.to_f32)
+        cy = sy * he.y
+        depth = py + r
+      end
+      wn = osm_vec3_normalize(osm_quat_rotate_vec3(bb.rot, ln), osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+      cp_off = osm_quat_rotate_vec3(bb.rot, osm_p3d_v3(cx, cy, cz))
+      pt = OsmiumVec3d {
+        x: bb.pos.x + cp_off.x.to_f64,
+        y: bb.pos.y + cp_off.y.to_f64,
+        z: bb.pos.z + cp_off.z.to_f64
+      }
+      if swap == 0
+        osm_p3d_emit_contact(w, ia, ib, bc, bb, pt, osm_p3d_v3(-wn.x, -wn.y, -wn.z), depth)
+      else
+        osm_p3d_emit_contact(w, ia, ib, bb, bc, pt, wn, depth)
+      end
+    end
+    si += 1
+  end
+end
+
+# Capsule vs Capsule (or Capsule vs Sphere when half_cyl==0)
+@[nogc]
+def osm_p3d_col_capsule_capsule(
+  w: Ptr[OsmiumPhysicsWorld3D], ia: U32, ib: U32, ba: Ptr[OsmP3dBody], bb: Ptr[OsmP3dBody]
+) -> Void
+  ax_a = OsmiumVec3.zero()
+  if ba.shape == osm_p3d_shape_capsule
+    ax_a = osm_quat_rotate_vec3(ba.rot, osm_p3d_v3(0.0.to_f32, ba.half_cyl, 0.0.to_f32))
+  end
+  ax_b = OsmiumVec3.zero()
+  if bb.shape == osm_p3d_shape_capsule
+    ax_b = osm_quat_rotate_vec3(bb.rot, osm_p3d_v3(0.0.to_f32, bb.half_cyl, 0.0.to_f32))
+  end
+  rel = osm_vec3d_diff_f32(bb.pos, ba.pos)
+  p1 = osm_p3d_v3(-ax_a.x, -ax_a.y, -ax_a.z)
+  q1 = ax_a
+  p2 = osm_p3d_v3_sub(rel, ax_b)
+  q2 = osm_p3d_v3_add(rel, ax_b)
+  c1 = OsmiumVec3.zero()
+  c2 = OsmiumVec3.zero()
+  osm_p3d_closest_pts_seg_seg(p1, q1, p2, q2, &c1, &c2)
+  diff = osm_p3d_v3_sub(c2, c1)
+  rsum = ba.radius + bb.radius
+  d2 = osm_vec3_dot(diff, diff)
+  if d2 >= rsum * rsum return end
+  dist = osm_sqrtf(d2)
+  n = osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  if dist > 0.00001.to_f32
+    n = osm_p3d_v3_scale(diff, 1.0.to_f32 / dist)
+  end
+  depth = rsum - dist
+  mid = osm_p3d_v3_add(c1, osm_p3d_v3_scale(n, ba.radius))
+  pt = OsmiumVec3d {
+    x: ba.pos.x + mid.x.to_f64,
+    y: ba.pos.y + mid.y.to_f64,
+    z: ba.pos.z + mid.z.to_f64
+  }
+  osm_p3d_emit_contact(w, ia, ib, ba, bb, pt, n, depth)
+end
+
+# OBB vs OBB SAT (15 axes)
+@[nogc]
+def osm_p3d_obb_proj(axes: Ptr[OsmiumVec3], he: OsmiumVec3, axis: OsmiumVec3) -> F32
+  he.x * osm_fabsf(osm_vec3_dot(axes[0], axis)) + he.y * osm_fabsf(osm_vec3_dot(axes[1], axis)) + he.z * osm_fabsf(osm_vec3_dot(axes[2], axis))
+end
+
+@[nogc]
+def osm_p3d_col_box_box(
+  w: Ptr[OsmiumPhysicsWorld3D], ia: U32, ib: U32, ba: Ptr[OsmP3dBody], bb: Ptr[OsmP3dBody]
+) -> Void
+  ax_a = StaticArray[OsmiumVec3, 3].zero()
+  ax_b = StaticArray[OsmiumVec3, 3].zero()
+  ax_a[0] = osm_quat_rotate_vec3(ba.rot, osm_p3d_v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  ax_a[1] = osm_quat_rotate_vec3(ba.rot, osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  ax_a[2] = osm_quat_rotate_vec3(ba.rot, osm_p3d_v3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32))
+  ax_b[0] = osm_quat_rotate_vec3(bb.rot, osm_p3d_v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  ax_b[1] = osm_quat_rotate_vec3(bb.rot, osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  ax_b[2] = osm_quat_rotate_vec3(bb.rot, osm_p3d_v3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32))
+
+  rel = osm_vec3d_diff_f32(bb.pos, ba.pos)
+  best_pen: F32 = 1000000000.0.to_f32
+  best_axis = osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  best_is_b: U8 = 0
+
+  # 3 face axes of A
+  i: Usize = 0
+  while i < 3
+    ax = ax_a[i]
+    ra = osm_p3d_obb_proj(&ax_a[0], ba.half_extents, ax)
+    rb = osm_p3d_obb_proj(&ax_b[0], bb.half_extents, ax)
+    dist = osm_fabsf(osm_vec3_dot(rel, ax))
+    pen = ra + rb - dist
+    if pen <= 0.0.to_f32 return end
+    if pen < best_pen
+      best_pen = pen
+      best_axis = ax
+      best_is_b = 0
+    end
+    i += 1
+  end
+
+  # 3 face axes of B
+  i = 0
+  while i < 3
+    ax = ax_b[i]
+    ra = osm_p3d_obb_proj(&ax_a[0], ba.half_extents, ax)
+    rb = osm_p3d_obb_proj(&ax_b[0], bb.half_extents, ax)
+    dist = osm_fabsf(osm_vec3_dot(rel, ax))
+    pen = ra + rb - dist
+    if pen <= 0.0.to_f32 return end
+    if pen < best_pen
+      best_pen = pen
+      best_axis = ax
+      best_is_b = 1
+    end
+    i += 1
+  end
+
+  # 9 edge-cross axes
+  i = 0
+  while i < 3
+    j: Usize = 0
+    while j < 3
+      cr = osm_vec3_cross(ax_a[i], ax_b[j])
+      clen = osm_p3d_v3_len(cr)
+      if clen > 0.001.to_f32
+        ax = osm_p3d_v3_scale(cr, 1.0.to_f32 / clen)
+        ra = osm_p3d_obb_proj(&ax_a[0], ba.half_extents, ax)
+        rb = osm_p3d_obb_proj(&ax_b[0], bb.half_extents, ax)
+        dist = osm_fabsf(osm_vec3_dot(rel, ax))
+        pen = ra + rb - dist
+        if pen <= 0.0.to_f32 return end
+        # Bias slightly toward face axes for flat resting stability
+        if pen < best_pen * 0.98.to_f32
+          best_pen = pen
+          best_axis = ax
+        end
+      end
+      j += 1
+    end
+    i += 1
+  end
+
+  # Orient best_axis from A -> B
+  if osm_vec3_dot(rel, best_axis) < 0.0.to_f32
+    best_axis = osm_p3d_v3(-best_axis.x, -best_axis.y, -best_axis.z)
+  end
+
+  # Compute contact point by averaging deepest support corners of incident box
+  inc = bb
+  ref_b = ba
+  n_dir = osm_p3d_v3(-best_axis.x, -best_axis.y, -best_axis.z)
+  if best_is_b != 0
+    inc = ba
+    ref_b = bb
+    n_dir = best_axis
+  end
+  # Find maximum projection of incident box corners along n_dir (in inc local space)
+  loc_nd = osm_p3d_q_inv_rot(inc.rot, n_dir)
+  ihe = inc.half_extents
+  max_dot: F32 = -1000000000.0.to_f32
+  ci: U32 = 0
+  while ci < 8
+    sx: F32 = -1.0.to_f32
+    if (ci & 1) != 0 sx = 1.0.to_f32 end
+    sy: F32 = -1.0.to_f32
+    if (ci & 2) != 0 sy = 1.0.to_f32 end
+    sz: F32 = -1.0.to_f32
+    if (ci & 4) != 0 sz = 1.0.to_f32 end
+    d = sx * ihe.x * loc_nd.x + sy * ihe.y * loc_nd.y + sz * ihe.z * loc_nd.z
+    if d > max_dot max_dot = d end
+    ci += 1
+  end
+
+  sum_x: F64 = 0.0
+  sum_y: F64 = 0.0
+  sum_z: F64 = 0.0
+  cnt: U32 = 0
+  rhe = ref_b.half_extents
+  ci = 0
+  while ci < 8
+    sx: F32 = -1.0.to_f32
+    if (ci & 1) != 0 sx = 1.0.to_f32 end
+    sy: F32 = -1.0.to_f32
+    if (ci & 2) != 0 sy = 1.0.to_f32 end
+    sz: F32 = -1.0.to_f32
+    if (ci & 4) != 0 sz = 1.0.to_f32 end
+    d = sx * ihe.x * loc_nd.x + sy * ihe.y * loc_nd.y + sz * ihe.z * loc_nd.z
+    if d >= max_dot - 0.02.to_f32
+      w_off = osm_quat_rotate_vec3(inc.rot, osm_p3d_v3(sx * ihe.x, sy * ihe.y, sz * ihe.z))
+      wx = inc.pos.x + w_off.x.to_f64
+      wy = inc.pos.y + w_off.y.to_f64
+      wz = inc.pos.z + w_off.z.to_f64
+      # Clamp into ref_b box to keep contact point on overlapping manifold
+      r_rel = osm_vec3d_diff_f32(OsmiumVec3d { x: wx, y: wy, z: wz }, ref_b.pos)
+      r_loc = osm_p3d_q_inv_rot(ref_b.rot, r_rel)
+      r_clamped = osm_p3d_v3(
+        osm_f32_clamp(r_loc.x, -rhe.x, rhe.x),
+        osm_f32_clamp(r_loc.y, -rhe.y, rhe.y),
+        osm_f32_clamp(r_loc.z, -rhe.z, rhe.z)
+      )
+      r_w = osm_quat_rotate_vec3(ref_b.rot, r_clamped)
+      sum_x = sum_x + ref_b.pos.x + r_w.x.to_f64
+      sum_y = sum_y + ref_b.pos.y + r_w.y.to_f64
+      sum_z = sum_z + ref_b.pos.z + r_w.z.to_f64
+      cnt += 1
+    end
+    ci += 1
+  end
+
+  cp = OsmiumVec3d {
+    x: (ba.pos.x + bb.pos.x) * 0.5,
+    y: (ba.pos.y + bb.pos.y) * 0.5,
+    z: (ba.pos.z + bb.pos.z) * 0.5
+  }
+  if cnt > 0
+    inv_c = 1.0 / cnt.to_f64
+    cp = OsmiumVec3d { x: sum_x * inv_c, y: sum_y * inv_c, z: sum_z * inv_c }
+  end
+  osm_p3d_emit_contact(w, ia, ib, ba, bb, cp, best_axis, best_pen)
+end
+
+# Dynamic body vs Heightfield
+@[nogc]
+def osm_p3d_col_body_heightfield(
+  w: Ptr[OsmiumPhysicsWorld3D], ia: U32, ib: U32,
+  bd: Ptr[OsmP3dBody], bh: Ptr[OsmP3dBody], swap: U8
+) -> Void
+  if bd.shape == osm_p3d_shape_sphere
+    hy: F64 = 0.0
+    hn = OsmiumVec3.zero()
+    if osm_p3d_hf_sample_world(bh, bd.pos.x, bd.pos.z, &hy, &hn)
+      pen = (hy - (bd.pos.y - bd.radius.to_f64)).to_f32
+      if pen > 0.0.to_f32
+        pt = OsmiumVec3d { x: bd.pos.x, y: hy, z: bd.pos.z }
+        if swap == 0
+          osm_p3d_emit_contact(w, ia, ib, bd, bh, pt, osm_p3d_v3(-hn.x, -hn.y, -hn.z), pen)
+        else
+          osm_p3d_emit_contact(w, ia, ib, bh, bd, pt, hn, pen)
+        end
+      end
+    end
+    return
+  end
+  if bd.shape == osm_p3d_shape_capsule
+    axis = osm_quat_rotate_vec3(bd.rot, osm_p3d_v3(0.0.to_f32, bd.half_cyl, 0.0.to_f32))
+    si: I32 = -1
+    while si <= 1
+      sf = si.to_f32
+      sx = bd.pos.x + (axis.x * sf).to_f64
+      sy = bd.pos.y + (axis.y * sf).to_f64
+      sz = bd.pos.z + (axis.z * sf).to_f64
+      hy: F64 = 0.0
+      hn = OsmiumVec3.zero()
+      if osm_p3d_hf_sample_world(bh, sx, sz, &hy, &hn)
+        pen = (hy - (sy - bd.radius.to_f64)).to_f32
+        if pen > 0.0.to_f32
+          pt = OsmiumVec3d { x: sx, y: hy, z: sz }
+          if swap == 0
+            osm_p3d_emit_contact(w, ia, ib, bd, bh, pt, osm_p3d_v3(-hn.x, -hn.y, -hn.z), pen)
+          else
+            osm_p3d_emit_contact(w, ia, ib, bh, bd, pt, hn, pen)
+          end
+        end
+      end
+      si += 2
+    end
+    return
+  end
+  # Box vs Heightfield: check 8 corners
+  he = bd.half_extents
+  ci: U32 = 0
+  while ci < 8
+    sx: F32 = -he.x
+    if (ci & 1) != 0 sx = he.x end
+    sy: F32 = -he.y
+    if (ci & 2) != 0 sy = he.y end
+    sz: F32 = -he.z
+    if (ci & 4) != 0 sz = he.z end
+    woff = osm_quat_rotate_vec3(bd.rot, osm_p3d_v3(sx, sy, sz))
+    wx = bd.pos.x + woff.x.to_f64
+    wy = bd.pos.y + woff.y.to_f64
+    wz = bd.pos.z + woff.z.to_f64
+    hy: F64 = 0.0
+    hn = OsmiumVec3.zero()
+    if osm_p3d_hf_sample_world(bh, wx, wz, &hy, &hn)
+      pen = (hy - wy).to_f32
+      if pen > 0.0.to_f32
+        pt = OsmiumVec3d { x: wx, y: hy, z: wz }
+        if swap == 0
+          osm_p3d_emit_contact(w, ia, ib, bd, bh, pt, osm_p3d_v3(-hn.x, -hn.y, -hn.z), pen)
+        else
+          osm_p3d_emit_contact(w, ia, ib, bh, bd, pt, hn, pen)
+        end
+      end
+    end
+    ci += 1
+  end
+end
+
+# Dynamic body vs Static Triangle Mesh
+@[nogc]
+def osm_p3d_col_body_mesh(
+  w: Ptr[OsmiumPhysicsWorld3D], ia: U32, ib: U32,
+  bd: Ptr[OsmP3dBody], bm: Ptr[OsmP3dBody], swap: U8
+) -> Void
+  tris_opt = bm.tris
+  if tris_opt == nil or bm.tri_count == 0 return end
+  tris: Ptr[OsmP3dTri] = tris_opt
+  rel = osm_vec3d_diff_f32(bd.pos, bm.pos)
+  loc_c = osm_p3d_q_inv_rot(bm.rot, rel)
+  rad = bd.radius
+  if bd.shape == osm_p3d_shape_box or bd.shape == osm_p3d_shape_convex_hull
+    rad = osm_f32_max(bd.half_extents.x, osm_f32_max(bd.half_extents.y, bd.half_extents.z))
+  elsif bd.shape == osm_p3d_shape_capsule
+    rad = bd.half_cyl + bd.radius
+  end
+  bmin_x = loc_c.x - rad
+  bmin_y = loc_c.y - rad
+  bmin_z = loc_c.z - rad
+  bmax_x = loc_c.x + rad
+  bmax_y = loc_c.y + rad
+  bmax_z = loc_c.z + rad
+
+  eff_r = bd.radius
+  if bd.shape == osm_p3d_shape_box or bd.shape == osm_p3d_shape_convex_hull
+    eff_r = osm_f32_min(bd.half_extents.x, osm_f32_min(bd.half_extents.y, bd.half_extents.z))
+  end
+
+  best_pen: F32 = 0.0.to_f32
+  best_n = osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  best_cp = loc_c
+
+  ti: U32 = 0
+  while ti < bm.tri_count
+    tp = &tris[ti.to_usize]
+    if tp.bmax.x >= bmin_x and tp.bmin.x <= bmax_x and tp.bmax.y >= bmin_y and tp.bmin.y <= bmax_y and tp.bmax.z >= bmin_z and tp.bmin.z <= bmax_z
+      cp = osm_p3d_closest_pt_tri(loc_c, tp.p0, tp.p1, tp.p2)
+      diff = osm_p3d_v3_sub(loc_c, cp)
+      d2 = osm_vec3_dot(diff, diff)
+      if d2 < eff_r * eff_r
+        dist = osm_sqrtf(d2)
+        pen = eff_r - dist
+        if pen > best_pen
+          best_pen = pen
+          best_cp = cp
+          if dist > 0.00001.to_f32
+            best_n = osm_p3d_v3_scale(diff, 1.0.to_f32 / dist)
+          else
+            best_n = tp.normal
+          end
+        end
+      end
+    end
+    ti += 1
+  end
+
+  if best_pen > 0.0.to_f32
+    wn = osm_vec3_normalize(osm_quat_rotate_vec3(bm.rot, best_n), osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+    woff = osm_quat_rotate_vec3(bm.rot, best_cp)
+    pt = OsmiumVec3d { x: bm.pos.x + woff.x.to_f64, y: bm.pos.y + woff.y.to_f64, z: bm.pos.z + woff.z.to_f64 }
+    if swap == 0
+      osm_p3d_emit_contact(w, ia, ib, bd, bm, pt, osm_p3d_v3(-wn.x, -wn.y, -wn.z), best_pen)
+    else
+      osm_p3d_emit_contact(w, ia, ib, bm, bd, pt, wn, best_pen)
+    end
+  end
+end
+
+@[nogc]
+def osm_p3d_detect_pair(w: Ptr[OsmiumPhysicsWorld3D], ia: U32, ib: U32, ba: Ptr[OsmP3dBody], bb: Ptr[OsmP3dBody]) -> Void
+  if ba.motion_type != osm_p3d_motion_dynamic and bb.motion_type != osm_p3d_motion_dynamic
+    return
+  end
+  if ba.collision_group != 0 and ba.collision_group == bb.collision_group
+    return
+  end
+  ma = ba.layer_mask
+  if ma == 0 ma = 0xFFFFFFFF end
+  mb = bb.layer_mask
+  if mb == 0 mb = 0xFFFFFFFF end
+  if (ma & mb) == 0 return end
+  if !osm_p3d_aabb_overlap(ba, bb) return end
+
+  sa = ba.shape
+  sb = bb.shape
+  if sa == osm_p3d_shape_heightfield
+    if sb != osm_p3d_shape_heightfield and sb != osm_p3d_shape_mesh
+      osm_p3d_col_body_heightfield(w, ia, ib, bb, ba, 1)
+    end
+    return
+  end
+  if sb == osm_p3d_shape_heightfield
+    if sa != osm_p3d_shape_mesh
+      osm_p3d_col_body_heightfield(w, ia, ib, ba, bb, 0)
+    end
+    return
+  end
+  if sa == osm_p3d_shape_mesh
+    if sb != osm_p3d_shape_mesh
+      osm_p3d_col_body_mesh(w, ia, ib, bb, ba, 1)
+    end
+    return
+  end
+  if sb == osm_p3d_shape_mesh
+    osm_p3d_col_body_mesh(w, ia, ib, ba, bb, 0)
+    return
+  end
+
+  # Primitive pairs (BOX/CONVEX_HULL treated as BOX)
+  a_box = (sa == osm_p3d_shape_box or sa == osm_p3d_shape_convex_hull)
+  b_box = (sb == osm_p3d_shape_box or sb == osm_p3d_shape_convex_hull)
+
+  if sa == osm_p3d_shape_sphere and sb == osm_p3d_shape_sphere
+    osm_p3d_col_sphere_sphere(w, ia, ib, ba, bb)
+  elsif sa == osm_p3d_shape_sphere and b_box
+    osm_p3d_col_sphere_box(w, ia, ib, ba, bb, 0)
+  elsif a_box and sb == osm_p3d_shape_sphere
+    osm_p3d_col_sphere_box(w, ia, ib, bb, ba, 1)
+  elsif sa == osm_p3d_shape_capsule and b_box
+    osm_p3d_col_capsule_box(w, ia, ib, ba, bb, 0)
+  elsif a_box and sb == osm_p3d_shape_capsule
+    osm_p3d_col_capsule_box(w, ia, ib, bb, ba, 1)
+  elsif sa == osm_p3d_shape_capsule or sb == osm_p3d_shape_capsule
+    osm_p3d_col_capsule_capsule(w, ia, ib, ba, bb)
+  else
+    osm_p3d_col_box_box(w, ia, ib, ba, bb)
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Impulse Contact & Constraint Solvers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_p3d_apply_impulse_at(b: Ptr[OsmP3dBody], imp: OsmiumVec3, r: OsmiumVec3) -> Void
+  if b.motion_type != osm_p3d_motion_dynamic return end
+  b.lin_vel = osm_p3d_v3_add(b.lin_vel, osm_p3d_v3_scale(imp, b.inv_mass))
+  ang_imp = osm_vec3_cross(r, imp)
+  dw = osm_p3d_world_inv_inertia_vec(b, ang_imp)
+  b.ang_vel = osm_p3d_v3_add(b.ang_vel, dw)
+end
+
+@[nogc]
+def osm_p3d_prepare_contact(ba: Ptr[OsmP3dBody], bb: Ptr[OsmP3dBody], c: Ptr[OsmP3dContact], sub_dt: F32) -> Void
+  if c.is_trigger != 0 return end
+  ra = osm_vec3d_diff_f32(c.point, ba.pos)
+  rb = osm_vec3d_diff_f32(c.point, bb.pos)
+  va = osm_p3d_v3_add(ba.lin_vel, osm_vec3_cross(ba.ang_vel, ra))
+  vb = osm_p3d_v3_add(bb.lin_vel, osm_vec3_cross(bb.ang_vel, rb))
+  vn0 = osm_vec3_dot(osm_p3d_v3_sub(vb, va), c.normal)
+  e = osm_f32_max(ba.restitution, bb.restitution)
+  rest_bias: F32 = 0.0.to_f32
+  if vn0 < -1.0.to_f32
+    rest_bias = -e * vn0
+  end
+  slop: F32 = 0.004.to_f32
+  baum = (0.20.to_f32 / sub_dt) * osm_f32_max(0.0.to_f32, c.depth - slop)
+  c.bias = osm_f32_max(rest_bias, baum)
+end
+
+@[nogc]
+def osm_p3d_solve_contact_vel(ba: Ptr[OsmP3dBody], bb: Ptr[OsmP3dBody], c: Ptr[OsmP3dContact], sub_dt: F32) -> Void
+  _ = sub_dt
+  if c.is_trigger != 0 return end
+  ra = osm_vec3d_diff_f32(c.point, ba.pos)
+  rb = osm_vec3d_diff_f32(c.point, bb.pos)
+  n = c.normal
+
+  va = osm_p3d_v3_add(ba.lin_vel, osm_vec3_cross(ba.ang_vel, ra))
+  vb = osm_p3d_v3_add(bb.lin_vel, osm_vec3_cross(bb.ang_vel, rb))
+  vrel = osm_p3d_v3_sub(vb, va)
+  vn = osm_vec3_dot(vrel, n)
+
+  rna = osm_vec3_cross(ra, n)
+  rnb = osm_vec3_cross(rb, n)
+  ang_a = osm_vec3_cross(osm_p3d_world_inv_inertia_vec(ba, rna), ra)
+  ang_b = osm_vec3_cross(osm_p3d_world_inv_inertia_vec(bb, rnb), rb)
+  kn = ba.inv_mass + bb.inv_mass + osm_vec3_dot(osm_p3d_v3_add(ang_a, ang_b), n)
+  if kn <= 0.000001.to_f32 return end
+
+  jn = (-vn + c.bias) / kn
+  old_jn = c.jn_accum
+  new_jn = osm_f32_max(0.0.to_f32, old_jn + jn)
+  djn = new_jn - old_jn
+  c.jn_accum = new_jn
+
+  if djn != 0.0.to_f32
+    imp_n = osm_p3d_v3_scale(n, djn)
+    osm_p3d_apply_impulse_at(ba, osm_p3d_v3(-imp_n.x, -imp_n.y, -imp_n.z), ra)
+    osm_p3d_apply_impulse_at(bb, imp_n, rb)
+  end
+
+  # Friction impulse
+  va2 = osm_p3d_v3_add(ba.lin_vel, osm_vec3_cross(ba.ang_vel, ra))
+  vb2 = osm_p3d_v3_add(bb.lin_vel, osm_vec3_cross(bb.ang_vel, rb))
+  vrel2 = osm_p3d_v3_sub(vb2, va2)
+  vt_vec = osm_p3d_v3_sub(vrel2, osm_p3d_v3_scale(n, osm_vec3_dot(vrel2, n)))
+  vt_len = osm_p3d_v3_len(vt_vec)
+  if vt_len > 0.0001.to_f32
+    t = osm_p3d_v3_scale(vt_vec, 1.0.to_f32 / vt_len)
+    rta = osm_vec3_cross(ra, t)
+    rtb = osm_vec3_cross(rb, t)
+    ta = osm_vec3_cross(osm_p3d_world_inv_inertia_vec(ba, rta), ra)
+    tb = osm_vec3_cross(osm_p3d_world_inv_inertia_vec(bb, rtb), rb)
+    kt = ba.inv_mass + bb.inv_mass + osm_vec3_dot(osm_p3d_v3_add(ta, tb), t)
+    if kt > 0.000001.to_f32
+      mu = osm_sqrtf(osm_f32_max(0.0.to_f32, ba.friction * bb.friction))
+      jt = -vt_len / kt
+      max_jt = mu * c.jn_accum
+      jt = osm_f32_clamp(jt, -max_jt, max_jt)
+      imp_t = osm_p3d_v3_scale(t, jt)
+      osm_p3d_apply_impulse_at(ba, osm_p3d_v3(-imp_t.x, -imp_t.y, -imp_t.z), ra)
+      osm_p3d_apply_impulse_at(bb, imp_t, rb)
+    end
+  end
+end
+
+@[nogc]
+def osm_p3d_solve_contact_pos(ba: Ptr[OsmP3dBody], bb: Ptr[OsmP3dBody], c: Ptr[OsmP3dContact]) -> Void
+  if c.is_trigger != 0 return end
+  inv_sum = ba.inv_mass + bb.inv_mass
+  if inv_sum <= 0.000001.to_f32 return end
+  slop: F32 = 0.003.to_f32
+  corr = osm_f32_max(0.0.to_f32, c.depth - slop) * 0.45.to_f32 / inv_sum
+  if corr <= 0.0.to_f32 return end
+  n = c.normal
+  if ba.motion_type == osm_p3d_motion_dynamic
+    da = (corr * ba.inv_mass).to_f64
+    ba.pos.x = ba.pos.x - n.x.to_f64 * da
+    ba.pos.y = ba.pos.y - n.y.to_f64 * da
+    ba.pos.z = ba.pos.z - n.z.to_f64 * da
+  end
+  if bb.motion_type == osm_p3d_motion_dynamic
+    db = (corr * bb.inv_mass).to_f64
+    bb.pos.x = bb.pos.x + n.x.to_f64 * db
+    bb.pos.y = bb.pos.y + n.y.to_f64 * db
+    bb.pos.z = bb.pos.z + n.z.to_f64 * db
+  end
+end
+
+@[nogc]
+def osm_p3d_solve_constraint_iter(w: Ptr[OsmiumPhysicsWorld3D], con: Ptr[OsmP3dConstraint], sub_dt: F32) -> Void
+  if con.alive == 0 or con.broken != 0 return end
+  ia = osm_p3d_find_body_id(w, con.body_id_a)
+  ib = osm_p3d_find_body_id(w, con.body_id_b)
+  if ia < 0 or ib < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  ba = &bs[ia.to_usize]
+  bb = &bs[ib.to_usize]
+  inv_sum = ba.inv_mass + bb.inv_mass
+  if inv_sum <= 0.000001.to_f32 return end
+
+  ra = osm_quat_rotate_vec3(ba.rot, con.anchor_a)
+  rb = osm_quat_rotate_vec3(bb.rot, con.anchor_b)
+  wa = OsmiumVec3d { x: ba.pos.x + ra.x.to_f64, y: ba.pos.y + ra.y.to_f64, z: ba.pos.z + ra.z.to_f64 }
+  wb = OsmiumVec3d { x: bb.pos.x + rb.x.to_f64, y: bb.pos.y + rb.y.to_f64, z: bb.pos.z + rb.z.to_f64 }
+  err = osm_vec3d_diff_f32(wb, wa)
+
+  va = osm_p3d_v3_add(ba.lin_vel, osm_vec3_cross(ba.ang_vel, ra))
+  vb = osm_p3d_v3_add(bb.lin_vel, osm_vec3_cross(bb.ang_vel, rb))
+  vrel = osm_p3d_v3_sub(vb, va)
+
+  # Point-to-point impulse along X, Y, Z axes
+  bias_scale = 0.25.to_f32 / sub_dt
+  target_dv = osm_p3d_v3(
+    -(vrel.x + err.x * bias_scale),
+    -(vrel.y + err.y * bias_scale),
+    -(vrel.z + err.z * bias_scale)
+  )
+  # Scalar effective mass approximation (fast & rock-solid)
+  imp = osm_p3d_v3_scale(target_dv, 0.75.to_f32 / inv_sum)
+  osm_p3d_apply_impulse_at(ba, osm_p3d_v3(-imp.x, -imp.y, -imp.z), ra)
+  osm_p3d_apply_impulse_at(bb, imp, rb)
+  con.accum_pos_imp = con.accum_pos_imp + osm_p3d_v3_len(imp)
+
+  # Rotational lock for FIXED constraints
+  if con.desc.kind == osm_p3d_constr_fixed and con.is_subbody == 0
+    target_qb = osm_quat_normalize(osm_quat_mul(ba.rot, con.rel_rot0))
+    q_err = osm_quat_mul(target_qb, osm_p3d_q_conj(bb.rot))
+    if q_err.w < 0.0.to_f32
+      q_err = OsmiumQuat { x: -q_err.x, y: -q_err.y, z: -q_err.z, w: -q_err.w }
+    end
+    ang_err = osm_p3d_v3(q_err.x * 2.0.to_f32, q_err.y * 2.0.to_f32, q_err.z * 2.0.to_f32)
+    w_rel = osm_p3d_v3_sub(bb.ang_vel, ba.ang_vel)
+    ang_corr = osm_p3d_v3_sub(osm_p3d_v3_scale(ang_err, 0.22.to_f32 / sub_dt), osm_p3d_v3_scale(w_rel, 0.5.to_f32))
+    # Approximate angular impulse magnitude
+    eff_i = osm_f32_max(0.05.to_f32, ba.mass * 0.2.to_f32 + bb.mass * 0.2.to_f32)
+    if ba.motion_type == osm_p3d_motion_static eff_i = osm_f32_max(0.05.to_f32, bb.mass * 0.35.to_f32) end
+    if bb.motion_type == osm_p3d_motion_static eff_i = osm_f32_max(0.05.to_f32, ba.mass * 0.35.to_f32) end
+    if bb.motion_type == osm_p3d_motion_dynamic
+      bb.ang_vel = osm_p3d_v3_add(bb.ang_vel, osm_p3d_v3_scale(ang_corr, 0.6.to_f32))
+    end
+    if ba.motion_type == osm_p3d_motion_dynamic
+      ba.ang_vel = osm_p3d_v3_sub(ba.ang_vel, osm_p3d_v3_scale(ang_corr, 0.6.to_f32))
+    end
+    con.accum_rot_imp = con.accum_rot_imp + osm_p3d_v3_len(ang_corr) * eff_i
+  end
+end
+
+@[nogc]
+def osm_p3d_solve_constraint_pos(w: Ptr[OsmiumPhysicsWorld3D], con: Ptr[OsmP3dConstraint]) -> Void
+  if con.alive == 0 or con.broken != 0 return end
+  ia = osm_p3d_find_body_id(w, con.body_id_a)
+  ib = osm_p3d_find_body_id(w, con.body_id_b)
+  if ia < 0 or ib < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  ba = &bs[ia.to_usize]
+  bb = &bs[ib.to_usize]
+  inv_sum = ba.inv_mass + bb.inv_mass
+  if inv_sum <= 0.000001.to_f32 return end
+
+  ra = osm_quat_rotate_vec3(ba.rot, con.anchor_a)
+  rb = osm_quat_rotate_vec3(bb.rot, con.anchor_b)
+  wa = OsmiumVec3d { x: ba.pos.x + ra.x.to_f64, y: ba.pos.y + ra.y.to_f64, z: ba.pos.z + ra.z.to_f64 }
+  wb = OsmiumVec3d { x: bb.pos.x + rb.x.to_f64, y: bb.pos.y + rb.y.to_f64, z: bb.pos.z + rb.z.to_f64 }
+  err = osm_vec3d_diff_f32(wb, wa)
+  elen = osm_p3d_v3_len(err)
+  if elen <= 0.002.to_f32 return end
+
+  corr = osm_p3d_v3_scale(err, 0.65.to_f32 / inv_sum)
+  if ba.motion_type == osm_p3d_motion_dynamic
+    ba.pos.x = ba.pos.x + (corr.x * ba.inv_mass).to_f64
+    ba.pos.y = ba.pos.y + (corr.y * ba.inv_mass).to_f64
+    ba.pos.z = ba.pos.z + (corr.z * ba.inv_mass).to_f64
+  end
+  if bb.motion_type == osm_p3d_motion_dynamic
+    bb.pos.x = bb.pos.x - (corr.x * bb.inv_mass).to_f64
+    bb.pos.y = bb.pos.y - (corr.y * bb.inv_mass).to_f64
+    bb.pos.z = bb.pos.z - (corr.z * bb.inv_mass).to_f64
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Lifecycle & Gravity
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_phys3d_create")]
+def osmium_h_phys3d_create() -> Ptr[Void]?
+  mem = osm_p3d_calloc(1, sizeof[OsmiumPhysicsWorld3D]())
+  if mem == nil return nil end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](mem)
+  w.gravity = osm_p3d_v3(0.0.to_f32, -9.81.to_f32, 0.0.to_f32)
+  w.next_body_id = 1
+  w.next_constraint_id = 1
+  bitcast[Ptr[Void]?](w)
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_reset")]
+def osmium_h_phys3d_reset(world_ptr: Ptr[Void]?) -> Void
+  if world_ptr == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  if w.bodies != nil
+    bs_opt = w.bodies
+    if bs_opt != nil
+      bs: Ptr[OsmP3dBody] = bs_opt
+      i: U32 = 0
+      while i < w.body_len
+        osm_p3d_free_body_payload(&bs[i.to_usize])
+        i += 1
+      end
+    end
+  end
+  w.body_len = 0
+  w.alive_body_count = 0
+  w.char_len = 0
+  w.water_len = 0
+  w.constraint_len = 0
+  w.broken_constraints_count = 0
+  w.contact_len = 0
+  w.prev_pair_len = 0
+  w.curr_pair_len = 0
+  w.pending_len = 0
+  w.recent_imp_len = 0
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_destroy")]
+def osmium_h_phys3d_destroy(world_ptr: Ptr[Void]?) -> Void
+  if world_ptr == nil return end
+  osmium_h_phys3d_reset(world_ptr)
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  if w.bodies != nil osm_p3d_free(bitcast[Ptr[U8]?](w.bodies)) end
+  if w.chars != nil osm_p3d_free(bitcast[Ptr[U8]?](w.chars)) end
+  if w.waters != nil osm_p3d_free(bitcast[Ptr[U8]?](w.waters)) end
+  if w.constraints != nil osm_p3d_free(bitcast[Ptr[U8]?](w.constraints)) end
+  if w.contacts != nil osm_p3d_free(bitcast[Ptr[U8]?](w.contacts)) end
+  if w.prev_pairs != nil osm_p3d_free(bitcast[Ptr[U8]?](w.prev_pairs)) end
+  if w.curr_pairs != nil osm_p3d_free(bitcast[Ptr[U8]?](w.curr_pairs)) end
+  if w.pending_events != nil osm_p3d_free(bitcast[Ptr[U8]?](w.pending_events)) end
+  if w.recent_impulses != nil osm_p3d_free(bitcast[Ptr[U8]?](w.recent_impulses)) end
+  osm_p3d_free(bitcast[Ptr[U8]?](w))
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_set_gravity")]
+def osmium_h_phys3d_set_gravity(world_ptr: Ptr[Void]?, g: Ptr[OsmiumVec3]?) -> Void
+  if world_ptr == nil or g == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  w.gravity = g.*
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_get_gravity")]
+def osmium_h_phys3d_get_gravity(world_ptr: Ptr[Void]?, out_g: Ptr[OsmiumVec3]?) -> Void
+  if out_g == nil return end
+  if world_ptr == nil
+    out_g.* = osm_p3d_v3(0.0.to_f32, -9.81.to_f32, 0.0.to_f32)
+    return
+  end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  out_g.* = w.gravity
+end
+
+# ---------------------------------------------------------------------------
+# Rigid Body Creation / Removal / Queries
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_p3d_init_body_common(
+  b: Ptr[OsmP3dBody],
+  bid: U32,
+  owner_entity: U64,
+  is_subbody: U8,
+  limb_zone: U8,
+  collision_group: U32,
+  tx: Ptr[OsmiumTransform3D],
+  rb: Ptr[OsmP3dRigidBody3D],
+  mesh_verts: Ptr[OsmiumVertex3D]?,
+  mesh_vcount: U32,
+  mesh_indices: Ptr[U32]?,
+  mesh_icount: U32
+) -> Void
+  b.* = OsmP3dBody.zero()
+  b.body_id = bid
+  b.alive = 1
+  b.is_subbody = is_subbody
+  b.owner_entity = owner_entity
+  b.limb_zone = limb_zone
+  b.collision_group = collision_group
+  b.motion_type = rb.motion_type
+  b.is_trigger = rb.is_trigger
+  b.surface_type = rb.surface_type
+  if b.surface_type >= 6 b.surface_type = 0 end
+  b.lock_rot_x = rb.lock_rot_x
+  b.lock_rot_y = rb.lock_rot_y
+  b.lock_rot_z = rb.lock_rot_z
+  b.layer_mask = rb.layer_mask
+  if b.layer_mask == 0 b.layer_mask = 0xFFFFFFFF end
+  b.raw_rb = rb.*
+
+  b.pos = tx.world_position
+  b.rot = osm_quat_normalize(tx.rotation)
+  sx = osm_f32_max(osm_fabsf(tx.scale.x), 0.01.to_f32)
+  sy = osm_f32_max(osm_fabsf(tx.scale.y), 0.01.to_f32)
+  sz = osm_f32_max(osm_fabsf(tx.scale.z), 0.01.to_f32)
+  b.scale = osm_p3d_v3(sx, sy, sz)
+
+  eff_shape = rb.shape
+  if eff_shape == osm_p3d_shape_mesh and rb.motion_type != osm_p3d_motion_static
+    eff_shape = osm_p3d_shape_convex_hull
+  end
+  b.shape = eff_shape
+
+  if eff_shape == osm_p3d_shape_sphere
+    ms = osm_f32_max(sx, osm_f32_max(sy, sz))
+    b.radius = osm_f32_max(0.02.to_f32, rb.radius * ms)
+    b.half_extents = osm_p3d_v3(b.radius, b.radius, b.radius)
+  elsif eff_shape == osm_p3d_shape_capsule
+    rad = osm_f32_max(0.02.to_f32, rb.radius * osm_f32_max(sx, sz))
+    tot_h = osm_f32_max(rad * 2.02.to_f32, rb.height * sy)
+    b.radius = rad
+    b.half_cyl = osm_f32_max(0.01.to_f32, (tot_h - 2.0.to_f32 * rad) * 0.5.to_f32)
+    b.half_extents = osm_p3d_v3(rad, b.half_cyl + rad, rad)
+  elsif eff_shape == osm_p3d_shape_mesh and mesh_verts != nil and mesh_vcount > 0 and mesh_indices != nil and mesh_icount >= 3
+    mv: Ptr[OsmiumVertex3D] = mesh_verts
+    mi: Ptr[U32] = mesh_indices
+    tcount = mesh_icount / 3
+    tmem = osm_p3d_malloc(tcount.to_usize * sizeof[OsmP3dTri]())
+    if tmem != nil
+      tris = bitcast[Ptr[OsmP3dTri]](tmem)
+      out_tc: U32 = 0
+      lmin = osm_p3d_v3(1000000000.0.to_f32, 1000000000.0.to_f32, 1000000000.0.to_f32)
+      lmax = osm_p3d_v3(-1000000000.0.to_f32, -1000000000.0.to_f32, -1000000000.0.to_f32)
+      ti: U32 = 0
+      while ti < tcount
+        i0 = mi[(ti * 3).to_usize]
+        i1 = mi[(ti * 3 + 1).to_usize]
+        i2 = mi[(ti * 3 + 2).to_usize]
+        if i0 < mesh_vcount and i1 < mesh_vcount and i2 < mesh_vcount
+          v0 = mv[i0.to_usize].pos
+          v1 = mv[i1.to_usize].pos
+          v2 = mv[i2.to_usize].pos
+          p0 = osm_p3d_v3(v0.x * sx, v0.y * sy, v0.z * sz)
+          p1 = osm_p3d_v3(v1.x * sx, v1.y * sy, v1.z * sz)
+          p2 = osm_p3d_v3(v2.x * sx, v2.y * sy, v2.z * sz)
+          e1 = osm_p3d_v3_sub(p1, p0)
+          e2 = osm_p3d_v3_sub(p2, p0)
+          n = osm_vec3_normalize(osm_vec3_cross(e1, e2), osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+          tmn = osm_p3d_v3(
+            osm_f32_min(p0.x, osm_f32_min(p1.x, p2.x)),
+            osm_f32_min(p0.y, osm_f32_min(p1.y, p2.y)),
+            osm_f32_min(p0.z, osm_f32_min(p1.z, p2.z))
+          )
+          tmx = osm_p3d_v3(
+            osm_f32_max(p0.x, osm_f32_max(p1.x, p2.x)),
+            osm_f32_max(p0.y, osm_f32_max(p1.y, p2.y)),
+            osm_f32_max(p0.z, osm_f32_max(p1.z, p2.z))
+          )
+          tris[out_tc.to_usize] = OsmP3dTri { p0: p0, p1: p1, p2: p2, normal: n, bmin: tmn, bmax: tmx }
+          lmin.x = osm_f32_min(lmin.x, tmn.x); lmin.y = osm_f32_min(lmin.y, tmn.y); lmin.z = osm_f32_min(lmin.z, tmn.z)
+          lmax.x = osm_f32_max(lmax.x, tmx.x); lmax.y = osm_f32_max(lmax.y, tmx.y); lmax.z = osm_f32_max(lmax.z, tmx.z)
+          out_tc += 1
+        end
+        ti += 1
+      end
+      if out_tc > 0
+        b.tris = tris
+        b.tri_count = out_tc
+        b.scale = lmin
+        b.half_extents = lmax
+      else
+        osm_p3d_free(tmem)
+        b.shape = osm_p3d_shape_box
+        b.half_extents = osm_p3d_v3(0.5.to_f32 * sx, 0.5.to_f32 * sy, 0.5.to_f32 * sz)
+      end
+    else
+      b.shape = osm_p3d_shape_box
+      b.half_extents = osm_p3d_v3(0.5.to_f32 * sx, 0.5.to_f32 * sy, 0.5.to_f32 * sz)
+    end
+  else
+    # BOX or CONVEX_HULL
+    he = rb.half_extents
+    if eff_shape == osm_p3d_shape_convex_hull and mesh_verts != nil and mesh_vcount > 0
+      mv: Ptr[OsmiumVertex3D] = mesh_verts
+      mn = mv[0].pos
+      mx = mv[0].pos
+      vi: U32 = 1
+      while vi < mesh_vcount
+        p = mv[vi.to_usize].pos
+        mn.x = osm_f32_min(mn.x, p.x); mn.y = osm_f32_min(mn.y, p.y); mn.z = osm_f32_min(mn.z, p.z)
+        mx.x = osm_f32_max(mx.x, p.x); mx.y = osm_f32_max(mx.y, p.y); mx.z = osm_f32_max(mx.z, p.z)
+        vi += 1
+      end
+      he = osm_p3d_v3(
+        osm_f32_max(0.05.to_f32, (mx.x - mn.x) * 0.5.to_f32),
+        osm_f32_max(0.05.to_f32, (mx.y - mn.y) * 0.5.to_f32),
+        osm_f32_max(0.05.to_f32, (mx.z - mn.z) * 0.5.to_f32)
+      )
+    end
+    if he.x <= 0.0.to_f32 and he.y <= 0.0.to_f32 and he.z <= 0.0.to_f32
+      he = osm_p3d_v3(0.5.to_f32, 0.5.to_f32, 0.5.to_f32)
+    end
+    b.shape = osm_p3d_shape_box
+    b.half_extents = osm_p3d_v3(
+      osm_f32_max(0.02.to_f32, he.x * sx),
+      osm_f32_max(0.02.to_f32, he.y * sy),
+      osm_f32_max(0.02.to_f32, he.z * sz)
+    )
+  end
+
+  b.friction = osm_f32_max(0.0.to_f32, rb.friction)
+  b.restitution = osm_f32_clamp(rb.restitution, 0.0.to_f32, 1.0.to_f32)
+  b.linear_damping = osm_f32_max(0.0.to_f32, rb.linear_damping)
+  b.angular_damping = osm_f32_max(0.0.to_f32, rb.angular_damping)
+
+  if rb.motion_type == osm_p3d_motion_dynamic
+    m = rb.mass
+    if m <= 0.0.to_f32 m = 10.0.to_f32 end
+    if m < 0.05.to_f32 m = 0.05.to_f32 end
+    b.mass = m
+    b.inv_mass = 1.0.to_f32 / m
+    if b.shape == osm_p3d_shape_sphere
+      inert = 0.4.to_f32 * m * b.radius * b.radius
+      inv_i = 1.0.to_f32 / osm_f32_max(inert, 0.001.to_f32)
+      b.inv_inertia = osm_p3d_v3(inv_i, inv_i, inv_i)
+    else
+      hx = b.half_extents.x * 2.0.to_f32
+      hy = b.half_extents.y * 2.0.to_f32
+      hz = b.half_extents.z * 2.0.to_f32
+      ix = (m / 12.0.to_f32) * (hy * hy + hz * hz)
+      iy = (m / 12.0.to_f32) * (hx * hx + hz * hz)
+      iz = (m / 12.0.to_f32) * (hx * hx + hy * hy)
+      b.inv_inertia = osm_p3d_v3(
+        1.0.to_f32 / osm_f32_max(ix, 0.002.to_f32),
+        1.0.to_f32 / osm_f32_max(iy, 0.002.to_f32),
+        1.0.to_f32 / osm_f32_max(iz, 0.002.to_f32)
+      )
+    end
+    if b.lock_rot_x != 0 b.inv_inertia.x = 0.0.to_f32 end
+    if b.lock_rot_y != 0 b.inv_inertia.y = 0.0.to_f32 end
+    if b.lock_rot_z != 0 b.inv_inertia.z = 0.0.to_f32 end
+  else
+    b.mass = 0.0.to_f32
+    b.inv_mass = 0.0.to_f32
+    b.inv_inertia = OsmiumVec3.zero()
+  end
+  osm_p3d_update_aabb(b)
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_remove_rigidbody")]
+def osmium_h_phys3d_remove_rigidbody(world_ptr: Ptr[Void]?, entity: U64) -> Void
+  if world_ptr == nil or entity == 0 return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_entity_body(w, entity)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  osm_p3d_free_body_payload(b)
+  b.alive = 0
+  if w.alive_body_count > 0 w.alive_body_count = w.alive_body_count - 1 end
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_create_or_update_rigidbody")]
+def osmium_h_phys3d_create_or_update_rigidbody(
+  world_ptr: Ptr[Void]?,
+  entity: U64,
+  tx: Ptr[OsmiumTransform3D]?,
+  rb: Ptr[OsmP3dRigidBody3D]?,
+  mesh_verts: Ptr[OsmiumVertex3D]?,
+  mesh_vcount: U32,
+  mesh_indices: Ptr[U32]?,
+  mesh_icount: U32
+) -> I32
+  if world_ptr == nil or entity == 0 or tx == nil or rb == nil return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  osmium_h_phys3d_remove_rigidbody(world_ptr, entity)
+  slot = osm_p3d_alloc_body_slot(w)
+  if slot < 0 return 0 end
+  bs_opt = w.bodies
+  if bs_opt == nil return 0 end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  bid = w.next_body_id
+  w.next_body_id = w.next_body_id + 1
+  osm_p3d_init_body_common(&bs[slot.to_usize], bid, entity, 0, 255, 0, tx, rb, mesh_verts, mesh_vcount, mesh_indices, mesh_icount)
+  w.alive_body_count = w.alive_body_count + 1
+  1
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_create_or_update_terrain_body")]
+def osmium_h_phys3d_create_or_update_terrain_body(
+  world_ptr: Ptr[Void]?,
+  entity: U64,
+  tx: Ptr[OsmiumTransform3D]?,
+  terrain: Ptr[OsmiumTerrainChunk3D]?,
+  heights: Ptr[F32]?,
+  height_count: U32
+) -> I32
+  if world_ptr == nil or entity == 0 or tx == nil or terrain == nil or heights == nil return 0 end
+  n = terrain.grid_size
+  if n < 4 or height_count < n * n return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  osmium_h_phys3d_remove_rigidbody(world_ptr, entity)
+  slot = osm_p3d_alloc_body_slot(w)
+  if slot < 0 return 0 end
+  bs_opt = w.bodies
+  if bs_opt == nil return 0 end
+  bs: Ptr[OsmP3dBody] = bs_opt
+
+  cnt = n * n
+  hmem = osm_p3d_malloc(cnt.to_usize * sizeof[F32]())
+  if hmem == nil return 0 end
+  _ = osm_p3d_memcpy(bitcast[Ptr[U8]](hmem), bitcast[Ptr[U8]](heights), cnt.to_usize * sizeof[F32]())
+  hptr = bitcast[Ptr[F32]](hmem)
+
+  min_h: F32 = hptr[0] * terrain.height_scale
+  max_h: F32 = min_h
+  hi: U32 = 1
+  while hi < cnt
+    v = hptr[hi.to_usize] * terrain.height_scale
+    if v < min_h min_h = v end
+    if v > max_h max_h = v end
+    hi += 1
+  end
+
+  surf: U8 = 2
+  if (terrain.flags & 0x10) != 0
+    s = (terrain.flags & 0x07).to_u8
+    if s < 6 surf = s end
+  end
+
+  bid = w.next_body_id
+  w.next_body_id = w.next_body_id + 1
+  b = &bs[slot.to_usize]
+  b.* = OsmP3dBody.zero()
+  b.body_id = bid
+  b.alive = 1
+  b.is_subbody = 0
+  b.shape = osm_p3d_shape_heightfield
+  b.motion_type = osm_p3d_motion_static
+  b.surface_type = surf
+  b.limb_zone = 255
+  b.owner_entity = entity
+  b.layer_mask = 0xFFFFFFFF
+  b.pos = tx.world_position
+  b.rot = osm_quat_normalize(tx.rotation)
+  b.friction = 0.85.to_f32
+  b.restitution = 0.05.to_f32
+  b.hf_heights = hptr
+  b.hf_count = cnt
+  b.hf_desc = terrain.*
+  b.half_extents = osm_p3d_v3(min_h, max_h, 0.0.to_f32)
+  osm_p3d_update_aabb(b)
+  w.alive_body_count = w.alive_body_count + 1
+  1
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_has_rigidbody")]
+def osmium_h_phys3d_has_rigidbody(world_ptr: Ptr[Void]?, entity: U64) -> I32
+  if world_ptr == nil or entity == 0 return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  if osm_p3d_find_entity_body(w, entity) >= 0 return 1 end
+  0
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_get_body_transform")]
+def osmium_h_phys3d_get_body_transform(world_ptr: Ptr[Void]?, entity: U64, out_tx: Ptr[OsmiumTransform3D]?) -> I32
+  if world_ptr == nil or out_tx == nil return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_entity_body(w, entity)
+  if idx < 0 return 0 end
+  bs_opt = w.bodies
+  if bs_opt == nil return 0 end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  out_tx.world_position = b.pos
+  out_tx.rotation = b.rot
+  1
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_set_body_transform")]
+def osmium_h_phys3d_set_body_transform(world_ptr: Ptr[Void]?, entity: U64, tx: Ptr[OsmiumTransform3D]?, activate: U8) -> Void
+  _ = activate
+  if world_ptr == nil or tx == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_entity_body(w, entity)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  b.pos = tx.world_position
+  b.rot = osm_quat_normalize(tx.rotation)
+  osm_p3d_update_aabb(b)
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_get_body_linear_velocity")]
+def osmium_h_phys3d_get_body_linear_velocity(world_ptr: Ptr[Void]?, entity: U64, out_vel: Ptr[OsmiumVec3]?) -> Void
+  if out_vel == nil return end
+  out_vel.* = OsmiumVec3.zero()
+  if world_ptr == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_entity_body(w, entity)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  out_vel.* = bs[idx.to_usize].lin_vel
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_get_body_angular_velocity")]
+def osmium_h_phys3d_get_body_angular_velocity(world_ptr: Ptr[Void]?, entity: U64, out_vel: Ptr[OsmiumVec3]?) -> Void
+  if out_vel == nil return end
+  out_vel.* = OsmiumVec3.zero()
+  if world_ptr == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_entity_body(w, entity)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  out_vel.* = bs[idx.to_usize].ang_vel
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_set_body_linear_velocity")]
+def osmium_h_phys3d_set_body_linear_velocity(world_ptr: Ptr[Void]?, entity: U64, vel: Ptr[OsmiumVec3]?) -> Void
+  if world_ptr == nil or vel == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_entity_body(w, entity)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  bs[idx.to_usize].lin_vel = vel.*
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_set_body_angular_velocity")]
+def osmium_h_phys3d_set_body_angular_velocity(world_ptr: Ptr[Void]?, entity: U64, ang_vel: Ptr[OsmiumVec3]?) -> Void
+  if world_ptr == nil or ang_vel == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_entity_body(w, entity)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  bs[idx.to_usize].ang_vel = ang_vel.*
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_add_force")]
+def osmium_h_phys3d_add_force(world_ptr: Ptr[Void]?, entity: U64, force: Ptr[OsmiumVec3]?) -> Void
+  if world_ptr == nil or force == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_entity_body(w, entity)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  if b.motion_type != osm_p3d_motion_dynamic return end
+  b.force_acc = osm_p3d_v3_add(b.force_acc, force.*)
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_add_torque")]
+def osmium_h_phys3d_add_torque(world_ptr: Ptr[Void]?, entity: U64, torque: Ptr[OsmiumVec3]?) -> Void
+  if world_ptr == nil or torque == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_entity_body(w, entity)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  if b.motion_type != osm_p3d_motion_dynamic return end
+  b.torque_acc = osm_p3d_v3_add(b.torque_acc, torque.*)
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_add_force_at_point")]
+def osmium_h_phys3d_add_force_at_point(
+  world_ptr: Ptr[Void]?, entity: U64, force: Ptr[OsmiumVec3]?, world_pt: Ptr[OsmiumVec3d]?
+) -> Void
+  if world_ptr == nil or force == nil or world_pt == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_entity_body(w, entity)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  if b.motion_type != osm_p3d_motion_dynamic return end
+  f = force.*
+  b.force_acc = osm_p3d_v3_add(b.force_acc, f)
+  r = osm_vec3d_diff_f32(world_pt.*, b.pos)
+  b.torque_acc = osm_p3d_v3_add(b.torque_acc, osm_vec3_cross(r, f))
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_add_impulse")]
+def osmium_h_phys3d_add_impulse(world_ptr: Ptr[Void]?, entity: U64, impulse: Ptr[OsmiumVec3]?) -> Void
+  if world_ptr == nil or impulse == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_entity_body(w, entity)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  if b.motion_type != osm_p3d_motion_dynamic return end
+  b.lin_vel = osm_p3d_v3_add(b.lin_vel, osm_p3d_v3_scale(impulse.*, b.inv_mass))
+end
+
+# ---------------------------------------------------------------------------
+# Subbody API (for articulated ragdolls riding directly on PhysicsWorld3D)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_phys3d_create_subbody")]
+def osmium_h_phys3d_create_subbody(
+  world_ptr: Ptr[Void]?,
+  owner_entity: U64,
+  limb_zone: U8,
+  collision_group: U32,
+  tx: Ptr[OsmiumTransform3D]?,
+  rb: Ptr[OsmP3dRigidBody3D]?
+) -> U32
+  if world_ptr == nil or tx == nil or rb == nil return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  slot = osm_p3d_alloc_body_slot(w)
+  if slot < 0 return 0 end
+  bs_opt = w.bodies
+  if bs_opt == nil return 0 end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  bid = w.next_body_id
+  w.next_body_id = w.next_body_id + 1
+  osm_p3d_init_body_common(&bs[slot.to_usize], bid, owner_entity, 1, limb_zone, collision_group, tx, rb, nil, 0, nil, 0)
+  w.alive_body_count = w.alive_body_count + 1
+  bid
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_remove_subbody")]
+def osmium_h_phys3d_remove_subbody(world_ptr: Ptr[Void]?, bid: U32) -> Void
+  if world_ptr == nil or bid == 0 return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_body_id(w, bid)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  osm_p3d_free_body_payload(b)
+  b.alive = 0
+  if w.alive_body_count > 0 w.alive_body_count = w.alive_body_count - 1 end
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_get_subbody_transform")]
+def osmium_h_phys3d_get_subbody_transform(world_ptr: Ptr[Void]?, bid: U32, out_tx: Ptr[OsmiumTransform3D]?) -> I32
+  if world_ptr == nil or out_tx == nil return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_body_id(w, bid)
+  if idx < 0 return 0 end
+  bs_opt = w.bodies
+  if bs_opt == nil return 0 end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  out_tx.world_position = b.pos
+  out_tx.rotation = b.rot
+  out_tx.scale = osm_p3d_v3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  out_tx.pad0 = 0.0.to_f32
+  1
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_set_subbody_transform")]
+def osmium_h_phys3d_set_subbody_transform(world_ptr: Ptr[Void]?, bid: U32, tx: Ptr[OsmiumTransform3D]?) -> Void
+  if world_ptr == nil or tx == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_body_id(w, bid)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  b.pos = tx.world_position
+  b.rot = osm_quat_normalize(tx.rotation)
+  osm_p3d_update_aabb(b)
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_get_subbody_linvel")]
+def osmium_h_phys3d_get_subbody_linvel(world_ptr: Ptr[Void]?, bid: U32, out_vel: Ptr[OsmiumVec3]?) -> Void
+  if out_vel == nil return end
+  out_vel.* = OsmiumVec3.zero()
+  if world_ptr == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_body_id(w, bid)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  out_vel.* = bs[idx.to_usize].lin_vel
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_get_subbody_angvel")]
+def osmium_h_phys3d_get_subbody_angvel(world_ptr: Ptr[Void]?, bid: U32, out_vel: Ptr[OsmiumVec3]?) -> Void
+  if out_vel == nil return end
+  out_vel.* = OsmiumVec3.zero()
+  if world_ptr == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_body_id(w, bid)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  out_vel.* = bs[idx.to_usize].ang_vel
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_add_subbody_force")]
+def osmium_h_phys3d_add_subbody_force(world_ptr: Ptr[Void]?, bid: U32, force: Ptr[OsmiumVec3]?) -> Void
+  if world_ptr == nil or force == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_body_id(w, bid)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  if b.motion_type != osm_p3d_motion_dynamic return end
+  b.force_acc = osm_p3d_v3_add(b.force_acc, force.*)
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_add_subbody_torque")]
+def osmium_h_phys3d_add_subbody_torque(world_ptr: Ptr[Void]?, bid: U32, torque: Ptr[OsmiumVec3]?) -> Void
+  if world_ptr == nil or torque == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_body_id(w, bid)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  if b.motion_type != osm_p3d_motion_dynamic return end
+  b.torque_acc = osm_p3d_v3_add(b.torque_acc, torque.*)
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_add_subbody_impulse")]
+def osmium_h_phys3d_add_subbody_impulse(world_ptr: Ptr[Void]?, bid: U32, imp: Ptr[OsmiumVec3]?) -> Void
+  if world_ptr == nil or imp == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_body_id(w, bid)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  if b.motion_type != osm_p3d_motion_dynamic return end
+  b.lin_vel = osm_p3d_v3_add(b.lin_vel, osm_p3d_v3_scale(imp.*, b.inv_mass))
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_add_subbody_ang_impulse")]
+def osmium_h_phys3d_add_subbody_ang_impulse(world_ptr: Ptr[Void]?, bid: U32, ang_imp: Ptr[OsmiumVec3]?) -> Void
+  if world_ptr == nil or ang_imp == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_body_id(w, bid)
+  if idx < 0 return end
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  b = &bs[idx.to_usize]
+  if b.motion_type != osm_p3d_motion_dynamic return end
+  dw = osm_p3d_world_inv_inertia_vec(b, ang_imp.*)
+  b.ang_vel = osm_p3d_v3_add(b.ang_vel, dw)
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_get_recent_impulse")]
+def osmium_h_phys3d_get_recent_impulse(
+  world_ptr: Ptr[Void]?, entity: U64, out_imp: Ptr[F32]?, out_dir: Ptr[OsmiumVec3]?
+) -> Void
+  if out_imp != nil out_imp.* = 0.0.to_f32 end
+  if out_dir != nil out_dir.* = osm_p3d_v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32) end
+  if world_ptr == nil or entity == 0 return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  rp_opt = w.recent_impulses
+  if rp_opt == nil return end
+  rp: Ptr[OsmP3dImpulseRec] = rp_opt
+  i: U32 = 0
+  while i < w.recent_imp_len
+    if rp[i.to_usize].entity == entity
+      if out_imp != nil out_imp.* = rp[i.to_usize].max_imp end
+      if out_dir != nil out_dir.* = rp[i.to_usize].dir end
+      return
+    end
+    i += 1
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Character Controller
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_p3d_find_char(w: Ptr[OsmiumPhysicsWorld3D], entity: U64) -> I32
+  cs_opt = w.chars
+  if cs_opt == nil return -1 end
+  cs: Ptr[OsmP3dCharEntry] = cs_opt
+  i: U32 = 0
+  while i < w.char_len
+    if cs[i.to_usize].alive != 0 and cs[i.to_usize].entity == entity
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_remove_character")]
+def osmium_h_phys3d_remove_character(world_ptr: Ptr[Void]?, entity: U64) -> Void
+  if world_ptr == nil or entity == 0 return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_char(w, entity)
+  if idx < 0 return end
+  cs_opt = w.chars
+  if cs_opt == nil return end
+  cs: Ptr[OsmP3dCharEntry] = cs_opt
+  cs[idx.to_usize].alive = 0
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_create_or_update_character")]
+def osmium_h_phys3d_create_or_update_character(
+  world_ptr: Ptr[Void]?, entity: U64, tx: Ptr[OsmiumTransform3D]?, desc: Ptr[OsmP3dCharacter3D]?
+) -> I32
+  if world_ptr == nil or entity == 0 or tx == nil or desc == nil return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_char(w, entity)
+  if idx < 0
+    # Find dead slot or grow
+    if w.chars != nil
+      cs_opt = w.chars
+      if cs_opt != nil
+        cs: Ptr[OsmP3dCharEntry] = cs_opt
+        i: U32 = 0
+        while i < w.char_len
+          if cs[i.to_usize].alive == 0
+            idx = i.to_i32
+            break
+          end
+          i += 1
+        end
+      end
+    end
+    if idx < 0
+      if w.char_len >= w.char_cap
+        ncap = w.char_cap * 2
+        if ncap < 16 ncap = 16 end
+        np = osm_p3d_realloc(bitcast[Ptr[U8]?](w.chars), ncap.to_usize * sizeof[OsmP3dCharEntry]())
+        if np == nil return 0 end
+        w.chars = bitcast[Ptr[OsmP3dCharEntry]](np)
+        w.char_cap = ncap
+      end
+      idx = w.char_len.to_i32
+      w.char_len = w.char_len + 1
+    end
+  end
+  cs2_opt = w.chars
+  if cs2_opt == nil return 0 end
+  cs2: Ptr[OsmP3dCharEntry] = cs2_opt
+  c = &cs2[idx.to_usize]
+  c.entity = entity
+  c.pos = tx.world_position
+  c.vel = desc.velocity
+  c.desc = desc.*
+  c.alive = 1
+  c.has_crouch = desc.is_crouching
+  1
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_update_character")]
+def osmium_h_phys3d_update_character(
+  world_ptr: Ptr[Void]?,
+  entity: U64,
+  dt: F32,
+  desired_vel: Ptr[OsmiumVec3]?,
+  io_tx: Ptr[OsmiumTransform3D]?,
+  io_char: Ptr[OsmP3dCharacter3D]?
+) -> Void
+  if world_ptr == nil or desired_vel == nil or io_tx == nil or io_char == nil or dt <= 0.0.to_f32 return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  idx = osm_p3d_find_char(w, entity)
+  if idx < 0
+    if osmium_h_phys3d_create_or_update_character(world_ptr, entity, io_tx, io_char) == 0 return end
+    idx = osm_p3d_find_char(w, entity)
+    if idx < 0 return end
+  end
+  cs_opt = w.chars
+  if cs_opt == nil return end
+  cs: Ptr[OsmP3dCharEntry] = cs_opt
+  ch = &cs[idx.to_usize]
+
+  rad = io_char.radius
+  if rad <= 0.0.to_f32 rad = 0.35.to_f32 end
+  rad = osm_f32_clamp(rad, 0.1.to_f32, 2.0.to_f32)
+  full_h = io_char.height
+  if full_h <= 0.0.to_f32 full_h = 1.8.to_f32 end
+  full_h = osm_f32_max(rad * 2.1.to_f32, full_h)
+  eff_h = full_h
+  if io_char.is_crouching != 0
+    eff_h = osm_f32_max(rad * 2.1.to_f32, full_h * 0.6.to_f32)
+  end
+  half_h = eff_h * 0.5.to_f32
+  step_up = io_char.step_up
+  if step_up <= 0.0.to_f32 step_up = 0.35.to_f32 end
+  step_up = osm_f32_clamp(step_up, 0.05.to_f32, 1.0.to_f32)
+  max_slope_deg = io_char.max_slope_deg
+  if max_slope_deg <= 0.0.to_f32 max_slope_deg = 48.0.to_f32 end
+  max_slope_deg = osm_f32_clamp(max_slope_deg, 5.0.to_f32, 85.0.to_f32)
+  min_ground_ny = osm_cosf(max_slope_deg * osm_p3d_deg2rad)
+  gscale = io_char.gravity_scale
+  if gscale <= 0.0.to_f32 gscale = 1.0.to_f32 end
+
+  was_grounded = (ch.desc.is_grounded != 0)
+  dv = desired_vel.*
+  new_vx = dv.x
+  new_vz = dv.z
+  new_vy = ch.vel.y
+  if dv.y > 0.05.to_f32
+    new_vy = dv.y
+    was_grounded = false
+  elsif io_char.velocity.y > ch.vel.y + 0.5.to_f32
+    new_vy = io_char.velocity.y
+    was_grounded = false
+  elsif !was_grounded
+    new_vy = ch.vel.y + w.gravity.y * gscale * dt
+  else
+    new_vy = 0.0.to_f32
+  end
+
+  pos = ch.pos
+  pos.x = pos.x + (new_vx * dt).to_f64
+  pos.y = pos.y + (new_vy * dt).to_f64
+  pos.z = pos.z + (new_vz * dt).to_f64
+
+  # Ground probe (downward ray from capsule center)
+  probe_extra = 0.06.to_f32
+  if was_grounded and new_vy <= 0.05.to_f32
+    probe_extra = step_up * 1.25.to_f32
+  end
+  probe_origin = OsmiumVec3d { x: pos.x, y: pos.y + step_up.to_f64 * 0.5, z: pos.z }
+  probe_len = half_h + step_up * 0.5.to_f32 + probe_extra
+  ghit = osm_p3d_raycast_internal(w, probe_origin, osm_p3d_v3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32), probe_len, 0xFFFFFFFF, entity, 0)
+
+  grounded: U8 = 0
+  gnorm = osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  if ghit.hit != 0 and ghit.is_trigger == 0 and ghit.normal.y >= min_ground_ny and new_vy <= 0.05.to_f32
+    target_y = ghit.point.y + half_h.to_f64
+    feet_y = pos.y - half_h.to_f64
+    if feet_y <= ghit.point.y + 0.04 or (was_grounded and (feet_y - ghit.point.y) <= probe_extra.to_f64)
+      pos.y = target_y
+      new_vy = 0.0.to_f32
+      grounded = 1
+      gnorm = ghit.normal
+    end
+  end
+
+  # Horizontal wall push-out against solid boxes/spheres/capsules
+  bs_opt = w.bodies
+  if bs_opt != nil
+    bs: Ptr[OsmP3dBody] = bs_opt
+    bi: U32 = 0
+    while bi < w.body_len
+      b = &bs[bi.to_usize]
+      if b.alive != 0 and b.is_trigger == 0 and b.owner_entity != entity and b.shape != osm_p3d_shape_heightfield and b.shape != osm_p3d_shape_mesh
+        # Quick Y overlap check (ignore floor below step_up)
+        feet_step = pos.y - half_h.to_f64 + step_up.to_f64 * 0.5
+        head_y = pos.y + half_h.to_f64
+        if b.aabb_max.y > feet_step and b.aabb_min.y < head_y
+          if b.shape == osm_p3d_shape_box or b.shape == osm_p3d_shape_convex_hull
+            rel = osm_vec3d_diff_f32(pos, b.pos)
+            loc = osm_p3d_q_inv_rot(b.rot, rel)
+            he = b.half_extents
+            cx = osm_f32_clamp(loc.x, -he.x, he.x)
+            cy = osm_f32_clamp(loc.y, -he.y, he.y)
+            cz = osm_f32_clamp(loc.z, -he.z, he.z)
+            dx = loc.x - cx
+            dz = loc.z - cz
+            d2 = dx * dx + dz * dz
+            if d2 < rad * rad and d2 > 0.000001.to_f32
+              dist = osm_sqrtf(d2)
+              pen = rad - dist
+              wn = osm_quat_rotate_vec3(b.rot, osm_p3d_v3(dx / dist, 0.0.to_f32, dz / dist))
+              pos.x = pos.x + (wn.x * pen).to_f64
+              pos.z = pos.z + (wn.z * pen).to_f64
+              vn = new_vx * wn.x + new_vz * wn.z
+              if vn < 0.0.to_f32
+                new_vx = new_vx - wn.x * vn
+                new_vz = new_vz - wn.z * vn
+              end
+            end
+          elsif b.shape == osm_p3d_shape_sphere or b.shape == osm_p3d_shape_capsule
+            dx = (pos.x - b.pos.x).to_f32
+            dz = (pos.z - b.pos.z).to_f32
+            rsum = rad + b.radius
+            d2 = dx * dx + dz * dz
+            if d2 < rsum * rsum and d2 > 0.000001.to_f32
+              dist = osm_sqrtf(d2)
+              pen = rsum - dist
+              nx = dx / dist
+              nz = dz / dist
+              pos.x = pos.x + (nx * pen).to_f64
+              pos.z = pos.z + (nz * pen).to_f64
+            end
+          end
+        end
+      end
+      bi += 1
+    end
+  end
+
+  ch.pos = pos
+  ch.vel = osm_p3d_v3(new_vx, new_vy, new_vz)
+  ch.has_crouch = io_char.is_crouching
+  io_tx.world_position = pos
+  io_char.is_grounded = grounded
+  io_char.ground_normal = gnorm
+  io_char.velocity = ch.vel
+  ch.desc = io_char.*
+end
+
+# ---------------------------------------------------------------------------
+# Water Volumes & Buoyancy
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_phys3d_register_water_volume")]
+def osmium_h_phys3d_register_water_volume(
+  world_ptr: Ptr[Void]?, entity: U64, tx: Ptr[OsmiumTransform3D]?, water: Ptr[OsmP3dWaterVolume3D]?
+) -> Void
+  if world_ptr == nil or entity == 0 or tx == nil or water == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  if w.waters != nil
+    ws_opt = w.waters
+    if ws_opt != nil
+      ws: Ptr[OsmP3dWaterEntry] = ws_opt
+      i: U32 = 0
+      while i < w.water_len
+        if ws[i.to_usize].alive != 0 and ws[i.to_usize].entity == entity
+          ws[i.to_usize].tx = tx.*
+          ws[i.to_usize].desc = water.*
+          return
+        end
+        i += 1
+      end
+    end
+  end
+  if w.water_len >= w.water_cap
+    ncap = w.water_cap * 2
+    if ncap < 8 ncap = 8 end
+    np = osm_p3d_realloc(bitcast[Ptr[U8]?](w.waters), ncap.to_usize * sizeof[OsmP3dWaterEntry]())
+    if np == nil return end
+    w.waters = bitcast[Ptr[OsmP3dWaterEntry]](np)
+    w.water_cap = ncap
+  end
+  ws2_opt = w.waters
+  if ws2_opt == nil return end
+  ws2: Ptr[OsmP3dWaterEntry] = ws2_opt
+  e = OsmP3dWaterEntry.zero()
+  e.entity = entity
+  e.tx = tx.*
+  e.desc = water.*
+  e.alive = 1
+  ws2[w.water_len.to_usize] = e
+  w.water_len = w.water_len + 1
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_clear_water_volumes")]
+def osmium_h_phys3d_clear_water_volumes(world_ptr: Ptr[Void]?) -> Void
+  if world_ptr == nil return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  w.water_len = 0
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_apply_buoyancy_step")]
+def osmium_h_phys3d_apply_buoyancy_step(world_ptr: Ptr[Void]?, dt: F32) -> Void
+  if world_ptr == nil or dt <= 0.0.to_f32 return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  if w.water_len == 0 or w.bodies == nil or w.waters == nil return end
+  bs_opt = w.bodies
+  ws_opt = w.waters
+  if bs_opt == nil or ws_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  ws: Ptr[OsmP3dWaterEntry] = ws_opt
+  g_mag = osm_fabsf(w.gravity.y)
+  if g_mag < 0.1.to_f32 g_mag = 9.81.to_f32 end
+
+  bi: U32 = 0
+  while bi < w.body_len
+    b = &bs[bi.to_usize]
+    if b.alive != 0 and b.motion_type == osm_p3d_motion_dynamic
+      half_h = osm_f32_max(0.1.to_f32, b.half_extents.y)
+      wi: U32 = 0
+      while wi < w.water_len
+        wv = &ws[wi.to_usize]
+        if wv.alive != 0 and wv.desc.enabled != 0
+          dx = osm_p3d_fabs(b.pos.x - wv.tx.world_position.x)
+          dz = osm_p3d_fabs(b.pos.z - wv.tx.world_position.z)
+          depth_span = osm_f32_max(1.0.to_f32, wv.desc.half_extents.y * 2.0.to_f32).to_f64
+          min_y = wv.desc.surface_y - depth_span
+          if dx <= wv.desc.half_extents.x.to_f64 and dz <= wv.desc.half_extents.z.to_f64 and b.pos.y <= wv.desc.surface_y + half_h.to_f64 and b.pos.y >= min_y
+            sub_d = (wv.desc.surface_y - (b.pos.y - half_h.to_f64)) / (2.0 * half_h.to_f64)
+            sub = osm_f32_clamp(sub_d.to_f32, 0.0.to_f32, 1.0.to_f32)
+            buoy = wv.desc.buoyancy
+            if buoy <= 0.0.to_f32 buoy = 1.35.to_f32 end
+            b.force_acc.y = b.force_acc.y + b.mass * g_mag * buoy * sub
+            ldrag = osm_f32_clamp(osm_f32_max(0.05.to_f32, wv.desc.linear_drag) * sub * dt, 0.0.to_f32, 0.85.to_f32)
+            adrag = osm_f32_clamp(osm_f32_max(0.05.to_f32, wv.desc.angular_drag) * sub * dt, 0.0.to_f32, 0.85.to_f32)
+            rel_v = osm_p3d_v3_sub(b.lin_vel, wv.desc.flow_velocity)
+            b.lin_vel = osm_p3d_v3_sub(b.lin_vel, osm_p3d_v3_scale(rel_v, ldrag))
+            b.ang_vel = osm_p3d_v3_scale(b.ang_vel, 1.0.to_f32 - adrag)
+            break
+          end
+        end
+        wi += 1
+      end
+    end
+    bi += 1
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Breakable & Subbody Constraints
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_p3d_alloc_constraint(w: Ptr[OsmiumPhysicsWorld3D]) -> I32
+  if w.constraints != nil
+    cs_opt = w.constraints
+    if cs_opt != nil
+      cs: Ptr[OsmP3dConstraint] = cs_opt
+      i: U32 = 0
+      while i < w.constraint_len
+        if cs[i.to_usize].alive == 0 return i.to_i32 end
+        i += 1
+      end
+    end
+  end
+  if w.constraint_len >= w.constraint_cap
+    ncap = w.constraint_cap * 2
+    if ncap < 32 ncap = 32 end
+    np = osm_p3d_realloc(bitcast[Ptr[U8]?](w.constraints), ncap.to_usize * sizeof[OsmP3dConstraint]())
+    if np == nil return -1 end
+    w.constraints = bitcast[Ptr[OsmP3dConstraint]](np)
+    w.constraint_cap = ncap
+  end
+  idx = w.constraint_len
+  w.constraint_len = w.constraint_len + 1
+  idx.to_i32
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_create_constraint")]
+def osmium_h_phys3d_create_constraint(world_ptr: Ptr[Void]?, desc: Ptr[OsmP3dConstraint3DDesc]?) -> U32
+  if world_ptr == nil or desc == nil return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  ia = osm_p3d_find_entity_body(w, desc.entity_a)
+  ib = osm_p3d_find_entity_body(w, desc.entity_b)
+  if ia < 0 or ib < 0 return 0 end
+  bs_opt = w.bodies
+  if bs_opt == nil return 0 end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  ba = &bs[ia.to_usize]
+  bb = &bs[ib.to_usize]
+
+  ra_w = osm_quat_rotate_vec3(ba.rot, desc.local_anchor_a)
+  rb_w = osm_quat_rotate_vec3(bb.rot, desc.local_anchor_b)
+  pa = OsmiumVec3d { x: ba.pos.x + ra_w.x.to_f64, y: ba.pos.y + ra_w.y.to_f64, z: ba.pos.z + ra_w.z.to_f64 }
+  pb = OsmiumVec3d { x: bb.pos.x + rb_w.x.to_f64, y: bb.pos.y + rb_w.y.to_f64, z: bb.pos.z + rb_w.z.to_f64 }
+  pivot = OsmiumVec3d { x: (pa.x + pb.x) * 0.5, y: (pa.y + pb.y) * 0.5, z: (pa.z + pb.z) * 0.5 }
+
+  slot = osm_p3d_alloc_constraint(w)
+  if slot < 0 return 0 end
+  cs_opt = w.constraints
+  if cs_opt == nil return 0 end
+  cs: Ptr[OsmP3dConstraint] = cs_opt
+  cid = w.next_constraint_id
+  w.next_constraint_id = w.next_constraint_id + 1
+
+  c = &cs[slot.to_usize]
+  c.* = OsmP3dConstraint.zero()
+  c.id = cid
+  c.alive = 1
+  c.broken = 0
+  c.is_subbody = 0
+  c.body_id_a = ba.body_id
+  c.body_id_b = bb.body_id
+  c.desc = desc.*
+  c.anchor_a = osm_p3d_q_inv_rot(ba.rot, osm_vec3d_diff_f32(pivot, ba.pos))
+  c.anchor_b = osm_p3d_q_inv_rot(bb.rot, osm_vec3d_diff_f32(pivot, bb.pos))
+  c.rel_rot0 = osm_quat_normalize(osm_quat_mul(osm_p3d_q_conj(ba.rot), bb.rot))
+  cid
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_create_subbody_constraint")]
+def osmium_h_phys3d_create_subbody_constraint(
+  world_ptr: Ptr[Void]?,
+  bid_a: U32,
+  bid_b: U32,
+  world_pivot: Ptr[OsmiumVec3d]?
+) -> U32
+  if world_ptr == nil or world_pivot == nil or bid_a == 0 or bid_b == 0 return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  ia = osm_p3d_find_body_id(w, bid_a)
+  ib = osm_p3d_find_body_id(w, bid_b)
+  if ia < 0 or ib < 0 return 0 end
+  bs_opt = w.bodies
+  if bs_opt == nil return 0 end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  ba = &bs[ia.to_usize]
+  bb = &bs[ib.to_usize]
+  slot = osm_p3d_alloc_constraint(w)
+  if slot < 0 return 0 end
+  cs_opt = w.constraints
+  if cs_opt == nil return 0 end
+  cs: Ptr[OsmP3dConstraint] = cs_opt
+  cid = w.next_constraint_id
+  w.next_constraint_id = w.next_constraint_id + 1
+  pv = world_pivot.*
+  c = &cs[slot.to_usize]
+  c.* = OsmP3dConstraint.zero()
+  c.id = cid
+  c.alive = 1
+  c.broken = 0
+  c.is_subbody = 1
+  c.body_id_a = bid_a
+  c.body_id_b = bid_b
+  c.desc.kind = osm_p3d_constr_cone
+  c.anchor_a = osm_p3d_q_inv_rot(ba.rot, osm_vec3d_diff_f32(pv, ba.pos))
+  c.anchor_b = osm_p3d_q_inv_rot(bb.rot, osm_vec3d_diff_f32(pv, bb.pos))
+  c.rel_rot0 = osm_quat_normalize(osm_quat_mul(osm_p3d_q_conj(ba.rot), bb.rot))
+  cid
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_remove_constraint")]
+def osmium_h_phys3d_remove_constraint(world_ptr: Ptr[Void]?, constraint_id: U32) -> Void
+  if world_ptr == nil or constraint_id == 0 return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  cs_opt = w.constraints
+  if cs_opt == nil return end
+  cs: Ptr[OsmP3dConstraint] = cs_opt
+  i: U32 = 0
+  while i < w.constraint_len
+    if cs[i.to_usize].alive != 0 and cs[i.to_usize].id == constraint_id
+      cs[i.to_usize].alive = 0
+      return
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_break_constraint")]
+def osmium_h_phys3d_break_constraint(world_ptr: Ptr[Void]?, constraint_id: U32) -> I32
+  if world_ptr == nil or constraint_id == 0 return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  cs_opt = w.constraints
+  if cs_opt == nil return 0 end
+  cs: Ptr[OsmP3dConstraint] = cs_opt
+  i: U32 = 0
+  while i < w.constraint_len
+    c = &cs[i.to_usize]
+    if c.alive != 0 and c.broken == 0 and c.id == constraint_id
+      c.broken = 1
+      w.broken_constraints_count = w.broken_constraints_count + 1
+      return 1
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_broken_constraint_count")]
+def osmium_h_phys3d_broken_constraint_count(world_ptr: Ptr[Void]?) -> U32
+  if world_ptr == nil return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  w.broken_constraints_count
+end
+
+# ---------------------------------------------------------------------------
+# Queries: Raycast, Overlap Sphere, Ballistics, Radial Explosion
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_phys3d_raycast")]
+def osmium_h_phys3d_raycast(
+  world_ptr: Ptr[Void]?,
+  origin: Ptr[OsmiumVec3d]?,
+  dir: Ptr[OsmiumVec3]?,
+  max_dist: F32,
+  layer_mask: U32,
+  out_hit: Ptr[OsmP3dRaycastHit3D]?
+) -> I32
+  if out_hit != nil out_hit.* = OsmP3dRaycastHit3D.zero() end
+  if world_ptr == nil or origin == nil or dir == nil or out_hit == nil return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  r = osm_p3d_raycast_internal(w, origin.*, dir.*, max_dist, layer_mask, 0, 0)
+  if r.hit == 0 return 0 end
+  out_hit.* = OsmP3dRaycastHit3D {
+    entity: r.entity,
+    point: r.point,
+    normal: r.normal,
+    distance: r.distance,
+    fraction: r.fraction,
+    hit: 1,
+    is_trigger: r.is_trigger,
+    surface_type: r.surface_type,
+    reserved: 0
+  }
+  1
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_raycast_ignore")]
+def osmium_h_phys3d_raycast_ignore(
+  world_ptr: Ptr[Void]?,
+  origin: Ptr[OsmiumVec3d]?,
+  dir: Ptr[OsmiumVec3]?,
+  max_dist: F32,
+  layer_mask: U32,
+  ignore_entity: U64,
+  out_hit: Ptr[OsmP3dRaycastHit3D]?
+) -> I32
+  if out_hit != nil out_hit.* = OsmP3dRaycastHit3D.zero() end
+  if world_ptr == nil or origin == nil or dir == nil or out_hit == nil return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  r = osm_p3d_raycast_internal(w, origin.*, dir.*, max_dist, layer_mask, ignore_entity, 0)
+  if r.hit == 0 return 0 end
+  out_hit.* = OsmP3dRaycastHit3D {
+    entity: r.entity,
+    point: r.point,
+    normal: r.normal,
+    distance: r.distance,
+    fraction: r.fraction,
+    hit: 1,
+    is_trigger: r.is_trigger,
+    surface_type: r.surface_type,
+    reserved: 0
+  }
+  1
+end
+
+@[nogc]
+def osm_p3d_sphere_overlaps_body(center: OsmiumVec3d, radius: F32, b: Ptr[OsmP3dBody]) -> Bool
+  r64 = radius.to_f64
+  if center.x + r64 < b.aabb_min.x or center.x - r64 > b.aabb_max.x return false end
+  if center.y + r64 < b.aabb_min.y or center.y - r64 > b.aabb_max.y return false end
+  if center.z + r64 < b.aabb_min.z or center.z - r64 > b.aabb_max.z return false end
+  if b.shape == osm_p3d_shape_sphere
+    d = osm_vec3d_diff_f32(center, b.pos)
+    rs = radius + b.radius
+    return osm_vec3_dot(d, d) <= rs * rs
+  end
+  if b.shape == osm_p3d_shape_box or b.shape == osm_p3d_shape_convex_hull
+    rel = osm_vec3d_diff_f32(center, b.pos)
+    loc = osm_p3d_q_inv_rot(b.rot, rel)
+    he = b.half_extents
+    cx = osm_f32_clamp(loc.x, -he.x, he.x)
+    cy = osm_f32_clamp(loc.y, -he.y, he.y)
+    cz = osm_f32_clamp(loc.z, -he.z, he.z)
+    dx = loc.x - cx
+    dy = loc.y - cy
+    dz = loc.z - cz
+    return (dx * dx + dy * dy + dz * dz) <= radius * radius
+  end
+  true
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_overlap_sphere")]
+def osmium_h_phys3d_overlap_sphere(
+  world_ptr: Ptr[Void]?,
+  center: Ptr[OsmiumVec3d]?,
+  radius: F32,
+  layer_mask: U32,
+  out_entities: Ptr[U64]?,
+  max_out: U32
+) -> U32
+  if world_ptr == nil or center == nil or radius <= 0.0.to_f32 return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  bs_opt = w.bodies
+  if bs_opt == nil return 0 end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  c = center.*
+  eff_mask = layer_mask
+  if eff_mask == 0 eff_mask = 0xFFFFFFFF end
+
+  out_cnt: U32 = 0
+  i: U32 = 0
+  while i < w.body_len
+    b = &bs[i.to_usize]
+    if b.alive != 0 and b.owner_entity != 0
+      bmask = b.layer_mask
+      if bmask == 0 bmask = 0xFFFFFFFF end
+      if (bmask & eff_mask) != 0 and osm_p3d_sphere_overlaps_body(c, radius, b)
+        # Deduplicate
+        dup = false
+        if out_entities != nil
+          oe: Ptr[U64] = out_entities
+          k: U32 = 0
+          while k < out_cnt and k < max_out
+            if oe[k.to_usize] == b.owner_entity
+              dup = true
+              break
+            end
+            k += 1
+          end
+          if !dup and out_cnt < max_out
+            oe[out_cnt.to_usize] = b.owner_entity
+            out_cnt += 1
+          end
+        else
+          out_cnt += 1
+        end
+      end
+    end
+    i += 1
+  end
+  out_cnt
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_fire_ballistic_ray")]
+def osmium_h_phys3d_fire_ballistic_ray(
+  world_ptr: Ptr[Void]?,
+  origin: Ptr[OsmiumVec3d]?,
+  dir_in: Ptr[OsmiumVec3]?,
+  initial_velocity: F32,
+  mass_kg: F32,
+  max_distance: F32,
+  layer_mask: U32,
+  out_hits: Ptr[OsmP3dBallisticHit3D]?,
+  max_hits: U32
+) -> U32
+  if world_ptr == nil or origin == nil or dir_in == nil or max_distance <= 0.0.to_f32 return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  bs_opt = w.bodies
+  if bs_opt == nil return 0 end
+  bs: Ptr[OsmP3dBody] = bs_opt
+
+  cmass = mass_kg
+  if cmass <= 0.0.to_f32 cmass = 0.012.to_f32 end
+  cmass = osm_f32_clamp(cmass, 0.001.to_f32, 50.0.to_f32)
+  cur_vel = initial_velocity
+  if cur_vel <= 0.0.to_f32 cur_vel = 720.0.to_f32 end
+  cur_vel = osm_f32_clamp(cur_vel, 10.0.to_f32, 3000.0.to_f32)
+
+  cur_dir = osm_vec3_normalize(dir_in.*, osm_p3d_v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  cur_origin = origin.*
+  rem_dist = max_distance
+  traveled: F32 = 0.0.to_f32
+  hit_count: U32 = 0
+  cap: U32 = 6
+  if out_hits != nil and max_hits > 0 cap = max_hits end
+  ignore_bid: U32 = 0
+
+  step: U32 = 0
+  while step < 6 and hit_count < cap and rem_dist > 0.05.to_f32 and cur_vel > 35.0.to_f32
+    r = osm_p3d_raycast_internal(w, cur_origin, cur_dir, rem_dist, layer_mask, 0, ignore_bid)
+    if r.hit == 0 break end
+
+    traveled = traveled + r.distance
+    rem_dist = osm_f32_max(0.0.to_f32, rem_dist - r.distance)
+    b = &bs[r.body_idx.to_usize]
+    is_dyn: U8 = 0
+    if b.motion_type == osm_p3d_motion_dynamic is_dyn = 1 end
+    normal = osm_vec3_normalize(r.normal, osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+
+    vel_after: F32 = 0.0.to_f32
+    imp_mag: F32 = 0.0.to_f32
+    pen_u8: U8 = 0
+    ric_u8: U8 = 0
+    next_dir = cur_dir
+    osm_p3d_ballistic_eval(
+      r.surface_type, cur_vel, cmass, is_dyn,
+      &cur_dir, &normal, &vel_after, &imp_mag, &pen_u8, &ric_u8, &next_dir
+    )
+
+    if is_dyn != 0 and imp_mag > 0.01.to_f32
+      imp_v = osm_p3d_v3_scale(cur_dir, imp_mag)
+      rel_pt = osm_vec3d_diff_f32(r.point, b.pos)
+      osm_p3d_apply_impulse_at(b, imp_v, rel_pt)
+      osm_p3d_record_entity_impulse(w, b.owner_entity, imp_mag, cur_dir)
+    end
+
+    if out_hits != nil and hit_count < max_hits
+      oh: Ptr[OsmP3dBallisticHit3D] = out_hits
+      oh[hit_count.to_usize] = OsmP3dBallisticHit3D {
+        entity: r.entity,
+        point: r.point,
+        normal: normal,
+        distance: traveled,
+        remaining_velocity: vel_after,
+        impulse_applied: imp_mag,
+        surface_type: r.surface_type,
+        penetrated: pen_u8,
+        ricocheted: ric_u8,
+        limb_zone: r.limb_zone,
+        reserved: 0
+      }
+    end
+    hit_count += 1
+
+    if ric_u8 != 0
+      cur_dir = next_dir
+      cur_origin = OsmiumVec3d {
+        x: r.point.x + normal.x.to_f64 * 0.04 + cur_dir.x.to_f64 * 0.04,
+        y: r.point.y + normal.y.to_f64 * 0.04 + cur_dir.y.to_f64 * 0.04,
+        z: r.point.z + normal.z.to_f64 * 0.04 + cur_dir.z.to_f64 * 0.04
+      }
+      cur_vel = vel_after
+      ignore_bid = r.body_id
+    elsif pen_u8 != 0
+      cur_origin = OsmiumVec3d {
+        x: r.point.x + cur_dir.x.to_f64 * 0.06,
+        y: r.point.y + cur_dir.y.to_f64 * 0.06,
+        z: r.point.z + cur_dir.z.to_f64 * 0.06
+      }
+      cur_vel = vel_after
+      ignore_bid = r.body_id
+    else
+      break
+    end
+    step += 1
+  end
+  hit_count
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_apply_radial_explosion")]
+def osmium_h_phys3d_apply_radial_explosion(world_ptr: Ptr[Void]?, desc: Ptr[OsmP3dExplosionDesc3D]?) -> U32
+  if world_ptr == nil or desc == nil return 0 end
+  if desc.radius <= 0.05.to_f32 or desc.peak_impulse <= 0.0.to_f32 return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  bs_opt = w.bodies
+  if bs_opt == nil return 0 end
+  bs: Ptr[OsmP3dBody] = bs_opt
+
+  radius = desc.radius
+  peak = desc.peak_impulse
+  lift = osm_f32_clamp(desc.upward_lift, 0.0.to_f32, 3.0.to_f32)
+  break_r = desc.break_constraint_radius
+  if break_r <= 0.0.to_f32 break_r = radius * 0.85.to_f32 end
+  center = desc.center
+  eff_mask = desc.layer_mask
+  if eff_mask == 0 eff_mask = 0xFFFFFFFF end
+
+  affected: U32 = 0
+  bi: U32 = 0
+  while bi < w.body_len
+    b = &bs[bi.to_usize]
+    if b.alive != 0 and b.motion_type == osm_p3d_motion_dynamic and b.is_subbody == 0
+      bmask = b.layer_mask
+      if bmask == 0 bmask = 0xFFFFFFFF end
+      if (bmask & eff_mask) != 0
+        delta = osm_vec3d_diff_f32(b.pos, center)
+        imp = OsmiumVec3.zero()
+        if osm_p3d_explosion_eval(&delta, radius, peak, lift, &imp) != 0
+          b.lin_vel = osm_p3d_v3_add(b.lin_vel, osm_p3d_v3_scale(imp, b.inv_mass))
+          osm_p3d_record_entity_impulse(w, b.owner_entity, osm_p3d_v3_len(imp), osm_vec3_normalize(imp, osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)))
+          affected += 1
+        end
+      end
+    end
+    bi += 1
+  end
+
+  # Snap breakable constraints whose anchor bodies lie within break_constraint_radius
+  break_r2 = break_r.to_f64 * break_r.to_f64
+  cs_opt = w.constraints
+  if cs_opt != nil
+    cs: Ptr[OsmP3dConstraint] = cs_opt
+    ci: U32 = 0
+    while ci < w.constraint_len
+      c = &cs[ci.to_usize]
+      if c.alive != 0 and c.broken == 0 and c.is_subbody == 0
+        in_blast = false
+        ia = osm_p3d_find_body_id(w, c.body_id_a)
+        if ia >= 0
+          pa = bs[ia.to_usize].pos
+          dx = pa.x - center.x; dy = pa.y - center.y; dz = pa.z - center.z
+          if (dx * dx + dy * dy + dz * dz) <= break_r2 in_blast = true end
+        end
+        if !in_blast
+          ib = osm_p3d_find_body_id(w, c.body_id_b)
+          if ib >= 0
+            pb = bs[ib.to_usize].pos
+            dx = pb.x - center.x; dy = pb.y - center.y; dz = pb.z - center.z
+            if (dx * dx + dy * dy + dz * dz) <= break_r2 in_blast = true end
+          end
+        end
+        if in_blast
+          c.broken = 1
+          w.broken_constraints_count = w.broken_constraints_count + 1
+          affected += 1
+        end
+      end
+      ci += 1
+    end
+  end
+  affected
+end
+
+# ---------------------------------------------------------------------------
+# Simulation Step
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_phys3d_step")]
+def osmium_h_phys3d_step(
+  world_ptr: Ptr[Void]?,
+  fixed_dt: F32,
+  event_cb_opt: Ptr[Void]?,
+  event_user: Ptr[Void]?
+) -> Void
+  if world_ptr == nil or fixed_dt <= 0.0.to_f32 return end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  w.curr_pair_len = 0
+  w.pending_len = 0
+  w.recent_imp_len = 0
+
+  osmium_h_phys3d_apply_buoyancy_step(world_ptr, fixed_dt)
+
+  bs_opt = w.bodies
+  if bs_opt == nil return end
+  bs: Ptr[OsmP3dBody] = bs_opt
+
+  # Reset per-step constraint impulse accumulators
+  if w.constraints != nil
+    cs_opt = w.constraints
+    if cs_opt != nil
+      cs: Ptr[OsmP3dConstraint] = cs_opt
+      ci: U32 = 0
+      while ci < w.constraint_len
+        cs[ci.to_usize].accum_pos_imp = 0.0.to_f32
+        cs[ci.to_usize].accum_rot_imp = 0.0.to_f32
+        ci += 1
+      end
+    end
+  end
+
+  substeps: U32 = 2
+  sub_dt = fixed_dt / substeps.to_f32
+  grav = w.gravity
+
+  s: U32 = 0
+  while s < substeps
+    # 1. Integrate forces & velocities
+    bi: U32 = 0
+    while bi < w.body_len
+      b = &bs[bi.to_usize]
+      if b.alive != 0 and b.motion_type == osm_p3d_motion_dynamic
+        ax = grav.x + b.force_acc.x * b.inv_mass
+        ay = grav.y + b.force_acc.y * b.inv_mass
+        az = grav.z + b.force_acc.z * b.inv_mass
+        b.lin_vel.x = b.lin_vel.x + ax * sub_dt
+        b.lin_vel.y = b.lin_vel.y + ay * sub_dt
+        b.lin_vel.z = b.lin_vel.z + az * sub_dt
+        ld = 1.0.to_f32 / (1.0.to_f32 + b.linear_damping * sub_dt)
+        b.lin_vel = osm_p3d_v3_scale(b.lin_vel, ld)
+
+        alpha = osm_p3d_world_inv_inertia_vec(b, b.torque_acc)
+        b.ang_vel.x = b.ang_vel.x + alpha.x * sub_dt
+        b.ang_vel.y = b.ang_vel.y + alpha.y * sub_dt
+        b.ang_vel.z = b.ang_vel.z + alpha.z * sub_dt
+        ad = 1.0.to_f32 / (1.0.to_f32 + b.angular_damping * sub_dt)
+        b.ang_vel = osm_p3d_v3_scale(b.ang_vel, ad)
+        if b.lock_rot_x != 0 b.ang_vel.x = 0.0.to_f32 end
+        if b.lock_rot_y != 0 b.ang_vel.y = 0.0.to_f32 end
+        if b.lock_rot_z != 0 b.ang_vel.z = 0.0.to_f32 end
+        wlen = osm_p3d_v3_len(b.ang_vel)
+        if wlen > 28.0.to_f32
+          b.ang_vel = osm_p3d_v3_scale(b.ang_vel, 28.0.to_f32 / wlen)
+        end
+      end
+      bi += 1
+    end
+
+    # 2. Broadphase + Narrowphase contact detection
+    w.contact_len = 0
+    ia: U32 = 0
+    while ia < w.body_len
+      ba = &bs[ia.to_usize]
+      if ba.alive != 0
+        ib = ia + 1
+        while ib < w.body_len
+          bb = &bs[ib.to_usize]
+          if bb.alive != 0
+            osm_p3d_detect_pair(w, ia, ib, ba, bb)
+          end
+          ib += 1
+        end
+      end
+      ia += 1
+    end
+
+    # 3. Pre-compute restitution/Baumgarte bias + sequential impulse velocity solver
+    if w.contacts != nil
+      cts_p_opt = w.contacts
+      if cts_p_opt != nil
+        cts_p: Ptr[OsmP3dContact] = cts_p_opt
+        cpi: U32 = 0
+        while cpi < w.contact_len
+          cp = &cts_p[cpi.to_usize]
+          osm_p3d_prepare_contact(&bs[cp.idx_a.to_usize], &bs[cp.idx_b.to_usize], cp, sub_dt)
+          cpi += 1
+        end
+      end
+    end
+    iter: U32 = 0
+    while iter < 6
+      if w.contacts != nil
+        cts_opt = w.contacts
+        if cts_opt != nil
+          cts: Ptr[OsmP3dContact] = cts_opt
+          ci: U32 = 0
+          while ci < w.contact_len
+            c = &cts[ci.to_usize]
+            osm_p3d_solve_contact_vel(&bs[c.idx_a.to_usize], &bs[c.idx_b.to_usize], c, sub_dt)
+            ci += 1
+          end
+        end
+      end
+      if w.constraints != nil
+        cons_opt = w.constraints
+        if cons_opt != nil
+          cons: Ptr[OsmP3dConstraint] = cons_opt
+          ki: U32 = 0
+          while ki < w.constraint_len
+            osm_p3d_solve_constraint_iter(w, &cons[ki.to_usize], sub_dt)
+            ki += 1
+          end
+        end
+      end
+      iter += 1
+    end
+
+    # 4. Integrate positions & orientations (double precision positions!)
+    bi = 0
+    while bi < w.body_len
+      b = &bs[bi.to_usize]
+      if b.alive != 0 and b.motion_type == osm_p3d_motion_dynamic
+        b.pos.x = b.pos.x + (b.lin_vel.x * sub_dt).to_f64
+        b.pos.y = b.pos.y + (b.lin_vel.y * sub_dt).to_f64
+        b.pos.z = b.pos.z + (b.lin_vel.z * sub_dt).to_f64
+        # Quaternion derivative: dq/dt = 0.5 * Quat(wx, wy, wz, 0) * q
+        wq = OsmiumQuat { x: b.ang_vel.x, y: b.ang_vel.y, z: b.ang_vel.z, w: 0.0.to_f32 }
+        dq = osm_quat_mul(wq, b.rot)
+        hs = 0.5.to_f32 * sub_dt
+        b.rot = osm_quat_normalize(OsmiumQuat {
+          x: b.rot.x + dq.x * hs,
+          y: b.rot.y + dq.y * hs,
+          z: b.rot.z + dq.z * hs,
+          w: b.rot.w + dq.w * hs
+        })
+      end
+      bi += 1
+    end
+
+    # 5. Positional projection for contacts & constraints
+    if w.contacts != nil
+      cts_opt = w.contacts
+      if cts_opt != nil
+        cts: Ptr[OsmP3dContact] = cts_opt
+        ci: U32 = 0
+        while ci < w.contact_len
+          c = &cts[ci.to_usize]
+          osm_p3d_solve_contact_pos(&bs[c.idx_a.to_usize], &bs[c.idx_b.to_usize], c)
+          ci += 1
+        end
+      end
+    end
+    if w.constraints != nil
+      cons_opt = w.constraints
+      if cons_opt != nil
+        cons: Ptr[OsmP3dConstraint] = cons_opt
+        ki: U32 = 0
+        while ki < w.constraint_len
+          osm_p3d_solve_constraint_pos(w, &cons[ki.to_usize])
+          ki += 1
+        end
+      end
+    end
+
+    # 6. Refresh world AABBs & record contact pairs/impulses
+    bi = 0
+    while bi < w.body_len
+      b = &bs[bi.to_usize]
+      if b.alive != 0 and b.motion_type == osm_p3d_motion_dynamic
+        osm_p3d_update_aabb(b)
+      end
+      bi += 1
+    end
+
+    if w.contacts != nil
+      cts_opt = w.contacts
+      if cts_opt != nil
+        cts: Ptr[OsmP3dContact] = cts_opt
+        ci: U32 = 0
+        while ci < w.contact_len
+          c = &cts[ci.to_usize]
+          ba = &bs[c.idx_a.to_usize]
+          bb = &bs[c.idx_b.to_usize]
+          ea = ba.owner_entity
+          eb = bb.owner_entity
+          if (ea != 0 or eb != 0) and !(ea == eb and ea != 0)
+            key = osm_p3d_pair_key(ba.body_id, bb.body_id)
+            ev = OsmP3dCollisionEvent3D {
+              entity_a: ea,
+              entity_b: eb,
+              contact_point: c.point,
+              normal: c.normal,
+              impulse: c.jn_accum,
+              is_trigger: c.is_trigger,
+              is_exit: 0,
+              is_break: 0,
+              surface_type: c.surface_type,
+              pad: 0
+            }
+            newly = osm_p3d_record_curr_pair(w, key, ev)
+            if newly and !osm_p3d_has_prev_pair(w, key)
+              osm_p3d_push_event(w, ev)
+            end
+            if c.jn_accum > 0.0.to_f32
+              osm_p3d_record_entity_impulse(w, ea, c.jn_accum, osm_p3d_v3(-c.normal.x, -c.normal.y, -c.normal.z))
+              osm_p3d_record_entity_impulse(w, eb, c.jn_accum, c.normal)
+            end
+          end
+          ci += 1
+        end
+      end
+    end
+
+    s += 1
+  end
+
+  # Clear per-step force & torque accumulators
+  bi2: U32 = 0
+  while bi2 < w.body_len
+    b = &bs[bi2.to_usize]
+    if b.alive != 0
+      b.force_acc = OsmiumVec3.zero()
+      b.torque_acc = OsmiumVec3.zero()
+    end
+    bi2 += 1
+  end
+
+  # Check breakable constraints
+  inv_dt = 1.0.to_f32 / osm_f32_max(fixed_dt, 0.0001.to_f32)
+  if w.constraints != nil
+    cons_opt = w.constraints
+    if cons_opt != nil
+      cons: Ptr[OsmP3dConstraint] = cons_opt
+      ki: U32 = 0
+      while ki < w.constraint_len
+        c = &cons[ki.to_usize]
+        if c.alive != 0 and c.broken == 0 and c.is_subbody == 0
+          force = c.accum_pos_imp * inv_dt
+          torque = c.accum_rot_imp * inv_dt
+          over_f = (c.desc.break_force > 0.0.to_f32 and force > c.desc.break_force)
+          over_t = (c.desc.break_torque > 0.0.to_f32 and torque > c.desc.break_torque)
+          if over_f or over_t
+            c.broken = 1
+            w.broken_constraints_count = w.broken_constraints_count + 1
+            bev = OsmP3dCollisionEvent3D.zero()
+            bev.entity_a = c.desc.entity_a
+            bev.entity_b = c.desc.entity_b
+            bev.normal = osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+            bev.impulse = osm_f32_max(force, torque) * fixed_dt
+            bev.is_break = 1
+            osm_p3d_push_event(w, bev)
+          end
+        end
+        ki += 1
+      end
+    end
+  end
+
+  # Emit exit events for pairs in prev_pairs not in curr_pairs
+  if w.prev_pairs != nil
+    pp_opt = w.prev_pairs
+    if pp_opt != nil
+      pp: Ptr[OsmP3dPairRec] = pp_opt
+      pi: U32 = 0
+      while pi < w.prev_pair_len
+        rec = pp[pi.to_usize]
+        if !osm_p3d_has_curr_pair(w, rec.key)
+          ex = rec.ev
+          ex.is_exit = 1
+          ex.impulse = 0.0.to_f32
+          osm_p3d_push_event(w, ex)
+        end
+        pi += 1
+      end
+    end
+  end
+
+  # Swap prev_pairs <- curr_pairs
+  tmp_p = w.prev_pairs
+  tmp_cap = w.prev_pair_cap
+  w.prev_pairs = w.curr_pairs
+  w.prev_pair_len = w.curr_pair_len
+  w.prev_pair_cap = w.curr_pair_cap
+  w.curr_pairs = tmp_p
+  w.curr_pair_len = 0
+  w.curr_pair_cap = tmp_cap
+
+  # Dispatch pending collision/break/exit events to callback
+  if event_cb_opt != nil and w.pending_len > 0 and w.pending_events != nil
+    ev_opt = w.pending_events
+    if ev_opt != nil
+      evs: Ptr[OsmP3dCollisionEvent3D] = ev_opt
+      cb = bitcast[OsmP3dEventFn](event_cb_opt)
+      ei: U32 = 0
+      while ei < w.pending_len
+        cb(&evs[ei.to_usize], event_user)
+        ei += 1
+      end
+    end
+  end
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_body_count")]
+def osmium_h_phys3d_body_count(world_ptr: Ptr[Void]?) -> U32
+  if world_ptr == nil return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  w.alive_body_count
+end
+
+# ---------------------------------------------------------------------------
+# Debug Wireframe Line Collection
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_p3d_emit_line(
+  out_lines: Ptr[OsmP3dDebugLine]?, max_lines: U32, io_cnt: Ptr[U32],
+  a: OsmiumVec3d, b: OsmiumVec3d, col: OsmiumColorRgba8
+) -> Void
+  idx = io_cnt.*
+  io_cnt.* = idx + 1
+  if out_lines != nil and idx < max_lines
+    ol: Ptr[OsmP3dDebugLine] = out_lines
+    ol[idx.to_usize] = OsmP3dDebugLine { a: a, b: b, color: col, pad: 0 }
+  end
+end
+
+@[nogc]
+def osm_p3d_emit_wire_box(
+  out_lines: Ptr[OsmP3dDebugLine]?, max_lines: U32, io_cnt: Ptr[U32],
+  center: OsmiumVec3d, rot: OsmiumQuat, half: OsmiumVec3, col: OsmiumColorRgba8
+) -> Void
+  w = StaticArray[OsmiumVec3d, 8].zero()
+  ci: U32 = 0
+  while ci < 8
+    sx: F32 = -half.x
+    if (ci & 1) != 0 sx = half.x end
+    sy: F32 = -half.y
+    if (ci & 2) != 0 sy = half.y end
+    sz: F32 = -half.z
+    if (ci & 4) != 0 sz = half.z end
+    r = osm_quat_rotate_vec3(rot, osm_p3d_v3(sx, sy, sz))
+    w[ci.to_usize] = OsmiumVec3d { x: center.x + r.x.to_f64, y: center.y + r.y.to_f64, z: center.z + r.z.to_f64 }
+    ci += 1
+  end
+  # 12 edges of cube (0:--- 1:+-- 2:-+- 3:++- 4:--+ 5:+-+ 6:-++ 7:+++)
+  osm_p3d_emit_line(out_lines, max_lines, io_cnt, w[0], w[1], col)
+  osm_p3d_emit_line(out_lines, max_lines, io_cnt, w[1], w[3], col)
+  osm_p3d_emit_line(out_lines, max_lines, io_cnt, w[3], w[2], col)
+  osm_p3d_emit_line(out_lines, max_lines, io_cnt, w[2], w[0], col)
+  osm_p3d_emit_line(out_lines, max_lines, io_cnt, w[4], w[5], col)
+  osm_p3d_emit_line(out_lines, max_lines, io_cnt, w[5], w[7], col)
+  osm_p3d_emit_line(out_lines, max_lines, io_cnt, w[7], w[6], col)
+  osm_p3d_emit_line(out_lines, max_lines, io_cnt, w[6], w[4], col)
+  osm_p3d_emit_line(out_lines, max_lines, io_cnt, w[0], w[4], col)
+  osm_p3d_emit_line(out_lines, max_lines, io_cnt, w[1], w[5], col)
+  osm_p3d_emit_line(out_lines, max_lines, io_cnt, w[2], w[6], col)
+  osm_p3d_emit_line(out_lines, max_lines, io_cnt, w[3], w[7], col)
+end
+
+@[nogc]
+def osm_p3d_emit_wire_ring(
+  out_lines: Ptr[OsmP3dDebugLine]?, max_lines: U32, io_cnt: Ptr[U32],
+  center: OsmiumVec3d, au: OsmiumVec3, av: OsmiumVec3, radius: F32, col: OsmiumColorRgba8
+) -> Void
+  segs: U32 = 16
+  i: U32 = 0
+  while i < segs
+    a0 = (2.0.to_f32 * osm_p3d_pi * i.to_f32) / segs.to_f32
+    a1 = (2.0.to_f32 * osm_p3d_pi * (i + 1).to_f32) / segs.to_f32
+    p0 = osm_p3d_v3_add(osm_p3d_v3_scale(au, osm_cosf(a0) * radius), osm_p3d_v3_scale(av, osm_sinf(a0) * radius))
+    p1 = osm_p3d_v3_add(osm_p3d_v3_scale(au, osm_cosf(a1) * radius), osm_p3d_v3_scale(av, osm_sinf(a1) * radius))
+    osm_p3d_emit_line(
+      out_lines, max_lines, io_cnt,
+      OsmiumVec3d { x: center.x + p0.x.to_f64, y: center.y + p0.y.to_f64, z: center.z + p0.z.to_f64 },
+      OsmiumVec3d { x: center.x + p1.x.to_f64, y: center.y + p1.y.to_f64, z: center.z + p1.z.to_f64 },
+      col
+    )
+    i += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_collect_debug_lines")]
+def osmium_h_phys3d_collect_debug_lines(
+  world_ptr: Ptr[Void]?,
+  out_lines: Ptr[OsmP3dDebugLine]?,
+  max_lines: U32,
+  include_colliders: U8
+) -> U32
+  if world_ptr == nil or include_colliders == 0 return 0 end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  cnt: U32 = 0
+  id_q = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+
+  if w.bodies != nil
+    bs_opt = w.bodies
+    if bs_opt != nil
+      bs: Ptr[OsmP3dBody] = bs_opt
+      i: U32 = 0
+      while i < w.body_len
+        b = &bs[i.to_usize]
+        if b.alive != 0 and b.is_subbody == 0
+          if b.shape == osm_p3d_shape_heightfield
+            hs = (b.hf_desc.grid_size - 1).to_f32 * b.hf_desc.cell_meters * 0.5.to_f32
+            col = OsmiumColorRgba8 { r: 100, g: 210, b: 120, a: 220 }
+            osm_p3d_emit_wire_box(out_lines, max_lines, &cnt, b.pos, b.rot, osm_p3d_v3(hs, 0.2.to_f32, hs), col)
+          else
+            col = OsmiumColorRgba8 { r: 90, g: 180, b: 255, a: 200 }
+            if b.is_trigger != 0
+              col = OsmiumColorRgba8 { r: 255, g: 220, b: 70, a: 220 }
+            elsif b.motion_type == osm_p3d_motion_dynamic
+              col = OsmiumColorRgba8 { r: 80, g: 235, b: 160, a: 230 }
+            end
+            if b.shape == osm_p3d_shape_sphere
+              r = osm_f32_max(0.05.to_f32, b.radius)
+              osm_p3d_emit_wire_ring(out_lines, max_lines, &cnt, b.pos, osm_p3d_v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), osm_p3d_v3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), r, col)
+              osm_p3d_emit_wire_ring(out_lines, max_lines, &cnt, b.pos, osm_p3d_v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), r, col)
+              osm_p3d_emit_wire_ring(out_lines, max_lines, &cnt, b.pos, osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), osm_p3d_v3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), r, col)
+            elsif b.shape == osm_p3d_shape_capsule
+              r = osm_f32_max(0.05.to_f32, b.radius)
+              hh = osm_f32_max(r, b.half_cyl + r)
+              osm_p3d_emit_wire_box(out_lines, max_lines, &cnt, b.pos, b.rot, osm_p3d_v3(r, hh, r), col)
+            elsif b.shape == osm_p3d_shape_mesh
+              he = osm_p3d_v3(
+                osm_f32_max(0.05.to_f32, ((b.aabb_max.x - b.aabb_min.x) * 0.5).to_f32),
+                osm_f32_max(0.05.to_f32, ((b.aabb_max.y - b.aabb_min.y) * 0.5).to_f32),
+                osm_f32_max(0.05.to_f32, ((b.aabb_max.z - b.aabb_min.z) * 0.5).to_f32)
+              )
+              mid = OsmiumVec3d {
+                x: (b.aabb_min.x + b.aabb_max.x) * 0.5,
+                y: (b.aabb_min.y + b.aabb_max.y) * 0.5,
+                z: (b.aabb_min.z + b.aabb_max.z) * 0.5
+              }
+              osm_p3d_emit_wire_box(out_lines, max_lines, &cnt, mid, id_q, he, col)
+            else
+              osm_p3d_emit_wire_box(out_lines, max_lines, &cnt, b.pos, b.rot, b.half_extents, col)
+            end
+          end
+        end
+        i += 1
+      end
+    end
+  end
+
+  if w.chars != nil
+    cs_opt = w.chars
+    if cs_opt != nil
+      cs: Ptr[OsmP3dCharEntry] = cs_opt
+      ci: U32 = 0
+      while ci < w.char_len
+        ch = &cs[ci.to_usize]
+        if ch.alive != 0
+          r = ch.desc.radius
+          if r <= 0.0.to_f32 r = 0.35.to_f32 end
+          r = osm_f32_max(0.15.to_f32, r)
+          h = ch.desc.height
+          if h <= 0.0.to_f32 h = 1.8.to_f32 end
+          h = osm_f32_max(0.8.to_f32, h)
+          osm_p3d_emit_wire_box(out_lines, max_lines, &cnt, ch.pos, id_q, osm_p3d_v3(r, h * 0.5.to_f32, r), OsmiumColorRgba8 { r: 255, g: 190, b: 60, a: 240 })
+        end
+        ci += 1
+      end
+    end
+  end
+
+  if w.waters != nil
+    ws_opt = w.waters
+    if ws_opt != nil
+      ws: Ptr[OsmP3dWaterEntry] = ws_opt
+      wi: U32 = 0
+      while wi < w.water_len
+        wv = &ws[wi.to_usize]
+        if wv.alive != 0 and wv.desc.enabled != 0
+          c = wv.tx.world_position
+          c.y = wv.desc.surface_y
+          osm_p3d_emit_wire_box(out_lines, max_lines, &cnt, c, id_q, osm_p3d_v3(wv.desc.half_extents.x, 0.05.to_f32, wv.desc.half_extents.z), OsmiumColorRgba8 { r: 60, g: 180, b: 255, a: 230 })
+        end
+        wi += 1
+      end
+    end
+  end
+
+  cnt
+end

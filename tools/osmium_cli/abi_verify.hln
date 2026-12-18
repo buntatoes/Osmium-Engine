@@ -1,0 +1,789 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Automated ABI v10 Cross-Language Parity Verifier (H <-> C#).
+
+import fs
+import json
+import path
+import process
+import result
+import str
+
+import bytes_io
+
+class AbiFieldItem
+  name: String
+  type_name: String
+  array_count: Usize
+  offset: Usize
+  size: Usize
+  align: Usize
+  is_padding: Bool
+
+  def initialize(@name: String, @type_name: String, @array_count: Usize, @is_padding: Bool)
+    @offset = 0
+    @size = 0
+    @align = 1
+  end
+end
+
+class AbiStructDef
+  name: String
+  fields: Array[AbiFieldItem]
+  has_static_assert: Bool
+  asserted_size: Usize
+  computed: Bool
+  computing: Bool
+  byte_size: Usize
+  align: Usize
+  scalar_count: Usize
+  semantic_count: Usize
+
+  def initialize(@name: String)
+    @fields = Array[AbiFieldItem].new()
+    @has_static_assert = false
+    @asserted_size = 0
+    @computed = false
+    @computing = false
+    @byte_size = 0
+    @align = 1
+    @scalar_count = 0
+    @semantic_count = 0
+  end
+end
+
+class AbiEnumDef
+  name: String
+  underlying: String
+
+  def initialize(@name: String, @underlying: String)
+  end
+end
+
+def norm_ident(s: String) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    if ch >= 'A'.to_u8 and ch <= 'Z'.to_u8
+      buf.push(ch + 32.to_u8)
+    elsif (ch >= 'a'.to_u8 and ch <= 'z'.to_u8) or (ch >= '0'.to_u8 and ch <= '9'.to_u8)
+      buf.push(ch)
+    end
+    i += 1
+  end
+  buf.as_slice.to_string
+end
+
+def is_padding_field_name(name: String) -> Bool
+  low = str.to_lower(str.trim(name))
+  str.starts_with(low, "reserved") or \
+    str.starts_with(low, "_r") or \
+    str.starts_with(low, "pad") or \
+    str.starts_with(low, "_pad")
+end
+
+def align_up(offset: Usize, align: Usize) -> Usize
+  if align <= 1 return offset end
+  rem = offset % align
+  if rem == 0 return offset end
+  offset + (align - rem)
+end
+
+def strip_line_comment(line: String, marker: String) -> String
+  pos_opt = str.index_of(line, marker)
+  if pos_opt != nil
+    p: Usize = pos_opt
+    return line.slice(0, p).to_string
+  end
+  line
+end
+
+def count_char(s: String, target: U8) -> I32
+  c: I32 = 0
+  i: Usize = 0
+  while i < s.len
+    if s[i] == target c += 1 end
+    i += 1
+  end
+  c
+end
+
+def find_struct_by_name(list: Array[AbiStructDef], target: String) -> AbiStructDef?
+  i: Usize = 0
+  while i < list.len
+    if list[i].name == target return list[i] end
+    i += 1
+  end
+  nil
+end
+
+def find_enum_underlying(list: Array[AbiEnumDef], target: String) -> String?
+  i: Usize = 0
+  while i < list.len
+    if list[i].name == target return list[i].underlying end
+    i += 1
+  end
+  nil
+end
+
+def is_ident_byte(ch: U8) -> Bool
+  (ch >= 'A'.to_u8 and ch <= 'Z'.to_u8) or \
+    (ch >= 'a'.to_u8 and ch <= 'z'.to_u8) or \
+    (ch >= '0'.to_u8 and ch <= '9'.to_u8) or \
+    ch == '_'.to_u8
+end
+
+def last_ident_token(s: String) -> String
+  end_i = s.len
+  while end_i > 0 and !is_ident_byte(s[end_i - 1])
+    end_i -= 1
+  end
+  if end_i == 0 return "" end
+  start_i = end_i
+  while start_i > 0 and is_ident_byte(s[start_i - 1])
+    start_i -= 1
+  end
+  s.slice(start_i, end_i).to_string
+end
+
+def first_ident_after(s: String, prefix: String) -> String
+  if !str.starts_with(s, prefix) return "" end
+  rest = str.trim(s.slice(prefix.len, s.len).to_string)
+  end_i: Usize = 0
+  while end_i < rest.len and is_ident_byte(rest[end_i])
+    end_i += 1
+  end
+  rest.slice(0, end_i).to_string
+end
+
+def parse_h_static_assert(line: String, structs: Array[AbiStructDef]) -> Void
+  pfx = "static_assert(sizeof["
+  if !str.starts_with(line, pfx) return end
+  rest = line.slice(pfx.len, line.len).to_string
+  rb_opt = str.index_of(rest, "]")
+  if rb_opt == nil return end
+  rb: Usize = rb_opt
+  sname = str.trim(rest.slice(0, rb).to_string)
+  after_rb = rest.slice(rb + 1, rest.len).to_string
+  eq_opt = str.index_of(after_rb, "==")
+  if eq_opt == nil return end
+  eq_i: Usize = eq_opt
+  after_eq = str.trim(after_rb.slice(eq_i + 2, after_rb.len).to_string)
+  num_end: Usize = 0
+  while num_end < after_eq.len and after_eq[num_end] >= '0'.to_u8 and after_eq[num_end] <= '9'.to_u8
+    num_end += 1
+  end
+  if num_end == 0 return end
+  sz_opt = str.parse_u64(after_eq.slice(0, num_end).to_string)
+  if sz_opt == nil return end
+  sz_u64: U64 = sz_opt
+  st_opt = find_struct_by_name(structs, sname)
+  if st_opt != nil
+    st: AbiStructDef = st_opt
+    st.has_static_assert = true
+    st.asserted_size = sz_u64.to_usize
+  end
+end
+
+def parse_h_abi_structs(h_src: String) -> Result[Array[AbiStructDef], String]
+  out = Array[AbiStructDef].new()
+  lines = str.split(h_src, '\n'.to_u8)
+  cur_opt: AbiStructDef? = nil
+  i: Usize = 0
+  while i < lines.len
+    clean = str.trim(strip_line_comment(lines[i], "#"))
+    if clean != ""
+      if cur_opt == nil
+        if str.starts_with(clean, "struct ")
+          sname = first_ident_after(clean, "struct ")
+          if str.starts_with(sname, "Osmium")
+            st = AbiStructDef.new(sname)
+            out.push(st)
+            cur_opt = st
+          end
+        elsif str.starts_with(clean, "static_assert(sizeof[")
+          parse_h_static_assert(clean, out)
+        end
+      else
+        cur: AbiStructDef = cur_opt
+        if clean == "end"
+          cur_opt = nil
+        else
+          colon_opt = str.index_of(clean, ":")
+          if colon_opt != nil
+            ci: Usize = colon_opt
+            fname = str.trim(clean.slice(0, ci).to_string)
+            ftype = str.trim(clean.slice(ci + 1, clean.len).to_string)
+            arr_n: Usize = 1
+            elem_t = ftype
+            if str.starts_with(ftype, "StaticArray[") and str.ends_with(ftype, "]")
+              inner = ftype.slice(12, ftype.len - 1).to_string
+              cm_opt = str.index_of(inner, ",")
+              if cm_opt == nil
+                return Result[Array[AbiStructDef], String].err("invalid StaticArray field '#{clean}' in #{cur.name}")
+              end
+              cm: Usize = cm_opt
+              elem_t = str.trim(inner.slice(0, cm).to_string)
+              cnt_s = str.trim(inner.slice(cm + 1, inner.len).to_string)
+              cnt_opt = str.parse_u64(cnt_s)
+              if cnt_opt == nil
+                return Result[Array[AbiStructDef], String].err("invalid StaticArray count '#{cnt_s}' in #{cur.name}.#{fname}")
+              end
+              cu: U64 = cnt_opt
+              arr_n = cu.to_usize
+            end
+            cur.fields.push(AbiFieldItem.new(fname, elem_t, arr_n, is_padding_field_name(fname)))
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  Result[Array[AbiStructDef], String].ok(out)
+end
+
+def h_prim_size_align(tname: String) -> Array[Usize]?
+  t = str.trim(tname)
+  if str.ends_with(t, "?")
+    base = str.trim(t.slice(0, t.len - 1).to_string)
+    if str.starts_with(base, "Ptr[") or str.starts_with(base, "(@[nogc] Fn") or str.starts_with(base, "(Fn") or str.starts_with(base, "Fn(")
+      return [8.to_usize, 8.to_usize]
+    end
+  end
+  if str.starts_with(t, "Ptr[") or str.starts_with(t, "(@[nogc] Fn") or str.starts_with(t, "@[nogc] Fn") or str.starts_with(t, "Fn(")
+    return [8.to_usize, 8.to_usize]
+  end
+  if t == "U8" or t == "I8" or t == "Bool"
+    return [1.to_usize, 1.to_usize]
+  elsif t == "U16" or t == "I16"
+    return [2.to_usize, 2.to_usize]
+  elsif t == "U32" or t == "I32" or t == "F32"
+    return [4.to_usize, 4.to_usize]
+  elsif t == "U64" or t == "I64" or t == "F64" or t == "Usize" or t == "Isize"
+    return [8.to_usize, 8.to_usize]
+  end
+  nil
+end
+
+def compute_h_struct_layout(st: AbiStructDef, all_h: Array[AbiStructDef]) -> Result[Bool, String]
+  if st.computed return Result[Bool, String].ok(true) end
+  if st.computing
+    return Result[Bool, String].err("recursive struct layout dependency involving '#{st.name}'")
+  end
+  st.computing = true
+
+  off: Usize = 0
+  max_al: Usize = 1
+  scalars: Usize = 0
+  sem: Usize = 0
+
+  fi: Usize = 0
+  while fi < st.fields.len
+    fld = st.fields[fi]
+    esz: Usize = 0
+    eal: Usize = 1
+    prim_opt = h_prim_size_align(fld.type_name)
+    if prim_opt != nil
+      pr: Array[Usize] = prim_opt
+      esz = pr[0]
+      eal = pr[1]
+    else
+      sub_opt = find_struct_by_name(all_h, fld.type_name)
+      if sub_opt == nil
+        return Result[Bool, String].err("unknown H field type '#{fld.type_name}' in #{st.name}.#{fld.name}")
+      end
+      sub: AbiStructDef = sub_opt
+      _ = compute_h_struct_layout(sub, all_h)?
+      esz = sub.byte_size
+      eal = sub.align
+    end
+
+    off = align_up(off, eal)
+    fld.offset = off
+    fld.size = esz * fld.array_count
+    fld.align = eal
+    off += fld.size
+    if eal > max_al max_al = eal end
+    scalars += fld.array_count
+    if !fld.is_padding sem += 1 end
+    fi += 1
+  end
+
+  st.byte_size = align_up(off, max_al)
+  st.align = max_al
+  st.scalar_count = scalars
+  st.semantic_count = sem
+  st.computing = false
+  st.computed = true
+  Result[Bool, String].ok(true)
+end
+
+def parse_cs_enums(cs_src: String) -> Array[AbiEnumDef]
+  out = Array[AbiEnumDef].new()
+  lines = str.split(cs_src, '\n'.to_u8)
+  i: Usize = 0
+  while i < lines.len
+    clean = str.trim(strip_line_comment(lines[i], "//"))
+    if str.starts_with(clean, "public enum ")
+      rest = str.trim(clean.slice(12, clean.len).to_string)
+      brace_opt = str.index_of(rest, "{")
+      if brace_opt != nil
+        bp: Usize = brace_opt
+        rest = str.trim(rest.slice(0, bp).to_string)
+      end
+      colon_opt = str.index_of(rest, ":")
+      if colon_opt != nil
+        cp: Usize = colon_opt
+        ename = str.trim(rest.slice(0, cp).to_string)
+        under = str.trim(rest.slice(cp + 1, rest.len).to_string)
+        out.push(AbiEnumDef.new(ename, under))
+      else
+        ename = first_ident_after("enum " + rest, "enum ")
+        if ename != ""
+          out.push(AbiEnumDef.new(ename, "int"))
+        end
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+def split_type_and_name(decl: String) -> Array[String]?
+  s = str.trim(decl)
+  if s == "" return nil end
+  fname = last_ident_token(s)
+  if fname == "" or fname.len >= s.len return nil end
+  tpart = str.trim(s.slice(0, s.len - fname.len).to_string)
+  if tpart == "" return nil end
+  [tpart, fname]
+end
+
+def parse_cs_field_line(line: String, cur: AbiStructDef) -> Result[Bool, String]
+  s = str.trim(line)
+  if !str.ends_with(s, ";") return Result[Bool, String].ok(false) end
+  if str.contains(s, "=>") or str.contains(s, " const ") or str.contains(s, " static ")
+    return Result[Bool, String].ok(false)
+  end
+
+  vis_len: Usize = 0
+  if str.starts_with(s, "public ") vis_len = 7
+  elsif str.starts_with(s, "private ") vis_len = 8
+  elsif str.starts_with(s, "internal ") vis_len = 9
+  else return Result[Bool, String].ok(false)
+  end
+
+  body = str.trim(s.slice(vis_len, s.len - 1).to_string)
+  if str.starts_with(body, "readonly ")
+    body = str.trim(body.slice(9, body.len).to_string)
+  end
+
+  if str.starts_with(body, "delegate*")
+    fname = last_ident_token(body)
+    if fname == ""
+      return Result[Bool, String].err("could not parse delegate* field name in #{cur.name}: '#{line}'")
+    end
+    cur.fields.push(AbiFieldItem.new(fname, "delegate*", 1, false))
+    return Result[Bool, String].ok(true)
+  end
+
+  if str.contains(body, "(") or str.contains(body, "{")
+    return Result[Bool, String].ok(false)
+  end
+
+  if str.starts_with(body, "fixed ")
+    frest = str.trim(body.slice(6, body.len).to_string)
+    lb_opt = str.index_of(frest, "[")
+    rb_opt = str.index_of(frest, "]")
+    if lb_opt == nil or rb_opt == nil
+      return Result[Bool, String].err("invalid fixed buffer field in #{cur.name}: '#{line}'")
+    end
+    lb: Usize = lb_opt
+    rb: Usize = rb_opt
+    head = str.trim(frest.slice(0, lb).to_string)
+    cnt_s = str.trim(frest.slice(lb + 1, rb).to_string)
+    tn_opt = split_type_and_name(head)
+    cnt_opt = str.parse_u64(cnt_s)
+    if tn_opt == nil or cnt_opt == nil
+      return Result[Bool, String].err("invalid fixed buffer declaration in #{cur.name}: '#{line}'")
+    end
+    tn: Array[String] = tn_opt
+    cu: U64 = cnt_opt
+    cur.fields.push(AbiFieldItem.new(tn[1], tn[0], cu.to_usize, is_padding_field_name(tn[1])))
+    return Result[Bool, String].ok(true)
+  end
+
+  parts = str.split(body, ','.to_u8)
+  if parts.len == 0 return Result[Bool, String].ok(false) end
+  tn0_opt = split_type_and_name(parts[0])
+  if tn0_opt == nil return Result[Bool, String].ok(false) end
+  tn0: Array[String] = tn0_opt
+  base_t = tn0[0]
+  fn0 = tn0[1]
+  cur.fields.push(AbiFieldItem.new(fn0, base_t, 1, is_padding_field_name(fn0)))
+
+  pi: Usize = 1
+  while pi < parts.len
+    fnk = str.trim(parts[pi])
+    if fnk != ""
+      cur.fields.push(AbiFieldItem.new(fnk, base_t, 1, is_padding_field_name(fnk)))
+    end
+    pi += 1
+  end
+  Result[Bool, String].ok(true)
+end
+
+def parse_cs_abi_structs(cs_src: String) -> Result[Array[AbiStructDef], String]
+  out = Array[AbiStructDef].new()
+  lines = str.split(cs_src, '\n'.to_u8)
+  saw_seq_attr = false
+  cur_opt: AbiStructDef? = nil
+  brace_depth: I32 = 0
+
+  i: Usize = 0
+  while i < lines.len
+    clean = str.trim(strip_line_comment(lines[i], "//"))
+    if clean != ""
+      if cur_opt == nil
+        if str.contains(clean, "StructLayout") and str.contains(clean, "LayoutKind.Sequential")
+          saw_seq_attr = true
+        elsif saw_seq_attr and str.contains(clean, "struct ")
+          sp_opt = str.index_of(clean, "struct ")
+          if sp_opt != nil
+            sp: Usize = sp_opt
+            after_kw = clean.slice(sp, clean.len).to_string
+            sname = first_ident_after(after_kw, "struct ")
+            if sname != ""
+              st = AbiStructDef.new(sname)
+              out.push(st)
+              cur_opt = st
+              brace_depth = count_char(clean, '{'.to_u8) - count_char(clean, '}'.to_u8)
+              saw_seq_attr = false
+            end
+          end
+        elsif !str.starts_with(clean, "[")
+          saw_seq_attr = false
+        end
+      else
+        cur: AbiStructDef = cur_opt
+        prev_depth = brace_depth
+        opens = count_char(clean, '{'.to_u8)
+        closes = count_char(clean, '}'.to_u8)
+        if prev_depth == 1
+          _ = parse_cs_field_line(clean, cur)?
+        end
+        brace_depth = prev_depth + opens - closes
+        if brace_depth <= 0 and (prev_depth > 0 or closes > 0)
+          cur_opt = nil
+          brace_depth = 0
+        end
+      end
+    end
+    i += 1
+  end
+  Result[Array[AbiStructDef], String].ok(out)
+end
+
+def cs_prim_size_align(tname: String) -> Array[Usize]?
+  t = str.trim(tname)
+  if t == "delegate*" or str.ends_with(t, "*")
+    return [8.to_usize, 8.to_usize]
+  end
+  if t == "byte" or t == "sbyte" or t == "bool"
+    return [1.to_usize, 1.to_usize]
+  elsif t == "ushort" or t == "short"
+    return [2.to_usize, 2.to_usize]
+  elsif t == "uint" or t == "int" or t == "float"
+    return [4.to_usize, 4.to_usize]
+  elsif t == "ulong" or t == "long" or t == "double" or t == "nint" or t == "nuint" or t == "IntPtr" or t == "UIntPtr"
+    return [8.to_usize, 8.to_usize]
+  end
+  nil
+end
+
+def compute_cs_struct_layout(st: AbiStructDef, all_cs: Array[AbiStructDef], cs_enums: Array[AbiEnumDef]) -> Result[Bool, String]
+  if st.computed return Result[Bool, String].ok(true) end
+  if st.computing
+    return Result[Bool, String].err("recursive C# struct layout dependency involving '#{st.name}'")
+  end
+  st.computing = true
+
+  off: Usize = 0
+  max_al: Usize = 1
+  scalars: Usize = 0
+  sem: Usize = 0
+
+  fi: Usize = 0
+  while fi < st.fields.len
+    fld = st.fields[fi]
+    esz: Usize = 0
+    eal: Usize = 1
+    prim_opt = cs_prim_size_align(fld.type_name)
+    if prim_opt != nil
+      pr: Array[Usize] = prim_opt
+      esz = pr[0]
+      eal = pr[1]
+    else
+      enum_under_opt = find_enum_underlying(cs_enums, fld.type_name)
+      if enum_under_opt != nil
+        eu: String = enum_under_opt
+        ep_opt = cs_prim_size_align(eu)
+        if ep_opt == nil
+          return Result[Bool, String].err("unsupported enum underlying type '#{eu}' for #{fld.type_name}")
+        end
+        ep: Array[Usize] = ep_opt
+        esz = ep[0]
+        eal = ep[1]
+      else
+        sub_opt = find_struct_by_name(all_cs, fld.type_name)
+        if sub_opt == nil
+          return Result[Bool, String].err("unknown C# field type '#{fld.type_name}' in #{st.name}.#{fld.name}")
+        end
+        sub: AbiStructDef = sub_opt
+        _ = compute_cs_struct_layout(sub, all_cs, cs_enums)?
+        esz = sub.byte_size
+        eal = sub.align
+      end
+    end
+
+    off = align_up(off, eal)
+    fld.offset = off
+    fld.size = esz * fld.array_count
+    fld.align = eal
+    off += fld.size
+    if eal > max_al max_al = eal end
+    scalars += fld.array_count
+    if !fld.is_padding sem += 1 end
+    fi += 1
+  end
+
+  st.byte_size = align_up(off, max_al)
+  st.align = max_al
+  st.scalar_count = scalars
+  st.semantic_count = sem
+  st.computing = false
+  st.computed = true
+  Result[Bool, String].ok(true)
+end
+
+def is_native_only_hal_struct(h_name: String) -> Bool
+  h_name == "OsmiumArena" or h_name == "OsmiumInputState" or h_name == "OsmiumMat4"
+end
+
+def semantic_field_names_match(h_name: String, cs_name: String) -> Bool
+  nh = norm_ident(h_name)
+  nc = norm_ident(cs_name)
+  if nh == nc return true end
+  if nh + "bytes" == nc return true end
+  false
+end
+
+def verify_abi_sources(
+  h_src: String,
+  cs_src: String,
+  h_label: String = "native/h_engine/engine.hln",
+  cs_label: String = "managed/Osmium.Sdk/NativeApi.cs"
+) -> Result[JsonValue, String]
+  h_structs = parse_h_abi_structs(h_src)?
+  cs_enums = parse_cs_enums(cs_src)
+  cs_structs = parse_cs_abi_structs(cs_src)?
+
+  hi: Usize = 0
+  while hi < h_structs.len
+    hst = h_structs[hi]
+    if hst.has_static_assert or hst.name == "OsmiumEngineApi"
+      _ = compute_h_struct_layout(hst, h_structs)?
+      if hst.has_static_assert and hst.byte_size != hst.asserted_size
+        return Result[JsonValue, String].err(
+          "ABI layout mismatch in #{h_label}: struct #{hst.name} computed #{hst.byte_size} bytes (align #{hst.align}), but static_assert expects #{hst.asserted_size} bytes"
+        )
+      end
+    end
+    hi += 1
+  end
+
+  ci: Usize = 0
+  while ci < cs_structs.len
+    _ = compute_cs_struct_layout(cs_structs[ci], cs_structs, cs_enums)?
+    ci += 1
+  end
+
+  # 1. Vtable Parity (OsmiumEngineApi vs NativeEngineApi)
+  h_api_opt = find_struct_by_name(h_structs, "OsmiumEngineApi")
+  if h_api_opt == nil
+    return Result[JsonValue, String].err("ABI verification failed: missing 'struct OsmiumEngineApi' in #{h_label}")
+  end
+  cs_api_opt = find_struct_by_name(cs_structs, "NativeEngineApi")
+  if cs_api_opt == nil
+    return Result[JsonValue, String].err("ABI verification failed: missing 'struct NativeEngineApi' in #{cs_label}")
+  end
+  h_api: AbiStructDef = h_api_opt
+  cs_api: AbiStructDef = cs_api_opt
+
+  min_len = h_api.fields.len
+  if cs_api.fields.len < min_len min_len = cs_api.fields.len end
+
+  si: Usize = 0
+  while si < min_len
+    hf = h_api.fields[si]
+    cf = cs_api.fields[si]
+    if norm_ident(hf.name) != norm_ident(cf.name) or hf.offset != cf.offset or hf.size != cf.size
+      word_idx = hf.offset / 8
+      return Result[JsonValue, String].err(
+        "ABI vtable drift at slot #{si} (8-byte word #{word_idx}, byte offset +#{hf.offset}): H OsmiumEngineApi.#{hf.name} (#{hf.size}B @ +#{hf.offset}) != C# NativeEngineApi.#{cf.name} (#{cf.size}B @ +#{cf.offset})"
+      )
+    end
+    si += 1
+  end
+
+  if h_api.fields.len != cs_api.fields.len
+    extra_off = h_api.byte_size
+    extra_h = "<end>"
+    extra_cs = "<end>"
+    if min_len < h_api.fields.len
+      extra_off = h_api.fields[min_len].offset
+      extra_h = h_api.fields[min_len].name
+    end
+    if min_len < cs_api.fields.len
+      extra_off = cs_api.fields[min_len].offset
+      extra_cs = cs_api.fields[min_len].name
+    end
+    return Result[JsonValue, String].err(
+      "ABI vtable field count mismatch at slot #{min_len} (byte offset +#{extra_off}): H OsmiumEngineApi has #{h_api.fields.len} fields (#{h_api.byte_size} bytes, next='#{extra_h}') vs C# NativeEngineApi #{cs_api.fields.len} fields (#{cs_api.byte_size} bytes, next='#{extra_cs}')"
+    )
+  end
+
+  if !h_api.has_static_assert
+    return Result[JsonValue, String].err("ABI verification failed: missing static_assert(sizeof[OsmiumEngineApi]() == ...) in #{h_label}")
+  end
+  if h_api.byte_size != cs_api.byte_size or h_api.byte_size != h_api.asserted_size
+    return Result[JsonValue, String].err(
+      "ABI vtable byte size mismatch: H=#{h_api.byte_size} bytes (static_assert=#{h_api.asserted_size}) vs C#=#{cs_api.byte_size} bytes"
+    )
+  end
+
+  # 2. Shared Value-Struct Parity
+  matched_structs: Usize = 0
+  ci = 0
+  while ci < cs_structs.len
+    cst = cs_structs[ci]
+    if cst.name != "NativeEngineApi"
+      hst_opt = find_struct_by_name(h_structs, cst.name)
+      if hst_opt == nil
+        hst_opt = find_struct_by_name(h_structs, "Osmium" + cst.name)
+      end
+      if hst_opt == nil
+        return Result[JsonValue, String].err(
+          "ABI struct missing in H: C# Sequential struct '#{cst.name}' in #{cs_label} has no matching '#{cst.name}' or 'Osmium#{cst.name}' in #{h_label}"
+        )
+      end
+      hst: AbiStructDef = hst_opt
+      _ = compute_h_struct_layout(hst, h_structs)?
+      if !hst.has_static_assert
+        return Result[JsonValue, String].err(
+          "ABI struct '#{hst.name}' in #{h_label} is missing static_assert(sizeof[#{hst.name}]() == #{hst.byte_size})"
+        )
+      end
+      if hst.byte_size != cst.byte_size or hst.align != cst.align
+        return Result[JsonValue, String].err(
+          "ABI struct byte layout mismatch for #{hst.name} <-> #{cst.name}: H=#{hst.byte_size} bytes (align #{hst.align}, static_assert=#{hst.asserted_size}) vs C#=#{cst.byte_size} bytes (align #{cst.align})"
+        )
+      end
+      if hst.scalar_count != cst.scalar_count or hst.semantic_count != cst.semantic_count
+        return Result[JsonValue, String].err(
+          "ABI struct field count mismatch for #{hst.name} <-> #{cst.name}: H=(semantic=#{hst.semantic_count}, elements=#{hst.scalar_count}) vs C#=(semantic=#{cst.semantic_count}, elements=#{cst.scalar_count})"
+        )
+      end
+
+      # Verify every non-padding semantic field's name, byte offset, and byte size
+      h_sem = Array[AbiFieldItem].new()
+      k: Usize = 0
+      while k < hst.fields.len
+        if !hst.fields[k].is_padding h_sem.push(hst.fields[k]) end
+        k += 1
+      end
+      c_sem = Array[AbiFieldItem].new()
+      k = 0
+      while k < cst.fields.len
+        if !cst.fields[k].is_padding c_sem.push(cst.fields[k]) end
+        k += 1
+      end
+      k = 0
+      while k < h_sem.len and k < c_sem.len
+        hsf = h_sem[k]
+        csf = c_sem[k]
+        if !semantic_field_names_match(hsf.name, csf.name) or hsf.offset != csf.offset or hsf.size != csf.size
+          return Result[JsonValue, String].err(
+            "ABI struct field drift in #{hst.name} <-> #{cst.name} at semantic field #{k}: H '#{hsf.name}' (#{hsf.size}B @ +#{hsf.offset}) != C# '#{csf.name}' (#{csf.size}B @ +#{csf.offset})"
+          )
+        end
+        k += 1
+      end
+      matched_structs += 1
+    end
+    ci += 1
+  end
+
+  # Ensure no new Osmium* ABI struct with static_assert was added to engine.hln without a C# counterpart
+  hi = 0
+  while hi < h_structs.len
+    hst = h_structs[hi]
+    if hst.has_static_assert and hst.name != "OsmiumEngineApi" and !is_native_only_hal_struct(hst.name)
+      cs_hit = find_struct_by_name(cs_structs, hst.name)
+      if cs_hit == nil and str.starts_with(hst.name, "Osmium")
+        short_n = hst.name.slice(6, hst.name.len).to_string
+        cs_hit = find_struct_by_name(cs_structs, short_n)
+      end
+      if cs_hit == nil
+        return Result[JsonValue, String].err(
+          "ABI struct missing in C#: H struct '#{hst.name}' (#{hst.byte_size} bytes) in #{h_label} has no Sequential struct counterpart in #{cs_label}"
+        )
+      end
+    end
+    hi += 1
+  end
+
+  fn_slots: Usize = 0
+  if h_api.fields.len >= 2 fn_slots = h_api.fields.len - 2 end
+  words_64 = h_api.byte_size / 8
+
+  rf = Array[json.JsonField].new()
+  rf.push(bytes_io.jf("ok", json.j_bool(true)))
+  rf.push(bytes_io.jf("abi_version", json.j_int(10)))
+  rf.push(bytes_io.jf("vtable_bytes", json.j_int(h_api.byte_size.to_i64)))
+  rf.push(bytes_io.jf("vtable_words_64", json.j_int(words_64.to_i64)))
+  rf.push(bytes_io.jf("vtable_fields", json.j_int(h_api.fields.len.to_i64)))
+  rf.push(bytes_io.jf("vtable_fn_slots", json.j_int(fn_slots.to_i64)))
+  rf.push(bytes_io.jf("shared_structs", json.j_int(matched_structs.to_i64)))
+  Result[JsonValue, String].ok(json.j_obj(rf))
+end
+
+def verify_abi_json(repo_root: String) -> Result[JsonValue, String]
+  h_path = path.join(repo_root, "native/h_engine/engine.hln")
+  cs_path = path.join(repo_root, "managed/Osmium.Sdk/NativeApi.cs")
+  h_src = bytes_io.read_text_checked(h_path, "run 'osmium verify-abi' from an Osmium repository checkout")?
+  cs_src = bytes_io.read_text_checked(cs_path, "ensure managed/Osmium.Sdk/NativeApi.cs is present")?
+  verify_abi_sources(h_src, cs_src, h_path, cs_path)
+end
+
+def verify_abi_cmd(repo_root: String, emit_json: Bool) -> Result[Bool, String]
+  rep = verify_abi_json(repo_root)?
+  if emit_json
+    process.print(bytes_io.json_pretty(rep))
+  else
+    vt_bytes = json.obj_get_i64(rep, "vtable_bytes") ?? 0
+    vt_words = json.obj_get_i64(rep, "vtable_words_64") ?? 0
+    vt_fields = json.obj_get_i64(rep, "vtable_fields") ?? 0
+    vt_fns = json.obj_get_i64(rep, "vtable_fn_slots") ?? 0
+    sh_cnt = json.obj_get_i64(rep, "shared_structs") ?? 0
+    process.print(
+      "ABI v10 parity verified: #{vt_words} 64-bit vtable slots (#{vt_fields} fields: 2 header U32s + #{vt_fns} fn ptrs = #{vt_bytes} bytes) and #{sh_cnt} shared Sequential structs match 100%\n"
+    )
+  end
+  Result[Bool, String].ok(true)
+end
+
+def verify_abi(repo_root: String) -> Result[Bool, String]
+  verify_abi_cmd(repo_root, false)
+end

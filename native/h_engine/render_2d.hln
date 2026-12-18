@@ -1,0 +1,1863 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - 2D Renderer CPU passes, 5x7 built-in font atlas generator,
+# 2D lighting UBO packer, sprite batch coalescer, pixel-art camera/viewport math,
+# chunked Tilemap2D, editor grid/gizmo/UI/world draw list builders, stable sort,
+# cross-platform shader file resolver, and Vulkan texture mipmap/VRAM/sampler-key
+# helpers in pure @[nogc] H.
+
+extern "C" def r2d_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def r2d_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def r2d_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def r2d_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def r2d_memset(dst: Ptr[Void], v: I32, n: Usize) -> Ptr[Void] = "memset"
+extern "C" def r2d_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def r2d_strlen(s: Ptr[U8]) -> Usize = "strlen"
+extern "C" def r2d_roundf(x: F32) -> F32 = "roundf"
+extern "C" def r2d_floorf(x: F32) -> F32 = "floorf"
+extern "C" def r2d_ceilf(x: F32) -> F32 = "ceilf"
+@[nogc]
+def r2d_fabsf(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+extern "C" def r2d_sinf(x: F32) -> F32 = "sinf"
+extern "C" def r2d_cosf(x: F32) -> F32 = "cosf"
+extern "C" def r2d_log2(x: F64) -> F64 = "log2"
+extern "C" def r2d_llroundf(x: F32) -> I64 = "llroundf"
+
+@[cfg(not(windows))]
+extern "C" def r2d_getcwd(buf: Ptr[U8], sz: Usize) -> Ptr[U8]? = "getcwd"
+@[cfg(not(windows))]
+extern "C" def r2d_access(path: Ptr[U8], mode: I32) -> I32 = "access"
+
+@[cfg(windows)]
+extern "C" def r2d_w32_get_mod_handle_ex(flags: U32, addr: Ptr[Void]?, out_mod: Ptr[Ptr[Void]?]) -> I32 = "GetModuleHandleExW"
+@[cfg(windows)]
+extern "C" def r2d_w32_get_mod_file_name(hmod: Ptr[Void]?, buf: Ptr[U16], size: U32) -> U32 = "GetModuleFileNameW"
+@[cfg(windows)]
+extern "C" def r2d_w32_get_cur_dir(len: U32, buf: Ptr[U16]) -> U32 = "GetCurrentDirectoryW"
+@[cfg(windows)]
+extern "C" def r2d_w32_get_file_attrs(path: Ptr[U16]) -> U32 = "GetFileAttributesW"
+@[cfg(windows)]
+extern "C" def r2d_w32_wide_to_mb(cp: U32, flags: U32, wstr: Ptr[U16], wlen: I32, out: Ptr[U8]?, cap: I32, def_ch: Ptr[U8]?, used: Ptr[I32]?) -> I32 = "WideCharToMultiByte"
+@[cfg(windows)]
+extern "C" def r2d_w32_mb_to_wide(cp: U32, flags: U32, s: Ptr[U8], slen: I32, out: Ptr[U16]?, cap: I32) -> I32 = "MultiByteToWideChar"
+
+@[repr(C)]
+struct OsmiumGpuSpriteInstance
+  pos_x: F32
+  pos_y: F32
+  size_w: F32
+  size_h: F32
+  pivot_x: F32
+  pivot_y: F32
+  rotation_rad: F32
+  z_depth: F32
+  uv_x: F32
+  uv_y: F32
+  uv_w: F32
+  uv_h: F32
+  r: F32
+  g: F32
+  b: F32
+  a: F32
+end
+
+static_assert(sizeof[OsmiumGpuSpriteInstance]() == 64, "OsmiumGpuSpriteInstance must be 64 bytes")
+
+@[repr(C)]
+struct OsmiumSortedDrawSprite
+  sort_order: I32
+  texture_id: U32
+  gpu: OsmiumGpuSpriteInstance
+end
+
+static_assert(sizeof[OsmiumSortedDrawSprite]() == 72, "OsmiumSortedDrawSprite must be 72 bytes")
+
+@[repr(C)]
+struct OsmiumRenderPointLight2D
+  x: F32
+  y: F32
+  radius: F32
+  intensity: F32
+  r: F32
+  g: F32
+  b: F32
+  falloff: F32
+end
+
+static_assert(sizeof[OsmiumRenderPointLight2D]() == 32, "OsmiumRenderPointLight2D must be 32 bytes")
+
+@[repr(C)]
+struct OsmiumSpriteBatch2D
+  first: U32
+  count: U32
+  texture_id: U32
+end
+
+# ── 2D Lighting UBO / CBuffer Packer (1056 bytes = 264 floats) ─────────────────
+@[export("osmium_h_pack_lighting_2d")]
+@[nogc]
+def osmium_h_pack_lighting_2d(
+  ambient_r: U8,
+  ambient_g: U8,
+  ambient_b: U8,
+  ambient_intensity: F32,
+  lighting_enabled: U8,
+  lights_opt: Ptr[OsmiumRenderPointLight2D]?,
+  light_count: U32,
+  out_ubo: Ptr[F32]?
+) -> Void
+  if out_ubo == nil return end
+  ubo: Ptr[F32] = out_ubo
+  _ = r2d_memset(bitcast[Ptr[Void]](ubo), 0, 1056)
+
+  ubo[0] = ambient_r.to_f32 / 255.0
+  ubo[1] = ambient_g.to_f32 / 255.0
+  ubo[2] = ambient_b.to_f32 / 255.0
+  ubo[3] = ambient_intensity
+
+  if lighting_enabled != 0
+    ubo[4] = 1.0
+  else
+    ubo[4] = 0.0
+  end
+  lcnt: U32 = 0
+  if lights_opt != nil
+    lcnt = light_count
+    if lcnt > 32 lcnt = 32 end
+  end
+  ubo[5] = lcnt.to_f32
+
+  if lights_opt != nil and lcnt > 0
+    lights: Ptr[OsmiumRenderPointLight2D] = lights_opt
+    i: U32 = 0
+    while i < lcnt
+      l = lights[i.to_usize]
+      pbase = 8 + i.to_usize * 4
+      cbase = 8 + 128 + i.to_usize * 4
+      ubo[pbase + 0] = l.x
+      ubo[pbase + 1] = l.y
+      ubo[pbase + 2] = l.radius
+      ubo[pbase + 3] = l.intensity
+      ubo[cbase + 0] = l.r
+      ubo[cbase + 1] = l.g
+      ubo[cbase + 2] = l.b
+      ubo[cbase + 3] = l.falloff
+      i = i + 1
+    end
+  end
+end
+
+# ── Sprite Run-Length Batch Coalescing & SSBO Packing ──────────────────────────
+@[export("osmium_h_count_sprite_batches")]
+@[nogc]
+def osmium_h_count_sprite_batches(sprites_opt: Ptr[OsmiumSortedDrawSprite]?, count: U32) -> U32
+  if sprites_opt == nil or count == 0 return 0 end
+  sprites: Ptr[OsmiumSortedDrawSprite] = sprites_opt
+  batches: U32 = 0
+  i: U32 = 0
+  while i < count
+    tex = sprites[i.to_usize].texture_id
+    while i < count and sprites[i.to_usize].texture_id == tex
+      i = i + 1
+    end
+    batches = batches + 1
+  end
+  batches
+end
+
+@[export("osmium_h_coalesce_sprite_batches")]
+@[nogc]
+def osmium_h_coalesce_sprite_batches(
+  sprites_opt: Ptr[OsmiumSortedDrawSprite]?,
+  count: U32,
+  out_batches_opt: Ptr[OsmiumSpriteBatch2D]?,
+  max_batches: U32
+) -> U32
+  if sprites_opt == nil or count == 0 return 0 end
+  sprites: Ptr[OsmiumSortedDrawSprite] = sprites_opt
+  n: U32 = 0
+  i: U32 = 0
+  while i < count
+    first = i
+    tex = sprites[i.to_usize].texture_id
+    while i < count and sprites[i.to_usize].texture_id == tex
+      i = i + 1
+    end
+    if out_batches_opt != nil and n < max_batches
+      ob: Ptr[OsmiumSpriteBatch2D] = out_batches_opt
+      ob[n.to_usize] = OsmiumSpriteBatch2D { first: first, count: i - first, texture_id: tex }
+    end
+    n = n + 1
+  end
+  n
+end
+
+@[export("osmium_h_copy_sprite_instances")]
+@[nogc]
+def osmium_h_copy_sprite_instances(
+  sprites_opt: Ptr[OsmiumSortedDrawSprite]?,
+  count: U32,
+  dst_opt: Ptr[OsmiumGpuSpriteInstance]?
+) -> Void
+  if sprites_opt == nil or dst_opt == nil or count == 0 return end
+  sprites: Ptr[OsmiumSortedDrawSprite] = sprites_opt
+  dst: Ptr[OsmiumGpuSpriteInstance] = dst_opt
+  i: U32 = 0
+  while i < count
+    dst[i.to_usize] = sprites[i.to_usize].gpu
+    i = i + 1
+  end
+end
+
+# ── Pixel-Art Camera Snapping & Integer-Scaled Viewport ────────────────────────
+@[export("osmium_h_snap_camera_2d_pixel_art")]
+@[nogc]
+def osmium_h_snap_camera_2d_pixel_art(
+  pos_x: Ptr[F32]?,
+  pos_y: Ptr[F32]?,
+  zoom: F32,
+  virtual_height: U32
+) -> Void
+  if pos_x == nil or pos_y == nil or virtual_height == 0 return end
+  px: Ptr[F32] = pos_x
+  py: Ptr[F32] = pos_y
+  z: F32 = zoom
+  if z < 0.05 z = 0.05 end
+  half_h: F32 = 5.0 / z
+  ppu: F32 = virtual_height.to_f32 / (2.0 * half_h)
+  if ppu > 0.01
+    px[0] = r2d_roundf(px[0] * ppu) / ppu
+    py[0] = r2d_roundf(py[0] * ppu) / ppu
+  end
+end
+
+@[export("osmium_h_compute_integer_viewport")]
+@[nogc]
+def osmium_h_compute_integer_viewport(
+  swap_w: U32,
+  swap_h: U32,
+  virt_w: U32,
+  virt_h: U32,
+  out_x: Ptr[I32]?,
+  out_y: Ptr[I32]?,
+  out_w: Ptr[U32]?,
+  out_h: Ptr[U32]?
+) -> Void
+  vw: U32 = virt_w
+  if vw == 0 vw = 1 end
+  vh: U32 = virt_h
+  if vh == 0 vh = 1 end
+  sx: U32 = swap_w / vw
+  if sx < 1 sx = 1 end
+  sy: U32 = swap_h / vh
+  if sy < 1 sy = 1 end
+  scale: U32 = sx
+  if sy < scale scale = sy end
+  if scale < 1 scale = 1 end
+  dw: U32 = vw * scale
+  if dw > swap_w dw = swap_w end
+  dh: U32 = vh * scale
+  if dh > swap_h dh = swap_h end
+  ox: I32 = ((swap_w - dw) / 2).to_i32
+  oy: I32 = ((swap_h - dh) / 2).to_i32
+  if out_x != nil
+    p: Ptr[I32] = out_x
+    p[0] = ox
+  end
+  if out_y != nil
+    p: Ptr[I32] = out_y
+    p[0] = oy
+  end
+  if out_w != nil
+    p: Ptr[U32] = out_w
+    p[0] = dw
+  end
+  if out_h != nil
+    p: Ptr[U32] = out_h
+    p[0] = dh
+  end
+end
+
+# ── Vulkan Texture Mip Levels, VRAM Estimate & Sampler Hash Key ────────────────
+@[export("osmium_h_compute_mip_levels")]
+@[nogc]
+def osmium_h_compute_mip_levels(w: U32, h: U32, generate_mips: U8) -> U32
+  if generate_mips == 0 or (w <= 1 and h <= 1) return 1 end
+  m: U32 = w
+  if h > m m = h end
+  r2d_floorf(r2d_log2(m.to_f64).to_f32).to_u32 + 1
+end
+
+@[export("osmium_h_estimate_tex_vram_bytes")]
+@[nogc]
+def osmium_h_estimate_tex_vram_bytes(w: U32, h: U32, mips: U32) -> U64
+  total: U64 = 0
+  mw: U32 = w
+  mh: U32 = h
+  cnt: U32 = mips
+  if cnt < 1 cnt = 1 end
+  i: U32 = 0
+  while i < cnt
+    total = total + mw.to_u64 * mh.to_u64 * 4
+    mw = mw / 2
+    if mw < 1 mw = 1 end
+    mh = mh / 2
+    if mh < 1 mh = 1 end
+    i = i + 1
+  end
+  total
+end
+
+@[nogc]
+def r2d_clampf(v: F32, lo: F32, hi: F32) -> F32
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[export("osmium_h_hash_sampler_cfg")]
+@[nogc]
+def osmium_h_hash_sampler_cfg(
+  filter_mode: U32,
+  address_mode: U32,
+  mip_lod_bias: F32,
+  min_lod: F32,
+  max_lod: F32
+) -> U64
+  h: U64 = 1469598103934665603
+  fm: U32 = filter_mode
+  if fm > 4 fm = 4 end # OSMIUM_TEX_FILTER_ANISO_16X = 4
+  am: U32 = address_mode
+  if am > 2 am = 2 end # OSMIUM_TEX_ADDR_MIRRORED_REPEAT = 2
+  bias_q = r2d_llroundf(r2d_clampf(mip_lod_bias, -8.0, 8.0) * 100.0).to_u32
+  min_q  = r2d_llroundf(r2d_clampf(min_lod, 0.0, 16.0) * 100.0).to_u32
+  ml: F32 = 16.0
+  if max_lod > 0.0 ml = max_lod end
+  max_q  = r2d_llroundf(r2d_clampf(ml, 0.0, 16.0) * 100.0).to_u32
+
+  h = (h ^ fm.to_u64) * 1099511628211
+  h = (h ^ am.to_u64) * 1099511628211
+  h = (h ^ bias_q.to_u64) * 1099511628211
+  h = (h ^ min_q.to_u64) * 1099511628211
+  h = (h ^ max_q.to_u64) * 1099511628211
+  h
+end
+
+# ── Built-in 5x7 ASCII Font Atlas Generator (128x48 RGBA8 = 24,576 bytes) ──────
+@[nogc]
+def r2d_stamp_glyph(out_rgba: Ptr[U8], gi: U32, r0: U8, r1: U8, r2: U8, r3: U8, r4: U8, r5: U8, r6: U8) -> Void
+  rows: StaticArray[U8, 7] = [r0, r1, r2, r3, r4, r5, r6]
+  cell_x = (gi % 16) * 8
+  cell_y = (gi / 16) * 8
+  r: U32 = 0
+  while r < 7
+    bits = rows[r.to_usize]
+    c: U32 = 0
+    while c < 5
+      if (bits & (0x10 >> c.to_u8)) != 0
+        px = cell_x + 1 + c
+        py = cell_y + 1 + r
+        idx = (py.to_usize * 128 + px.to_usize) * 4
+        out_rgba[idx + 0] = 255
+        out_rgba[idx + 1] = 255
+        out_rgba[idx + 2] = 255
+        out_rgba[idx + 3] = 255
+      end
+      c = c + 1
+    end
+    r = r + 1
+  end
+end
+
+@[export("osmium_h_build_builtin_font_rgba8")]
+@[nogc]
+def osmium_h_build_builtin_font_rgba8(out_rgba_opt: Ptr[U8]?) -> Void
+  if out_rgba_opt == nil return end
+  out: Ptr[U8] = out_rgba_opt
+  _ = r2d_memset(bitcast[Ptr[Void]](out), 0, 128 * 48 * 4)
+
+  r2d_stamp_glyph(out,  0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) # ' '
+  r2d_stamp_glyph(out,  1, 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04) # '!'
+  r2d_stamp_glyph(out,  2, 0x0A, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00) # '"'
+  r2d_stamp_glyph(out,  3, 0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A) # '#'
+  r2d_stamp_glyph(out,  4, 0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04) # '$'
+  r2d_stamp_glyph(out,  5, 0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03) # '%'
+  r2d_stamp_glyph(out,  6, 0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D) # '&'
+  r2d_stamp_glyph(out,  7, 0x06, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00) # '\''
+  r2d_stamp_glyph(out,  8, 0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02) # '('
+  r2d_stamp_glyph(out,  9, 0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08) # ')'
+  r2d_stamp_glyph(out, 10, 0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00) # '*'
+  r2d_stamp_glyph(out, 11, 0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00) # '+'
+  r2d_stamp_glyph(out, 12, 0x00, 0x00, 0x00, 0x00, 0x06, 0x04, 0x08) # ','
+  r2d_stamp_glyph(out, 13, 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00) # '-'
+  r2d_stamp_glyph(out, 14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06) # '.'
+  r2d_stamp_glyph(out, 15, 0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10) # '/'
+  r2d_stamp_glyph(out, 16, 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E) # '0'
+  r2d_stamp_glyph(out, 17, 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E) # '1'
+  r2d_stamp_glyph(out, 18, 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F) # '2'
+  r2d_stamp_glyph(out, 19, 0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E) # '3'
+  r2d_stamp_glyph(out, 20, 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02) # '4'
+  r2d_stamp_glyph(out, 21, 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E) # '5'
+  r2d_stamp_glyph(out, 22, 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E) # '6'
+  r2d_stamp_glyph(out, 23, 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08) # '7'
+  r2d_stamp_glyph(out, 24, 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E) # '8'
+  r2d_stamp_glyph(out, 25, 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C) # '9'
+  r2d_stamp_glyph(out, 26, 0x00, 0x06, 0x06, 0x00, 0x06, 0x06, 0x00) # ':'
+  r2d_stamp_glyph(out, 27, 0x00, 0x06, 0x06, 0x00, 0x06, 0x04, 0x08) # ';'
+  r2d_stamp_glyph(out, 28, 0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02) # '<'
+  r2d_stamp_glyph(out, 29, 0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00) # '='
+  r2d_stamp_glyph(out, 30, 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08) # '>'
+  r2d_stamp_glyph(out, 31, 0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04) # '?'
+  r2d_stamp_glyph(out, 32, 0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E) # '@'
+  r2d_stamp_glyph(out, 33, 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11) # 'A'
+  r2d_stamp_glyph(out, 34, 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E) # 'B'
+  r2d_stamp_glyph(out, 35, 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E) # 'C'
+  r2d_stamp_glyph(out, 36, 0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C) # 'D'
+  r2d_stamp_glyph(out, 37, 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F) # 'E'
+  r2d_stamp_glyph(out, 38, 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10) # 'F'
+  r2d_stamp_glyph(out, 39, 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F) # 'G'
+  r2d_stamp_glyph(out, 40, 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11) # 'H'
+  r2d_stamp_glyph(out, 41, 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E) # 'I'
+  r2d_stamp_glyph(out, 42, 0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C) # 'J'
+  r2d_stamp_glyph(out, 43, 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11) # 'K'
+  r2d_stamp_glyph(out, 44, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F) # 'L'
+  r2d_stamp_glyph(out, 45, 0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11) # 'M'
+  r2d_stamp_glyph(out, 46, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11) # 'N'
+  r2d_stamp_glyph(out, 47, 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E) # 'O'
+  r2d_stamp_glyph(out, 48, 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10) # 'P'
+  r2d_stamp_glyph(out, 49, 0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D) # 'Q'
+  r2d_stamp_glyph(out, 50, 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11) # 'R'
+  r2d_stamp_glyph(out, 51, 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E) # 'S'
+  r2d_stamp_glyph(out, 52, 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04) # 'T'
+  r2d_stamp_glyph(out, 53, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E) # 'U'
+  r2d_stamp_glyph(out, 54, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04) # 'V'
+  r2d_stamp_glyph(out, 55, 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11) # 'W'
+  r2d_stamp_glyph(out, 56, 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11) # 'X'
+  r2d_stamp_glyph(out, 57, 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04) # 'Y'
+  r2d_stamp_glyph(out, 58, 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F) # 'Z'
+  r2d_stamp_glyph(out, 59, 0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E) # '['
+  r2d_stamp_glyph(out, 60, 0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01) # '\'
+  r2d_stamp_glyph(out, 61, 0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E) # ']'
+  r2d_stamp_glyph(out, 62, 0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00) # '^'
+  r2d_stamp_glyph(out, 63, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F) # '_'
+  r2d_stamp_glyph(out, 64, 0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00) # '`'
+  r2d_stamp_glyph(out, 65, 0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F) # 'a'
+  r2d_stamp_glyph(out, 66, 0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x1E) # 'b'
+  r2d_stamp_glyph(out, 67, 0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E) # 'c'
+  r2d_stamp_glyph(out, 68, 0x01, 0x01, 0x0D, 0x13, 0x11, 0x11, 0x0F) # 'd'
+  r2d_stamp_glyph(out, 69, 0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E) # 'e'
+  r2d_stamp_glyph(out, 70, 0x06, 0x09, 0x08, 0x1C, 0x08, 0x08, 0x08) # 'f'
+  r2d_stamp_glyph(out, 71, 0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E) # 'g'
+  r2d_stamp_glyph(out, 72, 0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11) # 'h'
+  r2d_stamp_glyph(out, 73, 0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E) # 'i'
+  r2d_stamp_glyph(out, 74, 0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C) # 'j'
+  r2d_stamp_glyph(out, 75, 0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12) # 'k'
+  r2d_stamp_glyph(out, 76, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E) # 'l'
+  r2d_stamp_glyph(out, 77, 0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11) # 'm'
+  r2d_stamp_glyph(out, 78, 0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11) # 'n'
+  r2d_stamp_glyph(out, 79, 0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E) # 'o'
+  r2d_stamp_glyph(out, 80, 0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10) # 'p'
+  r2d_stamp_glyph(out, 81, 0x00, 0x00, 0x0D, 0x13, 0x0F, 0x01, 0x01) # 'q'
+  r2d_stamp_glyph(out, 82, 0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10) # 'r'
+  r2d_stamp_glyph(out, 83, 0x00, 0x00, 0x0E, 0x10, 0x0E, 0x01, 0x1E) # 's'
+  r2d_stamp_glyph(out, 84, 0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06) # 't'
+  r2d_stamp_glyph(out, 85, 0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D) # 'u'
+  r2d_stamp_glyph(out, 86, 0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04) # 'v'
+  r2d_stamp_glyph(out, 87, 0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A) # 'w'
+  r2d_stamp_glyph(out, 88, 0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11) # 'x'
+  r2d_stamp_glyph(out, 89, 0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E) # 'y'
+  r2d_stamp_glyph(out, 90, 0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F) # 'z'
+  r2d_stamp_glyph(out, 91, 0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02) # '{'
+  r2d_stamp_glyph(out, 92, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04) # '|'
+  r2d_stamp_glyph(out, 93, 0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08) # '}'
+  r2d_stamp_glyph(out, 94, 0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00) # '~'
+end
+
+
+# ── Chunked Tilemap2D, 2D Draw List Builder, Grid/Gizmo/UI & Shader Resolver ──
+
+const r2d_chunk_size: U32 = 16
+const r2d_grid_sort_order: I32 = -100000
+const r2d_gizmo_sort_order: I32 = 1000000
+
+@[repr(C)]
+struct OsmR2dRect
+  x: F32
+  y: F32
+  w: F32
+  h: F32
+end
+
+static_assert(sizeof[OsmR2dRect]() == 16, "OsmR2dRect must be 16 bytes")
+
+@[repr(C)]
+struct OsmR2dTileCell
+  col: U32
+  row: U32
+  tile_id: I32
+end
+
+static_assert(sizeof[OsmR2dTileCell]() == 12, "OsmR2dTileCell must be 12 bytes")
+
+@[repr(C)]
+struct OsmR2dTileChunkMeta
+  chunk_x: U32
+  chunk_y: U32
+  start_col: U32
+  start_row: U32
+  cols: U32
+  rows: U32
+  local_min_x: F32
+  local_min_y: F32
+  local_max_x: F32
+  local_max_y: F32
+end
+
+static_assert(sizeof[OsmR2dTileChunkMeta]() == 40, "OsmR2dTileChunkMeta must be 40 bytes")
+
+@[repr(C)]
+struct OsmR2dTileChunk
+  meta: OsmR2dTileChunkMeta
+  cells: Ptr[OsmR2dTileCell]?
+  cell_count: U32
+  cell_cap: U32
+end
+
+@[repr(C)]
+struct OsmR2dDrawList
+  items: Ptr[OsmiumSortedDrawSprite]?
+  count: U32
+  cap: U32
+end
+
+@[repr(C)]
+struct OsmR2dTilemap
+  cols: U32
+  rows: U32
+  tile_size: F32
+  texture_id: U32
+  sort_order: I32
+  atlas_cols: U32
+  atlas_rows: U32
+  tint_r: U8
+  tint_g: U8
+  tint_b: U8
+  tint_a: U8
+  tile_uvs: Ptr[OsmR2dRect]?
+  tile_uv_count: U32
+  tile_uv_cap: U32
+  chunks: Ptr[OsmR2dTileChunk]?
+  chunk_count: U32
+  chunk_cap: U32
+  emit_buf: OsmR2dDrawList
+end
+
+@[repr(C)]
+struct OsmR2dParticleQuad
+  pos_x: F32
+  pos_y: F32
+  size: F32
+  rotation_rad: F32
+  z_depth: F32
+  r: U8
+  g: U8
+  b: U8
+  a: U8
+  texture_id: U32
+  sort_order: I32
+end
+
+static_assert(sizeof[OsmR2dParticleQuad]() == 32, "OsmR2dParticleQuad must be 32 bytes")
+
+@[nogc]
+def r2d_f32_min(a: F32, b: F32) -> F32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+def r2d_f32_max(a: F32, b: F32) -> F32
+  if a > b return a end
+  b
+end
+
+@[nogc]
+def r2d_u32_min(a: U32, b: U32) -> U32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+def r2d_camera_frustum_2d(
+  cam_x: F32, cam_y: F32, cam_zoom: F32, cam_rot: F32,
+  vp_w: U32, vp_h: U32,
+  out_min_x: Ptr[F32], out_min_y: Ptr[F32],
+  out_max_x: Ptr[F32], out_max_y: Ptr[F32]
+) -> Void
+  aspect: F32 = 16.0.to_f32 / 9.0.to_f32
+  if vp_h > 0
+    aspect = vp_w.to_f32 / vp_h.to_f32
+  end
+  half_h = 5.0.to_f32 / r2d_f32_max(cam_zoom, 0.05.to_f32)
+  half_w = half_h * aspect
+  c = r2d_fabsf(r2d_cosf(cam_rot))
+  s = r2d_fabsf(r2d_sinf(cam_rot))
+  ext_x = c * half_w + s * half_h
+  ext_y = s * half_w + c * half_h
+  out_min_x.* = cam_x - ext_x
+  out_max_x.* = cam_x + ext_x
+  out_min_y.* = cam_y - ext_y
+  out_max_y.* = cam_y + ext_y
+end
+
+@[nogc]
+def r2d_dl_push(dl: Ptr[OsmR2dDrawList], item: OsmiumSortedDrawSprite) -> Void
+  if dl.count >= dl.cap
+    new_cap: U32 = 64
+    if dl.cap > 0
+      new_cap = dl.cap * 2
+    end
+    cur_raw = bitcast[Ptr[U8]?](dl.items)
+    nb_opt = r2d_realloc(cur_raw, new_cap.to_usize * sizeof[OsmiumSortedDrawSprite]())
+    if nb_opt == nil return end
+    dl.items = bitcast[Ptr[OsmiumSortedDrawSprite]](nb_opt)
+    dl.cap = new_cap
+  end
+  items_opt = dl.items
+  if items_opt == nil return end
+  items: Ptr[OsmiumSortedDrawSprite] = items_opt
+  items[dl.count.to_usize] = item
+  dl.count = dl.count + 1
+end
+
+@[nogc]
+def r2d_dl_free(dl: Ptr[OsmR2dDrawList]) -> Void
+  if dl.items != nil
+    r2d_free(bitcast[Ptr[U8]?](dl.items))
+    dl.items = nil
+  end
+  dl.count = 0
+  dl.cap = 0
+end
+
+@[nogc]
+def r2d_push_solid_quad(
+  dl: Ptr[OsmR2dDrawList],
+  sort_order: I32,
+  cx: F32, cy: F32, w: F32, h: F32, rot_rad: F32,
+  r: F32, g: F32, b: F32, a: F32
+) -> Void
+  item = OsmiumSortedDrawSprite {
+    sort_order: sort_order,
+    texture_id: 0,
+    gpu: OsmiumGpuSpriteInstance {
+      pos_x: cx,
+      pos_y: cy,
+      size_w: w,
+      size_h: h,
+      pivot_x: 0.5.to_f32,
+      pivot_y: 0.5.to_f32,
+      rotation_rad: rot_rad,
+      z_depth: 0.0.to_f32,
+      uv_x: 0.0.to_f32,
+      uv_y: 0.0.to_f32,
+      uv_w: 1.0.to_f32,
+      uv_h: 1.0.to_f32,
+      r: r,
+      g: g,
+      b: b,
+      a: a
+    }
+  }
+  r2d_dl_push(dl, item)
+end
+
+@[nogc]
+def r2d_tm_clear_chunks(tm: Ptr[OsmR2dTilemap]) -> Void
+  chunks_opt = tm.chunks
+  if chunks_opt != nil
+    chunks: Ptr[OsmR2dTileChunk] = chunks_opt
+    i: U32 = 0
+    while i < tm.chunk_count
+      if chunks[i.to_usize].cells != nil
+        r2d_free(bitcast[Ptr[U8]?](chunks[i.to_usize].cells))
+        chunks[i.to_usize].cells = nil
+      end
+      i += 1
+    end
+    r2d_free(bitcast[Ptr[U8]?](chunks_opt))
+    tm.chunks = nil
+  end
+  tm.chunk_count = 0
+  tm.chunk_cap = 0
+end
+
+@[nogc]
+def r2d_tm_resolve_uv(tm: Ptr[OsmR2dTilemap], tile_id: I32) -> OsmR2dRect
+  if tile_id <= 0
+    return OsmR2dRect { x: 0.0.to_f32, y: 0.0.to_f32, w: 1.0.to_f32, h: 1.0.to_f32 }
+  end
+  zero_based = (tile_id - 1).to_u32
+  uvs_opt = tm.tile_uvs
+  if uvs_opt != nil and zero_based < tm.tile_uv_count
+    uvs: Ptr[OsmR2dRect] = uvs_opt
+    return uvs[zero_based.to_usize]
+  end
+  total_cells = tm.atlas_cols * tm.atlas_rows
+  if total_cells <= 1
+    return OsmR2dRect { x: 0.0.to_f32, y: 0.0.to_f32, w: 1.0.to_f32, h: 1.0.to_f32 }
+  end
+  idx = zero_based % total_cells
+  u_col = idx % tm.atlas_cols
+  u_row = idx / tm.atlas_cols
+  uw = 1.0.to_f32 / tm.atlas_cols.to_f32
+  uh = 1.0.to_f32 / tm.atlas_rows.to_f32
+  OsmR2dRect { x: u_col.to_f32 * uw, y: u_row.to_f32 * uh, w: uw, h: uh }
+end
+
+@[nogc]
+def r2d_tm_emit_into_dl(
+  dl: Ptr[OsmR2dDrawList],
+  tm: Ptr[OsmR2dTilemap],
+  owner_x: F32, owner_y: F32, owner_sx: F32, owner_sy: F32, owner_rot: F32, owner_z: F32,
+  cam_x: F32, cam_y: F32, cam_zoom: F32, cam_rot: F32,
+  vp_w: U32, vp_h: U32, clamped_tex_id: U32,
+  parallax_x: F32, parallax_y: F32, pcam_x: F32, pcam_y: F32,
+  out_visible_chunks: Ptr[U32]?
+) -> U32
+  if out_visible_chunks != nil out_visible_chunks.* = 0 end
+  chunks_opt = tm.chunks
+  if chunks_opt == nil or tm.chunk_count == 0
+    return 0
+  end
+  chunks: Ptr[OsmR2dTileChunk] = chunks_opt
+
+  fmin_x: F32 = 0.0.to_f32
+  fmin_y: F32 = 0.0.to_f32
+  fmax_x: F32 = 0.0.to_f32
+  fmax_y: F32 = 0.0.to_f32
+  r2d_camera_frustum_2d(cam_x, cam_y, cam_zoom, cam_rot, vp_w, vp_h, &fmin_x, &fmin_y, &fmax_x, &fmax_y)
+
+  p_off_x = pcam_x * (1.0.to_f32 - parallax_x)
+  p_off_y = pcam_y * (1.0.to_f32 - parallax_y)
+  total_w = tm.cols.to_f32 * tm.tile_size
+  total_h = tm.rows.to_f32 * tm.tile_size
+  c = r2d_cosf(owner_rot)
+  s = r2d_sinf(owner_rot)
+  abs_c = r2d_fabsf(c)
+  abs_s = r2d_fabsf(s)
+  abs_sx = r2d_fabsf(owner_sx)
+  abs_sy = r2d_fabsf(owner_sy)
+
+  cr = tm.tint_r.to_f32 / 255.0.to_f32
+  cg = tm.tint_g.to_f32 / 255.0.to_f32
+  cb = tm.tint_b.to_f32 / 255.0.to_f32
+  ca = tm.tint_a.to_f32 / 255.0.to_f32
+
+  emitted: U32 = 0
+  visible_chunks: U32 = 0
+  ci: U32 = 0
+  while ci < tm.chunk_count
+    ch = chunks[ci.to_usize]
+    lx0 = ch.meta.local_min_x * owner_sx
+    lx1 = ch.meta.local_max_x * owner_sx
+    ly0 = ch.meta.local_min_y * owner_sy
+    ly1 = ch.meta.local_max_y * owner_sy
+    l_min_x = r2d_f32_min(lx0, lx1)
+    l_max_x = r2d_f32_max(lx0, lx1)
+    l_min_y = r2d_f32_min(ly0, ly1)
+    l_max_y = r2d_f32_max(ly0, ly1)
+
+    cx = (l_min_x + l_max_x) * 0.5.to_f32
+    cy = (l_min_y + l_max_y) * 0.5.to_f32
+    hx = (l_max_x - l_min_x) * 0.5.to_f32
+    hy = (l_max_y - l_min_y) * 0.5.to_f32
+
+    world_cx = owner_x + (cx * c - cy * s) + p_off_x
+    world_cy = owner_y + (cx * s + cy * c) + p_off_y
+    world_hx = abs_c * hx + abs_s * hy
+    world_hy = abs_s * hx + abs_c * hy
+
+    culled: Bool = false
+    if (world_cx + world_hx) < fmin_x or (world_cx - world_hx) > fmax_x
+      culled = true
+    end
+    if (world_cy + world_hy) < fmin_y or (world_cy - world_hy) > fmax_y
+      culled = true
+    end
+
+    if !culled
+      visible_chunks += 1
+      cells_opt = ch.cells
+      if cells_opt != nil
+        cells: Ptr[OsmR2dTileCell] = cells_opt
+        k: U32 = 0
+        while k < ch.cell_count
+          cell = cells[k.to_usize]
+          local_x = ((cell.col.to_f32 + 0.5.to_f32) * tm.tile_size - total_w * 0.5.to_f32) * owner_sx
+          local_y = (total_h * 0.5.to_f32 - (cell.row.to_f32 + 0.5.to_f32) * tm.tile_size) * owner_sy
+          wx = owner_x + (local_x * c - local_y * s) + p_off_x
+          wy = owner_y + (local_x * s + local_y * c) + p_off_y
+          uv = r2d_tm_resolve_uv(tm, cell.tile_id)
+          draw = OsmiumSortedDrawSprite {
+            sort_order: tm.sort_order,
+            texture_id: clamped_tex_id,
+            gpu: OsmiumGpuSpriteInstance {
+              pos_x: wx,
+              pos_y: wy,
+              size_w: tm.tile_size * abs_sx,
+              size_h: tm.tile_size * abs_sy,
+              pivot_x: 0.5.to_f32,
+              pivot_y: 0.5.to_f32,
+              rotation_rad: owner_rot,
+              z_depth: owner_z,
+              uv_x: uv.x,
+              uv_y: uv.y,
+              uv_w: uv.w,
+              uv_h: uv.h,
+              r: cr,
+              g: cg,
+              b: cb,
+              a: ca
+            }
+          }
+          r2d_dl_push(dl, draw)
+          emitted += 1
+          k += 1
+        end
+      end
+    end
+    ci += 1
+  end
+
+  if out_visible_chunks != nil out_visible_chunks.* = visible_chunks end
+  emitted
+end
+
+@[export("osmium_h_tilemap2d_create")]
+@[nogc]
+def osmium_h_tilemap2d_create() -> Ptr[Void]?
+  raw_opt = r2d_calloc(1, sizeof[OsmR2dTilemap]())
+  if raw_opt == nil return nil end
+  tm = bitcast[Ptr[OsmR2dTilemap]](raw_opt)
+  tm.tile_size = 1.0.to_f32
+  tm.atlas_cols = 1
+  tm.atlas_rows = 1
+  tm.tint_r = 255
+  tm.tint_g = 255
+  tm.tint_b = 255
+  tm.tint_a = 255
+  bitcast[Ptr[Void]?](tm)
+end
+
+@[export("osmium_h_tilemap2d_destroy")]
+@[nogc]
+def osmium_h_tilemap2d_destroy(tm_opt: Ptr[Void]?) -> Void
+  if tm_opt == nil return end
+  tm = bitcast[Ptr[OsmR2dTilemap]](tm_opt)
+  r2d_tm_clear_chunks(tm)
+  if tm.tile_uvs != nil
+    r2d_free(bitcast[Ptr[U8]?](tm.tile_uvs))
+    tm.tile_uvs = nil
+  end
+  r2d_dl_free(&tm.emit_buf)
+  r2d_free(bitcast[Ptr[U8]?](tm))
+end
+
+@[export("osmium_h_tilemap2d_clone")]
+@[nogc]
+def osmium_h_tilemap2d_clone(src_opt: Ptr[Void]?) -> Ptr[Void]?
+  dst_opt = osmium_h_tilemap2d_create()
+  if dst_opt == nil return nil end
+  if src_opt == nil return dst_opt end
+  src = bitcast[Ptr[OsmR2dTilemap]](src_opt)
+  dst = bitcast[Ptr[OsmR2dTilemap]](dst_opt)
+  dst.cols = src.cols
+  dst.rows = src.rows
+  dst.tile_size = src.tile_size
+  dst.texture_id = src.texture_id
+  dst.sort_order = src.sort_order
+  dst.atlas_cols = src.atlas_cols
+  dst.atlas_rows = src.atlas_rows
+  dst.tint_r = src.tint_r
+  dst.tint_g = src.tint_g
+  dst.tint_b = src.tint_b
+  dst.tint_a = src.tint_a
+  src_uvs_opt = src.tile_uvs
+  if src_uvs_opt != nil and src.tile_uv_count > 0
+    bytes = src.tile_uv_count.to_usize * sizeof[OsmR2dRect]()
+    buf_opt = r2d_malloc(bytes)
+    if buf_opt != nil
+      su: Ptr[OsmR2dRect] = src_uvs_opt
+      _ = r2d_memcpy(buf_opt, bitcast[Ptr[U8]](su), bytes)
+      dst.tile_uvs = bitcast[Ptr[OsmR2dRect]](buf_opt)
+      dst.tile_uv_count = src.tile_uv_count
+      dst.tile_uv_cap = src.tile_uv_count
+    end
+  end
+  src_chunks_opt = src.chunks
+  if src_chunks_opt != nil and src.chunk_count > 0
+    cbuf_opt = r2d_calloc(src.chunk_count.to_usize, sizeof[OsmR2dTileChunk]())
+    if cbuf_opt != nil
+      sc: Ptr[OsmR2dTileChunk] = src_chunks_opt
+      dc = bitcast[Ptr[OsmR2dTileChunk]](cbuf_opt)
+      dst.chunks = dc
+      dst.chunk_count = src.chunk_count
+      dst.chunk_cap = src.chunk_count
+      i: U32 = 0
+      while i < src.chunk_count
+        dc[i.to_usize].meta = sc[i.to_usize].meta
+        cc = sc[i.to_usize].cell_count
+        scells_opt = sc[i.to_usize].cells
+        if scells_opt != nil and cc > 0
+          cbytes = cc.to_usize * sizeof[OsmR2dTileCell]()
+          cell_buf_opt = r2d_malloc(cbytes)
+          if cell_buf_opt != nil
+            scells: Ptr[OsmR2dTileCell] = scells_opt
+            _ = r2d_memcpy(cell_buf_opt, bitcast[Ptr[U8]](scells), cbytes)
+            dc[i.to_usize].cells = bitcast[Ptr[OsmR2dTileCell]](cell_buf_opt)
+            dc[i.to_usize].cell_count = cc
+            dc[i.to_usize].cell_cap = cc
+          end
+        end
+        i += 1
+      end
+    end
+  end
+  dst_opt
+end
+
+@[export("osmium_h_tilemap2d_build")]
+@[nogc]
+def osmium_h_tilemap2d_build(
+  tm_opt: Ptr[Void]?,
+  cols: U32, rows: U32, tile_size: F32, texture_id: U32, sort_order: I32,
+  atlas_cols: U32, atlas_rows: U32, tiles_opt: Ptr[I32]?, tile_count: Usize
+) -> Void
+  if tm_opt == nil return end
+  tm = bitcast[Ptr[OsmR2dTilemap]](tm_opt)
+  r2d_tm_clear_chunks(tm)
+  tm.cols = cols
+  tm.rows = rows
+  if tile_size > 0.0.to_f32
+    tm.tile_size = tile_size
+  else
+    tm.tile_size = 1.0.to_f32
+  end
+  tm.texture_id = texture_id
+  tm.sort_order = sort_order
+  if atlas_cols >= 1 tm.atlas_cols = atlas_cols else tm.atlas_cols = 1 end
+  if atlas_rows >= 1 tm.atlas_rows = atlas_rows else tm.atlas_rows = 1 end
+
+  if cols == 0 or rows == 0 or tiles_opt == nil or tile_count == 0
+    return
+  end
+  tiles: Ptr[I32] = tiles_opt
+
+  chunk_cols = (cols + r2d_chunk_size - 1) / r2d_chunk_size
+  chunk_rows = (rows + r2d_chunk_size - 1) / r2d_chunk_size
+  max_chunks = chunk_cols * chunk_rows
+  if max_chunks == 0 return end
+
+  cbuf_opt = r2d_calloc(max_chunks.to_usize, sizeof[OsmR2dTileChunk]())
+  if cbuf_opt == nil return end
+  chunks = bitcast[Ptr[OsmR2dTileChunk]](cbuf_opt)
+  tm.chunks = chunks
+  tm.chunk_cap = max_chunks
+  tm.chunk_count = 0
+
+  total_w = cols.to_f32 * tm.tile_size
+  total_h = rows.to_f32 * tm.tile_size
+
+  cy: U32 = 0
+  while cy < chunk_rows
+    start_row = cy * r2d_chunk_size
+    ch_rows = r2d_u32_min(r2d_chunk_size, rows - start_row)
+    cx: U32 = 0
+    while cx < chunk_cols
+      start_col = cx * r2d_chunk_size
+      ch_cols = r2d_u32_min(r2d_chunk_size, cols - start_col)
+
+      # Count non-empty tiles in this chunk first to allocate exact buffer
+      non_empty: U32 = 0
+      r: U32 = 0
+      while r < ch_rows
+        row = start_row + r
+        c: U32 = 0
+        while c < ch_cols
+          col = start_col + c
+          idx = row.to_usize * cols.to_usize + col.to_usize
+          if idx < tile_count and tiles[idx] > 0
+            non_empty += 1
+          end
+          c += 1
+        end
+        r += 1
+      end
+
+      if non_empty > 0
+        cells_raw_opt = r2d_malloc(non_empty.to_usize * sizeof[OsmR2dTileCell]())
+        if cells_raw_opt != nil
+          cells = bitcast[Ptr[OsmR2dTileCell]](cells_raw_opt)
+          w_idx: U32 = 0
+          r2: U32 = 0
+          while r2 < ch_rows
+            row = start_row + r2
+            c2: U32 = 0
+            while c2 < ch_cols
+              col = start_col + c2
+              idx = row.to_usize * cols.to_usize + col.to_usize
+              if idx < tile_count
+                tid = tiles[idx]
+                if tid > 0
+                  cells[w_idx.to_usize] = OsmR2dTileCell { col: col, row: row, tile_id: tid }
+                  w_idx += 1
+                end
+              end
+              c2 += 1
+            end
+            r2 += 1
+          end
+
+          ci = tm.chunk_count.to_usize
+          chunks[ci].meta = OsmR2dTileChunkMeta {
+            chunk_x: cx,
+            chunk_y: cy,
+            start_col: start_col,
+            start_row: start_row,
+            cols: ch_cols,
+            rows: ch_rows,
+            local_min_x: start_col.to_f32 * tm.tile_size - total_w * 0.5.to_f32,
+            local_min_y: total_h * 0.5.to_f32 - (start_row + ch_rows).to_f32 * tm.tile_size,
+            local_max_x: (start_col + ch_cols).to_f32 * tm.tile_size - total_w * 0.5.to_f32,
+            local_max_y: total_h * 0.5.to_f32 - start_row.to_f32 * tm.tile_size
+          }
+          chunks[ci].cells = cells
+          chunks[ci].cell_count = w_idx
+          chunks[ci].cell_cap = non_empty
+          tm.chunk_count += 1
+        end
+      end
+      cx += 1
+    end
+    cy += 1
+  end
+end
+
+@[export("osmium_h_tilemap2d_set_uv_table")]
+@[nogc]
+def osmium_h_tilemap2d_set_uv_table(tm_opt: Ptr[Void]?, uvs_opt: Ptr[OsmR2dRect]?, count: U32) -> Void
+  if tm_opt == nil return end
+  tm = bitcast[Ptr[OsmR2dTilemap]](tm_opt)
+  if tm.tile_uvs != nil
+    r2d_free(bitcast[Ptr[U8]?](tm.tile_uvs))
+    tm.tile_uvs = nil
+  end
+  tm.tile_uv_count = 0
+  tm.tile_uv_cap = 0
+  if uvs_opt == nil or count == 0 return end
+  bytes = count.to_usize * sizeof[OsmR2dRect]()
+  buf_opt = r2d_malloc(bytes)
+  if buf_opt == nil return end
+  uvs: Ptr[OsmR2dRect] = uvs_opt
+  _ = r2d_memcpy(buf_opt, bitcast[Ptr[U8]](uvs), bytes)
+  tm.tile_uvs = bitcast[Ptr[OsmR2dRect]](buf_opt)
+  tm.tile_uv_count = count
+  tm.tile_uv_cap = count
+end
+
+@[export("osmium_h_tilemap2d_set_tint")]
+@[nogc]
+def osmium_h_tilemap2d_set_tint(tm_opt: Ptr[Void]?, r: U8, g: U8, b: U8, a: U8) -> Void
+  if tm_opt == nil return end
+  tm = bitcast[Ptr[OsmR2dTilemap]](tm_opt)
+  tm.tint_r = r
+  tm.tint_g = g
+  tm.tint_b = b
+  tm.tint_a = a
+end
+
+@[export("osmium_h_tilemap2d_get_meta")]
+@[nogc]
+def osmium_h_tilemap2d_get_meta(
+  tm_opt: Ptr[Void]?,
+  out_cols: Ptr[U32]?, out_rows: Ptr[U32]?, out_tile_size: Ptr[F32]?,
+  out_tex_id: Ptr[U32]?, out_sort_order: Ptr[I32]?
+) -> Void
+  if tm_opt == nil return end
+  tm = bitcast[Ptr[OsmR2dTilemap]](tm_opt)
+  if out_cols != nil out_cols.* = tm.cols end
+  if out_rows != nil out_rows.* = tm.rows end
+  if out_tile_size != nil out_tile_size.* = tm.tile_size end
+  if out_tex_id != nil out_tex_id.* = tm.texture_id end
+  if out_sort_order != nil out_sort_order.* = tm.sort_order end
+end
+
+@[export("osmium_h_tilemap2d_chunk_count")]
+@[nogc]
+def osmium_h_tilemap2d_chunk_count(tm_opt: Ptr[Void]?) -> U32
+  if tm_opt == nil return 0 end
+  tm = bitcast[Ptr[OsmR2dTilemap]](tm_opt)
+  tm.chunk_count
+end
+
+@[export("osmium_h_tilemap2d_get_chunk")]
+@[nogc]
+def osmium_h_tilemap2d_get_chunk(
+  tm_opt: Ptr[Void]?, idx: U32,
+  out_meta: Ptr[OsmR2dTileChunkMeta]?,
+  out_cells: Ptr[Ptr[OsmR2dTileCell]?]?,
+  out_cell_count: Ptr[U32]?
+) -> I32
+  if tm_opt == nil return 0 end
+  tm = bitcast[Ptr[OsmR2dTilemap]](tm_opt)
+  chunks_opt = tm.chunks
+  if chunks_opt == nil or idx >= tm.chunk_count return 0 end
+  chunks: Ptr[OsmR2dTileChunk] = chunks_opt
+  ch = chunks[idx.to_usize]
+  if out_meta != nil out_meta.* = ch.meta end
+  if out_cells != nil out_cells.* = ch.cells end
+  if out_cell_count != nil out_cell_count.* = ch.cell_count end
+  1
+end
+
+@[export("osmium_h_tilemap2d_emit_visible")]
+@[nogc]
+def osmium_h_tilemap2d_emit_visible(
+  tm_opt: Ptr[Void]?,
+  owner_x: F32, owner_y: F32, owner_sx: F32, owner_sy: F32, owner_rot: F32, owner_z: F32,
+  cam_x: F32, cam_y: F32, cam_zoom: F32, cam_rot: F32,
+  vp_w: U32, vp_h: U32, clamped_tex_id: U32,
+  parallax_x: F32, parallax_y: F32, pcam_x: F32, pcam_y: F32,
+  out_draws: Ptr[Ptr[OsmiumSortedDrawSprite]?]?,
+  out_visible_chunks: Ptr[U32]?
+) -> U32
+  if out_draws != nil out_draws.* = nil end
+  if out_visible_chunks != nil out_visible_chunks.* = 0 end
+  if tm_opt == nil return 0 end
+  tm = bitcast[Ptr[OsmR2dTilemap]](tm_opt)
+  tm.emit_buf.count = 0
+  emitted = r2d_tm_emit_into_dl(
+    &tm.emit_buf, tm,
+    owner_x, owner_y, owner_sx, owner_sy, owner_rot, owner_z,
+    cam_x, cam_y, cam_zoom, cam_rot,
+    vp_w, vp_h, clamped_tex_id,
+    parallax_x, parallax_y, pcam_x, pcam_y,
+    out_visible_chunks)
+  if out_draws != nil out_draws.* = tm.emit_buf.items end
+  emitted
+end
+
+# ── Draw List Builder & Stable Sort ────────────────────────────────────────────
+
+@[export("osmium_h_r2d_drawlist_create")]
+@[nogc]
+def osmium_h_r2d_drawlist_create() -> Ptr[Void]?
+  raw_opt = r2d_calloc(1, sizeof[OsmR2dDrawList]())
+  if raw_opt == nil return nil end
+  bitcast[Ptr[Void]?](raw_opt)
+end
+
+@[export("osmium_h_r2d_drawlist_destroy")]
+@[nogc]
+def osmium_h_r2d_drawlist_destroy(dl_opt: Ptr[Void]?) -> Void
+  if dl_opt == nil return end
+  dl = bitcast[Ptr[OsmR2dDrawList]](dl_opt)
+  r2d_dl_free(dl)
+  r2d_free(bitcast[Ptr[U8]?](dl))
+end
+
+@[export("osmium_h_r2d_drawlist_clear")]
+@[nogc]
+def osmium_h_r2d_drawlist_clear(dl_opt: Ptr[Void]?) -> Void
+  if dl_opt == nil return end
+  dl = bitcast[Ptr[OsmR2dDrawList]](dl_opt)
+  dl.count = 0
+end
+
+@[export("osmium_h_r2d_drawlist_data")]
+@[nogc]
+def osmium_h_r2d_drawlist_data(dl_opt: Ptr[Void]?, out_count: Ptr[U32]?) -> Ptr[OsmiumSortedDrawSprite]?
+  if out_count != nil out_count.* = 0 end
+  if dl_opt == nil return nil end
+  dl = bitcast[Ptr[OsmR2dDrawList]](dl_opt)
+  if out_count != nil out_count.* = dl.count end
+  dl.items
+end
+
+@[export("osmium_h_r2d_append_editor_grid")]
+@[nogc]
+def osmium_h_r2d_append_editor_grid(
+  dl_opt: Ptr[Void]?,
+  cam_x: F32, cam_y: F32, cam_zoom: F32, cam_rot: F32,
+  vp_w: U32, vp_h: U32
+) -> Void
+  if dl_opt == nil return end
+  dl = bitcast[Ptr[OsmR2dDrawList]](dl_opt)
+
+  fmin_x: F32 = 0.0.to_f32
+  fmin_y: F32 = 0.0.to_f32
+  fmax_x: F32 = 0.0.to_f32
+  fmax_y: F32 = 0.0.to_f32
+  r2d_camera_frustum_2d(cam_x, cam_y, cam_zoom, cam_rot, vp_w, vp_h, &fmin_x, &fmin_y, &fmax_x, &fmax_y)
+
+  world_h = 10.0.to_f32 / r2d_f32_max(cam_zoom, 0.05.to_f32)
+  vh: U32 = vp_h
+  if vh < 1 vh = 1 end
+  px_world = world_h / vh.to_f32
+  line_t = r2d_f32_max(px_world * 1.25.to_f32, 0.008.to_f32)
+
+  step: F32 = 1.0.to_f32
+  if world_h <= 7.0.to_f32
+    step = 0.5.to_f32
+  elsif world_h > 120.0.to_f32
+    step = 20.0.to_f32
+  elsif world_h > 30.0.to_f32
+    step = 5.0.to_f32
+  end
+
+  span_x = r2d_f32_max(0.1.to_f32, fmax_x - fmin_x)
+  span_y = r2d_f32_max(0.1.to_f32, fmax_y - fmin_y)
+  while (span_x / step) > 64.0.to_f32 or (span_y / step) > 64.0.to_f32
+    step = step * 2.0.to_f32
+  end
+
+  min_ix = r2d_floorf(fmin_x / step).to_i32
+  max_ix = r2d_ceilf(fmax_x / step).to_i32
+  min_iy = r2d_floorf(fmin_y / step).to_i32
+  max_iy = r2d_ceilf(fmax_y / step).to_i32
+
+  cy = (fmin_y + fmax_y) * 0.5.to_f32
+  cx = (fmin_x + fmax_x) * 0.5.to_f32
+
+  ix: I32 = min_ix
+  while ix <= max_ix
+    x = ix.to_f32 * step
+    if ix == 0
+      r2d_push_solid_quad(dl, r2d_grid_sort_order, x, cy, line_t * 1.6.to_f32, span_y, 0.0.to_f32,
+                          0.36.to_f32, 0.72.to_f32, 0.46.to_f32, 0.38.to_f32)
+    else
+      r2d_push_solid_quad(dl, r2d_grid_sort_order, x, cy, line_t, span_y, 0.0.to_f32,
+                          0.34.to_f32, 0.40.to_f32, 0.50.to_f32, 0.16.to_f32)
+    end
+    ix += 1
+  end
+
+  iy: I32 = min_iy
+  while iy <= max_iy
+    y = iy.to_f32 * step
+    if iy == 0
+      r2d_push_solid_quad(dl, r2d_grid_sort_order, cx, y, span_x, line_t * 1.6.to_f32, 0.0.to_f32,
+                          0.80.to_f32, 0.36.to_f32, 0.36.to_f32, 0.38.to_f32)
+    else
+      r2d_push_solid_quad(dl, r2d_grid_sort_order, cx, y, span_x, line_t, 0.0.to_f32,
+                          0.34.to_f32, 0.40.to_f32, 0.50.to_f32, 0.16.to_f32)
+    end
+    iy += 1
+  end
+end
+
+@[export("osmium_h_r2d_append_selection_gizmo")]
+@[nogc]
+def osmium_h_r2d_append_selection_gizmo(
+  dl_opt: Ptr[Void]?,
+  pos_x: F32, pos_y: F32, rot: F32,
+  p_off_x: F32, p_off_y: F32,
+  bw_in: F32, bh_in: F32, pivot_x: F32, pivot_y: F32,
+  cam_zoom: F32, vp_h: U32
+) -> Void
+  if dl_opt == nil return end
+  dl = bitcast[Ptr[OsmR2dDrawList]](dl_opt)
+
+  bw = r2d_f32_max(bw_in, 0.25.to_f32)
+  bh = r2d_f32_max(bh_in, 0.25.to_f32)
+
+  world_h = 10.0.to_f32 / r2d_f32_max(cam_zoom, 0.05.to_f32)
+  vh: U32 = vp_h
+  if vh < 1 vh = 1 end
+  px_world = world_h / vh.to_f32
+  outline_t = r2d_f32_max(px_world * 2.2.to_f32, 0.02.to_f32)
+  axis_len = r2d_clampf(px_world * 58.0.to_f32, 0.35.to_f32, 4.0.to_f32)
+  axis_t = r2d_f32_max(px_world * 3.0.to_f32, 0.025.to_f32)
+  barb_len = axis_len * 0.24.to_f32
+  handle_sz = r2d_clampf(px_world * 11.0.to_f32, 0.08.to_f32, 0.65.to_f32)
+
+  c = r2d_cosf(rot)
+  s = r2d_sinf(rot)
+  ox = pos_x + p_off_x
+  oy = pos_y + p_off_y
+
+  local_off_x = (0.5.to_f32 - pivot_x) * bw
+  local_off_y = (0.5.to_f32 - pivot_y) * bh
+  box_cx = ox + (local_off_x * c - local_off_y * s)
+  box_cy = oy + (local_off_x * s + local_off_y * c)
+
+  hx = bw * 0.5.to_f32
+  hy = bh * 0.5.to_f32
+
+  # Top, bottom, left, right outline edges
+  px = box_cx - hy * s
+  py = box_cy + hy * c
+  r2d_push_solid_quad(dl, r2d_gizmo_sort_order, px, py, bw + outline_t, outline_t, rot,
+                      0.98.to_f32, 0.80.to_f32, 0.22.to_f32, 0.95.to_f32)
+  px = box_cx + hy * s
+  py = box_cy - hy * c
+  r2d_push_solid_quad(dl, r2d_gizmo_sort_order, px, py, bw + outline_t, outline_t, rot,
+                      0.98.to_f32, 0.80.to_f32, 0.22.to_f32, 0.95.to_f32)
+  px = box_cx - hx * c
+  py = box_cy - hx * s
+  r2d_push_solid_quad(dl, r2d_gizmo_sort_order, px, py, outline_t, bh + outline_t, rot,
+                      0.98.to_f32, 0.80.to_f32, 0.22.to_f32, 0.95.to_f32)
+  px = box_cx + hx * c
+  py = box_cy + hx * s
+  r2d_push_solid_quad(dl, r2d_gizmo_sort_order, px, py, outline_t, bh + outline_t, rot,
+                      0.98.to_f32, 0.80.to_f32, 0.22.to_f32, 0.95.to_f32)
+
+  # Top-right corner handle
+  px = box_cx + (hx * c - hy * s)
+  py = box_cy + (hx * s + hy * c)
+  r2d_push_solid_quad(dl, r2d_gizmo_sort_order, px, py, handle_sz, handle_sz, rot,
+                      0.22.to_f32, 0.85.to_f32, 0.98.to_f32, 1.0.to_f32)
+
+  # X-axis arrow (red)
+  arrow_angle: F32 = 0.65.to_f32
+  r2d_push_solid_quad(dl, r2d_gizmo_sort_order, ox + axis_len * 0.5.to_f32, oy, axis_len, axis_t, 0.0.to_f32,
+                      0.95.to_f32, 0.24.to_f32, 0.24.to_f32, 1.0.to_f32)
+  r2d_push_solid_quad(dl, r2d_gizmo_sort_order,
+                      ox + axis_len - barb_len * 0.45.to_f32, oy + barb_len * 0.28.to_f32,
+                      barb_len, axis_t, -arrow_angle, 0.95.to_f32, 0.24.to_f32, 0.24.to_f32, 1.0.to_f32)
+  r2d_push_solid_quad(dl, r2d_gizmo_sort_order,
+                      ox + axis_len - barb_len * 0.45.to_f32, oy - barb_len * 0.28.to_f32,
+                      barb_len, axis_t, arrow_angle, 0.95.to_f32, 0.24.to_f32, 0.24.to_f32, 1.0.to_f32)
+
+  # Y-axis arrow (green)
+  r2d_push_solid_quad(dl, r2d_gizmo_sort_order, ox, oy + axis_len * 0.5.to_f32, axis_t, axis_len, 0.0.to_f32,
+                      0.24.to_f32, 0.92.to_f32, 0.36.to_f32, 1.0.to_f32)
+  r2d_push_solid_quad(dl, r2d_gizmo_sort_order,
+                      ox - barb_len * 0.28.to_f32, oy + axis_len - barb_len * 0.45.to_f32,
+                      axis_t, barb_len, -arrow_angle, 0.24.to_f32, 0.92.to_f32, 0.36.to_f32, 1.0.to_f32)
+  r2d_push_solid_quad(dl, r2d_gizmo_sort_order,
+                      ox + barb_len * 0.28.to_f32, oy + axis_len - barb_len * 0.45.to_f32,
+                      axis_t, barb_len, arrow_angle, 0.24.to_f32, 0.92.to_f32, 0.36.to_f32, 1.0.to_f32)
+
+  # Center pivot handle
+  r2d_push_solid_quad(dl, r2d_gizmo_sort_order, ox, oy, handle_sz * 1.15.to_f32, handle_sz * 1.15.to_f32, 0.0.to_f32,
+                      1.0.to_f32, 0.96.to_f32, 0.72.to_f32, 1.0.to_f32)
+end
+
+@[export("osmium_h_r2d_append_tilemap_visible")]
+@[nogc]
+def osmium_h_r2d_append_tilemap_visible(
+  dl_opt: Ptr[Void]?,
+  tm_opt: Ptr[Void]?,
+  owner_x: F32, owner_y: F32, owner_sx: F32, owner_sy: F32, owner_rot: F32, owner_z: F32,
+  cam_x: F32, cam_y: F32, cam_zoom: F32, cam_rot: F32,
+  vp_w: U32, vp_h: U32, clamped_tex_id: U32,
+  parallax_x: F32, parallax_y: F32, pcam_x: F32, pcam_y: F32,
+  out_visible_chunks: Ptr[U32]?
+) -> U32
+  if out_visible_chunks != nil out_visible_chunks.* = 0 end
+  if dl_opt == nil or tm_opt == nil return 0 end
+  dl = bitcast[Ptr[OsmR2dDrawList]](dl_opt)
+  tm = bitcast[Ptr[OsmR2dTilemap]](tm_opt)
+  r2d_tm_emit_into_dl(
+    dl, tm,
+    owner_x, owner_y, owner_sx, owner_sy, owner_rot, owner_z,
+    cam_x, cam_y, cam_zoom, cam_rot,
+    vp_w, vp_h, clamped_tex_id,
+    parallax_x, parallax_y, pcam_x, pcam_y,
+    out_visible_chunks)
+end
+
+@[export("osmium_h_r2d_append_sprite")]
+@[nogc]
+def osmium_h_r2d_append_sprite(
+  dl_opt: Ptr[Void]?,
+  pos_x: F32, pos_y: F32, scale_x: F32, scale_y: F32, rot: F32, z_bias: F32,
+  p_off_x: F32, p_off_y: F32,
+  size_x: F32, size_y: F32, pivot_x: F32, pivot_y: F32,
+  uv_x: F32, uv_y: F32, uv_w_in: F32, uv_h_in: F32,
+  flip_x: U8, flip_y: U8,
+  r: U8, g: U8, b: U8, a: U8,
+  texture_id: U32, sort_order: I32, texture_count: Usize
+) -> Void
+  if dl_opt == nil return end
+  dl = bitcast[Ptr[OsmR2dDrawList]](dl_opt)
+  tid: U32 = 0
+  if texture_id.to_usize < texture_count
+    tid = texture_id
+  end
+  ux = uv_x
+  uy = uv_y
+  uw: F32 = 1.0.to_f32
+  if uv_w_in > 0.0.to_f32 uw = uv_w_in end
+  uh: F32 = 1.0.to_f32
+  if uv_h_in > 0.0.to_f32 uh = uv_h_in end
+  if flip_x != 0
+    ux = ux + uw
+    uw = -uw
+  end
+  if flip_y != 0
+    uy = uy + uh
+    uh = -uh
+  end
+  item = OsmiumSortedDrawSprite {
+    sort_order: sort_order,
+    texture_id: tid,
+    gpu: OsmiumGpuSpriteInstance {
+      pos_x: pos_x + p_off_x,
+      pos_y: pos_y + p_off_y,
+      size_w: size_x * scale_x,
+      size_h: size_y * scale_y,
+      pivot_x: pivot_x,
+      pivot_y: pivot_y,
+      rotation_rad: rot,
+      z_depth: z_bias,
+      uv_x: ux,
+      uv_y: uy,
+      uv_w: uw,
+      uv_h: uh,
+      r: r.to_f32 / 255.0.to_f32,
+      g: g.to_f32 / 255.0.to_f32,
+      b: b.to_f32 / 255.0.to_f32,
+      a: a.to_f32 / 255.0.to_f32
+    }
+  }
+  r2d_dl_push(dl, item)
+end
+
+@[export("osmium_h_r2d_append_particles")]
+@[nogc]
+def osmium_h_r2d_append_particles(
+  dl_opt: Ptr[Void]?,
+  particles_opt: Ptr[OsmR2dParticleQuad]?,
+  count: U32,
+  texture_count: Usize
+) -> Void
+  if dl_opt == nil or particles_opt == nil or count == 0 return end
+  dl = bitcast[Ptr[OsmR2dDrawList]](dl_opt)
+  ps: Ptr[OsmR2dParticleQuad] = particles_opt
+  i: U32 = 0
+  while i < count
+    p = ps[i.to_usize]
+    tid: U32 = 0
+    if p.texture_id.to_usize < texture_count
+      tid = p.texture_id
+    end
+    item = OsmiumSortedDrawSprite {
+      sort_order: p.sort_order,
+      texture_id: tid,
+      gpu: OsmiumGpuSpriteInstance {
+        pos_x: p.pos_x,
+        pos_y: p.pos_y,
+        size_w: p.size,
+        size_h: p.size,
+        pivot_x: 0.5.to_f32,
+        pivot_y: 0.5.to_f32,
+        rotation_rad: p.rotation_rad,
+        z_depth: p.z_depth,
+        uv_x: 0.0.to_f32,
+        uv_y: 0.0.to_f32,
+        uv_w: 1.0.to_f32,
+        uv_h: 1.0.to_f32,
+        r: p.r.to_f32 / 255.0.to_f32,
+        g: p.g.to_f32 / 255.0.to_f32,
+        b: p.b.to_f32 / 255.0.to_f32,
+        a: p.a.to_f32 / 255.0.to_f32
+      }
+    }
+    r2d_dl_push(dl, item)
+    i += 1
+  end
+end
+
+@[nogc]
+def r2d_push_ui_px_rect(
+  dl: Ptr[OsmR2dDrawList],
+  vp_h_f: F32,
+  x_px: F32, y_px: F32, w_px: F32, h_px: F32,
+  r: U8, g: U8, b: U8, a: U8,
+  tex_id: U32,
+  uvx: F32, uvy: F32, uvw: F32, uvh: F32,
+  order: I32
+) -> Void
+  if w_px <= 0.0.to_f32 or h_px <= 0.0.to_f32 return end
+  item = OsmiumSortedDrawSprite {
+    sort_order: order,
+    texture_id: tex_id,
+    gpu: OsmiumGpuSpriteInstance {
+      pos_x: x_px + 0.5.to_f32 * w_px,
+      pos_y: vp_h_f - (y_px + 0.5.to_f32 * h_px),
+      size_w: w_px,
+      size_h: h_px,
+      pivot_x: 0.5.to_f32,
+      pivot_y: 0.5.to_f32,
+      rotation_rad: 0.0.to_f32,
+      z_depth: 0.0.to_f32,
+      uv_x: uvx,
+      uv_y: uvy,
+      uv_w: uvw,
+      uv_h: uvh,
+      r: r.to_f32 / 255.0.to_f32,
+      g: g.to_f32 / 255.0.to_f32,
+      b: b.to_f32 / 255.0.to_f32,
+      a: a.to_f32 / 255.0.to_f32
+    }
+  }
+  r2d_dl_push(dl, item)
+end
+
+@[export("osmium_h_r2d_append_ui_cmd")]
+@[nogc]
+def osmium_h_r2d_append_ui_cmd(
+  dl_opt: Ptr[Void]?,
+  kind: U8,
+  rx: F32, ry: F32, rw: F32, rh: F32,
+  value: F32, scale: F32,
+  r: U8, g: U8, b: U8, a: U8,
+  sr: U8, sg: U8, sb: U8, sa: U8,
+  text_opt: Ptr[U8]?, text_len: Usize,
+  vp_h: U32, font_texture_id: U32,
+  io_seq_opt: Ptr[I32]?
+) -> Void
+  if dl_opt == nil return end
+  dl = bitcast[Ptr[OsmR2dDrawList]](dl_opt)
+  vh: U32 = vp_h
+  if vh < 1 vh = 1 end
+  h_f = vh.to_f32
+
+  seq: I32 = 0
+  if io_seq_opt != nil seq = io_seq_opt.* end
+
+  if kind == 0
+    r2d_push_ui_px_rect(dl, h_f, rx, ry, rw, rh, r, g, b, a, 0,
+                        0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 1.0.to_f32, seq)
+    seq += 1
+  elsif kind == 1
+    r2d_push_ui_px_rect(dl, h_f, rx, ry, rw, rh, sr, sg, sb, sa, 0,
+                        0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 1.0.to_f32, seq)
+    seq += 1
+    pad = r2d_f32_min(2.0.to_f32, r2d_f32_min(rw, rh) * 0.15.to_f32)
+    fill_w = r2d_f32_max(0.0.to_f32, (rw - 2.0.to_f32 * pad) * r2d_clampf(value, 0.0.to_f32, 1.0.to_f32))
+    fill_h = r2d_f32_max(0.0.to_f32, rh - 2.0.to_f32 * pad)
+    if fill_w > 0.25.to_f32 and fill_h > 0.25.to_f32
+      r2d_push_ui_px_rect(dl, h_f, rx + pad, ry + pad, fill_w, fill_h, r, g, b, a, 0,
+                          0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 1.0.to_f32, seq)
+      seq += 1
+    end
+  elsif kind == 2
+    sc = r2d_clampf(scale, 0.5.to_f32, 16.0.to_f32)
+    cx = rx
+    cy = ry
+    adv_x = 6.0.to_f32 * sc
+    adv_y = 8.0.to_f32 * sc
+    batch_order = seq
+    seq += 1
+    if text_opt != nil and text_len > 0
+      txt: Ptr[U8] = text_opt
+      i: Usize = 0
+      while i < text_len
+        uc = txt[i]
+        if uc == 10
+          cx = rx
+          cy = cy + adv_y
+        elsif uc == 13
+          # skip CR
+        else
+          ch = uc
+          if ch < 32 or ch > 126 ch = 63 end
+          if ch == 32
+            cx = cx + adv_x
+          else
+            gi = (ch - 32).to_u32
+            gx = ((gi % 16) * 8 + 1).to_f32
+            gy = ((gi / 16) * 8 + 1).to_f32
+            r2d_push_ui_px_rect(dl, h_f, cx, cy, 5.0.to_f32 * sc, 7.0.to_f32 * sc,
+                                r, g, b, a, font_texture_id,
+                                gx / 128.0.to_f32, gy / 48.0.to_f32,
+                                5.0.to_f32 / 128.0.to_f32, 7.0.to_f32 / 48.0.to_f32,
+                                batch_order)
+            cx = cx + adv_x
+          end
+        end
+        i += 1
+      end
+    end
+  end
+
+  if io_seq_opt != nil io_seq_opt.* = seq end
+end
+
+@[nogc]
+def r2d_draw_le(a: OsmiumSortedDrawSprite, b: OsmiumSortedDrawSprite) -> Bool
+  if a.sort_order != b.sort_order
+    return a.sort_order < b.sort_order
+  end
+  a.texture_id <= b.texture_id
+end
+
+@[export("osmium_h_r2d_stable_sort_draws")]
+@[nogc]
+def osmium_h_r2d_stable_sort_draws(draws_opt: Ptr[OsmiumSortedDrawSprite]?, count: U32) -> Void
+  if draws_opt == nil or count <= 1 return end
+  arr: Ptr[OsmiumSortedDrawSprite] = draws_opt
+  n = count.to_usize
+  tmp_raw_opt = r2d_malloc(n * sizeof[OsmiumSortedDrawSprite]())
+  if tmp_raw_opt == nil
+    # Fallback stable insertion sort on OOM
+    i: Usize = 1
+    while i < n
+      key = arr[i]
+      j = i
+      while j > 0 and !r2d_draw_le(arr[j - 1], key)
+        arr[j] = arr[j - 1]
+        j -= 1
+      end
+      arr[j] = key
+      i += 1
+    end
+    return
+  end
+  tmp = bitcast[Ptr[OsmiumSortedDrawSprite]](tmp_raw_opt)
+  src = arr
+  dst = tmp
+  width: Usize = 1
+  while width < n
+    left: Usize = 0
+    while left < n
+      mid = left + width
+      if mid > n mid = n end
+      right = left + width * 2
+      if right > n right = n end
+      i = left
+      j = mid
+      k = left
+      while i < mid and j < right
+        if r2d_draw_le(src[i], src[j])
+          dst[k] = src[i]
+          i += 1
+        else
+          dst[k] = src[j]
+          j += 1
+        end
+        k += 1
+      end
+      while i < mid
+        dst[k] = src[i]
+        i += 1
+        k += 1
+      end
+      while j < right
+        dst[k] = src[j]
+        j += 1
+        k += 1
+      end
+      left = left + width * 2
+    end
+    swp = src
+    src = dst
+    dst = swp
+    width = width * 2
+  end
+  if bitcast[Usize](src) != bitcast[Usize](arr)
+    _ = r2d_memcpy(bitcast[Ptr[U8]](arr), bitcast[Ptr[U8]](src), n * sizeof[OsmiumSortedDrawSprite]())
+  end
+  r2d_free(tmp_raw_opt)
+end
+
+@[export("osmium_h_r2d_drawlist_sort")]
+@[nogc]
+def osmium_h_r2d_drawlist_sort(dl_opt: Ptr[Void]?) -> Void
+  if dl_opt == nil return end
+  dl = bitcast[Ptr[OsmR2dDrawList]](dl_opt)
+  osmium_h_r2d_stable_sort_draws(dl.items, dl.count)
+end
+
+# ── Cross-Platform Shader File Resolver ────────────────────────────────────────
+
+@[nogc]
+def r2d_path_parent_len(path: Ptr[U8], len: Usize) -> Usize
+  i = len
+  while i > 0
+    ch = path[i - 1]
+    if ch == 47 or ch == 92
+      return i - 1
+    end
+    i -= 1
+  end
+  0
+end
+
+@[nogc]
+def r2d_build_candidate_path(
+  base: Ptr[U8], base_len: Usize,
+  sub: Ptr[U8], sub_len: Usize,
+  fname: Ptr[U8], fname_len: Usize,
+  out_buf: Ptr[U8], out_cap: Usize
+) -> Usize
+  need = base_len + 1 + fname_len + 1
+  if sub_len > 0
+    need = need + sub_len + 1
+  end
+  if need > out_cap return 0 end
+  pos: Usize = 0
+  if base_len > 0
+    _ = r2d_memcpy(&out_buf[pos], base, base_len)
+    pos += base_len
+    out_buf[pos] = 47
+    pos += 1
+  end
+  if sub_len > 0
+    _ = r2d_memcpy(&out_buf[pos], sub, sub_len)
+    pos += sub_len
+    out_buf[pos] = 47
+    pos += 1
+  end
+  _ = r2d_memcpy(&out_buf[pos], fname, fname_len)
+  pos += fname_len
+  out_buf[pos] = 0
+  pos
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def r2d_path_exists(path: Ptr[U8]) -> Bool
+  r2d_access(path, 0) == 0
+end
+
+@[cfg(windows)]
+@[nogc]
+def r2d_path_exists(path: Ptr[U8]) -> Bool
+  wbuf = StaticArray[U16, 2048].zero()
+  wlen = r2d_w32_mb_to_wide(65001, 0, path, -1, &wbuf[0], 2048)
+  if wlen <= 0 return false end
+  attrs = r2d_w32_get_file_attrs(&wbuf[0])
+  attrs != 0xFFFFFFFF
+end
+
+@[nogc]
+def r2d_try_shader_candidate(
+  base: Ptr[U8], base_len: Usize,
+  sub: Ptr[U8], sub_len: Usize,
+  fname: Ptr[U8], fname_len: Usize,
+  out_path: Ptr[U8], out_cap: Usize
+) -> I32
+  if base_len == 0 return 0 end
+  written = r2d_build_candidate_path(base, base_len, sub, sub_len, fname, fname_len, out_path, out_cap)
+  if written == 0 return 0 end
+  if r2d_path_exists(out_path)
+    return 1
+  end
+  out_path[0] = 0
+  0
+end
+
+@[cfg(windows)]
+@[nogc]
+def r2d_find_shader_module_dirs(
+  fname: Ptr[U8], fname_len: Usize,
+  out_path: Ptr[U8], out_cap: Usize
+) -> I32
+  self_mod: Ptr[Void]? = nil
+  # GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (0x4) | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT (0x2)
+  _ = r2d_w32_get_mod_handle_ex(6, bitcast[Ptr[Void]?](&osmium_h_find_shader_file), &self_mod)
+  wmod = StaticArray[U16, 1024].zero()
+  wn = r2d_w32_get_mod_file_name(self_mod, &wmod[0], 1024)
+  if wn == 0 return 0 end
+  mod_utf8 = StaticArray[U8, 2048].zero()
+  mb_n = r2d_w32_wide_to_mb(65001, 0, &wmod[0], -1, &mod_utf8[0], 2048, nil, nil)
+  if mb_n <= 1 return 0 end
+  mod_len = (mb_n - 1).to_usize
+  base_len = r2d_path_parent_len(&mod_utf8[0], mod_len)
+  if base_len == 0 return 0 end
+
+  if r2d_try_shader_candidate(&mod_utf8[0], base_len, "shaders".cstr, 7, fname, fname_len, out_path, out_cap) != 0
+    return 1
+  end
+  if r2d_try_shader_candidate(&mod_utf8[0], base_len, "".cstr, 0, fname, fname_len, out_path, out_cap) != 0
+    return 1
+  end
+  p1_len = r2d_path_parent_len(&mod_utf8[0], base_len)
+  if p1_len > 0
+    if r2d_try_shader_candidate(&mod_utf8[0], p1_len, "shaders".cstr, 7, fname, fname_len, out_path, out_cap) != 0
+      return 1
+    end
+    p2_len = r2d_path_parent_len(&mod_utf8[0], p1_len)
+    if p2_len > 0
+      if r2d_try_shader_candidate(&mod_utf8[0], p2_len, "shaders".cstr, 7, fname, fname_len, out_path, out_cap) != 0
+        return 1
+      end
+    end
+  end
+  0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def r2d_find_shader_module_dirs(
+  fname: Ptr[U8], fname_len: Usize,
+  out_path: Ptr[U8], out_cap: Usize
+) -> I32
+  _ = fname
+  _ = fname_len
+  _ = out_path
+  _ = out_cap
+  0
+end
+
+@[cfg(windows)]
+@[nogc]
+def r2d_get_cwd_utf8(out_buf: Ptr[U8], cap: Usize) -> Usize
+  wcur = StaticArray[U16, 1024].zero()
+  wn = r2d_w32_get_cur_dir(1024, &wcur[0])
+  if wn == 0 return 0 end
+  mb_n = r2d_w32_wide_to_mb(65001, 0, &wcur[0], -1, out_buf, cap.to_i32, nil, nil)
+  if mb_n <= 1 return 0 end
+  (mb_n - 1).to_usize
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def r2d_get_cwd_utf8(out_buf: Ptr[U8], cap: Usize) -> Usize
+  p = r2d_getcwd(out_buf, cap)
+  if p == nil return 0 end
+  r2d_strlen(out_buf)
+end
+
+@[export("osmium_h_find_shader_file")]
+@[nogc]
+def osmium_h_find_shader_file(filename_opt: Ptr[U8]?, out_path_opt: Ptr[U8]?, out_cap: Usize) -> I32
+  if out_path_opt != nil and out_cap > 0
+    op0: Ptr[U8] = out_path_opt
+    op0[0] = 0
+  end
+  if filename_opt == nil or out_path_opt == nil or out_cap < 2
+    return 0
+  end
+  fname: Ptr[U8] = filename_opt
+  fname_len = r2d_strlen(fname)
+  if fname_len == 0 return 0 end
+  out_path: Ptr[U8] = out_path_opt
+
+  if r2d_find_shader_module_dirs(fname, fname_len, out_path, out_cap) != 0
+    return 1
+  end
+
+  cwd = StaticArray[U8, 2048].zero()
+  cwd_len = r2d_get_cwd_utf8(&cwd[0], 2048)
+  if cwd_len > 0
+    if r2d_try_shader_candidate(&cwd[0], cwd_len, "shaders".cstr, 7, fname, fname_len, out_path, out_cap) != 0
+      return 1
+    end
+    if r2d_try_shader_candidate(&cwd[0], cwd_len, "build/shaders".cstr, 13, fname, fname_len, out_path, out_cap) != 0
+      return 1
+    end
+    if r2d_try_shader_candidate(&cwd[0], cwd_len, "native/shaders".cstr, 14, fname, fname_len, out_path, out_cap) != 0
+      return 1
+    end
+  end
+  0
+end

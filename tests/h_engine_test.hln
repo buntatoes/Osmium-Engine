@@ -1,0 +1,879 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit tests for Osmium pure-H native core modules (hal_clock, hal_dynlib, hal_mem, decal_3d, terrain_3d).
+
+import "std/test" as t
+import "hal_clock"
+import "hal_dynlib"
+import "hal_mem"
+import "hal_viewport"
+import "hal_audio"
+import "math_3d"
+import "decal_3d"
+import "terrain_3d"
+import "instancer_3d"
+import "skeletal_anim"
+import "physics_2d"
+import "png_codec"
+import "army_sim"
+import "nav_3d"
+import "voxel_tilemap"
+import "mesh_3d"
+import "world_streamer"
+import "ecs_world"
+import "dotnet_host"
+import "job_system"
+import "physics_3d"
+import "vehicle_3d"
+import "ragdoll_3d"
+import "render_math_3d"
+import "gameplay_kernels"
+import "render_2d"
+import "voxel_kernels"
+
+def test_hal_clock_monotonic() -> Void
+  t0 = osmium_clock_now_seconds()
+  t1 = osmium_clock_now_seconds()
+  t.assert(t0 > 0.0, "monotonic clock > 0")
+  t.assert(t1 >= t0, "monotonic clock is non-decreasing")
+end
+
+def test_hal_arena_and_pool_abi() -> Void
+  t.assert_eq_u64(sizeof[OsmiumArena]().to_u64, 40, "OsmiumArena matches C ABI 40 bytes")
+  t.assert_eq_u64(sizeof[OsmiumPool]().to_u64, 32, "OsmiumPool matches C ABI 32 bytes")
+
+  arena = OsmiumArena.zero()
+  t.assert_eq_u64(osmium_arena_init(&arena, 1024).to_u64, 1, "arena init ok")
+  p1 = osmium_arena_alloc(&arena, 13, 16)
+  p2 = osmium_arena_alloc(&arena, 32, 32)
+  t.assert(p1 != nil and p2 != nil, "arena allocations succeed")
+  if p2 != nil
+    t.assert_eq_u64((bitcast[Usize](p2) & 31).to_u64, 0, "arena 32-byte alignment respected")
+  end
+  t.assert(arena.high_water >= 64, "arena high_water tracks peak")
+  osmium_arena_reset(&arena)
+  t.assert_eq_u64(arena.offset.to_u64, 0, "arena reset zeros offset")
+  t.assert(osmium_arena_alloc(&arena, 2048, 8) == nil, "arena rejects overflow")
+  osmium_arena_destroy(&arena)
+  t.assert(arena.base == nil, "arena destroy clears struct")
+
+  pool = OsmiumPool.zero()
+  t.assert_eq_u64(osmium_pool_init(&pool, 20, 4).to_u64, 1, "pool init ok")
+  t.assert_eq_u64(pool.stride.to_u64, 32, "pool aligns stride to 16 bytes")
+  a = osmium_pool_alloc(&pool)
+  b = osmium_pool_alloc(&pool)
+  c = osmium_pool_alloc(&pool)
+  d = osmium_pool_alloc(&pool)
+  e = osmium_pool_alloc(&pool)
+  t.assert(a != nil and b != nil and c != nil and d != nil, "4 pool allocations succeed")
+  t.assert(e == nil, "5th pool allocation returns nil when full")
+  osmium_pool_free(&pool, b)
+  f = osmium_pool_alloc(&pool)
+  t.assert(f != nil and bitcast[Usize](f) == bitcast[Usize](b), "pool reuses freed slot")
+  osmium_pool_destroy(&pool)
+end
+
+def test_hal_dynlib_load_libm() -> Void
+  t.assert(osmium_dynlib_open(nil) == nil, "dynlib rejects nil path")
+  lib = osmium_dynlib_open("libm.so.6")
+  if lib != nil
+    sym = osmium_dynlib_symbol(lib, "cos")
+    t.assert(sym != nil, "dynlib resolved cos from libm.so.6")
+    osmium_dynlib_close(lib)
+  end
+end
+
+def test_decal_3d_ring_and_gpu_packing() -> Void
+  t.assert_eq_u64(sizeof[OsmiumDecalDesc3D]().to_u64, 64, "OsmiumDecalDesc3D == 64 bytes")
+  t.assert_eq_u64(sizeof[OsmiumGpuDecal3D]().to_u64, 176, "OsmiumGpuDecal3D == 176 bytes std430")
+  t.assert_eq_u64(sizeof[OsmiumCamera3D]().to_u64, 104, "OsmiumCamera3D == 104 bytes")
+
+  mgr = osmium_h_decal_create()
+  t.assert(mgr != nil, "decal manager created")
+  defer osmium_h_decal_destroy(mgr)
+
+  d = OsmiumDecalDesc3D.zero()
+  d.world_position = OsmiumVec3d { x: 10.0, y: 2.0, z: 5.0 }
+  d.rotation = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  d.half_extents = OsmiumVec3 { x: 0.5.to_f32, y: 0.25.to_f32, z: 0.5.to_f32 }
+  d.color = OsmiumColorRgba8 { r: 255, g: 128, b: 0, a: 255 }
+  d.kind = 1
+  d.lifetime_sec = 2.0.to_f32
+
+  id1 = osmium_h_decal_spawn(mgr, &d)
+  t.assert_eq_u64(id1.to_u64, 1, "first decal id == 1")
+  t.assert_eq_u64(osmium_h_decal_active_count(mgr).to_u64, 1, "active_count == 1")
+
+  cam = OsmiumCamera3D.zero()
+  cam.position = OsmiumVec3d { x: 8.0, y: 2.0, z: 5.0 }
+  cam.far_z = 150.0.to_f32
+
+  out = StaticArray[OsmiumGpuDecal3D, 4].zero()
+  cnt = osmium_h_decal_build_gpu(mgr, &cam, &out[0], 4)
+  t.assert_eq_u64(cnt.to_u64, 1, "build_gpu emitted 1 visible decal")
+  # Translation column should be rel = (2, 0, 0)
+  dx = out[0].model[12] - 2.0.to_f32
+  if dx < 0.0.to_f32 dx = 0.0.to_f32 - dx end
+  t.assert(dx < 0.001.to_f32, "decal camera-relative X == 2.0")
+  # Inverse model translation should be -2.0 (since scale.x = 1.0)
+  idx = out[0].inv_model[12] + 2.0.to_f32
+  if idx < 0.0.to_f32 idx = 0.0.to_f32 - idx end
+  t.assert(idx < 0.001.to_f32, "decal inv_model X == -2.0")
+
+  osmium_h_decal_tick(mgr, 2.5.to_f32)
+  t.assert_eq_u64(osmium_h_decal_active_count(mgr).to_u64, 0, "expired decal deactivated")
+end
+
+def test_terrain_3d_sampling_and_mesh() -> Void
+  t.assert_eq_u64(sizeof[OsmiumVertex3D]().to_u64, 64, "OsmiumVertex3D == 64 bytes")
+
+  desc = OsmiumTerrainChunk3D.zero()
+  desc.grid_size = 3
+  desc.cell_meters = 2.0.to_f32
+  desc.height_scale = 10.0.to_f32
+  desc.layer_uv_scale = 4.0.to_f32
+
+  # 3x3 sloped heightfield h(x, z) = 0.1*x + 0.2*z
+  hs: StaticArray[F32, 9] = [
+    0.0.to_f32, 0.1.to_f32, 0.2.to_f32,
+    0.2.to_f32, 0.3.to_f32, 0.4.to_f32,
+    0.4.to_f32, 0.5.to_f32, 0.6.to_f32
+  ]
+  # Center (local_x=0, local_z=0) -> gx=1, gz=1 -> h=0.3 * 10 = 3.0
+  hc = osmium_h_terrain_sample_height(&desc, &hs[0], 9, 0.0.to_f32, 0.0.to_f32)
+  dc = hc - 3.0.to_f32
+  if dc < 0.0.to_f32 dc = 0.0.to_f32 - dc end
+  t.assert(dc < 0.001.to_f32, "center terrain height == 3.0")
+
+  verts = StaticArray[OsmiumVertex3D, 9].zero()
+  indices = StaticArray[U32, 24].zero()
+  ok = osmium_h_terrain_build_mesh(&desc, &hs[0], 9, &verts[0], &indices[0])
+  t.assert_eq_u64(ok.to_u64, 1, "terrain mesh build ok")
+  # Vertex 4 is center (wx=0, wy=3, wz=0)
+  t.assert(verts[4].pos.x == 0.0.to_f32 and verts[4].pos.z == 0.0.to_f32, "center vertex xz == 0")
+  t.assert(verts[4].normal.y > 0.5.to_f32, "terrain normal points upward")
+  t.assert_eq_u64(indices[0].to_u64, 0, "first index == 0")
+  t.assert_eq_u64(indices[1].to_u64, 3, "second index == n")
+  t.assert_eq_u64(indices[2].to_u64, 1, "third index == 1")
+end
+
+def test_instancer_skeletal_phys2d_and_png() -> Void
+  t.assert_eq_u64(sizeof[OsmiumInstanceTransform3D]().to_u64, 64, "OsmiumInstanceTransform3D == 64 bytes")
+  t.assert_eq_u64(sizeof[OsmiumGpuObject3D]().to_u64, 128, "OsmiumGpuObject3D == 128 bytes")
+  t.assert_eq_u64(sizeof[OsmiumPoseBone]().to_u64, 40, "OsmiumPoseBone == 40 bytes")
+  t.assert_eq_u64(sizeof[OsmiumBoneOverride]().to_u64, 32, "OsmiumBoneOverride == 32 bytes")
+  t.assert_eq_u64(sizeof[OsmiumPhysBody2D]().to_u64, 64, "OsmiumPhysBody2D == 64 bytes")
+  t.assert_eq_u64(sizeof[OsmiumContact2D]().to_u64, 32, "OsmiumContact2D == 32 bytes")
+  t.assert_eq_u64(sizeof[OsmiumRaycastHit2D]().to_u64, 40, "OsmiumRaycastHit2D == 40 bytes")
+
+  # 1. Instancer 3-tier LOD + frustum cull
+  insts = StaticArray[OsmiumInstanceTransform3D, 3].zero()
+  insts[0].position = OsmiumVec3d { x: 0.0, y: 0.0, z: -10.0 }
+  insts[0].rotation = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  insts[0].scale = OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+  insts[0].color = OsmiumColorRgba8 { r: 255, g: 128, b: 64, a: 255 }
+  insts[1] = insts[0]
+  insts[1].position = OsmiumVec3d { x: 0.0, y: 0.0, z: -60.0 }  # LOD1
+  insts[2] = insts[0]
+  insts[2].position = OsmiumVec3d { x: 0.0, y: 0.0, z: 50.0 }   # behind camera -> culled
+
+  cam = OsmiumCamera3D.zero()
+  cam.fov_y_deg = 60.0.to_f32
+  fwd = OsmiumVec3.zero()
+  min_cos: F32 = 0.0.to_f32
+  osmium_h_instancer_camera_cone(&cam, &fwd, &min_cos)
+  objs = StaticArray[OsmiumGpuObject3D, 3].zero()
+  tags = StaticArray[U8, 3].zero()
+  osmium_h_instancer_cull_range(
+    &insts[0], 0, 3, &cam.position, &fwd, min_cos,
+    100000.0, 2500.0, 10000.0, 1, 1, 1, &objs[0], &tags[0]
+  )
+  t.assert_eq_u64(tags[0].to_u64, 1, "near front instance is LOD0")
+  t.assert_eq_u64(tags[1].to_u64, 2, "mid front instance is LOD1")
+  t.assert_eq_u64(tags[2].to_u64, 0, "behind camera instance is culled")
+
+  # 2. PNG RGBA8 encode -> decode roundtrip in pure H
+  rgba_in: StaticArray[U8, 16] = [
+    255, 0, 0, 255,   0, 255, 0, 255,
+    0, 0, 255, 128,   12, 34, 56, 200
+  ]
+  png_ptr: Ptr[U8]? = nil
+  png_len: Usize = 0
+  t.assert_eq_u64(osmium_h_png_encode_rgba8(2, 2, &rgba_in[0], &png_ptr, &png_len).to_u64, 1, "PNG encode ok")
+  t.assert(png_ptr != nil and png_len > 32, "PNG output non-empty")
+
+  dw: U32 = 0
+  dh: U32 = 0
+  dec_ptr: Ptr[U8]? = nil
+  t.assert_eq_u64(osmium_h_png_decode_rgba8(png_ptr, png_len, &dw, &dh, &dec_ptr).to_u64, 1, "PNG decode ok")
+  t.assert_eq_u64(dw.to_u64, 2, "decoded width == 2")
+  t.assert_eq_u64(dh.to_u64, 2, "decoded height == 2")
+  if dec_ptr != nil
+    dp: Ptr[U8] = dec_ptr
+    k: Usize = 0
+    while k < 16
+      t.assert_eq_u64(dp[k].to_u64, rgba_in[k].to_u64, "PNG roundtrip byte exact")
+      k += 1
+    end
+  end
+  osmium_h_png_free(dec_ptr)
+  osmium_h_png_free(png_ptr)
+end
+
+def test_army_sim_spatial_and_terrain() -> Void
+  u_x: StaticArray[F32, 3] = [0.0.to_f32, 4.0.to_f32, 18.0.to_f32]
+  u_z: StaticArray[F32, 3] = [0.0.to_f32, 0.0.to_f32, 0.0.to_f32]
+  u_team: StaticArray[U8, 3] = [0, 1, 1]
+  u_alive: StaticArray[U8, 3] = [1, 1, 1]
+  cc = StaticArray[U32, 64].zero()
+  co = StaticArray[U32, 65].zero()
+  cur = StaticArray[U32, 64].zero()
+  su = StaticArray[U32, 3].zero()
+  alive = osmium_h_army_rebuild_grid(
+    &u_x[0], &u_z[0], &u_alive[0], 3,
+    40.0.to_f32, 40.0.to_f32, 0.1.to_f32, 8, 8,
+    &cc[0], &co[0], &cur[0], &su[0]
+  )
+  t.assert_eq_u64(alive.to_u64, 3, "army rebuild grid counts 3 alive")
+  dsq: F32 = 0.0.to_f32
+  nearest = osmium_h_army_find_nearest_enemy(
+    0, &u_x[0], &u_z[0], &u_team[0], &u_alive[0],
+    &co[0], &su[0], 8, 8, 40.0.to_f32, 40.0.to_f32,
+    10.0.to_f32, 0.1.to_f32, 50.0.to_f32, &dsq
+  )
+  t.assert_eq_i64(nearest.to_i64, 1, "nearest enemy to unit 0 is unit 1")
+  t.assert(osm_fabsf(dsq - 16.0.to_f32) < 0.01.to_f32, "nearest enemy dist^2 == 16")
+
+  tcells = StaticArray[U8, 16].zero()
+  ok = osmium_h_army_paint_terrain(&tcells[0], 4, 4, 4.0.to_f32, 4.0.to_f32, 0.0.to_f32, 0.0.to_f32, 2.5.to_f32, 1)
+  t.assert_eq_i64(ok.to_i64, 1, "army paint terrain ok")
+  t.assert_eq_u64(tcells[5].to_u64, 1, "center terrain cell painted wall")
+end
+
+def test_nav_3d_astar_and_flow_field() -> Void
+  t.assert_eq_u64(sizeof[OsmiumNavCell]().to_u64, 8, "OsmiumNavCell == 8 bytes")
+  cells = StaticArray[OsmiumNavCell, 64].zero()
+  i: Usize = 0
+  while i < 64
+    cells[i].walkable = 1
+    i += 1
+  end
+  # Wall across x=3 for z=0..5 (leaves gap at z=6,7)
+  z: Usize = 0
+  while z < 6
+    cells[z * 8 + 3].walkable = 0
+    z += 1
+  end
+  wk: U32 = 0
+  bl: U32 = 0
+  osmium_h_nav_dilate_and_count(&cells[0], 8, 8, 0, &wk, &bl)
+  t.assert_eq_u64(wk.to_u64, 58, "58 walkable cells")
+  t.assert_eq_u64(bl.to_u64, 6, "6 blocked wall cells")
+
+  pts = StaticArray[OsmiumVec3d, 32].zero()
+  npts = osmium_h_nav_find_path(&cells[0], 8, 8, 1.0.to_f32, 0.0, 0.0, 1.0.to_f32, 1, 1, 6, 1, &pts[0], 32)
+  t.assert(npts >= 3, "A* finds smoothed path around wall")
+  t.assert(pts[0].x > 1.0 and pts[0].x < 2.0, "path starts at cell (1,1)")
+  t.assert(pts[(npts - 1).to_usize].x > 6.0 and pts[(npts - 1).to_usize].x < 7.0, "path ends at cell (6,1)")
+
+  dirs = StaticArray[OsmiumVec2, 64].zero()
+  fok = osmium_h_nav_build_flow_field(&cells[0], 8, 8, 1.0.to_f32, 6, 1, &dirs[0])
+  t.assert_eq_i64(fok.to_i64, 1, "flow field built")
+  # Cell (1,1) must have non-zero flow heading down (+z) around the wall
+  dlen = osm_sqrtf(dirs[9].x * dirs[9].x + dirs[9].y * dirs[9].y)
+  t.assert(dlen > 0.9.to_f32, "flow vector is normalized")
+end
+
+def test_voxel_noise_and_tilemap_2d() -> Void
+  h1 = osmium_h_voxel_hash2d(17, -42, 1337)
+  h2 = osmium_h_voxel_hash2d(17, -42, 1337)
+  t.assert(h1 == h2 and h1 >= 0.0.to_f32 and h1 < 1.0.to_f32, "voxel hash2d deterministic in [0,1)")
+  f = osmium_h_voxel_fbm2d(3.25.to_f32, -1.75.to_f32, 99)
+  t.assert(f >= 0.0.to_f32 and f <= 1.0.to_f32, "voxel fbm2d in [0,1]")
+
+  tiles: StaticArray[I32, 4] = [1, 2, 0, 5]
+  th1 = osmium_h_tile_hash(&tiles[0], 4)
+  tiles[3] = 6
+  th2 = osmium_h_tile_hash(&tiles[0], 4)
+  t.assert(th1 != th2, "tile hash changes when tile changes")
+
+  minx: F32 = 0.0.to_f32
+  miny: F32 = 0.0.to_f32
+  maxx: F32 = 0.0.to_f32
+  maxy: F32 = 0.0.to_f32
+  osmium_h_camera_frustum_2d(2.0.to_f32, 3.0.to_f32, 1.0.to_f32, 0.0.to_f32, 1600, 800, &minx, &miny, &maxx, &maxy)
+  t.assert(osm_fabsf(minx - (-8.0.to_f32)) < 0.01.to_f32, "frustum minx == -8")
+  t.assert(osm_fabsf(maxx - 12.0.to_f32) < 0.01.to_f32, "frustum maxx == 12")
+  t.assert(osm_fabsf(miny - (-2.0.to_f32)) < 0.01.to_f32, "frustum miny == -2")
+  t.assert(osm_fabsf(maxy - 8.0.to_f32) < 0.01.to_f32, "frustum maxy == 8")
+
+  m = StaticArray[F32, 16].zero()
+  osmium_h_build_ui_ortho(1280, 720, 1, &m[0])
+  t.assert(osm_fabsf(m[0] - (2.0.to_f32 / 1280.0.to_f32)) < 0.0001.to_f32, "ui ortho m[0]")
+  t.assert(osm_fabsf(m[13] - 1.0.to_f32) < 0.0001.to_f32, "ui ortho flip_y m[13] == 1")
+end
+
+def test_hal_viewport_and_sony_hid() -> Void
+  desc = OsmiumViewportDesc.zero()
+  desc.width = 1024
+  desc.height = 768
+  desc.headless = 1
+  win = osmium_window_create(&desc)
+  t.assert(win != nil, "headless window created")
+  w: U32 = 0
+  h: U32 = 0
+  osmium_window_size(win, &w, &h)
+  t.assert_eq_u64(w.to_u64, 1024, "window width == 1024")
+  t.assert_eq_u64(h.to_u64, 768, "window height == 768")
+  osmium_window_resize(win, 1920, 1080)
+  osmium_window_size(win, &w, &h)
+  t.assert_eq_u64(w.to_u64, 1920, "resized width == 1920")
+  t.assert_eq_i64(osmium_window_should_close(win).to_i64, 0, "should_close == 0")
+  osmium_window_destroy(win)
+
+  # PS5 DualSense USB (0x01, 64B): left stick right (255), Cross (0x20), R2 full (255), D-pad up (0)
+  rpt = StaticArray[U8, 64].zero()
+  rpt[0] = 0x01
+  rpt[1] = 255
+  rpt[2] = 128
+  rpt[3] = 128
+  rpt[4] = 128
+  rpt[5] = 0
+  rpt[6] = 255
+  rpt[8] = 0x20 # D-pad up (0) + Cross (A)
+  rpt[9] = 0x22 # R1 + Options (Start)
+  gs = OsmiumGamepadState.zero()
+  t.assert_eq_i64(osmium_decode_sony_hid_report(0x054C, 0x0CE6, &rpt[0], 64, &gs).to_i64, 1, "DualSense USB decoded")
+  t.assert_eq_u64(gs.kind.to_u64, 2, "kind == PS5_DUALSENSE")
+  t.assert((gs.buttons & 0x1000) != 0, "Cross -> GAMEPAD_A")
+  t.assert((gs.buttons & 0x0001) != 0, "Hat 0 -> DPAD_UP")
+  t.assert((gs.buttons & 0x0210) == 0x0210, "R1 + Start decoded")
+  t.assert(gs.left_x > 0.95.to_f32, "left_x == +1.0")
+  t.assert(gs.right_trigger > 0.99.to_f32, "right_trigger == 1.0")
+
+  # PS4 DualShock 4 USB (0x01, 10B)
+  ds4 = StaticArray[U8, 12].zero()
+  ds4[0] = 0x01
+  ds4[1] = 0
+  ds4[2] = 128
+  ds4[3] = 128
+  ds4[4] = 128
+  ds4[5] = 0x48 # hat 8 (neutral) + Circle (B)
+  ds4[8] = 255
+  t.assert_eq_i64(osmium_decode_sony_hid_report(0x054C, 0x09CC, &ds4[0], 12, &gs).to_i64, 1, "DualShock 4 decoded")
+  t.assert_eq_u64(gs.kind.to_u64, 3, "kind == PS4_DUALSHOCK4")
+  t.assert((gs.buttons & 0x2000) != 0, "Circle -> GAMEPAD_B")
+  t.assert(gs.left_x < -0.95.to_f32, "left_x == -1.0")
+  t.assert(gs.left_trigger > 0.99.to_f32, "left_trigger == 1.0")
+end
+
+def test_hal_audio_mixer_and_buses() -> Void
+  aud = osmium_audio_create(1)
+  t.assert(aud != nil, "headless audio created")
+  defer osmium_audio_destroy(aud)
+
+  bname = osmium_audio_backend_name(aud)
+  t.assert_eq_u64(bname[0].to_u64, 104, "headless backend starts with 'h'")
+
+  pcm = StaticArray[I16, 480].zero()
+  i: Usize = 0
+  while i < 480
+    pcm[i] = 16000
+    i += 1
+  end
+  cid = osmium_audio_load_pcm16(aud, 24000, 1, &pcm[0], 480)
+  t.assert_eq_u64(cid.to_u64, 1, "mono 24kHz PCM clip loaded as id 1")
+
+  vid = osmium_audio_play_bus(aud, cid, 0.5.to_f32, 0.0.to_f32, 1, 2)
+  t.assert(vid > 0, "voice started on SFX bus")
+  t.assert_eq_u64(osmium_audio_active_voices(aud).to_u64, 1, "1 active voice")
+
+  out_mix = StaticArray[I16, 128].zero()
+  osmium_h_audio_mix_block(aud, &out_mix[0], 64)
+  t.assert(out_mix[0] > 7000 and out_mix[1] > 7000, "stereo mix produces expected amplitude")
+
+  # Mute SFX bus and verify silence
+  t.assert_eq_i64(osmium_audio_set_bus(aud, 2, 0.75.to_f32, 1).to_i64, 1, "set_bus ok")
+  bv: F32 = 0.0.to_f32
+  bm: I32 = 0
+  t.assert_eq_i64(osmium_audio_get_bus(aud, 2, &bv, &bm).to_i64, 1, "get_bus ok")
+  t.assert(osm_fabsf(bv - 0.75.to_f32) < 0.001.to_f32 and bm == 1, "bus state persisted")
+  osmium_h_audio_mix_block(aud, &out_mix[0], 64)
+  t.assert_eq_i64(out_mix[0].to_i64, 0, "muted bus mixes to silence")
+
+  # Pause / stop voice & bus
+  t.assert_eq_i64(osmium_audio_set_voice_paused(aud, vid, 1).to_i64, 1, "pause voice ok")
+  osmium_audio_stop_bus(aud, 2)
+  t.assert_eq_u64(osmium_audio_active_voices(aud).to_u64, 0, "stop_bus clears SFX voices")
+end
+
+def test_mesh_3d_primitives_and_tangents() -> Void
+  vc: U32 = 0
+  ic: U32 = 0
+  t.assert_eq_i64(osmium_h_mesh_build_primitive(0, nil, 0, &vc, nil, 0, &ic).to_i64, 1, "box query ok")
+  t.assert_eq_u64(vc.to_u64, 24, "box has 24 vertices")
+  t.assert_eq_u64(ic.to_u64, 36, "box has 36 indices")
+
+  verts = StaticArray[OsmiumVertex3D, 24].zero()
+  idxs = StaticArray[U32, 36].zero()
+  t.assert_eq_i64(osmium_h_mesh_build_primitive(0, &verts[0], 24, &vc, &idxs[0], 36, &ic).to_i64, 1, "box build ok")
+  # Zero out tangents to exercise tangent generation pass
+  i: Usize = 0
+  while i < 24
+    verts[i].tangent = OsmiumVec4.zero()
+    i += 1
+  end
+  bmin = OsmiumVec3.zero()
+  bmax = OsmiumVec3.zero()
+  osmium_h_mesh_finalize_bounds_and_tangents(&verts[0], 24, &idxs[0], 36, &bmin, &bmax)
+  t.assert(osm_fabsf(bmin.x + 0.5.to_f32) < 0.001.to_f32 and osm_fabsf(bmax.x - 0.5.to_f32) < 0.001.to_f32, "box AABB [-0.5, 0.5]")
+  tlen = osm_sqrtf(verts[0].tangent.x * verts[0].tangent.x + verts[0].tangent.y * verts[0].tangent.y + verts[0].tangent.z * verts[0].tangent.z)
+  t.assert(osm_fabsf(tlen - 1.0.to_f32) < 0.01.to_f32, "rebuilt tangent is unit length")
+
+  # Verify all 9 primitive kinds produce valid non-empty counts
+  k: U32 = 0
+  while k <= 8
+    kv: U32 = 0
+    ki: U32 = 0
+    t.assert_eq_i64(osmium_h_mesh_build_primitive(k, nil, 0, &kv, nil, 0, &ki).to_i64, 1, "primitive kind ok")
+    t.assert(kv > 0 and ki > 0, "primitive kind non-empty")
+    k += 1
+  end
+end
+
+def test_world_streamer_biomes_and_hlod() -> Void
+  b0: U32 = 99
+  h0 = osmium_h_world_sample_biome_height(1250.0, -3400.0, 1337, 140.0.to_f32, &b0)
+  b1: U32 = 99
+  h1 = osmium_h_world_sample_biome_height(1250.0, -3400.0, 1337, 140.0.to_f32, &b1)
+  t.assert(h0 == h1 and b0 == b1 and b0 <= 5, "biome heightfield deterministic")
+
+  heights = StaticArray[F32, 25].zero()
+  ch: F32 = 0.0.to_f32
+  cb: U32 = 99
+  osmium_h_world_bake_chunk_heights(2, -1, 256.0, 5, 1337, 140.0.to_f32, &heights[0], &ch, &cb)
+  t.assert(cb <= 5, "chunk bake assigns valid biome")
+  t.assert(osm_fabsf(heights[12] - ch) < 0.001.to_f32, "5x5 grid center matches center_height")
+
+  need = osmium_h_world_build_hlod_ring(0.0, 0.0, 0.0, 50000.0, 64.0, 0.0, 200.0, 6, 1337, 140.0.to_f32, nil, 0)
+  t.assert(need > 0 and need <= 64, "HLOD ring counts tiles")
+  objs = StaticArray[OsmiumGpuObject3D, 64].zero()
+  got = osmium_h_world_build_hlod_ring(0.0, 0.0, 0.0, 50000.0, 64.0, 0.0, 200.0, 6, 1337, 140.0.to_f32, &objs[0], 64)
+  t.assert_eq_u64(got.to_u64, need.to_u64, "HLOD ring fills exact tile count")
+  t.assert(objs[0].model[15] == 1.0.to_f32 and objs[0].base_color[3] == 1.0.to_f32, "HLOD GpuObject3D valid")
+end
+
+def test_ecs_world_anim_and_hierarchy() -> Void
+  uv = StaticArray[F32, 4].zero()
+  osmium_h_ecs_sprite_anim_uv(4, 2, 8, 0, 5, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 1.0.to_f32, &uv[0])
+  t.assert(osm_fabsf(uv[0] - 0.25.to_f32) < 0.001.to_f32, "frame 5 col=1 -> u=0.25")
+  t.assert(osm_fabsf(uv[1] - 0.5.to_f32) < 0.001.to_f32, "frame 5 row=1 -> v=0.5")
+  t.assert(osm_fabsf(uv[2] - 0.25.to_f32) < 0.001.to_f32 and osm_fabsf(uv[3] - 0.5.to_f32) < 0.001.to_f32, "cell uv size")
+
+  nodes = StaticArray[OsmiumEcsHierNode, 2].zero()
+  # Parent at (10, 0, 0) with scale 2
+  nodes[0].parent_index = -1
+  nodes[0].resolved = 1
+  nodes[0].world.world_position = OsmiumVec3d { x: 10.0, y: 0.0, z: 0.0 }
+  nodes[0].world.rotation = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  nodes[0].world.scale = OsmiumVec3 { x: 2.0.to_f32, y: 2.0.to_f32, z: 2.0.to_f32 }
+
+  # Child at local (3, 1, 0)
+  nodes[1].parent_index = 0
+  nodes[1].resolved = 0
+  nodes[1].local_pos = OsmiumVec3d { x: 3.0, y: 1.0, z: 0.0 }
+  nodes[1].local_rot = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  nodes[1].local_scale = OsmiumVec3 { x: 0.5.to_f32, y: 0.5.to_f32, z: 0.5.to_f32 }
+
+  osmium_h_ecs_propagate_hierarchy_3d(&nodes[0], 2)
+  # World pos = 10 + 3*2 = 16, y = 2, scale = 1
+  t.assert(nodes[1].world.world_position.x > 15.99 and nodes[1].world.world_position.x < 16.01, "child world X == 16")
+  t.assert(nodes[1].world.world_position.y > 1.99 and nodes[1].world.world_position.y < 2.01, "child world Y == 2")
+  t.assert(osm_fabsf(nodes[1].world.scale.x - 1.0.to_f32) < 0.001.to_f32, "child world scale == 1")
+end
+
+@[nogc]
+def test_js_range_fill(user: Ptr[Void]?, beg: U32, end_i: U32) -> Void
+  if user == nil return end
+  arr = bitcast[Ptr[U32]](user)
+  i = beg
+  while i < end_i
+    arr[i.to_usize] = i + 1
+    i += 1
+  end
+end
+
+def test_math3d_dotnet_host_and_job_system() -> Void
+  # 1. math_3d exported kernels
+  eye = OsmiumVec3 { x: 0.0.to_f32, y: 2.0.to_f32, z: 5.0.to_f32 }
+  ctr = OsmiumVec3 { x: 0.0.to_f32, y: 2.0.to_f32, z: 0.0.to_f32 }
+  up = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  view = OsmiumMat4.zero()
+  osmium_h_mat4_look_at(&eye, &ctr, &up, &view)
+  t.assert(osm_fabsf(view.m[14] + 5.0.to_f32) < 0.001.to_f32, "look_at translation Z == -5")
+
+  proj = OsmiumMat4.zero()
+  osmium_h_mat4_perspective_vk(1.0471975.to_f32, 1.5.to_f32, 0.1.to_f32, 100.0.to_f32, &proj)
+  t.assert(proj.m[5] < 0.0.to_f32 and proj.m[11] == -1.0.to_f32, "Vulkan perspective flips Y and sets m[11]=-1")
+
+  ro = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -5.0.to_f32 }
+  rd = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 1.0.to_f32 }
+  bmin = OsmiumVec3 { x: -1.0.to_f32, y: -1.0.to_f32, z: -1.0.to_f32 }
+  bmax = OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+  hit_t: F32 = 0.0.to_f32
+  t.assert_eq_i64(osmium_h_ray_aabb_intersect(&ro, &rd, &bmin, &bmax, 20.0.to_f32, &hit_t).to_i64, 1, "ray hits unit box")
+  t.assert(osm_fabsf(hit_t - 4.0.to_f32) < 0.001.to_f32, "ray AABB hit t == 4.0")
+
+  # 2. DotNetHost hostfxr discovery & lifecycle (.NET SDK is optional in pure-H builds)
+  fxr = StaticArray[U8, 512].zero()
+  found_fxr = osmium_h_dotnet_find_hostfxr(&fxr[0], 512)
+  t.assert(found_fxr == 0 or (found_fxr == 1 and fxr[0] != 0), "hostfxr probe returns valid status")
+  dn = osmium_h_dotnet_create()
+  t.assert(dn != nil, "DotNetHost created")
+  t.assert_eq_i64(osmium_h_dotnet_init(dn, "/nonexistent/Osmium.RuntimeHost.dll".cstr, nil, nil).to_i64, 0, "init rejects missing dll")
+  osmium_h_dotnet_destroy(dn)
+
+  # 3. JobSystem multithreaded work-stealing parallel_for
+  js = osmium_h_jobs_create(4)
+  t.assert(js != nil, "JobSystem created")
+  t.assert_eq_u64(osmium_h_jobs_worker_count(js).to_u64, 4, "JobSystem has 4 workers")
+  buf = StaticArray[U32, 1024].zero()
+  osmium_h_jobs_parallel_for(js, 1024, 32, bitcast[Ptr[Void]?](&test_js_range_fill), bitcast[Ptr[Void]?](&buf[0]))
+  sum: U64 = 0
+  k: Usize = 0
+  while k < 1024
+    sum += buf[k].to_u64
+    k += 1
+  end
+  t.assert_eq_u64(sum, 524800, "parallel_for filled all 1024 entries exactly once")
+  wcnt: U32 = 0
+  disp: U32 = 0
+  batches: U32 = 0
+  osmium_h_jobs_get_stats(js, &wcnt, &disp, &batches)
+  t.assert_eq_u64(wcnt.to_u64, 4, "stats worker_count == 4")
+  t.assert_eq_u64(batches.to_u64, 1, "stats parallel_batches == 1")
+  osmium_h_jobs_destroy(js)
+end
+
+def test_vehicle_ragdoll_render_and_gameplay_kernels() -> Void
+  # 1. Vehicle friction, aero downforce/drag, TCS & ABS
+  lon: F32 = 1.0.to_f32
+  lat: F32 = 1.0.to_f32
+  osmium_h_vehicle_combine_friction(2, 0, 1.0.to_f32, 1.0.to_f32, 0.4.to_f32, 1.0.to_f32, &lon, &lat)
+  t.assert(lon > 1.0.to_f32 and lat < lon * 0.5.to_f32, "handbrake rear drift cuts lateral grip")
+
+  vel = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -20.0.to_f32 }
+  up = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  aero = OsmiumVec3.zero()
+  et: F32 = 0.0.to_f32
+  eb: F32 = 0.0.to_f32
+  phase: U32 = 3
+  osmium_h_vehicle_pre_step_dynamics(&vel, &up, 2.0.to_f32, 0.5.to_f32, 0.8.to_f32, 1.0.to_f32, 0.6.to_f32, 1.0.to_f32, 0.8.to_f32, &phase, &aero, &et, &eb)
+  t.assert(aero.y < -700.0.to_f32 and aero.z > 150.0.to_f32, "downforce & drag applied")
+  t.assert(et < 0.85.to_f32 and eb < 0.6.to_f32, "TCS trimmed throttle and ABS pulsed brake")
+
+  # 2. Ragdoll 13-part active stagger & hit recoil
+  t.assert_eq_u64(osmium_h_ragdoll_part_to_zone(2).to_u64, 2, "part 2 is HEAD")
+  t.assert_eq_u64(osmium_h_ragdoll_part_to_zone(8).to_u64, 5, "part 8 is LEFT_LEG")
+  eulers = StaticArray[OsmiumVec3, 13].zero()
+  osmium_h_ragdoll_eval_active_pose(1, 0.2.to_f32, 1.0.to_f32, 0.5.to_f32, 2, 1.0.to_f32, -2.0.to_f32, &eulers[0])
+  t.assert(eulers[2].x < -0.4.to_f32 and eulers[3].x < -1.0.to_f32, "head hit recoil raises arms")
+
+  # 3. 3D renderer CSM cascades + Forward+ screen-space light tile binning
+  cam = OsmiumCamera3D.zero()
+  cam.fov_y_deg = 60.0.to_f32
+  cam.near_z = 0.1.to_f32
+  sun = OsmiumVec3 { x: -0.4.to_f32, y: -0.8.to_f32, z: -0.4.to_f32 }
+  dists: StaticArray[F32, 4] = [15.0.to_f32, 50.0.to_f32, 150.0.to_f32, 350.0.to_f32]
+  vps = StaticArray[OsmiumMat4, 4].zero()
+  osmium_h_render_build_cascades(&cam, &sun, 1.777.to_f32, 2048, &dists[0], &vps[0])
+  t.assert(vps[0].m[15] == 1.0.to_f32 and vps[3].m[15] == 1.0.to_f32, "4 CSM cascade matrices built")
+
+  lights = StaticArray[OsmiumGpuPointLight3D, 1].zero()
+  lights[0].pos_rad = [0.0.to_f32, 0.0.to_f32, -5.0.to_f32, 3.0.to_f32]
+  tiles = StaticArray[OsmiumGpuLightTile3D, 16].zero()
+  fwd = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -1.0.to_f32 }
+  rt = OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  osmium_h_render_bin_lights_tiles(&lights[0], 1, &fwd, &rt, &up, 0.577.to_f32, 1.0.to_f32, 0.1.to_f32, 4, 4, &tiles[0], nil)
+  t.assert(tiles[5].count == 1 and tiles[5].indices[0] == 0, "center screen tile contains front light")
+
+  # 4. Ballistics ricochet & wood penetration + explosion + FP16 ACES tonemap + 2D particles
+  rdir = OsmiumVec3 { x: 0.98.to_f32, y: -0.199.to_f32, z: 0.0.to_f32 }
+  nrm = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  va: F32 = 0.0.to_f32
+  imp: F32 = 0.0.to_f32
+  pen: U8 = 0
+  ric: U8 = 0
+  nd = OsmiumVec3.zero()
+  osmium_h_ballistic_eval_impact(4, 500.0.to_f32, 0.01.to_f32, 0, &rdir, &nrm, &va, &imp, &pen, &ric, &nd)
+  t.assert_eq_u64(ric.to_u64, 1, "shallow metal hit ricochets")
+  t.assert(nd.y > 0.1.to_f32 and va > 350.0.to_f32, "ricochet reflects upward with 72% velocity")
+
+  fp16: StaticArray[U16, 4] = [0x3C00, 0x3C00, 0x3C00, 0x3C00] # 1.0 in IEEE fp16
+  rgba = StaticArray[U8, 4].zero()
+  osmium_h_tonemap_fp16_rgba_to_srgb8(&fp16[0], 1, 1.0.to_f32, &rgba[0])
+  t.assert(rgba[0] > 200 and rgba[0] < 250 and rgba[3] == 255, "ACES FP16 1.0 -> sRGB byte in range")
+
+  parts = StaticArray[OsmiumActiveParticle2D, 2].zero()
+  parts[0].lifetime = 0.1.to_f32
+  parts[1].lifetime = 1.0.to_f32
+  parts[1].vy = 10.0.to_f32
+  alive = osmium_h_particles_step_2d(&parts[0], 2, -10.0.to_f32, 0.2.to_f32)
+  t.assert_eq_u64(alive.to_u64, 1, "expired particle compacted away")
+  t.assert(osm_fabsf(parts[0].vy - 8.0.to_f32) < 0.01.to_f32, "surviving particle integrated gravity")
+end
+
+@[nogc]
+def test_voxel_sample_single_block(ctx: Ptr[Void]?, x: I32, y: I32, z: I32) -> U16
+  _ = ctx
+  if x == 3 and y == 0 and z == 0 return 7 end
+  0
+end
+
+def test_render_2d_and_sampler_kernels() -> Void
+  # 1. 2D lighting UBO packer
+  l2d = StaticArray[OsmiumRenderPointLight2D, 2].zero()
+  l2d[0] = OsmiumRenderPointLight2D { x: 1.5.to_f32, y: -2.0.to_f32, radius: 6.0.to_f32, intensity: 1.25.to_f32, r: 1.0.to_f32, g: 0.5.to_f32, b: 0.25.to_f32, falloff: 2.0.to_f32 }
+  l2d[1] = OsmiumRenderPointLight2D { x: -4.0.to_f32, y: 3.0.to_f32, radius: 4.0.to_f32, intensity: 0.8.to_f32, r: 0.2.to_f32, g: 0.9.to_f32, b: 1.0.to_f32, falloff: 1.5.to_f32 }
+  ubo = StaticArray[F32, 264].zero()
+  osmium_h_pack_lighting_2d(255, 128, 0, 0.5.to_f32, 1, &l2d[0], 2, &ubo[0])
+  t.assert(osm_fabsf(ubo[0] - 1.0.to_f32) < 0.01.to_f32 and osm_fabsf(ubo[3] - 0.5.to_f32) < 0.01.to_f32, "ambient RGB & intensity packed")
+  t.assert(ubo[4] == 1.0.to_f32 and ubo[5] == 2.0.to_f32, "lighting enabled & count=2 packed")
+  t.assert(osm_fabsf(ubo[8] - 1.5.to_f32) < 0.001.to_f32 and osm_fabsf(ubo[136] - 1.0.to_f32) < 0.001.to_f32, "light 0 pos & color packed")
+
+  # 2. Sprite run-length batching & copy
+  spr = StaticArray[OsmiumSortedDrawSprite, 5].zero()
+  spr[0].texture_id = 1
+  spr[1].texture_id = 1
+  spr[2].texture_id = 3
+  spr[3].texture_id = 2
+  spr[4].texture_id = 2
+  spr[2].gpu.pos_x = 42.0.to_f32
+  t.assert_eq_u64(osmium_h_count_sprite_batches(&spr[0], 5).to_u64, 3, "5 sprites across 3 texture runs -> 3 draw calls")
+  batches = StaticArray[OsmiumSpriteBatch2D, 4].zero()
+  nb = osmium_h_coalesce_sprite_batches(&spr[0], 5, &batches[0], 4)
+  t.assert_eq_u64(nb.to_u64, 3, "coalesce returns 3 batches")
+  t.assert_eq_u64(batches[0].count.to_u64, 2, "batch 0 has 2 sprites")
+  t.assert_eq_u64(batches[1].texture_id.to_u64, 3, "batch 1 has texture 3")
+  dst_gpu = StaticArray[OsmiumGpuSpriteInstance, 5].zero()
+  osmium_h_copy_sprite_instances(&spr[0], 5, &dst_gpu[0])
+  t.assert(osm_fabsf(dst_gpu[2].pos_x - 42.0.to_f32) < 0.001.to_f32, "SSBO sprite instance copied")
+
+  # 3. Pixel-art viewport & mip/VRAM/sampler hash
+  ox: I32 = 0
+  oy: I32 = 0
+  dw: U32 = 0
+  dh: U32 = 0
+  osmium_h_compute_integer_viewport(1920, 1080, 320, 180, &ox, &oy, &dw, &dh)
+  t.assert_eq_u64(dw.to_u64, 1920, "320x180 scales 6x to 1920")
+  t.assert_eq_u64(dh.to_u64, 1080, "320x180 scales 6x to 1080")
+  t.assert_eq_u64(osmium_h_compute_mip_levels(256, 256, 1).to_u64, 9, "256x256 has 9 mip levels")
+  t.assert(osmium_h_estimate_tex_vram_bytes(256, 256, 9) > 300000, "256x256 mip chain VRAM > 300KB")
+  h1 = osmium_h_hash_sampler_cfg(2, 0, 0.0.to_f32, 0.0.to_f32, 16.0.to_f32)
+  h2 = osmium_h_hash_sampler_cfg(4, 1, 0.0.to_f32, 0.0.to_f32, 16.0.to_f32)
+  t.assert(h1 != h2 and h1 != 0, "distinct sampler configs produce distinct hashes")
+
+  # 4. Built-in 5x7 font atlas (128x48 RGBA8)
+  font = StaticArray[U8, 24576].zero()
+  osmium_h_build_builtin_font_rgba8(&font[0])
+  # Glyph '!' is gi=1 -> cell_x=8, cell_y=0; row 0 has 0x04 -> col 2 -> px=11, py=1
+  idx_bang = (1 * 128 + 11) * 4
+  t.assert_eq_u64(font[idx_bang + 0].to_u64, 255, "font glyph '!' top pixel lit")
+  t.assert_eq_u64(font[0].to_u64, 0, "font glyph ' ' (space) is transparent")
+end
+
+def test_voxel_dda_greedy_mesh_and_rle() -> Void
+  # 1. Amanatides-Woo 3D DDA raycast hits block at (3,0,0) from (0.5, 0.5, 0.5) along +X
+  hit = OsmiumVoxelHit.zero()
+  ok = osmium_h_voxel_raycast(0.5, 0.5, 0.5, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 10.0.to_f32, 1.0.to_f32, &test_voxel_sample_single_block, nil, &hit)
+  t.assert_eq_u64(ok.to_u64, 1, "DDA raycast hits solid voxel")
+  t.assert_eq_u64(hit.bx.to_u64, 3, "hit bx == 3")
+  t.assert_eq_u64(hit.place_x.to_u64, 2, "placement x == 2")
+  t.assert_eq_u64(hit.block_id.to_u64, 7, "hit block_id == 7")
+  t.assert(hit.normal.x < -0.5.to_f32, "hit face normal points -X")
+
+  # 2. Greedy chunk mesher merges a 4x1x4 flat slab into 6 quads (24 verts, 36 indices)
+  padded = StaticArray[U16, 5832].zero()
+  trans = StaticArray[U8, 256].zero()
+  lx: I32 = 0
+  while lx < 4
+    lz: I32 = 0
+    while lz < 4
+      pidx = ((lx + 1) + (lz + 1) * 18 + (0 + 1) * 324).to_usize
+      padded[pidx] = 1
+      lz = lz + 1
+    end
+    lx = lx + 1
+  end
+  vc: U32 = 0
+  ic: U32 = 0
+  _ = osmium_h_voxel_greedy_mesh_chunk(&padded[0], &trans[0], 1.0.to_f32, 0, nil, 0, nil, 0, &vc, &ic)
+  t.assert_eq_u64(vc.to_u64, 24, "greedy mesher collapses 4x1x4 slab to 6 faces (24 verts)")
+  t.assert_eq_u64(ic.to_u64, 36, "greedy mesher emits 12 triangles (36 indices)")
+
+  verts = StaticArray[OsmiumVertex3D, 32].zero()
+  inds = StaticArray[U32, 48].zero()
+  vc2: U32 = 0
+  ic2: U32 = 0
+  okm = osmium_h_voxel_greedy_mesh_chunk(&padded[0], &trans[0], 1.0.to_f32, 0, &verts[0], 32, &inds[0], 48, &vc2, &ic2)
+  t.assert_eq_u64(okm.to_u64, 1, "greedy mesh fill succeeds")
+  t.assert_eq_u64(vc2.to_u64, 24, "greedy mesh fill wrote 24 verts")
+
+  # 3. 256x4 AO palette generator & RLE roundtrip
+  cols = StaticArray[U8, 1024].zero()
+  cols[4] = 200
+  cols[5] = 100
+  cols[6] = 50
+  cols[7] = 255
+  pal = StaticArray[U8, 4096].zero()
+  osmium_h_voxel_build_palette_rgba8(&cols[0], 0.5.to_f32, &pal[0])
+  t.assert_eq_u64(pal[4].to_u64, 200, "AO row 0 keeps full red")
+  t.assert(pal[3 * 256 * 4 + 4] < 130, "AO row 3 darkens red")
+
+  raw_blk = StaticArray[U16, 16].zero()
+  raw_blk[0] = 3
+  raw_blk[1] = 3
+  raw_blk[2] = 3
+  raw_blk[5] = 9
+  rle = StaticArray[U32, 16].zero()
+  rc = osmium_h_voxel_rle_encode(&raw_blk[0], 16, &rle[0])
+  t.assert_eq_u64(rc.to_u64, 4, "4 RLE runs for [3,3,3,0,0,9,0..0]")
+  dec_blk = StaticArray[U16, 16].zero()
+  sol = osmium_h_voxel_rle_decode(&rle[0], rc, &dec_blk[0], 16)
+  t.assert_eq_u64(sol.to_u64, 4, "decoded 4 solid blocks")
+  t.assert_eq_u64(dec_blk[5].to_u64, 9, "decoded block[5] == 9")
+end
+
+def test_stateful_h_handles_instancer_nav_contacts_oatlas() -> Void
+  # 1. Stateful MeshInstancer3D handle
+  inst = osmium_h_instancer_create()
+  t.assert(inst != nil, "instancer created")
+  gdesc = OsmiumInstancerGroupDesc {
+    mesh_id: 10, lod1_mesh_id: 11, lod1_distance: 50.0.to_f32, max_draw_distance: 200.0.to_f32,
+    cast_shadows: 1, double_sided: 0, frustum_cull: 0, reserved: StaticArray[U8, 5].zero()
+  }
+  gid = osmium_h_instancer_create_group(inst, &gdesc)
+  t.assert(gid > 0, "instancer group created")
+  items = StaticArray[OsmiumInstanceTransform3D, 2].zero()
+  items[0].position = OsmiumVec3d { x: 0.0, y: 0.0, z: -10.0 }
+  items[0].rotation = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  items[0].scale = OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+  items[1].position = OsmiumVec3d { x: 0.0, y: 0.0, z: -80.0 }
+  items[1].rotation = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  items[1].scale = OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+  t.assert_eq_u64(osmium_h_instancer_set_instances(inst, gid, &items[0], 2).to_u64, 1, "set 2 instances")
+  cam = OsmiumCamera3D.zero()
+  cam.fov_y_deg = 60.0.to_f32
+  objs_ptr: Ptr[OsmiumGpuObject3D]? = nil
+  obj_cnt: U32 = 0
+  bat_ptr: Ptr[OsmiumInstancedBatch3D]? = nil
+  bat_cnt: U32 = 0
+  osmium_h_instancer_build_batches(inst, &cam, nil, 0, &objs_ptr, &obj_cnt, &bat_ptr, &bat_cnt)
+  t.assert_eq_u64(obj_cnt.to_u64, 2, "both instances visible")
+  t.assert_eq_u64(bat_cnt.to_u64, 2, "split into LOD0 + LOD1 batches")
+  osmium_h_instancer_destroy(inst)
+
+  # 2. Stateful NavSystem3D handle
+  nav = osmium_h_nav_create()
+  t.assert(nav != nil, "nav handle created")
+  ncfg = OsmiumNavConfig3D {
+    min_x: -8.0.to_f32, min_z: -8.0.to_f32, max_x: 8.0.to_f32, max_z: 8.0.to_f32,
+    cell_size: 1.0.to_f32, agent_radius: 0.4.to_f32, agent_height: 1.8.to_f32,
+    max_step_height: 1.0.to_f32, max_slope_deg: 45.0.to_f32,
+    include_voxels: 0, include_physics: 0, reserved: [0, 0]
+  }
+  t.assert_eq_u64(osmium_h_nav_configure(nav, &ncfg).to_u64, 1, "nav configured")
+  t.assert_eq_u64(osmium_h_nav_bake(nav, nil, nil, nil, 1).to_u64, 1, "nav baked open ground")
+  pts = StaticArray[OsmiumVec3d, 32].zero()
+  sp = OsmiumVec3d { x: -4.0, y: 0.0, z: -4.0 }
+  gp = OsmiumVec3d { x: 4.0, y: 0.0, z: 4.0 }
+  plen = osmium_h_nav_query_path(nav, &sp, &gp, &pts[0], 32)
+  t.assert(plen >= 2, "nav path found across open ground")
+  t.assert_eq_u64(osmium_h_nav_build_flow(nav, 4.0.to_f32, 4.0.to_f32).to_u64, 1, "nav flow field built")
+  fdir = OsmiumVec2.zero()
+  t.assert_eq_u64(osmium_h_nav_sample_flow(nav, -4.0.to_f32, -4.0.to_f32, &fdir).to_u64, 1, "nav flow sampled")
+  t.assert(fdir.x > 0.0.to_f32 and fdir.y > 0.0.to_f32, "flow points toward (+4,+4)")
+  osmium_h_nav_destroy(nav)
+
+  # 3. Stateful 2D Physics Contact Enter/Exit Diff Tracker
+  ct = osmium_h_phys2d_contacts_create()
+  t.assert(ct != nil, "contact tracker created")
+  rc = StaticArray[OsmiumContact2D, 1].zero()
+  rc[0] = OsmiumContact2D { entity_a: 1, entity_b: 2, nx: 0.0.to_f32, ny: 1.0.to_f32, depth: 0.2.to_f32, is_trigger: 0, pad: [0, 0, 0] }
+  evts = StaticArray[OsmiumCollisionEvent2D, 4].zero()
+  n1 = osmium_h_phys2d_contacts_diff(ct, &rc[0], 1, &evts[0], 4)
+  t.assert_eq_u64(n1.to_u64, 1, "frame 1 emits 1 enter event")
+  t.assert_eq_u64(evts[0].is_exit.to_u64, 0, "frame 1 is enter")
+  n2 = osmium_h_phys2d_contacts_diff(ct, &rc[0], 1, &evts[0], 4)
+  t.assert_eq_u64(n2.to_u64, 0, "frame 2 ongoing contact emits 0 new events")
+  n3 = osmium_h_phys2d_contacts_diff(ct, nil, 0, &evts[0], 4)
+  t.assert_eq_u64(n3.to_u64, 1, "frame 3 separation emits 1 exit event")
+  t.assert_eq_u64(evts[0].is_exit.to_u64, 1, "frame 3 is exit")
+  osmium_h_phys2d_contacts_destroy(ct)
+
+  # 4. .oatlas binary header & region parser
+  # 1x1 pixel (4 bytes) + 1 region ("hero", 4 bytes + 24 bytes = 32 bytes) -> total 56 bytes
+  oatl = StaticArray[U8, 56].zero()
+  oatl[0] = 79; oatl[1] = 65; oatl[2] = 84; oatl[3] = 76 # "OATL"
+  oatl[4] = 1   # version=1
+  oatl[8] = 1   # w=1
+  oatl[12] = 1  # h=1
+  oatl[16] = 1  # region_count=1
+  oatl[20] = 255; oatl[21] = 128; oatl[22] = 64; oatl[23] = 255
+  oatl[24] = 4  # name_len=4
+  oatl[28] = 104; oatl[29] = 101; oatl[30] = 114; oatl[31] = 111 # "hero"
+  oatl[48] = 16 # px_w=16
+  oatl[52] = 32 # px_h=32
+  aw: U32 = 0; ah: U32 = 0; arc: U32 = 0; acur: Usize = 0
+  t.assert_eq_u64(osmium_h_oatlas_parse_header(&oatl[0], 56, &aw, &ah, &arc, &acur).to_u64, 1, "oatlas header parsed")
+  t.assert_eq_u64(arc.to_u64, 1, "1 region")
+  nptr: Ptr[U8]? = nil; nlen: U32 = 0; ru: F32 = 0.0.to_f32; rv: F32 = 0.0.to_f32; rw: F32 = 0.0.to_f32; rh: F32 = 0.0.to_f32; pw: U32 = 0; ph: U32 = 0
+  t.assert_eq_u64(osmium_h_oatlas_read_region(&oatl[0], 56, &acur, &nptr, &nlen, &ru, &rv, &rw, &rh, &pw, &ph).to_u64, 1, "oatlas region parsed")
+  t.assert_eq_u64(nlen.to_u64, 4, "region name len == 4")
+  t.assert_eq_u64(pw.to_u64, 16, "region px_w == 16")
+  t.assert_eq_u64(ph.to_u64, 32, "region px_h == 32")
+end
+
+extern "C" def het_remove(path: Ptr[U8]) -> I32 = "remove"
+
+def test_native_script_shadow_copy_and_dynlib() -> Void
+  # Shadow-copy file IO + dynlib rejection of invalid binary & shadow load lifecycle
+  hdr: StaticArray[U8, 32] = [
+    79, 82, 83, 67, 3, 0, 0, 0,
+    12, 16, 24, 255, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 128, 63,
+    0, 0, 0, 0, 0, 0, 0, 0
+  ]
+  bad_so = "/tmp/osmium_unit_bad_script.hot.1.so"
+  t.assert_eq_i64(osmium_h_write_file_bytes(bad_so.cstr, &hdr[0], 32).to_i64, 1, "wrote shadow file bytes")
+  rb_ptr: Ptr[U8]? = nil
+  rb_len: Usize = 0
+  t.assert_eq_i64(osmium_h_read_file_bytes(bad_so.cstr, &rb_ptr, &rb_len).to_i64, 1, "read back shadow file")
+  t.assert_eq_u64(rb_len.to_u64, 32, "shadow file byte count exact")
+  if rb_ptr != nil
+    rp: Ptr[U8] = rb_ptr
+    t.assert_eq_u64(rp[0].to_u64, 79, "shadow file byte 0 matches")
+    t.assert_eq_u64(rp[4].to_u64, 3, "shadow file byte 4 matches")
+    osmium_h_png_free(rb_ptr)
+  end
+  t.assert(osmium_dynlib_open(bad_so.cstr) == nil, "dynlib rejects non-shared-object shadow file cleanly")
+  _ = het_remove(bad_so.cstr)
+
+  # Shadow-copy a real system shared object (/lib/x86_64-linux-gnu/libm.so.6) if present and dlopen the shadow copy
+  sys_libm = "/lib/x86_64-linux-gnu/libm.so.6"
+  lm_ptr: Ptr[U8]? = nil
+  lm_len: Usize = 0
+  if osmium_h_read_file_bytes(sys_libm.cstr, &lm_ptr, &lm_len) == 1 and lm_ptr != nil and lm_len > 0
+    sh_so = "/tmp/osmium_unit_libm.hot.1.so"
+    t.assert_eq_i64(osmium_h_write_file_bytes(sh_so.cstr, lm_ptr, lm_len).to_i64, 1, "wrote shadow copy of shared object")
+    osmium_h_png_free(lm_ptr)
+    sh_lib = osmium_dynlib_open(sh_so.cstr)
+    t.assert(sh_lib != nil, "opened shadow-copied shared object")
+    if sh_lib != nil
+      cos_sym = osmium_dynlib_symbol(sh_lib, "cos".cstr)
+      t.assert(cos_sym != nil, "resolved symbol from shadow-copied shared object")
+      osmium_dynlib_close(sh_lib)
+    end
+    _ = het_remove(sh_so.cstr)
+  end
+end

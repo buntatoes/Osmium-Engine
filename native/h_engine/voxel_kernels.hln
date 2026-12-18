@@ -1,0 +1,1719 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Voxel Amanatides-Woo 3D DDA raycast, 16x16x16 greedy chunk
+# mesher with cardinal 4-neighbor AO, 256x4 AO palette builder, and .ovox RLE
+# chunk codec in pure @[nogc] H.
+
+import "math_3d"
+
+extern "C" def vox_sqrtf(x: F32) -> F32 = "sqrtf"
+extern "C" def vox_floor(x: F64) -> F64 = "floor"
+extern "C" def vox_fabs(x: F64) -> F64 = "fabs"
+extern "C" def vox_llroundf(x: F32) -> I64 = "llroundf"
+
+@[repr(C)]
+struct OsmiumVoxelHit
+  bx: I32
+  by: I32
+  bz: I32
+  place_x: I32
+  place_y: I32
+  place_z: I32
+  normal: OsmiumVec3
+  distance: F32
+  block_id: U16
+  hit: U8
+  reserved: U8
+end
+
+static_assert(sizeof[OsmiumVoxelHit]() == 44, "OsmiumVoxelHit must be 44 bytes")
+
+type VoxelSampleSolidFn = @[nogc] Fn(Ptr[Void]?, I32, I32, I32) -> U16
+
+# ── Amanatides-Woo 3D DDA Voxel Raycast ────────────────────────────────────────
+@[export("osmium_h_voxel_raycast")]
+@[nogc]
+def osmium_h_voxel_raycast(
+  origin_x: F64,
+  origin_y: F64,
+  origin_z: F64,
+  dir_x: F32,
+  dir_y: F32,
+  dir_z: F32,
+  max_dist: F32,
+  voxel_size: F32,
+  sample_solid_fn: VoxelSampleSolidFn,
+  user_ctx: Ptr[Void]?,
+  out_hit_opt: Ptr[OsmiumVoxelHit]?
+) -> U8
+  if out_hit_opt == nil return 0 end
+  out_hit: Ptr[OsmiumVoxelHit] = out_hit_opt
+  out_hit[0] = OsmiumVoxelHit {
+    bx: 0, by: 0, bz: 0, place_x: 0, place_y: 0, place_z: 0,
+    normal: OsmiumVec3 { x: 0.0, y: 0.0, z: 0.0 },
+    distance: 0.0, block_id: 0, hit: 0, reserved: 0
+  }
+
+  len = vox_sqrtf(dir_x * dir_x + dir_y * dir_y + dir_z * dir_z)
+  if len < 0.000001 or max_dist <= 0.0 or voxel_size <= 0.0 return 0 end
+  dx = dir_x / len
+  dy = dir_y / len
+  dz = dir_z / len
+  inv_vs = 1.0 / voxel_size.to_f64
+
+  ox = origin_x * inv_vs
+  oy = origin_y * inv_vs
+  oz = origin_z * inv_vs
+  x: I32 = vox_floor(ox).to_i32
+  y: I32 = vox_floor(oy).to_i32
+  z: I32 = vox_floor(oz).to_i32
+
+  step_x: I32 = -1
+  if dx >= 0.0 step_x = 1 end
+  step_y: I32 = -1
+  if dy >= 0.0 step_y = 1 end
+  step_z: I32 = -1
+  if dz >= 0.0 step_z = 1 end
+
+  adx = vox_fabs(dx.to_f64)
+  ady = vox_fabs(dy.to_f64)
+  adz = vox_fabs(dz.to_f64)
+
+  vox_inf: F64 = 1000000000000000000000000000000.0
+  t_delta_x: F64 = vox_inf
+  if adx > 0.0000001 t_delta_x = vox_fabs(1.0 / dx.to_f64) end
+  t_delta_y: F64 = vox_inf
+  if ady > 0.0000001 t_delta_y = vox_fabs(1.0 / dy.to_f64) end
+  t_delta_z: F64 = vox_inf
+  if adz > 0.0000001 t_delta_z = vox_fabs(1.0 / dz.to_f64) end
+
+  t_max_x: F64 = vox_inf
+  if adx > 0.0000001
+    dist_x: F64 = ox - x.to_f64
+    if dx > 0.0 dist_x = (x + 1).to_f64 - ox end
+    t_max_x = dist_x * t_delta_x
+  end
+  t_max_y: F64 = vox_inf
+  if ady > 0.0000001
+    dist_y: F64 = oy - y.to_f64
+    if dy > 0.0 dist_y = (y + 1).to_f64 - oy end
+    t_max_y = dist_y * t_delta_y
+  end
+  t_max_z: F64 = vox_inf
+  if adz > 0.0000001
+    dist_z: F64 = oz - z.to_f64
+    if dz > 0.0 dist_z = (z + 1).to_f64 - oz end
+    t_max_z = dist_z * t_delta_z
+  end
+
+  max_voxel_t = max_dist.to_f64 * inv_vs
+  t: F64 = 0.0
+  prev_x = x
+  prev_y = y
+  prev_z = z
+  last_nx: F32 = 0.0
+  last_ny: F32 = 1.0
+  last_nz: F32 = 0.0
+
+  iter: I32 = 0
+  while iter < 2048 and t <= max_voxel_t
+    bid = sample_solid_fn(user_ctx, x, y, z)
+    if bid != 0
+      out_hit.bx = x
+      out_hit.by = y
+      out_hit.bz = z
+      out_hit.place_x = prev_x
+      out_hit.place_y = prev_y
+      out_hit.place_z = prev_z
+      out_hit.normal = OsmiumVec3 { x: last_nx, y: last_ny, z: last_nz }
+      out_hit.distance = (t * voxel_size.to_f64).to_f32
+      out_hit.block_id = bid
+      out_hit.hit = 1
+      return 1
+    end
+    prev_x = x
+    prev_y = y
+    prev_z = z
+    if t_max_x < t_max_y and t_max_x < t_max_z
+      t = t_max_x
+      t_max_x = t_max_x + t_delta_x
+      x = x + step_x
+      last_nx = (-step_x).to_f32
+      last_ny = 0.0
+      last_nz = 0.0
+    elsif t_max_y < t_max_z
+      t = t_max_y
+      t_max_y = t_max_y + t_delta_y
+      y = y + step_y
+      last_nx = 0.0
+      last_ny = (-step_y).to_f32
+      last_nz = 0.0
+    else
+      t = t_max_z
+      t_max_z = t_max_z + t_delta_z
+      z = z + step_z
+      last_nx = 0.0
+      last_ny = 0.0
+      last_nz = (-step_z).to_f32
+    end
+    iter = iter + 1
+  end
+  0
+end
+
+# ── 16x16x16 Greedy Voxel Chunk Mesher (from 18x18x18 padded block volume) ─────
+# Index in 18x18x18 padded grid: (lx+1) + (lz+1)*18 + (ly+1)*324 where lx,ly,lz in [-1..16]
+@[nogc]
+def vox_pad_idx(lx: I32, ly: I32, lz: I32) -> Usize
+  ((lx + 1) + (lz + 1) * 18 + (ly + 1) * 324).to_usize
+end
+
+@[nogc]
+def vox_is_occ(padded: Ptr[U16], transparent: Ptr[U8], lx: I32, ly: I32, lz: I32) -> U32
+  b = padded[vox_pad_idx(lx, ly, lz)]
+  if b != 0 and transparent[(b & 255).to_usize] == 0
+    return 1
+  end
+  0
+end
+
+@[export("osmium_h_voxel_greedy_mesh_chunk")]
+@[nogc]
+def osmium_h_voxel_greedy_mesh_chunk(
+  padded_opt: Ptr[U16]?,
+  transparent_opt: Ptr[U8]?,
+  voxel_size: F32,
+  enable_ao: U8,
+  out_verts_opt: Ptr[OsmiumVertex3D]?,
+  max_verts: U32,
+  out_indices_opt: Ptr[U32]?,
+  max_indices: U32,
+  out_vert_count_opt: Ptr[U32]?,
+  out_index_count_opt: Ptr[U32]?
+) -> U8
+  if padded_opt == nil or transparent_opt == nil or out_vert_count_opt == nil or out_index_count_opt == nil
+    return 0
+  end
+  padded: Ptr[U16] = padded_opt
+  transparent: Ptr[U8] = transparent_opt
+  out_vcount: Ptr[U32] = out_vert_count_opt
+  out_icount: Ptr[U32] = out_index_count_opt
+
+  vcount: U32 = 0
+  icount: U32 = 0
+  mask = StaticArray[U32, 256].zero()
+
+  d: I32 = 0
+  while d < 3
+    u = (d + 1) % 3
+    v = (d + 2) % 3
+
+    dir_idx: I32 = 0
+    while dir_idx < 2
+      sign: I32 = -1
+      if dir_idx == 0 sign = 1 end
+      q = StaticArray[I32, 3].zero()
+      q[d.to_usize] = sign
+      normal = OsmiumVec3 { x: q[0].to_f32, y: q[1].to_f32, z: q[2].to_f32 }
+
+      du = StaticArray[I32, 3].zero()
+      du[u.to_usize] = 1
+      dv = StaticArray[I32, 3].zero()
+      dv[v.to_usize] = 1
+
+      slice: I32 = 0
+      while slice < 16
+        # Build 16x16 visibility & AO mask
+        j: I32 = 0
+        while j < 16
+          i: I32 = 0
+          while i < 16
+            c = StaticArray[I32, 3].zero()
+            c[d.to_usize] = slice
+            c[u.to_usize] = i
+            c[v.to_usize] = j
+            cur = padded[vox_pad_idx(c[0], c[1], c[2])]
+            mi = (j * 16 + i).to_usize
+            if cur == 0
+              mask[mi] = 0
+            else
+              nx = c[0] + q[0]
+              ny = c[1] + q[1]
+              nz = c[2] + q[2]
+              nb = padded[vox_pad_idx(nx, ny, nz)]
+              visible = (nb == 0) or (transparent[(nb & 255).to_usize] != 0 and nb != cur)
+              if !visible
+                mask[mi] = 0
+              else
+                ao: U32 = 0
+                if enable_ao != 0
+                  occ = vox_is_occ(padded, transparent, nx + du[0], ny + du[1], nz + du[2]) + vox_is_occ(padded, transparent, nx - du[0], ny - du[1], nz - du[2]) + vox_is_occ(padded, transparent, nx + dv[0], ny + dv[1], nz + dv[2]) + vox_is_occ(padded, transparent, nx - dv[0], ny - dv[1], nz - dv[2])
+                  ao = occ
+                  if ao > 3 ao = 3 end
+                end
+                mask[mi] = cur.to_u32 | (ao << 16)
+              end
+            end
+            i = i + 1
+          end
+          j = j + 1
+        end
+
+        # Greedy 2D rectangle merging across the 16x16 slice
+        mj: I32 = 0
+        while mj < 16
+          mi_x: I32 = 0
+          while mi_x < 16
+            cell = mask[(mj * 16 + mi_x).to_usize]
+            if cell == 0
+              mi_x = mi_x + 1
+            else
+              w: I32 = 1
+              while mi_x + w < 16 and mask[(mj * 16 + mi_x + w).to_usize] == cell
+                w = w + 1
+              end
+              h: I32 = 1
+              done: Bool = false
+              while mj + h < 16 and !done
+                k: I32 = 0
+                while k < w
+                  if mask[((mj + h) * 16 + mi_x + k).to_usize] != cell
+                    done = true
+                    break
+                  end
+                  k = k + 1
+                end
+                if !done h = h + 1 end
+              end
+
+              # Clear merged cells
+              y0: I32 = 0
+              while y0 < h
+                x0: I32 = 0
+                while x0 < w
+                  mask[((mj + y0) * 16 + mi_x + x0).to_usize] = 0
+                  x0 = x0 + 1
+                end
+                y0 = y0 + 1
+              end
+
+              bid = cell & 0xFFFF
+              ao = (cell >> 16) & 3
+              pal_u = ((bid & 255).to_f32 + 0.5) / 256.0
+              pal_v = (ao.to_f32 + 0.5) / 4.0
+
+              p = StaticArray[I32, 3].zero()
+              p[d.to_usize] = slice
+              if sign > 0 p[d.to_usize] = slice + 1 end
+              p[u.to_usize] = mi_x
+              p[v.to_usize] = mj
+
+              du_v = StaticArray[I32, 3].zero()
+              du_v[u.to_usize] = w
+              dv_v = StaticArray[I32, 3].zero()
+              dv_v[v.to_usize] = h
+
+              v0 = OsmiumVec3 { x: p[0].to_f32 * voxel_size, y: p[1].to_f32 * voxel_size, z: p[2].to_f32 * voxel_size }
+              v1 = OsmiumVec3 { x: (p[0] + du_v[0]).to_f32 * voxel_size, y: (p[1] + du_v[1]).to_f32 * voxel_size, z: (p[2] + du_v[2]).to_f32 * voxel_size }
+              v2 = OsmiumVec3 { x: (p[0] + du_v[0] + dv_v[0]).to_f32 * voxel_size, y: (p[1] + du_v[1] + dv_v[1]).to_f32 * voxel_size, z: (p[2] + du_v[2] + dv_v[2]).to_f32 * voxel_size }
+              v3 = OsmiumVec3 { x: (p[0] + dv_v[0]).to_f32 * voxel_size, y: (p[1] + dv_v[1]).to_f32 * voxel_size, z: (p[2] + dv_v[2]).to_f32 * voxel_size }
+
+              tx = v1.x - v0.x
+              ty = v1.y - v0.y
+              tz = v1.z - v0.z
+              tlen = vox_sqrtf(tx * tx + ty * ty + tz * tz)
+              if tlen > 0.000001
+                tx = tx / tlen
+                ty = ty / tlen
+                tz = tz / tlen
+              else
+                tx = 1.0
+                ty = 0.0
+                tz = 0.0
+              end
+              tan4 = OsmiumVec4 { x: tx, y: ty, z: tz, w: 1.0 }
+
+              if out_verts_opt != nil and out_indices_opt != nil and vcount + 4 <= max_verts and icount + 6 <= max_indices
+                ov: Ptr[OsmiumVertex3D] = out_verts_opt
+                oi: Ptr[U32] = out_indices_opt
+                vb = vcount
+                z4 = StaticArray[U16, 4].zero()
+                ov[(vb + 0).to_usize] = OsmiumVertex3D { pos: v0, normal: normal, tangent: tan4, u: pal_u, v: pal_v, joints: z4, weights: z4 }
+                ov[(vb + 1).to_usize] = OsmiumVertex3D { pos: v1, normal: normal, tangent: tan4, u: pal_u, v: pal_v, joints: z4, weights: z4 }
+                ov[(vb + 2).to_usize] = OsmiumVertex3D { pos: v2, normal: normal, tangent: tan4, u: pal_u, v: pal_v, joints: z4, weights: z4 }
+                ov[(vb + 3).to_usize] = OsmiumVertex3D { pos: v3, normal: normal, tangent: tan4, u: pal_u, v: pal_v, joints: z4, weights: z4 }
+                if sign > 0
+                  oi[(icount + 0).to_usize] = vb + 0
+                  oi[(icount + 1).to_usize] = vb + 1
+                  oi[(icount + 2).to_usize] = vb + 2
+                  oi[(icount + 3).to_usize] = vb + 0
+                  oi[(icount + 4).to_usize] = vb + 2
+                  oi[(icount + 5).to_usize] = vb + 3
+                else
+                  oi[(icount + 0).to_usize] = vb + 0
+                  oi[(icount + 1).to_usize] = vb + 2
+                  oi[(icount + 2).to_usize] = vb + 1
+                  oi[(icount + 3).to_usize] = vb + 0
+                  oi[(icount + 4).to_usize] = vb + 3
+                  oi[(icount + 5).to_usize] = vb + 2
+                end
+              end
+              vcount = vcount + 4
+              icount = icount + 6
+              mi_x = mi_x + w
+            end
+          end
+          mj = mj + 1
+        end
+        slice = slice + 1
+      end
+      dir_idx = dir_idx + 1
+    end
+    d = d + 1
+  end
+
+  out_vcount[0] = vcount
+  out_icount[0] = icount
+  if out_verts_opt != nil and out_indices_opt != nil and (vcount > max_verts or icount > max_indices)
+    return 0
+  end
+  1
+end
+
+# ── Voxel 256x4 AO-Shaded Palette Texture Generator ────────────────────────────
+@[export("osmium_h_voxel_build_palette_rgba8")]
+@[nogc]
+def osmium_h_voxel_build_palette_rgba8(
+  block_colors_rgba_opt: Ptr[U8]?,
+  ao_strength: F32,
+  out_rgba_opt: Ptr[U8]?
+) -> Void
+  if block_colors_rgba_opt == nil or out_rgba_opt == nil return end
+  cols: Ptr[U8] = block_colors_rgba_opt
+  out: Ptr[U8] = out_rgba_opt
+  ao_levels: StaticArray[F32, 4] = [
+    1.0,
+    1.0 - ao_strength * 0.32,
+    1.0 - ao_strength * 0.62,
+    1.0 - ao_strength * 0.85
+  ]
+  row: U32 = 0
+  while row < 4
+    shade = ao_levels[row.to_usize]
+    if shade < 0.15 shade = 0.15 end
+    if shade > 1.0 shade = 1.0 end
+    col: U32 = 0
+    while col < 256
+      src = col.to_usize * 4
+      off = (row.to_usize * 256 + col.to_usize) * 4
+      cr = vox_llroundf(cols[src + 0].to_f32 * shade)
+      cg = vox_llroundf(cols[src + 1].to_f32 * shade)
+      cb = vox_llroundf(cols[src + 2].to_f32 * shade)
+      if cr < 0 cr = 0 end
+      if cr > 255 cr = 255 end
+      if cg < 0 cg = 0 end
+      if cg > 255 cg = 255 end
+      if cb < 0 cb = 0 end
+      if cb > 255 cb = 255 end
+      out[off + 0] = cr.to_u8
+      out[off + 1] = cg.to_u8
+      out[off + 2] = cb.to_u8
+      ca = cols[src + 3]
+      if ca > 0
+        out[off + 3] = ca
+      else
+        out[off + 3] = 255
+      end
+      col = col + 1
+    end
+    row = row + 1
+  end
+end
+
+# ── .ovox Chunk RLE Encode / Decode ────────────────────────────────────────────
+@[export("osmium_h_voxel_rle_encode")]
+@[nogc]
+def osmium_h_voxel_rle_encode(blocks_opt: Ptr[U16]?, count: U32, out_rle_opt: Ptr[U32]?) -> U32
+  if blocks_opt == nil or out_rle_opt == nil or count == 0 return 0 end
+  blocks: Ptr[U16] = blocks_opt
+  out_rle: Ptr[U32] = out_rle_opt
+  n: U32 = 0
+  i: U32 = 0
+  while i < count
+    bid = blocks[i.to_usize]
+    run: U32 = 1
+    while i + run < count and blocks[(i + run).to_usize] == bid and run < 65535
+      run = run + 1
+    end
+    out_rle[n.to_usize] = bid.to_u32 | (run << 16)
+    n = n + 1
+    i = i + run
+  end
+  n
+end
+
+@[export("osmium_h_voxel_rle_decode")]
+@[nogc]
+def osmium_h_voxel_rle_decode(rle_opt: Ptr[U32]?, rle_count: U32, out_blocks_opt: Ptr[U16]?, max_blocks: U32) -> U32
+  if out_blocks_opt == nil return 0 end
+  out: Ptr[U16] = out_blocks_opt
+  z: U32 = 0
+  while z < max_blocks
+    out[z.to_usize] = 0
+    z = z + 1
+  end
+  if rle_opt == nil or rle_count == 0 return 0 end
+  rle: Ptr[U32] = rle_opt
+  idx: U32 = 0
+  solid: U32 = 0
+  k: U32 = 0
+  while k < rle_count and idx < max_blocks
+    packed = rle[k.to_usize]
+    bid = (packed & 0xFFFF).to_u16
+    run = (packed >> 16) & 0xFFFF
+    r: U32 = 0
+    while r < run and idx < max_blocks
+      out[idx.to_usize] = bid
+      if bid != 0 solid = solid + 1 end
+      idx = idx + 1
+      r = r + 1
+    end
+    k = k + 1
+  end
+  solid
+end
+
+# ── Stateful VoxelWorld Handle (replaces native/cpp_engine/voxel_world.cpp) ────
+
+extern "C" def vox_malloc(sz: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def vox_calloc(nmemb: Usize, sz: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def vox_realloc(p: Ptr[U8]?, sz: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def vox_free(p: Ptr[U8]?) -> Void = "free"
+extern "C" def vox_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def vox_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8] = "memset"
+extern "C" def vox_memcmp(a: Ptr[U8], b: Ptr[U8], n: Usize) -> I32 = "memcmp"
+
+extern "C" def vox_hash2d(x: I32, z: I32, seed: U32) -> F32 = "osmium_h_voxel_hash2d"
+extern "C" def vox_fbm2d(x: F32, z: F32, seed: U32) -> F32 = "osmium_h_voxel_fbm2d"
+extern "C" def vox_jobs_pfor(js: Ptr[Void]?, count: U32, grain: U32, cb: Ptr[Void]?, user: Ptr[Void]?) -> Void = "osmium_h_jobs_parallel_for"
+extern "C" def vox_mesh_finalize(verts: Ptr[OsmiumVertex3D]?, vcount: U32, indices: Ptr[U32]?, icount: U32, out_min: Ptr[OsmiumVec3]?, out_max: Ptr[OsmiumVec3]?) -> Void = "osmium_h_mesh_finalize_bounds_and_tangents"
+extern "C" def vox_read_file_bytes(path_opt: Ptr[U8]?, out_buf: Ptr[Ptr[U8]?]?, out_len: Ptr[Usize]?) -> I32 = "osmium_h_read_file_bytes"
+extern "C" def vox_write_file_bytes(path_opt: Ptr[U8]?, data_opt: Ptr[U8]?, len: Usize) -> I32 = "osmium_h_write_file_bytes"
+extern "C" def vox_png_free(p: Ptr[U8]?) -> Void = "osmium_h_png_free"
+
+const vox_chunk_size: I32 = 16
+const vox_chunk_vol: U32 = 4096
+const vox_max_block_types: U32 = 256
+const vox_invalid_mesh_id: U32 = 0xFFFFFFFF
+
+@[repr(C)]
+struct OsmVoxelConfig
+  voxel_size: F32
+  render_distance_chunks: I32
+  max_chunks: U32
+  max_rebuilds_per_frame: U32
+  enable_physics: U8
+  enable_ao: U8
+  cast_shadows: U8
+  reserved: U8
+  ao_strength: F32
+end
+
+static_assert(sizeof[OsmVoxelConfig]() == 24, "OsmVoxelConfig must be 24 bytes")
+
+@[repr(C)]
+struct OsmVoxelBlockDef
+  color: OsmiumColorRgba8
+  emissive: OsmiumColorRgba8
+  metallic: F32
+  roughness: F32
+  solid: U8
+  transparent: U8
+  reserved: StaticArray[U8, 2]
+end
+
+static_assert(sizeof[OsmVoxelBlockDef]() == 20, "OsmVoxelBlockDef must be 20 bytes")
+
+@[repr(C)]
+struct OsmVoxelStats
+  loaded_chunks: U32
+  dirty_chunks: U32
+  total_solid_voxels: U32
+  mesh_triangles: U32
+  physics_chunks: U32
+  last_rebuild_count: U32
+end
+
+static_assert(sizeof[OsmVoxelStats]() == 24, "OsmVoxelStats must be 24 bytes")
+
+@[repr(C)]
+struct OsmVoxelBatch3D
+  mesh_id: U32
+  first_instance: U32
+  instance_count: U32
+  albedo_tex: U32
+  cast_shadows: U8
+  double_sided: U8
+  pad: StaticArray[U8, 2]
+end
+
+static_assert(sizeof[OsmVoxelBatch3D]() == 20, "OsmVoxelBatch3D must be 20 bytes")
+
+@[repr(C)]
+struct OsmVoxelBuiltChunk
+  cx: I32
+  cy: I32
+  cz: I32
+  mesh_id: U32
+  stable_id: U64
+  vertices: Ptr[OsmiumVertex3D]?
+  indices: Ptr[U32]?
+  vertex_count: U32
+  index_count: U32
+  aabb_min: OsmiumVec3
+  aabb_max: OsmiumVec3
+  has_physics_body: U8
+  enable_physics: U8
+  pad: StaticArray[U8, 6]
+end
+
+static_assert(sizeof[OsmVoxelBuiltChunk]() == 80, "OsmVoxelBuiltChunk must be 80 bytes")
+
+type VoxelRemovePhysFn = @[nogc] Fn(Ptr[Void]?, U64) -> Void
+type VoxelCommitChunkFn = @[nogc] Fn(Ptr[Void]?, Ptr[OsmVoxelBuiltChunk]) -> Void
+type VoxelUploadPaletteFn = @[nogc] Fn(Ptr[Void]?, Ptr[U8]) -> U32
+
+struct OsmVoxelChunk
+  cx: I32
+  cy: I32
+  cz: I32
+  solid_count: U32
+  stable_id: U64
+  mesh_id: U32
+  tri_count: U32
+  dirty: U8
+  has_physics_body: U8
+  blocks: StaticArray[U16, 4096]
+end
+
+struct OsmVoxelBuiltMesh
+  verts: Ptr[OsmiumVertex3D]?
+  vcount: U32
+  indices: Ptr[U32]?
+  icount: U32
+  aabb_min: OsmiumVec3
+  aabb_max: OsmiumVec3
+end
+
+struct OsmiumVoxelWorld
+  cfg: OsmVoxelConfig
+  blocks: StaticArray[OsmVoxelBlockDef, 256]
+  hash_slots: Ptr[Ptr[OsmVoxelChunk]?]?
+  hash_cap: Usize
+  chunk_list: Ptr[Ptr[OsmVoxelChunk]?]?
+  chunk_count: Usize
+  chunk_cap: Usize
+  next_chunk_stable_id: U64
+  last_rebuild_count: U32
+  palette_tex_id: U32
+  palette_dirty: U8
+  out_objs: Ptr[OsmiumGpuObject3D]?
+  out_objs_len: U32
+  out_objs_cap: U32
+  out_batches: Ptr[OsmVoxelBatch3D]?
+  out_batches_len: U32
+  out_batches_cap: U32
+end
+
+struct OsmVoxelRebuildCtx
+  world: Ptr[OsmiumVoxelWorld]
+  dirty_list: Ptr[Ptr[OsmVoxelChunk]]
+  built: Ptr[OsmVoxelBuiltMesh]
+  transparent_lut: StaticArray[U8, 256]
+end
+
+struct OsmVoxelByteBuf
+  data: Ptr[U8]?
+  len: Usize
+  cap: Usize
+end
+
+@[nogc]
+def vox_floor_div16(v: I32) -> I32
+  if v >= 0
+    return v / 16
+  end
+  -(((-v) + 15) / 16)
+end
+
+@[nogc]
+def vox_floor_mod16(v: I32) -> I32
+  (v.to_u32 & 15).to_i32
+end
+
+@[nogc]
+def vox_local_idx(lx: I32, ly: I32, lz: I32) -> Usize
+  ((ly << 8) | (lz << 4) | lx).to_usize
+end
+
+@[nogc]
+def vox_chunk_hash(cx: I32, cy: I32, cz: I32) -> U64
+  h = (cx.to_u32.to_u64 * 73856093) ^ (cy.to_u32.to_u64 * 19349663) ^ (cz.to_u32.to_u64 * 83492791)
+  h ^ (h >> 33)
+end
+
+@[nogc]
+def vox_hash_find(w: Ptr[OsmiumVoxelWorld], cx: I32, cy: I32, cz: I32) -> Ptr[OsmVoxelChunk]?
+  slots_opt = w.hash_slots
+  if slots_opt == nil or w.hash_cap == 0 return nil end
+  slots: Ptr[Ptr[OsmVoxelChunk]?] = slots_opt
+  mask = w.hash_cap - 1
+  idx = vox_chunk_hash(cx, cy, cz).to_usize & mask
+  while true
+    entry_opt = slots[idx]
+    if entry_opt == nil
+      return nil
+    end
+    entry: Ptr[OsmVoxelChunk] = entry_opt
+    if entry.cx == cx and entry.cy == cy and entry.cz == cz
+      return entry_opt
+    end
+    idx = (idx + 1) & mask
+  end
+  nil
+end
+
+@[nogc]
+def vox_hash_grow(w: Ptr[OsmiumVoxelWorld], new_cap: Usize) -> Bool
+  raw = vox_calloc(new_cap, sizeof[Ptr[OsmVoxelChunk]?]())
+  if raw == nil return false end
+  nslots = bitcast[Ptr[Ptr[OsmVoxelChunk]?]](raw)
+  mask = new_cap - 1
+  list_opt = w.chunk_list
+  if list_opt != nil
+    list: Ptr[Ptr[OsmVoxelChunk]?] = list_opt
+    i: Usize = 0
+    while i < w.chunk_count
+      ch_opt = list[i]
+      if ch_opt != nil
+        ch: Ptr[OsmVoxelChunk] = ch_opt
+        idx = vox_chunk_hash(ch.cx, ch.cy, ch.cz).to_usize & mask
+        while nslots[idx] != nil
+          idx = (idx + 1) & mask
+        end
+        nslots[idx] = ch_opt
+      end
+      i += 1
+    end
+  end
+  if w.hash_slots != nil
+    vox_free(bitcast[Ptr[U8]?](w.hash_slots))
+  end
+  w.hash_slots = nslots
+  w.hash_cap = new_cap
+  true
+end
+
+@[nogc]
+def vox_hash_insert(w: Ptr[OsmiumVoxelWorld], cx: I32, cy: I32, cz: I32) -> Ptr[OsmVoxelChunk]?
+  if w.hash_cap == 0 or (w.chunk_count + 1) * 10 >= w.hash_cap * 7
+    nc: Usize = 64
+    if w.hash_cap > 0 nc = w.hash_cap * 2 end
+    if !vox_hash_grow(w, nc) return nil end
+  end
+  if w.chunk_count == w.chunk_cap
+    nc: Usize = 64
+    if w.chunk_cap > 0 nc = w.chunk_cap * 2 end
+    np = vox_realloc(bitcast[Ptr[U8]?](w.chunk_list), nc * sizeof[Ptr[OsmVoxelChunk]?]())
+    if np == nil return nil end
+    w.chunk_list = bitcast[Ptr[Ptr[OsmVoxelChunk]?]?](np)
+    w.chunk_cap = nc
+  end
+  ch_raw = vox_calloc(1, sizeof[OsmVoxelChunk]())
+  if ch_raw == nil return nil end
+  ch = bitcast[Ptr[OsmVoxelChunk]](ch_raw)
+  ch.cx = cx
+  ch.cy = cy
+  ch.cz = cz
+  ch.stable_id = w.next_chunk_stable_id
+  w.next_chunk_stable_id += 1
+  ch.mesh_id = vox_invalid_mesh_id
+  ch.dirty = 1
+
+  slots_opt = w.hash_slots
+  list_opt = w.chunk_list
+  if slots_opt == nil or list_opt == nil
+    vox_free(ch_raw)
+    return nil
+  end
+  slots: Ptr[Ptr[OsmVoxelChunk]?] = slots_opt
+  list: Ptr[Ptr[OsmVoxelChunk]?] = list_opt
+  mask = w.hash_cap - 1
+  idx = vox_chunk_hash(cx, cy, cz).to_usize & mask
+  while slots[idx] != nil
+    idx = (idx + 1) & mask
+  end
+  slots[idx] = ch
+  list[w.chunk_count] = ch
+  w.chunk_count += 1
+  ch
+end
+
+@[nogc]
+def vox_register_default_blocks(w: Ptr[OsmiumVoxelWorld]) -> Void
+  zdef = OsmVoxelBlockDef.zero()
+  i: Usize = 0
+  while i < 256
+    w.blocks[i] = zdef
+    i += 1
+  end
+  z2 = StaticArray[U8, 2].zero()
+  # 0: Air
+  w.blocks[0] = OsmVoxelBlockDef {
+    color: OsmiumColorRgba8 { r: 0, g: 0, b: 0, a: 0 },
+    emissive: OsmiumColorRgba8 { r: 0, g: 0, b: 0, a: 0 },
+    metallic: 0.0.to_f32, roughness: 1.0.to_f32, solid: 0, transparent: 1, reserved: z2
+  }
+  # 1: Grass
+  w.blocks[1] = OsmVoxelBlockDef {
+    color: OsmiumColorRgba8 { r: 92, g: 168, b: 72, a: 255 },
+    emissive: OsmiumColorRgba8 { r: 0, g: 0, b: 0, a: 255 },
+    metallic: 0.02.to_f32, roughness: 0.88.to_f32, solid: 1, transparent: 0, reserved: z2
+  }
+  # 2: Dirt
+  w.blocks[2] = OsmVoxelBlockDef {
+    color: OsmiumColorRgba8 { r: 136, g: 96, b: 62, a: 255 },
+    emissive: OsmiumColorRgba8 { r: 0, g: 0, b: 0, a: 255 },
+    metallic: 0.02.to_f32, roughness: 0.92.to_f32, solid: 1, transparent: 0, reserved: z2
+  }
+  # 3: Stone
+  w.blocks[3] = OsmVoxelBlockDef {
+    color: OsmiumColorRgba8 { r: 132, g: 138, b: 148, a: 255 },
+    emissive: OsmiumColorRgba8 { r: 0, g: 0, b: 0, a: 255 },
+    metallic: 0.06.to_f32, roughness: 0.80.to_f32, solid: 1, transparent: 0, reserved: z2
+  }
+  # 4: Wood
+  w.blocks[4] = OsmVoxelBlockDef {
+    color: OsmiumColorRgba8 { r: 148, g: 102, b: 58, a: 255 },
+    emissive: OsmiumColorRgba8 { r: 0, g: 0, b: 0, a: 255 },
+    metallic: 0.02.to_f32, roughness: 0.78.to_f32, solid: 1, transparent: 0, reserved: z2
+  }
+  # 5: Leaves
+  w.blocks[5] = OsmVoxelBlockDef {
+    color: OsmiumColorRgba8 { r: 58, g: 132, b: 56, a: 255 },
+    emissive: OsmiumColorRgba8 { r: 0, g: 0, b: 0, a: 255 },
+    metallic: 0.0.to_f32, roughness: 0.90.to_f32, solid: 1, transparent: 0, reserved: z2
+  }
+  # 6: Sand
+  w.blocks[6] = OsmVoxelBlockDef {
+    color: OsmiumColorRgba8 { r: 224, g: 206, b: 148, a: 255 },
+    emissive: OsmiumColorRgba8 { r: 0, g: 0, b: 0, a: 255 },
+    metallic: 0.02.to_f32, roughness: 0.86.to_f32, solid: 1, transparent: 0, reserved: z2
+  }
+  # 7: Water
+  w.blocks[7] = OsmVoxelBlockDef {
+    color: OsmiumColorRgba8 { r: 46, g: 134, b: 208, a: 210 },
+    emissive: OsmiumColorRgba8 { r: 0, g: 0, b: 0, a: 255 },
+    metallic: 0.12.to_f32, roughness: 0.14.to_f32, solid: 0, transparent: 1, reserved: z2
+  }
+  # 8: Glowstone
+  w.blocks[8] = OsmVoxelBlockDef {
+    color: OsmiumColorRgba8 { r: 255, g: 224, b: 132, a: 255 },
+    emissive: OsmiumColorRgba8 { r: 255, g: 208, b: 96, a: 255 },
+    metallic: 0.08.to_f32, roughness: 0.35.to_f32, solid: 1, transparent: 0, reserved: z2
+  }
+  w.palette_dirty = 1
+end
+
+@[nogc]
+def vox_mark_chunk_dirty(w: Ptr[OsmiumVoxelWorld], cx: I32, cy: I32, cz: I32) -> Void
+  ch_opt = vox_hash_find(w, cx, cy, cz)
+  if ch_opt != nil
+    ch: Ptr[OsmVoxelChunk] = ch_opt
+    ch.dirty = 1
+  end
+end
+
+@[export("osmium_h_voxel_world_create")]
+@[nogc]
+def osmium_h_voxel_world_create() -> Ptr[OsmiumVoxelWorld]?
+  raw = vox_calloc(1, sizeof[OsmiumVoxelWorld]())
+  if raw == nil return nil end
+  w = bitcast[Ptr[OsmiumVoxelWorld]](raw)
+  w.next_chunk_stable_id = 1
+  vox_register_default_blocks(w)
+  def_cfg = OsmVoxelConfig {
+    voxel_size: 1.0.to_f32,
+    render_distance_chunks: 10,
+    max_chunks: 4096,
+    max_rebuilds_per_frame: 24,
+    enable_physics: 1,
+    enable_ao: 1,
+    cast_shadows: 1,
+    reserved: 0,
+    ao_strength: 0.55.to_f32
+  }
+  _ = osmium_h_voxel_world_configure(w, &def_cfg)
+  w
+end
+
+@[export("osmium_h_voxel_world_clear")]
+@[nogc]
+def osmium_h_voxel_world_clear(
+  w_opt: Ptr[OsmiumVoxelWorld]?,
+  remove_phys_fn_opt: Ptr[Void]?,
+  phys_user: Ptr[Void]?
+) -> Void
+  if w_opt == nil return end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+  list_opt = w.chunk_list
+  if list_opt != nil
+    list: Ptr[Ptr[OsmVoxelChunk]?] = list_opt
+    i: Usize = 0
+    while i < w.chunk_count
+      ch_opt = list[i]
+      if ch_opt != nil
+        ch: Ptr[OsmVoxelChunk] = ch_opt
+        if remove_phys_fn_opt != nil and ch.has_physics_body != 0
+          rfn = bitcast[VoxelRemovePhysFn](remove_phys_fn_opt)
+          rfn(phys_user, ch.stable_id)
+        end
+        vox_free(bitcast[Ptr[U8]?](ch))
+        list[i] = nil
+      end
+      i += 1
+    end
+  end
+  slots_opt = w.hash_slots
+  if slots_opt != nil and w.hash_cap > 0
+    _ = vox_memset(bitcast[Ptr[U8]](slots_opt), 0, w.hash_cap * sizeof[Ptr[OsmVoxelChunk]?]())
+  end
+  w.chunk_count = 0
+  w.last_rebuild_count = 0
+end
+
+@[export("osmium_h_voxel_world_destroy")]
+@[nogc]
+def osmium_h_voxel_world_destroy(w_opt: Ptr[OsmiumVoxelWorld]?) -> Void
+  if w_opt == nil return end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+  osmium_h_voxel_world_clear(w, nil, nil)
+  if w.hash_slots != nil vox_free(bitcast[Ptr[U8]?](w.hash_slots)) end
+  if w.chunk_list != nil vox_free(bitcast[Ptr[U8]?](w.chunk_list)) end
+  if w.out_objs != nil vox_free(bitcast[Ptr[U8]?](w.out_objs)) end
+  if w.out_batches != nil vox_free(bitcast[Ptr[U8]?](w.out_batches)) end
+  vox_free(bitcast[Ptr[U8]?](w))
+end
+
+@[export("osmium_h_voxel_world_configure")]
+@[nogc]
+def osmium_h_voxel_world_configure(w_opt: Ptr[OsmiumVoxelWorld]?, cfg_opt: Ptr[OsmVoxelConfig]?) -> I32
+  if w_opt == nil or cfg_opt == nil return 0 end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+  c = cfg_opt.*
+  c.voxel_size = osm_f32_clamp(c.voxel_size, 0.1.to_f32, 8.0.to_f32)
+  if c.render_distance_chunks < 1 c.render_distance_chunks = 1 end
+  if c.render_distance_chunks > 64 c.render_distance_chunks = 64 end
+  if c.max_chunks < 16 c.max_chunks = 16 end
+  if c.max_chunks > 32768 c.max_chunks = 32768 end
+  if c.max_rebuilds_per_frame < 1 c.max_rebuilds_per_frame = 1 end
+  if c.max_rebuilds_per_frame > 256 c.max_rebuilds_per_frame = 256 end
+  c.ao_strength = osm_f32_clamp(c.ao_strength, 0.0.to_f32, 1.0.to_f32)
+  w.cfg = c
+  w.palette_dirty = 1
+  1
+end
+
+@[export("osmium_h_voxel_world_get_config")]
+@[nogc]
+def osmium_h_voxel_world_get_config(w_opt: Ptr[OsmiumVoxelWorld]?) -> Ptr[OsmVoxelConfig]?
+  if w_opt == nil return nil end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+  &w.cfg
+end
+
+@[export("osmium_h_voxel_world_register_block")]
+@[nogc]
+def osmium_h_voxel_world_register_block(w_opt: Ptr[OsmiumVoxelWorld]?, block_id: U16, def_opt: Ptr[OsmVoxelBlockDef]?) -> I32
+  if w_opt == nil or def_opt == nil return 0 end
+  if block_id == 0 or block_id.to_u32 >= vox_max_block_types return 0 end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+  w.blocks[block_id.to_usize] = def_opt.*
+  w.palette_dirty = 1
+  1
+end
+
+@[export("osmium_h_voxel_world_set_block")]
+@[nogc]
+def osmium_h_voxel_world_set_block(w_opt: Ptr[OsmiumVoxelWorld]?, wx: I32, wy: I32, wz: I32, block_id: U16) -> I32
+  if w_opt == nil return 0 end
+  if block_id.to_u32 >= vox_max_block_types return 0 end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+  cx = vox_floor_div16(wx)
+  cy = vox_floor_div16(wy)
+  cz = vox_floor_div16(wz)
+  lx = vox_floor_mod16(wx)
+  ly = vox_floor_mod16(wy)
+  lz = vox_floor_mod16(wz)
+
+  ch_opt = vox_hash_find(w, cx, cy, cz)
+  if ch_opt == nil
+    if block_id == 0 return 1 end
+    if w.chunk_count >= w.cfg.max_chunks.to_usize return 0 end
+    ch_opt = vox_hash_insert(w, cx, cy, cz)
+  end
+  if ch_opt == nil return 0 end
+  ch: Ptr[OsmVoxelChunk] = ch_opt
+  idx = vox_local_idx(lx, ly, lz)
+  prev = ch.blocks[idx]
+  if prev == block_id return 1 end
+
+  if prev == 0 and block_id != 0
+    ch.solid_count += 1
+  elsif prev != 0 and block_id == 0 and ch.solid_count > 0
+    ch.solid_count -= 1
+  end
+  ch.blocks[idx] = block_id
+  ch.dirty = 1
+
+  if lx == 0
+    vox_mark_chunk_dirty(w, cx - 1, cy, cz)
+  elsif lx == vox_chunk_size - 1
+    vox_mark_chunk_dirty(w, cx + 1, cy, cz)
+  end
+  if ly == 0
+    vox_mark_chunk_dirty(w, cx, cy - 1, cz)
+  elsif ly == vox_chunk_size - 1
+    vox_mark_chunk_dirty(w, cx, cy + 1, cz)
+  end
+  if lz == 0
+    vox_mark_chunk_dirty(w, cx, cy, cz - 1)
+  elsif lz == vox_chunk_size - 1
+    vox_mark_chunk_dirty(w, cx, cy, cz + 1)
+  end
+  1
+end
+
+@[export("osmium_h_voxel_world_get_block")]
+@[nogc]
+def osmium_h_voxel_world_get_block(w_opt: Ptr[OsmiumVoxelWorld]?, wx: I32, wy: I32, wz: I32) -> U16
+  if w_opt == nil return 0 end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+  ch_opt = vox_hash_find(w, vox_floor_div16(wx), vox_floor_div16(wy), vox_floor_div16(wz))
+  if ch_opt == nil return 0 end
+  ch: Ptr[OsmVoxelChunk] = ch_opt
+  ch.blocks[vox_local_idx(vox_floor_mod16(wx), vox_floor_mod16(wy), vox_floor_mod16(wz))]
+end
+
+@[export("osmium_h_voxel_world_fill_box")]
+@[nogc]
+def osmium_h_voxel_world_fill_box(
+  w_opt: Ptr[OsmiumVoxelWorld]?,
+  min_x_in: I32, min_y_in: I32, min_z_in: I32,
+  max_x_in: I32, max_y_in: I32, max_z_in: I32,
+  block_id: U16
+) -> U32
+  if w_opt == nil return 0 end
+  min_x = min_x_in; max_x = max_x_in
+  min_y = min_y_in; max_y = max_y_in
+  min_z = min_z_in; max_z = max_z_in
+  if min_x > max_x tmp = min_x; min_x = max_x; max_x = tmp end
+  if min_y > max_y tmp = min_y; min_y = max_y; max_y = tmp end
+  if min_z > max_z tmp = min_z; min_z = max_z; max_z = tmp end
+  written: U32 = 0
+  y = min_y
+  while y <= max_y
+    z = min_z
+    while z <= max_z
+      x = min_x
+      while x <= max_x
+        if osmium_h_voxel_world_set_block(w_opt, x, y, z, block_id) != 0
+          written += 1
+        end
+        x += 1
+      end
+      z += 1
+    end
+    y += 1
+  end
+  written
+end
+
+@[export("osmium_h_voxel_world_generate_terrain")]
+@[nogc]
+def osmium_h_voxel_world_generate_terrain(
+  w_opt: Ptr[OsmiumVoxelWorld]?,
+  min_cx_in: I32, max_cx_in: I32,
+  min_cz_in: I32, max_cz_in: I32,
+  seed: U32,
+  base_height: I32,
+  amplitude: F32
+) -> U32
+  if w_opt == nil return 0 end
+  min_cx = min_cx_in; max_cx = max_cx_in
+  min_cz = min_cz_in; max_cz = max_cz_in
+  if min_cx > max_cx tmp = min_cx; min_cx = max_cx; max_cx = tmp end
+  if min_cz > max_cz tmp = min_cz; min_cz = max_cz; max_cz = tmp end
+  touched: U32 = 0
+  cz = min_cz
+  while cz <= max_cz
+    cx = min_cx
+    while cx <= max_cx
+      lz: I32 = 0
+      while lz < vox_chunk_size
+        wz = cz * vox_chunk_size + lz
+        lx: I32 = 0
+        while lx < vox_chunk_size
+          wx = cx * vox_chunk_size + lx
+          n = vox_fbm2d(wx.to_f32 * 0.032.to_f32, wz.to_f32 * 0.032.to_f32, seed)
+          h = base_height + vox_llroundf((n - 0.5.to_f32) * amplitude * 2.0.to_f32).to_i32
+          y_min: I32 = 0
+          if h - 6 < y_min y_min = h - 6 end
+          y = y_min
+          while y <= h
+            bid: U16 = 3
+            if y == h
+              if h <= base_height - 2
+                bid = 6
+              else
+                bid = 1
+              end
+            elsif y >= h - 2
+              bid = 2
+            end
+            _ = osmium_h_voxel_world_set_block(w_opt, wx, y, wz, bid)
+            y += 1
+          end
+          # Occasional procedural voxel trees on dry grass hills
+          tree_ok = h > base_height and lx >= 2 and lx <= 13 and lz >= 2 and lz <= 13
+          if tree_ok and vox_hash2d(wx, wz, seed + 777) > 0.985.to_f32
+            ty: I32 = 1
+            while ty <= 4
+              _ = osmium_h_voxel_world_set_block(w_opt, wx, h + ty, wz, 4)
+              ty += 1
+            end
+            dy: I32 = 3
+            while dy <= 5
+              r: I32 = 2
+              if dy == 5 r = 1 end
+              dz = -r
+              while dz <= r
+                dx = -r
+                while dx <= r
+                  adx = dx
+                  if adx < 0 adx = -adx end
+                  adz = dz
+                  if adz < 0 adz = -adz end
+                  if !(adx == r and adz == r and dy == 5)
+                    if osmium_h_voxel_world_get_block(w_opt, wx + dx, h + dy, wz + dz) == 0
+                      _ = osmium_h_voxel_world_set_block(w_opt, wx + dx, h + dy, wz + dz, 5)
+                    end
+                  end
+                  dx += 1
+                end
+                dz += 1
+              end
+              dy += 1
+            end
+          end
+          lx += 1
+        end
+        lz += 1
+      end
+      touched += 1
+      cx += 1
+    end
+    cz += 1
+  end
+  touched
+end
+
+@[nogc]
+def vox_world_sample_solid_cb(ctx: Ptr[Void]?, x: I32, y: I32, z: I32) -> U16
+  if ctx == nil return 0 end
+  w = bitcast[Ptr[OsmiumVoxelWorld]](ctx)
+  bid = osmium_h_voxel_world_get_block(w, x, y, z)
+  if bid != 0 and w.blocks[bid.to_usize].solid != 0
+    return bid
+  end
+  0
+end
+
+@[export("osmium_h_voxel_world_raycast")]
+@[nogc]
+def osmium_h_voxel_world_raycast(
+  w_opt: Ptr[OsmiumVoxelWorld]?,
+  ox: F64, oy: F64, oz: F64,
+  dx: F32, dy: F32, dz: F32,
+  max_dist: F32,
+  out_hit: Ptr[OsmiumVoxelHit]?
+) -> I32
+  if w_opt == nil or out_hit == nil return 0 end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+  osmium_h_voxel_raycast(
+    ox, oy, oz, dx, dy, dz, max_dist, w.cfg.voxel_size,
+    &vox_world_sample_solid_cb, bitcast[Ptr[Void]?](w), out_hit
+  ).to_i32
+end
+
+@[export("osmium_h_voxel_world_has_chunks")]
+@[nogc]
+def osmium_h_voxel_world_has_chunks(w_opt: Ptr[OsmiumVoxelWorld]?) -> I32
+  if w_opt == nil return 0 end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+  if w.chunk_count > 0 return 1 end
+  0
+end
+
+@[export("osmium_h_voxel_world_ensure_palette")]
+@[nogc]
+def osmium_h_voxel_world_ensure_palette(
+  w_opt: Ptr[OsmiumVoxelWorld]?,
+  upload_fn_opt: Ptr[Void]?,
+  upload_user: Ptr[Void]?
+) -> U32
+  if w_opt == nil or upload_fn_opt == nil return 0 end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+  if w.palette_dirty == 0 and w.palette_tex_id != 0
+    return w.palette_tex_id
+  end
+  block_colors = StaticArray[U8, 1024].zero()
+  col: Usize = 0
+  while col < 256
+    block_colors[col * 4 + 0] = w.blocks[col].color.r
+    block_colors[col * 4 + 1] = w.blocks[col].color.g
+    block_colors[col * 4 + 2] = w.blocks[col].color.b
+    block_colors[col * 4 + 3] = w.blocks[col].color.a
+    col += 1
+  end
+  rgba = StaticArray[U8, 4096].zero()
+  osmium_h_voxel_build_palette_rgba8(&block_colors[0], w.cfg.ao_strength, &rgba[0])
+  ufn = bitcast[VoxelUploadPaletteFn](upload_fn_opt)
+  w.palette_tex_id = ufn(upload_user, &rgba[0])
+  w.palette_dirty = 0
+  w.palette_tex_id
+end
+
+@[nogc]
+def vox_build_single_chunk_mesh(
+  w: Ptr[OsmiumVoxelWorld],
+  ch: Ptr[OsmVoxelChunk],
+  trans_lut: Ptr[U8],
+  out_m: Ptr[OsmVoxelBuiltMesh]
+) -> Void
+  out_m.verts = nil
+  out_m.vcount = 0
+  out_m.indices = nil
+  out_m.icount = 0
+  out_m.aabb_min = OsmiumVec3 { x: -0.5.to_f32, y: -0.5.to_f32, z: -0.5.to_f32 }
+  out_m.aabb_max = OsmiumVec3 { x: 0.5.to_f32, y: 0.5.to_f32, z: 0.5.to_f32 }
+  if ch.solid_count == 0 return end
+
+  base_x = ch.cx * vox_chunk_size
+  base_y = ch.cy * vox_chunk_size
+  base_z = ch.cz * vox_chunk_size
+
+  padded = StaticArray[U16, 5832].zero()
+  ly: I32 = -1
+  while ly <= vox_chunk_size
+    lz: I32 = -1
+    while lz <= vox_chunk_size
+      lx: I32 = -1
+      while lx <= vox_chunk_size
+        pidx = vox_pad_idx(lx, ly, lz)
+        if lx >= 0 and lx < vox_chunk_size and ly >= 0 and ly < vox_chunk_size and lz >= 0 and lz < vox_chunk_size
+          padded[pidx] = ch.blocks[vox_local_idx(lx, ly, lz)]
+        else
+          padded[pidx] = osmium_h_voxel_world_get_block(w, base_x + lx, base_y + ly, base_z + lz)
+        end
+        lx += 1
+      end
+      lz += 1
+    end
+    ly += 1
+  end
+
+  vc: U32 = 0
+  ic: U32 = 0
+  _ = osmium_h_voxel_greedy_mesh_chunk(&padded[0], trans_lut, w.cfg.voxel_size, w.cfg.enable_ao, nil, 0, nil, 0, &vc, &ic)
+  if vc > 0 and ic > 0
+    vraw = vox_calloc(vc.to_usize, sizeof[OsmiumVertex3D]())
+    iraw = vox_calloc(ic.to_usize, 4)
+    if vraw != nil and iraw != nil
+      v2: U32 = 0
+      i2: U32 = 0
+      _ = osmium_h_voxel_greedy_mesh_chunk(
+        &padded[0], trans_lut, w.cfg.voxel_size, w.cfg.enable_ao,
+        bitcast[Ptr[OsmiumVertex3D]?](vraw), vc,
+        bitcast[Ptr[U32]?](iraw), ic,
+        &v2, &i2
+      )
+      out_m.verts = bitcast[Ptr[OsmiumVertex3D]?](vraw)
+      out_m.vcount = vc
+      out_m.indices = bitcast[Ptr[U32]?](iraw)
+      out_m.icount = ic
+    else
+      if vraw != nil vox_free(vraw) end
+      if iraw != nil vox_free(iraw) end
+    end
+  end
+  vox_mesh_finalize(out_m.verts, out_m.vcount, out_m.indices, out_m.icount, &out_m.aabb_min, &out_m.aabb_max)
+end
+
+@[nogc]
+def vox_rebuild_job(user: Ptr[Void]?, beg: U32, end_idx: U32) -> Void
+  if user == nil return end
+  ctx = bitcast[Ptr[OsmVoxelRebuildCtx]](user)
+  i = beg
+  while i < end_idx
+    iu = i.to_usize
+    vox_build_single_chunk_mesh(ctx.world, ctx.dirty_list[iu], &ctx.transparent_lut[0], &ctx.built[iu])
+    i += 1
+  end
+end
+
+@[export("osmium_h_voxel_world_rebuild_dirty_chunks")]
+@[nogc]
+def osmium_h_voxel_world_rebuild_dirty_chunks(
+  w_opt: Ptr[OsmiumVoxelWorld]?,
+  jobs_opt: Ptr[Void]?,
+  commit_fn_opt: Ptr[Void]?,
+  commit_user: Ptr[Void]?,
+  max_chunks_override: U32
+) -> U32
+  if w_opt == nil return 0 end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+  limit = w.cfg.max_rebuilds_per_frame
+  if max_chunks_override > 0 limit = max_chunks_override end
+  if limit == 0 or w.chunk_count == 0
+    w.last_rebuild_count = 0
+    return 0
+  end
+  list_opt = w.chunk_list
+  if list_opt == nil
+    w.last_rebuild_count = 0
+    return 0
+  end
+  list: Ptr[Ptr[OsmVoxelChunk]?] = list_opt
+
+  draw = vox_malloc(limit.to_usize * sizeof[Ptr[OsmVoxelChunk]]())
+  if draw == nil return 0 end
+  dlist = bitcast[Ptr[Ptr[OsmVoxelChunk]]](draw)
+  dcnt: U32 = 0
+  ci: Usize = 0
+  while ci < w.chunk_count and dcnt < limit
+    ch_opt = list[ci]
+    if ch_opt != nil
+      ch: Ptr[OsmVoxelChunk] = ch_opt
+      if ch.dirty != 0
+        dlist[dcnt.to_usize] = ch
+        dcnt += 1
+      end
+    end
+    ci += 1
+  end
+
+  if dcnt == 0
+    vox_free(draw)
+    w.last_rebuild_count = 0
+    return 0
+  end
+
+  braw = vox_calloc(dcnt.to_usize, sizeof[OsmVoxelBuiltMesh]())
+  if braw == nil
+    vox_free(draw)
+    w.last_rebuild_count = 0
+    return 0
+  end
+  built = bitcast[Ptr[OsmVoxelBuiltMesh]](braw)
+
+  ctx = OsmVoxelRebuildCtx {
+    world: w,
+    dirty_list: dlist,
+    built: built,
+    transparent_lut: StaticArray[U8, 256].zero()
+  }
+  bi: Usize = 0
+  while bi < 256
+    ctx.transparent_lut[bi] = w.blocks[bi].transparent
+    bi += 1
+  end
+
+  if jobs_opt != nil and dcnt >= 2
+    vox_jobs_pfor(jobs_opt, dcnt, 1, bitcast[Ptr[Void]?](&vox_rebuild_job), bitcast[Ptr[Void]?](&ctx))
+  else
+    vox_rebuild_job(bitcast[Ptr[Void]?](&ctx), 0, dcnt)
+  end
+
+  di: Usize = 0
+  dcnt_u = dcnt.to_usize
+  while di < dcnt_u
+    ch = dlist[di]
+    bm = &built[di]
+    ch.tri_count = bm.icount / 3
+    ch.dirty = 0
+    if commit_fn_opt != nil
+      info = OsmVoxelBuiltChunk {
+        cx: ch.cx,
+        cy: ch.cy,
+        cz: ch.cz,
+        mesh_id: ch.mesh_id,
+        stable_id: ch.stable_id,
+        vertices: bm.verts,
+        indices: bm.indices,
+        vertex_count: bm.vcount,
+        index_count: bm.icount,
+        aabb_min: bm.aabb_min,
+        aabb_max: bm.aabb_max,
+        has_physics_body: ch.has_physics_body,
+        enable_physics: w.cfg.enable_physics,
+        pad: StaticArray[U8, 6].zero()
+      }
+      cfn = bitcast[VoxelCommitChunkFn](commit_fn_opt)
+      cfn(commit_user, &info)
+      ch.mesh_id = info.mesh_id
+      ch.has_physics_body = info.has_physics_body
+    end
+    if bm.verts != nil vox_free(bitcast[Ptr[U8]?](bm.verts)) end
+    if bm.indices != nil vox_free(bitcast[Ptr[U8]?](bm.indices)) end
+    di += 1
+  end
+
+  vox_free(braw)
+  vox_free(draw)
+  w.last_rebuild_count = dcnt
+  dcnt
+end
+
+@[export("osmium_h_voxel_world_build_render_batches")]
+@[nogc]
+def osmium_h_voxel_world_build_render_batches(
+  w_opt: Ptr[OsmiumVoxelWorld]?,
+  cam_pos_opt: Ptr[OsmiumVec3d]?,
+  pal_tex: U32,
+  base_obj_offset: U32,
+  out_objs_ptr: Ptr[Ptr[OsmiumGpuObject3D]?]?,
+  out_obj_count: Ptr[U32]?,
+  out_batches_ptr: Ptr[Ptr[OsmVoxelBatch3D]?]?,
+  out_batch_count: Ptr[U32]?
+) -> Void
+  if out_objs_ptr != nil out_objs_ptr.* = nil end
+  if out_obj_count != nil out_obj_count.* = 0 end
+  if out_batches_ptr != nil out_batches_ptr.* = nil end
+  if out_batch_count != nil out_batch_count.* = 0 end
+  if w_opt == nil or cam_pos_opt == nil return end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+  if w.chunk_count == 0 return end
+  list_opt = w.chunk_list
+  if list_opt == nil return end
+  list: Ptr[Ptr[OsmVoxelChunk]?] = list_opt
+  cam = cam_pos_opt.*
+
+  w.out_objs_len = 0
+  w.out_batches_len = 0
+
+  need = w.chunk_count.to_u32
+  if need > w.out_objs_cap
+    np = vox_realloc(bitcast[Ptr[U8]?](w.out_objs), need.to_usize * sizeof[OsmiumGpuObject3D]())
+    if np == nil return end
+    w.out_objs = bitcast[Ptr[OsmiumGpuObject3D]?](np)
+    w.out_objs_cap = need
+  end
+  if need > w.out_batches_cap
+    np = vox_realloc(bitcast[Ptr[U8]?](w.out_batches), need.to_usize * sizeof[OsmVoxelBatch3D]())
+    if np == nil return end
+    w.out_batches = bitcast[Ptr[OsmVoxelBatch3D]?](np)
+    w.out_batches_cap = need
+  end
+  objs_opt = w.out_objs
+  bats_opt = w.out_batches
+  if objs_opt == nil or bats_opt == nil return end
+  objs: Ptr[OsmiumGpuObject3D] = objs_opt
+  bats: Ptr[OsmVoxelBatch3D] = bats_opt
+
+  chunk_world = vox_chunk_size.to_f64 * w.cfg.voxel_size.to_f64
+  max_dist = w.cfg.render_distance_chunks.to_f64 * chunk_world + chunk_world
+  max_dist_sq = max_dist * max_dist
+  id_rot = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  one_scale = OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+  cs_flag: U8 = 0
+  if w.cfg.cast_shadows != 0 cs_flag = 1 end
+
+  ci: Usize = 0
+  while ci < w.chunk_count
+    ch_opt = list[ci]
+    if ch_opt != nil
+      ch: Ptr[OsmVoxelChunk] = ch_opt
+      if ch.tri_count > 0 and ch.mesh_id != vox_invalid_mesh_id
+        wx = ch.cx.to_f64 * chunk_world
+        wy = ch.cy.to_f64 * chunk_world
+        wz = ch.cz.to_f64 * chunk_world
+        dx = (wx + chunk_world * 0.5) - cam.x
+        dz = (wz + chunk_world * 0.5) - cam.z
+        if dx * dx + dz * dz <= max_dist_sq
+          rel = OsmiumVec3 { x: (wx - cam.x).to_f32, y: (wy - cam.y).to_f32, z: (wz - cam.z).to_f32 }
+          model = OsmiumMat4.zero()
+          osm_mat4_trs(rel, id_rot, one_scale, &model)
+
+          idx = w.out_objs_len.to_usize
+          obj = OsmiumGpuObject3D.zero()
+          k: Usize = 0
+          while k < 16
+            obj.model[k] = model.m[k]
+            k += 1
+          end
+          obj.base_color[0] = 1.0.to_f32
+          obj.base_color[1] = 1.0.to_f32
+          obj.base_color[2] = 1.0.to_f32
+          obj.base_color[3] = 1.0.to_f32
+          obj.pbr_params[0] = 0.04.to_f32
+          obj.pbr_params[1] = 0.84.to_f32
+          obj.pbr_params[2] = 1.0.to_f32
+          obj.pbr_params[3] = 1.0.to_f32
+          obj.extra_params[3] = 0.0.to_f32
+          objs[idx] = obj
+
+          bats[idx] = OsmVoxelBatch3D {
+            mesh_id: ch.mesh_id,
+            first_instance: base_obj_offset + w.out_objs_len,
+            instance_count: 1,
+            albedo_tex: pal_tex,
+            cast_shadows: cs_flag,
+            double_sided: 0,
+            pad: StaticArray[U8, 2].zero()
+          }
+          w.out_objs_len += 1
+          w.out_batches_len += 1
+        end
+      end
+    end
+    ci += 1
+  end
+
+  if out_objs_ptr != nil out_objs_ptr.* = w.out_objs end
+  if out_obj_count != nil out_obj_count.* = w.out_objs_len end
+  if out_batches_ptr != nil out_batches_ptr.* = w.out_batches end
+  if out_batch_count != nil out_batch_count.* = w.out_batches_len end
+end
+
+@[export("osmium_h_voxel_world_get_stats")]
+@[nogc]
+def osmium_h_voxel_world_get_stats(w_opt: Ptr[OsmiumVoxelWorld]?, out_stats_opt: Ptr[OsmVoxelStats]?) -> Void
+  if out_stats_opt == nil return end
+  out_stats: Ptr[OsmVoxelStats] = out_stats_opt
+  out_stats.* = OsmVoxelStats.zero()
+  if w_opt == nil return end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+  out_stats.loaded_chunks = w.chunk_count.to_u32
+  out_stats.last_rebuild_count = w.last_rebuild_count
+  list_opt = w.chunk_list
+  if list_opt == nil return end
+  list: Ptr[Ptr[OsmVoxelChunk]?] = list_opt
+  i: Usize = 0
+  while i < w.chunk_count
+    ch_opt = list[i]
+    if ch_opt != nil
+      ch: Ptr[OsmVoxelChunk] = ch_opt
+      if ch.dirty != 0 out_stats.dirty_chunks += 1 end
+      out_stats.total_solid_voxels += ch.solid_count
+      out_stats.mesh_triangles += ch.tri_count
+      if ch.has_physics_body != 0 out_stats.physics_chunks += 1 end
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def vox_bb_reserve(bb: Ptr[OsmVoxelByteBuf], need: Usize) -> Bool
+  if need <= bb.cap return true end
+  nc: Usize = bb.cap
+  if nc < 4096 nc = 4096 end
+  while nc < need
+    if nc > 0x40000000 return false end
+    nc = nc * 2
+  end
+  np = vox_realloc(bb.data, nc)
+  if np == nil return false end
+  bb.data = np
+  bb.cap = nc
+  true
+end
+
+@[nogc]
+def vox_bb_append(bb: Ptr[OsmVoxelByteBuf], src: Ptr[U8], n: Usize) -> Bool
+  if n == 0 return true end
+  if !vox_bb_reserve(bb, bb.len + n) return false end
+  d_opt = bb.data
+  if d_opt == nil return false end
+  d: Ptr[U8] = d_opt
+  _ = vox_memcpy(&d[bb.len], src, n)
+  bb.len += n
+  true
+end
+
+@[export("osmium_h_voxel_world_save_ovox")]
+@[nogc]
+def osmium_h_voxel_world_save_ovox(w_opt: Ptr[OsmiumVoxelWorld]?, path_opt: Ptr[U8]?) -> I32
+  if w_opt == nil or path_opt == nil return 0 end
+  path: Ptr[U8] = path_opt
+  if path[0] == 0 return 0 end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+
+  non_empty: U32 = 0
+  list_opt = w.chunk_list
+  if list_opt != nil
+    list: Ptr[Ptr[OsmVoxelChunk]?] = list_opt
+    i: Usize = 0
+    while i < w.chunk_count
+      ch_opt = list[i]
+      if ch_opt != nil
+        ch: Ptr[OsmVoxelChunk] = ch_opt
+        if ch.solid_count > 0 non_empty += 1 end
+      end
+      i += 1
+    end
+  end
+
+  bb = OsmVoxelByteBuf { data: nil, len: 0, cap: 0 }
+  version: U32 = 1
+  ok = vox_bb_append(&bb, "OVOX".cstr, 4)
+  if ok ok = vox_bb_append(&bb, bitcast[Ptr[U8]](&version), 4) end
+  if ok ok = vox_bb_append(&bb, bitcast[Ptr[U8]](&w.cfg), sizeof[OsmVoxelConfig]()) end
+  if ok ok = vox_bb_append(&bb, bitcast[Ptr[U8]](&w.blocks[0]), sizeof[OsmVoxelBlockDef]() * 256) end
+  if ok ok = vox_bb_append(&bb, bitcast[Ptr[U8]](&non_empty), 4) end
+
+  if ok and list_opt != nil
+    rle_raw = vox_malloc(vox_chunk_vol.to_usize * 4)
+    if rle_raw == nil
+      ok = false
+    else
+      rle = bitcast[Ptr[U32]](rle_raw)
+      list: Ptr[Ptr[OsmVoxelChunk]?] = list_opt
+      i: Usize = 0
+      while i < w.chunk_count and ok
+        ch_opt = list[i]
+        if ch_opt != nil
+          ch: Ptr[OsmVoxelChunk] = ch_opt
+          if ch.solid_count > 0
+            rle_cnt = osmium_h_voxel_rle_encode(&ch.blocks[0], vox_chunk_vol, rle)
+            cx = ch.cx
+            cy = ch.cy
+            cz = ch.cz
+            ok = vox_bb_append(&bb, bitcast[Ptr[U8]](&cx), 4)
+            if ok ok = vox_bb_append(&bb, bitcast[Ptr[U8]](&cy), 4) end
+            if ok ok = vox_bb_append(&bb, bitcast[Ptr[U8]](&cz), 4) end
+            if ok ok = vox_bb_append(&bb, bitcast[Ptr[U8]](&rle_cnt), 4) end
+            if ok and rle_cnt > 0
+              ok = vox_bb_append(&bb, rle_raw, rle_cnt.to_usize * 4)
+            end
+          end
+        end
+        i += 1
+      end
+      vox_free(rle_raw)
+    end
+  end
+
+  res: I32 = 0
+  if ok
+    res = vox_write_file_bytes(path_opt, bb.data, bb.len)
+  end
+  if bb.data != nil vox_free(bb.data) end
+  res
+end
+
+@[export("osmium_h_voxel_world_load_ovox")]
+@[nogc]
+def osmium_h_voxel_world_load_ovox(
+  w_opt: Ptr[OsmiumVoxelWorld]?,
+  path_opt: Ptr[U8]?,
+  remove_phys_fn_opt: Ptr[Void]?,
+  phys_user: Ptr[Void]?
+) -> I32
+  if w_opt == nil or path_opt == nil return 0 end
+  path: Ptr[U8] = path_opt
+  if path[0] == 0 return 0 end
+  w: Ptr[OsmiumVoxelWorld] = w_opt
+
+  raw_opt: Ptr[U8]? = nil
+  raw_len: Usize = 0
+  if vox_read_file_bytes(path_opt, &raw_opt, &raw_len) == 0 return 0 end
+  if raw_opt == nil return 0 end
+  raw = bitcast[Ptr[U8]]((&raw_opt).volatile_load())
+
+  hdr_sz: Usize = 4 + 4 + sizeof[OsmVoxelConfig]() + sizeof[OsmVoxelBlockDef]() * 256 + 4
+  if raw_len < hdr_sz
+    vox_png_free(raw_opt)
+    return 0
+  end
+  if vox_memcmp(raw, "OVOX".cstr, 4) != 0
+    vox_png_free(raw_opt)
+    return 0
+  end
+  version: U32 = 0
+  _ = vox_memcpy(bitcast[Ptr[U8]](&version), &raw[4], 4)
+  if version != 1
+    vox_png_free(raw_opt)
+    return 0
+  end
+  pos: Usize = 8
+  loaded_cfg = OsmVoxelConfig.zero()
+  _ = vox_memcpy(bitcast[Ptr[U8]](&loaded_cfg), &raw[pos], sizeof[OsmVoxelConfig]())
+  pos += sizeof[OsmVoxelConfig]()
+  blocks_off = pos
+  pos += sizeof[OsmVoxelBlockDef]() * 256
+  chunk_count: U32 = 0
+  _ = vox_memcpy(bitcast[Ptr[U8]](&chunk_count), &raw[pos], 4)
+  pos += 4
+  if chunk_count > 65536
+    vox_png_free(raw_opt)
+    return 0
+  end
+
+  osmium_h_voxel_world_clear(w, remove_phys_fn_opt, phys_user)
+  _ = osmium_h_voxel_world_configure(w, &loaded_cfg)
+  _ = vox_memcpy(bitcast[Ptr[U8]](&w.blocks[0]), &raw[blocks_off], sizeof[OsmVoxelBlockDef]() * 256)
+  w.palette_dirty = 1
+
+  ci: U32 = 0
+  while ci < chunk_count
+    if pos + 16 > raw_len
+      vox_png_free(raw_opt)
+      return 0
+    end
+    cx: I32 = 0
+    cy: I32 = 0
+    cz: I32 = 0
+    rle_cnt: U32 = 0
+    _ = vox_memcpy(bitcast[Ptr[U8]](&cx), &raw[pos + 0], 4)
+    _ = vox_memcpy(bitcast[Ptr[U8]](&cy), &raw[pos + 4], 4)
+    _ = vox_memcpy(bitcast[Ptr[U8]](&cz), &raw[pos + 8], 4)
+    _ = vox_memcpy(bitcast[Ptr[U8]](&rle_cnt), &raw[pos + 12], 4)
+    pos += 16
+    if rle_cnt > vox_chunk_vol or pos + rle_cnt.to_usize * 4 > raw_len
+      vox_png_free(raw_opt)
+      return 0
+    end
+
+    ch_opt = vox_hash_find(w, cx, cy, cz)
+    if ch_opt == nil
+      ch_opt = vox_hash_insert(w, cx, cy, cz)
+    end
+    if ch_opt == nil
+      vox_png_free(raw_opt)
+      return 0
+    end
+    ch: Ptr[OsmVoxelChunk] = ch_opt
+    ch.dirty = 1
+    rle_ptr: Ptr[U32]? = nil
+    if rle_cnt > 0
+      rle_ptr = bitcast[Ptr[U32]?](&raw[pos])
+    end
+    ch.solid_count = osmium_h_voxel_rle_decode(rle_ptr, rle_cnt, &ch.blocks[0], vox_chunk_vol)
+    pos += rle_cnt.to_usize * 4
+    ci += 1
+  end
+
+  vox_png_free(raw_opt)
+  1
+end

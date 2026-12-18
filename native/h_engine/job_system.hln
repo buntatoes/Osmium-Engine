@@ -1,0 +1,709 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Cross-platform work-stealing thread pool & parallel_for runtime
+# in @[nogc] H (replaces native/cpp_engine/job_system.cpp).
+
+extern "C" def osm_js_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_js_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_js_free(ptr: Ptr[U8]?) -> Void = "free"
+
+const osm_js_ord_relaxed: I32 = 0
+const osm_js_ord_acquire: I32 = 1
+const osm_js_ord_release: I32 = 2
+const osm_js_ord_acq_rel: I32 = 3
+const osm_js_ord_seq_cst: I32 = 4
+
+const osm_js_max_workers: Usize = 16
+
+type OsmJobRangeFn = @[nogc] Fn(Ptr[Void]?, U32, U32) -> Void
+type OsmJobTaskFn  = @[nogc] Fn(Ptr[Void]?) -> Void
+
+@[repr(C)]
+struct OsmParallelBatch
+  cb: Ptr[Void]?
+  user: Ptr[Void]?
+  count: U32
+  grain: U32
+  next_index: U32
+  active_workers: U32
+end
+
+@[repr(C)]
+struct OsmWorkItem
+  batch: Ptr[OsmParallelBatch]?
+  task_cb: Ptr[Void]?
+  task_user: Ptr[Void]?
+end
+
+# Dynamic ring-buffer deque per worker (LIFO own pop, FIFO steal)
+@[repr(C)]
+struct OsmWorkDeque
+  items: Ptr[OsmWorkItem]?
+  cap: U32
+  head: U32
+  tail: U32
+  len: U32
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct OsmSystemInfoW
+  arch: U32
+  page_size: U32
+  min_addr: Ptr[Void]?
+  max_addr: Ptr[Void]?
+  active_mask: U64
+  num_processors: U32
+  proc_type: U32
+  alloc_gran: U32
+  proc_level: U16
+  proc_rev: U16
+end
+
+@[cfg(windows)]
+static_assert(sizeof[OsmSystemInfoW]() == 48, "OsmSystemInfoW must be 48 bytes on Win64")
+
+@[cfg(windows)]
+extern "C" def js_w32_get_sys_info(info: Ptr[OsmSystemInfoW]) -> Void = "GetSystemInfo"
+@[cfg(windows)]
+extern "C" def js_w32_init_srw(l: Ptr[U64]) -> Void = "InitializeSRWLock"
+@[cfg(windows)]
+extern "C" def js_w32_acq_srw(l: Ptr[U64]) -> Void = "AcquireSRWLockExclusive"
+@[cfg(windows)]
+extern "C" def js_w32_try_acq_srw(l: Ptr[U64]) -> U8 = "TryAcquireSRWLockExclusive"
+@[cfg(windows)]
+extern "C" def js_w32_rel_srw(l: Ptr[U64]) -> Void = "ReleaseSRWLockExclusive"
+@[cfg(windows)]
+extern "C" def js_w32_init_cv(cv: Ptr[U64]) -> Void = "InitializeConditionVariable"
+@[cfg(windows)]
+extern "C" def js_w32_sleep_cv(cv: Ptr[U64], l: Ptr[U64], ms: U32, flags: U32) -> I32 = "SleepConditionVariableSRW"
+@[cfg(windows)]
+extern "C" def js_w32_wake_cv(cv: Ptr[U64]) -> Void = "WakeConditionVariable"
+@[cfg(windows)]
+extern "C" def js_w32_wake_all_cv(cv: Ptr[U64]) -> Void = "WakeAllConditionVariable"
+@[cfg(windows)]
+extern "C" def js_w32_create_thread(sa: Ptr[Void]?, stack: Usize, entry: Ptr[Void], param: Ptr[Void]?, flags: U32, tid: Ptr[U32]?) -> Ptr[Void]? = "CreateThread"
+@[cfg(windows)]
+extern "C" def js_w32_wait_single(h: Ptr[Void], ms: U32) -> U32 = "WaitForSingleObject"
+@[cfg(windows)]
+extern "C" def js_w32_close_handle(h: Ptr[Void]) -> I32 = "CloseHandle"
+@[cfg(windows)]
+extern "C" def js_w32_switch_to_thread() -> I32 = "SwitchToThread"
+
+@[cfg(not(windows))]
+extern "C" def js_posix_sysconf(name: I32) -> I64 = "sysconf"
+@[cfg(not(windows))]
+extern "C" def js_posix_mutex_init(m: Ptr[U64], attr: Ptr[Void]?) -> I32 = "pthread_mutex_init"
+@[cfg(not(windows))]
+extern "C" def js_posix_mutex_destroy(m: Ptr[U64]) -> I32 = "pthread_mutex_destroy"
+@[cfg(not(windows))]
+extern "C" def js_posix_mutex_lock(m: Ptr[U64]) -> I32 = "pthread_mutex_lock"
+@[cfg(not(windows))]
+extern "C" def js_posix_mutex_trylock(m: Ptr[U64]) -> I32 = "pthread_mutex_trylock"
+@[cfg(not(windows))]
+extern "C" def js_posix_mutex_unlock(m: Ptr[U64]) -> I32 = "pthread_mutex_unlock"
+@[cfg(not(windows))]
+extern "C" def js_posix_cond_init(c: Ptr[U64], attr: Ptr[Void]?) -> I32 = "pthread_cond_init"
+@[cfg(not(windows))]
+extern "C" def js_posix_cond_destroy(c: Ptr[U64]) -> I32 = "pthread_cond_destroy"
+@[cfg(not(windows))]
+extern "C" def js_posix_cond_wait(c: Ptr[U64], m: Ptr[U64]) -> I32 = "pthread_cond_wait"
+@[cfg(not(windows))]
+extern "C" def js_posix_cond_signal(c: Ptr[U64]) -> I32 = "pthread_cond_signal"
+@[cfg(not(windows))]
+extern "C" def js_posix_cond_broadcast(c: Ptr[U64]) -> I32 = "pthread_cond_broadcast"
+@[cfg(not(windows))]
+extern "C" def js_posix_thread_create(tid: Ptr[U64], attr: Ptr[Void]?, entry: Ptr[Void], arg: Ptr[Void]?) -> I32 = "pthread_create"
+@[cfg(not(windows))]
+extern "C" def js_posix_thread_join(tid: U64, ret: Ptr[Ptr[Void]?]?) -> I32 = "pthread_join"
+@[cfg(not(windows))]
+extern "C" def js_posix_yield() -> I32 = "sched_yield"
+
+@[cfg(linux)]
+const osm_sc_nprocs: I32 = 84
+@[cfg(not(linux))]
+const osm_sc_nprocs: I32 = 58
+
+@[cfg(windows)]
+@[repr(C)]
+struct OsmWorkerSlot
+  lock: U64
+  dq: OsmWorkDeque
+  thread: Ptr[Void]?
+  owner: Ptr[OsmiumJobSystem]?
+  worker_idx: U32
+  started: U32
+end
+
+@[cfg(not(windows))]
+@[repr(C)]
+struct OsmWorkerSlot
+  lock: StaticArray[U64, 8]
+  dq: OsmWorkDeque
+  thread: U64
+  owner: Ptr[OsmiumJobSystem]?
+  worker_idx: U32
+  started: U32
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct OsmiumJobSystem
+  worker_count: U32
+  stop_flag: U32
+  pending_items: U32
+  submit_cursor: U32
+  jobs_dispatched: U32
+  parallel_batches: U32
+  wake_lock: U64
+  wake_cv: U64
+  slots: StaticArray[OsmWorkerSlot, 16]
+end
+
+@[cfg(not(windows))]
+@[repr(C)]
+struct OsmiumJobSystem
+  worker_count: U32
+  stop_flag: U32
+  pending_items: U32
+  submit_cursor: U32
+  jobs_dispatched: U32
+  parallel_batches: U32
+  wake_lock: StaticArray[U64, 8]
+  wake_cv: StaticArray[U64, 8]
+  slots: StaticArray[OsmWorkerSlot, 16]
+end
+
+# ---------------------------------------------------------------------------
+# Ring-buffer deque helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_dq_push_back(dq: Ptr[OsmWorkDeque], item: OsmWorkItem) -> Bool
+  if dq.len >= dq.cap
+    ncap: U32 = 64
+    if dq.cap != 0 ncap = dq.cap * 2 end
+    raw = osm_js_malloc(ncap.to_usize * sizeof[OsmWorkItem]())
+    if raw == nil return false end
+    nitems = bitcast[Ptr[OsmWorkItem]](raw)
+    old_opt = dq.items
+    if old_opt != nil and dq.len > 0
+      old: Ptr[OsmWorkItem] = old_opt
+      i: U32 = 0
+      while i < dq.len
+        src_i = (dq.head + i) % dq.cap
+        nitems[i.to_usize] = old[src_i.to_usize]
+        i += 1
+      end
+    end
+    if old_opt != nil
+      osm_js_free(bitcast[Ptr[U8]?](old_opt))
+    end
+    dq.items = nitems
+    dq.cap = ncap
+    dq.head = 0
+    dq.tail = dq.len
+  end
+  it_opt = dq.items
+  if it_opt == nil return false end
+  arr: Ptr[OsmWorkItem] = it_opt
+  arr[dq.tail.to_usize] = item
+  dq.tail = (dq.tail + 1) % dq.cap
+  dq.len = dq.len + 1
+  true
+end
+
+@[nogc]
+def osm_dq_pop_back(dq: Ptr[OsmWorkDeque], out_item: Ptr[OsmWorkItem]) -> Bool
+  if dq.len == 0 or dq.items == nil return false end
+  it_opt = dq.items
+  if it_opt == nil return false end
+  arr: Ptr[OsmWorkItem] = it_opt
+  if dq.tail == 0
+    dq.tail = dq.cap - 1
+  else
+    dq.tail = dq.tail - 1
+  end
+  out_item.* = arr[dq.tail.to_usize]
+  dq.len = dq.len - 1
+  true
+end
+
+@[nogc]
+def osm_dq_pop_front(dq: Ptr[OsmWorkDeque], out_item: Ptr[OsmWorkItem]) -> Bool
+  if dq.len == 0 or dq.items == nil return false end
+  it_opt = dq.items
+  if it_opt == nil return false end
+  arr: Ptr[OsmWorkItem] = it_opt
+  out_item.* = arr[dq.head.to_usize]
+  dq.head = (dq.head + 1) % dq.cap
+  dq.len = dq.len - 1
+  true
+end
+
+# ---------------------------------------------------------------------------
+# Platform sync wrappers
+# ---------------------------------------------------------------------------
+
+@[cfg(windows)]
+@[nogc]
+def osm_js_slot_lock(s: Ptr[OsmWorkerSlot]) -> Void
+  js_w32_acq_srw(&s.lock)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_js_slot_trylock(s: Ptr[OsmWorkerSlot]) -> Bool
+  js_w32_try_acq_srw(&s.lock) != 0
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_js_slot_unlock(s: Ptr[OsmWorkerSlot]) -> Void
+  js_w32_rel_srw(&s.lock)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_js_wake_one(js: Ptr[OsmiumJobSystem]) -> Void
+  js_w32_acq_srw(&js.wake_lock)
+  js_w32_wake_cv(&js.wake_cv)
+  js_w32_rel_srw(&js.wake_lock)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_js_wake_all(js: Ptr[OsmiumJobSystem]) -> Void
+  js_w32_acq_srw(&js.wake_lock)
+  js_w32_wake_all_cv(&js.wake_cv)
+  js_w32_rel_srw(&js.wake_lock)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_js_thread_yield() -> Void
+  _ = js_w32_switch_to_thread()
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_js_hw_threads() -> U32
+  si = OsmSystemInfoW.zero()
+  js_w32_get_sys_info(&si)
+  si.num_processors
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_js_slot_lock(s: Ptr[OsmWorkerSlot]) -> Void
+  _ = js_posix_mutex_lock(&s.lock[0])
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_js_slot_trylock(s: Ptr[OsmWorkerSlot]) -> Bool
+  js_posix_mutex_trylock(&s.lock[0]) == 0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_js_slot_unlock(s: Ptr[OsmWorkerSlot]) -> Void
+  _ = js_posix_mutex_unlock(&s.lock[0])
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_js_wake_one(js: Ptr[OsmiumJobSystem]) -> Void
+  _ = js_posix_mutex_lock(&js.wake_lock[0])
+  _ = js_posix_cond_signal(&js.wake_cv[0])
+  _ = js_posix_mutex_unlock(&js.wake_lock[0])
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_js_wake_all(js: Ptr[OsmiumJobSystem]) -> Void
+  _ = js_posix_mutex_lock(&js.wake_lock[0])
+  _ = js_posix_cond_broadcast(&js.wake_cv[0])
+  _ = js_posix_mutex_unlock(&js.wake_lock[0])
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_js_thread_yield() -> Void
+  _ = js_posix_yield()
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_js_hw_threads() -> U32
+  n = js_posix_sysconf(osm_sc_nprocs)
+  if n <= 0 return 2 end
+  n.to_u32
+end
+
+# ---------------------------------------------------------------------------
+# Work-stealing execution & worker loop
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_js_execute_batch(batch: Ptr[OsmParallelBatch]) -> Void
+  cb_opt = batch.cb
+  if cb_opt == nil return end
+  cb = bitcast[OsmJobRangeFn](cb_opt)
+  while true
+    beg = (&batch.next_index).atomic_add(batch.grain, osm_js_ord_relaxed)
+    if beg >= batch.count break end
+    end_i = beg + batch.grain
+    if end_i > batch.count end_i = batch.count end
+    cb(batch.user, beg, end_i)
+  end
+end
+
+@[nogc]
+def osm_js_pop_or_steal(js: Ptr[OsmiumJobSystem], widx: U32, out_item: Ptr[OsmWorkItem]) -> Bool
+  n = js.worker_count
+  if n == 0 return false end
+
+  # 1. LIFO pop from own deque
+  own = &js.slots[widx.to_usize]
+  osm_js_slot_lock(own)
+  got = osm_dq_pop_back(&own.dq, out_item)
+  osm_js_slot_unlock(own)
+  if got
+    _ = (&js.pending_items).atomic_sub(1, osm_js_ord_acq_rel)
+    return true
+  end
+
+  # 2. FIFO work-stealing from peers
+  off: U32 = 1
+  while off < n
+    victim_idx = (widx + off) % n
+    vic = &js.slots[victim_idx.to_usize]
+    if osm_js_slot_trylock(vic)
+      stole = osm_dq_pop_front(&vic.dq, out_item)
+      osm_js_slot_unlock(vic)
+      if stole
+        _ = (&js.pending_items).atomic_sub(1, osm_js_ord_acq_rel)
+        return true
+      end
+    end
+    off += 1
+  end
+  false
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_js_wait_for_work(js: Ptr[OsmiumJobSystem]) -> Void
+  js_w32_acq_srw(&js.wake_lock)
+  while (&js.stop_flag).atomic_load(osm_js_ord_acquire) == 0 and (&js.pending_items).atomic_load(osm_js_ord_acquire) == 0
+    _ = js_w32_sleep_cv(&js.wake_cv, &js.wake_lock, 0xFFFFFFFF, 0)
+  end
+  js_w32_rel_srw(&js.wake_lock)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_js_wait_for_work(js: Ptr[OsmiumJobSystem]) -> Void
+  _ = js_posix_mutex_lock(&js.wake_lock[0])
+  while (&js.stop_flag).atomic_load(osm_js_ord_acquire) == 0 and (&js.pending_items).atomic_load(osm_js_ord_acquire) == 0
+    _ = js_posix_cond_wait(&js.wake_cv[0], &js.wake_lock[0])
+  end
+  _ = js_posix_mutex_unlock(&js.wake_lock[0])
+end
+
+@[nogc]
+def osm_js_worker_main(slot: Ptr[OsmWorkerSlot]) -> Void
+  js_opt = slot.owner
+  if js_opt == nil return end
+  js: Ptr[OsmiumJobSystem] = js_opt
+  widx = slot.worker_idx
+  while true
+    item = OsmWorkItem.zero()
+    if osm_js_pop_or_steal(js, widx, &item)
+      b_opt = item.batch
+      if b_opt != nil
+        b: Ptr[OsmParallelBatch] = b_opt
+        osm_js_execute_batch(b)
+        _ = (&b.active_workers).atomic_sub(1, osm_js_ord_acq_rel)
+      else
+        cb_opt = item.task_cb
+        if cb_opt != nil
+          cb = bitcast[OsmJobTaskFn](cb_opt)
+          cb(item.task_user)
+        end
+      end
+      next
+    end
+    if (&js.stop_flag).atomic_load(osm_js_ord_acquire) != 0 and (&js.pending_items).atomic_load(osm_js_ord_acquire) == 0
+      return
+    end
+    osm_js_wait_for_work(js)
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+@[callconv("winapi")]
+def osm_js_win_thread_entry(param: Ptr[Void]?) -> U32
+  if param != nil
+    osm_js_worker_main(bitcast[Ptr[OsmWorkerSlot]](param))
+  end
+  0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_js_posix_thread_entry(param: Ptr[Void]?) -> Ptr[Void]?
+  if param != nil
+    osm_js_worker_main(bitcast[Ptr[OsmWorkerSlot]](param))
+  end
+  nil
+end
+
+# ---------------------------------------------------------------------------
+# Exported C-ABI JobSystem API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_jobs_create")]
+def osmium_h_jobs_create(worker_count_in: U32) -> Ptr[OsmiumJobSystem]?
+  raw_opt = osm_js_calloc(1, sizeof[OsmiumJobSystem]())
+  if raw_opt == nil return nil end
+  js = bitcast[Ptr[OsmiumJobSystem]](raw_opt)
+
+  wc = worker_count_in
+  if wc == 0
+    hc = osm_js_hw_threads()
+    if hc > 2
+      wc = hc - 1
+      if wc > 16 wc = 16 end
+    else
+      wc = 2
+    end
+  end
+  if wc > 16 wc = 16 end
+  js.worker_count = wc
+
+  osm_js_init_platform(js, wc)
+  js
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_js_init_platform(js: Ptr[OsmiumJobSystem], wc: U32) -> Void
+  js_w32_init_srw(&js.wake_lock)
+  js_w32_init_cv(&js.wake_cv)
+  i: U32 = 0
+  while i < wc
+    iu = i.to_usize
+    js_w32_init_srw(&js.slots[iu].lock)
+    js.slots[iu].owner = js
+    js.slots[iu].worker_idx = i
+    th = js_w32_create_thread(nil, 0, bitcast[Ptr[Void]](&osm_js_win_thread_entry), bitcast[Ptr[Void]?](&js.slots[iu]), 0, nil)
+    js.slots[iu].thread = th
+    if th != nil js.slots[iu].started = 1 end
+    i += 1
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_js_init_platform(js: Ptr[OsmiumJobSystem], wc: U32) -> Void
+  _ = js_posix_mutex_init(&js.wake_lock[0], nil)
+  _ = js_posix_cond_init(&js.wake_cv[0], nil)
+  i: U32 = 0
+  while i < wc
+    iu = i.to_usize
+    _ = js_posix_mutex_init(&js.slots[iu].lock[0], nil)
+    js.slots[iu].owner = js
+    js.slots[iu].worker_idx = i
+    if js_posix_thread_create(&js.slots[iu].thread, nil, bitcast[Ptr[Void]](&osm_js_posix_thread_entry), bitcast[Ptr[Void]?](&js.slots[iu])) == 0
+      js.slots[iu].started = 1
+    end
+    i += 1
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_h_jobs_destroy")]
+def osmium_h_jobs_destroy(js_opt: Ptr[OsmiumJobSystem]?) -> Void
+  if js_opt == nil return end
+  js: Ptr[OsmiumJobSystem] = js_opt
+  (&js.stop_flag).atomic_store(1, osm_js_ord_release)
+  js_w32_acq_srw(&js.wake_lock)
+  js_w32_wake_all_cv(&js.wake_cv)
+  js_w32_rel_srw(&js.wake_lock)
+
+  i: U32 = 0
+  while i < js.worker_count
+    iu = i.to_usize
+    th_opt = js.slots[iu].thread
+    if js.slots[iu].started != 0 and th_opt != nil
+      _ = js_w32_wait_single(th_opt, 0xFFFFFFFF)
+      _ = js_w32_close_handle(th_opt)
+      js.slots[iu].thread = nil
+    end
+    i += 1
+  end
+  i = 0
+  while i < js.worker_count
+    iu = i.to_usize
+    if js.slots[iu].dq.items != nil
+      osm_js_free(bitcast[Ptr[U8]?](js.slots[iu].dq.items))
+      js.slots[iu].dq.items = nil
+    end
+    i += 1
+  end
+  osm_js_free(bitcast[Ptr[U8]?](js))
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_h_jobs_destroy")]
+def osmium_h_jobs_destroy(js_opt: Ptr[OsmiumJobSystem]?) -> Void
+  if js_opt == nil return end
+  js: Ptr[OsmiumJobSystem] = js_opt
+  (&js.stop_flag).atomic_store(1, osm_js_ord_release)
+  _ = js_posix_mutex_lock(&js.wake_lock[0])
+  _ = js_posix_cond_broadcast(&js.wake_cv[0])
+  _ = js_posix_mutex_unlock(&js.wake_lock[0])
+
+  i: U32 = 0
+  while i < js.worker_count
+    iu = i.to_usize
+    if js.slots[iu].started != 0
+      _ = js_posix_thread_join(js.slots[iu].thread, nil)
+    end
+    i += 1
+  end
+  i = 0
+  while i < js.worker_count
+    iu = i.to_usize
+    _ = js_posix_mutex_destroy(&js.slots[iu].lock[0])
+    if js.slots[iu].dq.items != nil
+      osm_js_free(bitcast[Ptr[U8]?](js.slots[iu].dq.items))
+      js.slots[iu].dq.items = nil
+    end
+    i += 1
+  end
+  _ = js_posix_cond_destroy(&js.wake_cv[0])
+  _ = js_posix_mutex_destroy(&js.wake_lock[0])
+  osm_js_free(bitcast[Ptr[U8]?](js))
+end
+
+@[nogc]
+@[export("osmium_h_jobs_enqueue")]
+def osmium_h_jobs_enqueue(js_opt: Ptr[OsmiumJobSystem]?, cb: Ptr[Void]?, user: Ptr[Void]?) -> Void
+  if cb == nil return end
+  if js_opt == nil
+    fn_cb = bitcast[OsmJobTaskFn](cb)
+    fn_cb(user)
+    return
+  end
+  js: Ptr[OsmiumJobSystem] = js_opt
+  if js.worker_count == 0
+    fn_cb = bitcast[OsmJobTaskFn](cb)
+    fn_cb(user)
+    return
+  end
+  qidx = (&js.submit_cursor).atomic_add(1, osm_js_ord_relaxed) % js.worker_count
+  slot = &js.slots[qidx.to_usize]
+  osm_js_slot_lock(slot)
+  _ = osm_dq_push_back(&slot.dq, OsmWorkItem { batch: nil, task_cb: cb, task_user: user })
+  osm_js_slot_unlock(slot)
+  _ = (&js.pending_items).atomic_add(1, osm_js_ord_release)
+  _ = (&js.jobs_dispatched).atomic_add(1, osm_js_ord_relaxed)
+  osm_js_wake_one(js)
+end
+
+@[nogc]
+@[export("osmium_h_jobs_parallel_for")]
+def osmium_h_jobs_parallel_for(
+  js_opt: Ptr[OsmiumJobSystem]?,
+  count: U32,
+  grain_in: U32,
+  cb: Ptr[Void]?,
+  user: Ptr[Void]?
+) -> Void
+  if count == 0 or cb == nil return end
+  grain = grain_in
+  if grain == 0 grain = 1 end
+  total_slices = (count + grain - 1) / grain
+  if js_opt == nil or total_slices <= 1
+    fn_cb = bitcast[OsmJobRangeFn](cb)
+    fn_cb(user, 0, count)
+    return
+  end
+  js: Ptr[OsmiumJobSystem] = js_opt
+  if js.worker_count == 0
+    fn_cb = bitcast[OsmJobRangeFn](cb)
+    fn_cb(user, 0, count)
+    return
+  end
+
+  helpers = total_slices - 1
+  if helpers > js.worker_count helpers = js.worker_count end
+  _ = (&js.parallel_batches).atomic_add(1, osm_js_ord_relaxed)
+
+  batch = OsmParallelBatch {
+    cb: cb,
+    user: user,
+    count: count,
+    grain: grain,
+    next_index: 0,
+    active_workers: helpers
+  }
+
+  base_q = (&js.submit_cursor).atomic_add(helpers, osm_js_ord_relaxed)
+  i: U32 = 0
+  while i < helpers
+    qidx = (base_q + i) % js.worker_count
+    slot = &js.slots[qidx.to_usize]
+    osm_js_slot_lock(slot)
+    pushed = osm_dq_push_back(&slot.dq, OsmWorkItem { batch: &batch, task_cb: nil, task_user: nil })
+    osm_js_slot_unlock(slot)
+    if pushed
+      _ = (&js.pending_items).atomic_add(1, osm_js_ord_release)
+      _ = (&js.jobs_dispatched).atomic_add(1, osm_js_ord_relaxed)
+    else
+      _ = (&batch.active_workers).atomic_sub(1, osm_js_ord_acq_rel)
+    end
+    i += 1
+  end
+  osm_js_wake_all(js)
+
+  osm_js_execute_batch(&batch)
+  while (&batch.active_workers).atomic_load(osm_js_ord_acquire) > 0
+    osm_js_thread_yield()
+  end
+end
+
+@[nogc]
+@[export("osmium_h_jobs_worker_count")]
+def osmium_h_jobs_worker_count(js_opt: Ptr[OsmiumJobSystem]?) -> U32
+  if js_opt == nil return 0 end
+  js: Ptr[OsmiumJobSystem] = js_opt
+  js.worker_count
+end
+
+@[nogc]
+@[export("osmium_h_jobs_get_stats")]
+def osmium_h_jobs_get_stats(
+  js_opt: Ptr[OsmiumJobSystem]?,
+  out_workers: Ptr[U32]?,
+  out_dispatched: Ptr[U32]?,
+  out_batches: Ptr[U32]?
+) -> Void
+  if js_opt == nil
+    if out_workers != nil out_workers.* = 0 end
+    if out_dispatched != nil out_dispatched.* = 0 end
+    if out_batches != nil out_batches.* = 0 end
+    return
+  end
+  js: Ptr[OsmiumJobSystem] = js_opt
+  if out_workers != nil out_workers.* = js.worker_count end
+  if out_dispatched != nil out_dispatched.* = (&js.jobs_dispatched).atomic_load(osm_js_ord_relaxed) end
+  if out_batches != nil out_batches.* = (&js.parallel_batches).atomic_load(osm_js_ord_relaxed) end
+end

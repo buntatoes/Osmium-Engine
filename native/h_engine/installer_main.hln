@@ -1,0 +1,1984 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Osmium Engine Unified Windows Setup & Uninstaller (pure @[nogc] H).
+# Replaces native/installer_main.cpp.
+# Supports:
+#   - Packing a release directory into a self-extracting LZMS OSPK installer (--pack <src> <out>)
+#   - Verifying an embedded payload CRC-32 and archive integrity (--verify)
+#   - Uninstalling cleanly including Start Menu, Desktop, registry, and self-deletion (--uninstall / /U)
+#   - Silent headless installation (--silent / /S, --dir <path>)
+#   - Interactive Win32 Setup Wizard UI (license agreement, browse folder, shortcuts, progress bar)
+
+extern "C" def c_malloc(sz: Usize) -> Ptr[Void]? = "malloc"
+extern "C" def c_realloc(p: Ptr[Void]?, sz: Usize) -> Ptr[Void]? = "realloc"
+extern "C" def c_free(p: Ptr[Void]?) -> Void = "free"
+extern "C" def c_memcpy(dst: Ptr[Void], src: Ptr[Void], n: Usize) -> Ptr[Void] = "memcpy"
+extern "C" def c_memcmp(a: Ptr[Void], b: Ptr[Void], n: Usize) -> I32 = "memcmp"
+
+# ── Win32 ABI structs ──────────────────────────────────────────────────────────
+@[packed]
+struct PayloadTrailer
+  magic: StaticArray[U8, 8]
+  payload_offset: U64
+  compressed_size: U64
+  raw_size: U64
+  crc32: U32
+  version: U32
+end
+
+static_assert(sizeof[PayloadTrailer]() == 40, "PayloadTrailer must be 40 bytes")
+
+@[repr(C)]
+struct WinGuid
+  data1: U32
+  data2: U16
+  data3: U16
+  data4: StaticArray[U8, 8]
+end
+
+static_assert(sizeof[WinGuid]() == 16, "GUID must be 16 bytes")
+
+@[repr(C)]
+struct Win32FindDataW
+  dw_file_attributes: U32
+  pad_times: StaticArray[U32, 10]
+  c_file_name: StaticArray[U16, 260]
+  c_alternate_file_name: StaticArray[U16, 14]
+end
+
+static_assert(sizeof[Win32FindDataW]() == 592, "WIN32_FIND_DATAW must be 592 bytes")
+
+@[repr(C)]
+struct WinStartupInfoW
+  cb: U32
+  pad0: U32
+  lp_reserved: Ptr[U16]?
+  lp_desktop: Ptr[U16]?
+  lp_title: Ptr[U16]?
+  dw_x: U32
+  dw_y: U32
+  dw_x_size: U32
+  dw_y_size: U32
+  dw_x_count_chars: U32
+  dw_y_count_chars: U32
+  dw_fill_attribute: U32
+  dw_flags: U32
+  w_show_window: U16
+  cb_reserved2: U16
+  pad1: U32
+  lp_reserved2: Ptr[U8]?
+  h_std_input: Ptr[Void]?
+  h_std_output: Ptr[Void]?
+  h_std_error: Ptr[Void]?
+end
+
+static_assert(sizeof[WinStartupInfoW]() == 104, "STARTUPINFOW must be 104 bytes on x64")
+
+@[repr(C)]
+struct WinProcessInfo
+  h_process: Ptr[Void]?
+  h_thread: Ptr[Void]?
+  dw_process_id: U32
+  dw_thread_id: U32
+end
+
+static_assert(sizeof[WinProcessInfo]() == 24, "PROCESS_INFORMATION must be 24 bytes on x64")
+
+@[repr(C)]
+struct WinInitCommonControlsEx
+  dw_size: U32
+  dw_icc: U32
+end
+
+@[repr(C)]
+struct WinWndClassExW
+  cb_size: U32
+  style: U32
+  lpfn_wnd_proc: Ptr[Void]?
+  cb_cls_extra: I32
+  cb_wnd_extra: I32
+  h_instance: Ptr[Void]?
+  h_icon: Ptr[Void]?
+  h_cursor: Ptr[Void]?
+  h_br_background: Ptr[Void]?
+  lpsz_menu_name: Ptr[U16]?
+  lpsz_class_name: Ptr[U16]?
+  h_icon_sm: Ptr[Void]?
+end
+
+static_assert(sizeof[WinWndClassExW]() == 80, "WNDCLASSEXW must be 80 bytes on x64")
+
+@[repr(C)]
+struct WinCreateStructW
+  lp_create_params: Ptr[Void]?
+  h_instance: Ptr[Void]?
+  h_menu: Ptr[Void]?
+  hwnd_parent: Ptr[Void]?
+  cy: I32
+  cx: I32
+  y: I32
+  x: I32
+  style: I32
+  pad0: I32
+  lpsz_name: Ptr[U16]?
+  lpsz_class: Ptr[U16]?
+  dw_ex_style: U32
+  pad1: U32
+end
+
+static_assert(sizeof[WinCreateStructW]() == 80, "CREATESTRUCTW must be 80 bytes on x64")
+
+@[repr(C)]
+struct WinBrowseInfoW
+  hwnd_owner: Ptr[Void]?
+  pidl_root: Ptr[Void]?
+  psz_display_name: Ptr[U16]?
+  lpsz_title: Ptr[U16]?
+  ul_flags: U32
+  pad0: U32
+  lpfn: Ptr[Void]?
+  l_param: I64
+  i_image: I32
+  pad1: I32
+end
+
+static_assert(sizeof[WinBrowseInfoW]() == 64, "BROWSEINFOW must be 64 bytes on x64")
+
+@[repr(C)]
+struct WinMsg
+  hwnd: Ptr[Void]?
+  message: U32
+  pad0: U32
+  w_param: U64
+  l_param: I64
+  time: U32
+  pt_x: I32
+  pt_y: I32
+  pad1: U32
+end
+
+static_assert(sizeof[WinMsg]() == 48, "MSG must be 48 bytes on x64")
+
+# COM vtable function signatures
+type ComQueryInterfaceFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[WinGuid], Ptr[Ptr[Void]?]) -> I32
+type ComReleaseFn        = @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+type ComSetWStrFn        = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16]) -> I32
+type ComPersistSaveFn    = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[U16], I32) -> I32
+
+# ── Win32 external declarations ────────────────────────────────────────────────
+extern "C" def w32_get_module_file_name(hmod: Ptr[Void]?, buf: Ptr[U16], size: U32) -> U32 = "GetModuleFileNameW"
+extern "C" def w32_get_command_line() -> Ptr[U16] = "GetCommandLineW"
+extern "C" def w32_command_line_to_argv(cmdline: Ptr[U16], argc: Ptr[I32]) -> Ptr[Ptr[U16]]? = "CommandLineToArgvW"
+extern "C" def w32_local_free(hmem: Ptr[Void]?) -> Ptr[Void]? = "LocalFree"
+extern "C" def w32_mb_to_wc(cp: U32, flags: U32, src: Ptr[U8], src_len: I32, dst: Ptr[U16]?, dst_len: I32) -> I32 = "MultiByteToWideChar"
+extern "C" def w32_wc_to_mb(cp: U32, flags: U32, src: Ptr[U16], src_len: I32, dst: Ptr[U8]?, dst_len: I32, def_ch: Ptr[U8]?, used_def: Ptr[I32]?) -> I32 = "WideCharToMultiByte"
+extern "C" def w32_create_file(path: Ptr[U16], access: U32, share: U32, sec: Ptr[Void]?, disp: U32, flags: U32, tmpl: Ptr[Void]?) -> Ptr[Void]? = "CreateFileW"
+extern "C" def w32_get_file_size_ex(h: Ptr[Void]?, out_sz: Ptr[I64]) -> I32 = "GetFileSizeEx"
+extern "C" def w32_read_file(h: Ptr[Void]?, buf: Ptr[Void], to_read: U32, read_out: Ptr[U32], ov: Ptr[Void]?) -> I32 = "ReadFile"
+extern "C" def w32_write_file(h: Ptr[Void]?, buf: Ptr[Void], to_write: U32, written_out: Ptr[U32], ov: Ptr[Void]?) -> I32 = "WriteFile"
+extern "C" def w32_close_handle(h: Ptr[Void]?) -> I32 = "CloseHandle"
+extern "C" def w32_get_file_attributes(path: Ptr[U16]) -> U32 = "GetFileAttributesW"
+extern "C" def w32_create_directory(path: Ptr[U16], sec: Ptr[Void]?) -> I32 = "CreateDirectoryW"
+extern "C" def w32_copy_file(src: Ptr[U16], dst: Ptr[U16], fail_if_exists: I32) -> I32 = "CopyFileW"
+extern "C" def w32_delete_file(path: Ptr[U16]) -> I32 = "DeleteFileW"
+extern "C" def w32_remove_directory(path: Ptr[U16]) -> I32 = "RemoveDirectoryW"
+extern "C" def w32_find_first_file(pattern: Ptr[U16], data: Ptr[Win32FindDataW]) -> Ptr[Void]? = "FindFirstFileW"
+extern "C" def w32_find_next_file(h: Ptr[Void]?, data: Ptr[Win32FindDataW]) -> I32 = "FindNextFileW"
+extern "C" def w32_find_close(h: Ptr[Void]?) -> I32 = "FindClose"
+extern "C" def w32_get_std_handle(which: U32) -> Ptr[Void]? = "GetStdHandle"
+extern "C" def w32_create_process(app: Ptr[U16]?, cmd: Ptr[U16]?, pa: Ptr[Void]?, ta: Ptr[Void]?, inherit: I32, flags: U32, env: Ptr[Void]?, cwd: Ptr[U16]?, si: Ptr[WinStartupInfoW], pi: Ptr[WinProcessInfo]) -> I32 = "CreateProcessW"
+
+# Cabinet.dll Compression API (LZMS)
+extern "C" def w32_create_compressor(algo: U32, alloc_routines: Ptr[Void]?, out_handle: Ptr[Ptr[Void]?]) -> I32 = "CreateCompressor"
+extern "C" def w32_compress(h: Ptr[Void]?, uncomp_data: Ptr[Void]?, uncomp_size: Usize, comp_buf: Ptr[Void]?, comp_buf_size: Usize, out_size: Ptr[Usize]) -> I32 = "Compress"
+extern "C" def w32_close_compressor(h: Ptr[Void]?) -> I32 = "CloseCompressor"
+extern "C" def w32_create_decompressor(algo: U32, alloc_routines: Ptr[Void]?, out_handle: Ptr[Ptr[Void]?]) -> I32 = "CreateDecompressor"
+extern "C" def w32_decompress(h: Ptr[Void]?, comp_data: Ptr[Void]?, comp_size: Usize, uncomp_buf: Ptr[Void]?, uncomp_buf_size: Usize, out_size: Ptr[Usize]) -> I32 = "Decompress"
+extern "C" def w32_close_decompressor(h: Ptr[Void]?) -> I32 = "CloseDecompressor"
+
+# OLE32 / Shell32 / Advapi32
+extern "C" def w32_co_initialize_ex(reserved: Ptr[Void]?, coinit: U32) -> I32 = "CoInitializeEx"
+extern "C" def w32_co_uninitialize() -> Void = "CoUninitialize"
+extern "C" def w32_co_create_instance(rclsid: Ptr[WinGuid], punk_outer: Ptr[Void]?, clsctx: U32, riid: Ptr[WinGuid], ppv: Ptr[Ptr[Void]?]) -> I32 = "CoCreateInstance"
+extern "C" def w32_co_task_mem_free(pv: Ptr[Void]?) -> Void = "CoTaskMemFree"
+extern "C" def w32_sh_get_known_folder_path(rfid: Ptr[WinGuid], flags: U32, token: Ptr[Void]?, out_path: Ptr[Ptr[U16]?]) -> I32 = "SHGetKnownFolderPath"
+extern "C" def w32_sh_browse_for_folder(bi: Ptr[WinBrowseInfoW]) -> Ptr[Void]? = "SHBrowseForFolderW"
+extern "C" def w32_sh_get_path_from_id_list(pidl: Ptr[Void]?, path: Ptr[U16]) -> I32 = "SHGetPathFromIDListW"
+extern "C" def w32_shell_execute(hwnd: Ptr[Void]?, op: Ptr[U16]?, file: Ptr[U16], params: Ptr[U16]?, dir: Ptr[U16]?, show: I32) -> Ptr[Void]? = "ShellExecuteW"
+extern "C" def w32_reg_create_key_ex(hkey: Ptr[Void]?, subkey: Ptr[U16], res: U32, cls: Ptr[U16]?, opts: U32, sam: U32, sec: Ptr[Void]?, out_key: Ptr[Ptr[Void]?], disp: Ptr[U32]?) -> I32 = "RegCreateKeyExW"
+extern "C" def w32_reg_open_key_ex(hkey: Ptr[Void]?, subkey: Ptr[U16], opts: U32, sam: U32, out_key: Ptr[Ptr[Void]?]) -> I32 = "RegOpenKeyExW"
+extern "C" def w32_reg_set_value_ex(hkey: Ptr[Void]?, val_name: Ptr[U16], res: U32, typ: U32, data: Ptr[Void], cb: U32) -> I32 = "RegSetValueExW"
+extern "C" def w32_reg_query_value_ex(hkey: Ptr[Void]?, val_name: Ptr[U16], res: Ptr[U32]?, typ: Ptr[U32]?, data: Ptr[Void], cb: Ptr[U32]) -> I32 = "RegQueryValueExW"
+extern "C" def w32_reg_delete_key(hkey: Ptr[Void]?, subkey: Ptr[U16]) -> I32 = "RegDeleteKeyW"
+extern "C" def w32_reg_close_key(hkey: Ptr[Void]?) -> I32 = "RegCloseKey"
+
+# User32 / GDI32 / ComCtl32
+extern "C" def w32_init_common_controls_ex(icc: Ptr[WinInitCommonControlsEx]) -> I32 = "InitCommonControlsEx"
+extern "C" def w32_register_class_ex(wc: Ptr[WinWndClassExW]) -> U16 = "RegisterClassExW"
+extern "C" def w32_load_cursor(hinst: Ptr[Void]?, name: Ptr[U16]?) -> Ptr[Void]? = "LoadCursorW"
+extern "C" def w32_get_system_metrics(idx: I32) -> I32 = "GetSystemMetrics"
+extern "C" def w32_create_window_ex(ex_style: U32, cls: Ptr[U16], title: Ptr[U16]?, style: U32, x: I32, y: I32, w: I32, h: I32, parent: Ptr[Void]?, menu: Ptr[Void]?, hinst: Ptr[Void]?, param: Ptr[Void]?) -> Ptr[Void]? = "CreateWindowExW"
+extern "C" def w32_destroy_window(hwnd: Ptr[Void]?) -> I32 = "DestroyWindow"
+extern "C" def w32_def_window_proc(hwnd: Ptr[Void]?, msg: U32, wp: U64, lp: I64) -> I64 = "DefWindowProcW"
+extern "C" def w32_get_message(msg: Ptr[WinMsg], hwnd: Ptr[Void]?, fmin: U32, fmax: U32) -> I32 = "GetMessageW"
+extern "C" def w32_translate_message(msg: Ptr[WinMsg]) -> I32 = "TranslateMessage"
+extern "C" def w32_dispatch_message(msg: Ptr[WinMsg]) -> I64 = "DispatchMessageW"
+extern "C" def w32_post_quit_message(code: I32) -> Void = "PostQuitMessage"
+extern "C" def w32_send_message(hwnd: Ptr[Void]?, msg: U32, wp: U64, lp: I64) -> I64 = "SendMessageW"
+extern "C" def w32_set_window_text(hwnd: Ptr[Void]?, text: Ptr[U16]) -> I32 = "SetWindowTextW"
+extern "C" def w32_get_window_text(hwnd: Ptr[Void]?, buf: Ptr[U16], max_count: I32) -> I32 = "GetWindowTextW"
+extern "C" def w32_enable_window(hwnd: Ptr[Void]?, enable: I32) -> I32 = "EnableWindow"
+extern "C" def w32_get_window_long_ptr(hwnd: Ptr[Void]?, idx: I32) -> I64 = "GetWindowLongPtrW"
+extern "C" def w32_set_window_long_ptr(hwnd: Ptr[Void]?, idx: I32, val: I64) -> I64 = "SetWindowLongPtrW"
+extern "C" def w32_message_box(hwnd: Ptr[Void]?, text: Ptr[U16], caption: Ptr[U16], flags: U32) -> I32 = "MessageBoxW"
+extern "C" def w32_create_font(h: I32, w: I32, esc: I32, ori: I32, weight: I32, ital: U32, under: U32, strike: U32, charset: U32, outp: U32, clip: U32, qual: U32, pitch: U32, face: Ptr[U16]) -> Ptr[Void]? = "CreateFontW"
+extern "C" def w32_delete_object(obj: Ptr[Void]?) -> I32 = "DeleteObject"
+
+# ── Win32 constants ────────────────────────────────────────────────────────────
+const cp_utf8: U32 = 65001
+const generic_read: U32 = 0x80000000
+const generic_write: U32 = 0x40000000
+const file_share_read: U32 = 1
+const open_existing: U32 = 3
+const create_always: U32 = 2
+const file_attribute_normal: U32 = 0x80
+const file_attribute_directory: U32 = 0x10
+const invalid_file_attributes: U32 = 0xFFFFFFFF
+const compress_algorithm_lzms: U32 = 5
+const coinit_apartmentthreaded: U32 = 2
+const clsctx_inproc_server: U32 = 1
+const std_output_handle: U32 = 0xFFFFFFF5
+const std_error_handle: U32 = 0xFFFFFFF4
+const key_read: U32 = 0x20019
+const key_write: U32 = 0x20006
+const reg_sz: U32 = 1
+const reg_dword: U32 = 4
+const error_success: I32 = 0
+const startf_useshowwindow: U32 = 1
+const sw_hide: U16 = 0
+const sw_shownormal: I32 = 1
+const create_no_window: U32 = 0x08000000
+const mb_ok: U32 = 0x00000000
+const mb_yesno: U32 = 0x00000004
+const mb_iconerror: U32 = 0x00000010
+const mb_iconquestion: U32 = 0x00000020
+const mb_iconwarning: U32 = 0x00000030
+const mb_iconinformation: U32 = 0x00000040
+const idyes: I32 = 6
+
+const gwlp_userdata: I32 = -21
+const wm_create: U32 = 0x0001
+const wm_destroy: U32 = 0x0002
+const wm_setfont: U32 = 0x0030
+const wm_command: U32 = 0x0111
+const bm_getcheck: U32 = 0x00F0
+const bm_setcheck: U32 = 0x00F1
+const bst_checked: U64 = 1
+const pbm_setpos: U32 = 0x0402
+const pbm_setrange32: U32 = 0x0406
+const icc_progress_class: U32 = 0x00000020
+const icc_standard_classes: U32 = 0x00004000
+const sm_cxscreen: I32 = 0
+const sm_cyscreen: I32 = 1
+const color_btnface_plus_1: U64 = 16
+
+const ws_child: U32 = 0x40000000
+const ws_visible: U32 = 0x10000000
+const ws_disabled: U32 = 0x08000000
+const ws_vscroll: U32 = 0x00200000
+const ws_overlapped: U32 = 0x00000000
+const ws_caption: U32 = 0x00C00000
+const ws_sysmenu: U32 = 0x00080000
+const ws_minimizebox: U32 = 0x00020000
+const ws_ex_clientedge: U32 = 0x00000200
+const es_multiline: U32 = 0x0004
+const es_autovscroll: U32 = 0x0040
+const es_autohscroll: U32 = 0x0080
+const es_readonly: U32 = 0x0800
+const bs_pushbutton: U32 = 0x0000
+const bs_defpushbutton: U32 = 0x0001
+const bs_autocheckbox: U32 = 0x0003
+const fw_normal: I32 = 400
+const fw_semibold: I32 = 600
+const default_charset: U32 = 1
+const cleartype_quality: U32 = 5
+const bif_returnonlyfsdirs: U32 = 0x0001
+const bif_newdialogstyle: U32 = 0x0040
+
+const idc_edit_dir: U64 = 1001
+const idc_btn_browse: U64 = 1002
+const idc_chk_startmenu: U64 = 1003
+const idc_chk_desktop: U64 = 1004
+const idc_chk_launch: U64 = 1005
+const idc_chk_accept: U64 = 1006
+const idc_edit_license: U64 = 1007
+const idc_progress: U64 = 1008
+const idc_status: U64 = 1009
+const idc_btn_install: U64 = 1010
+const idc_btn_cancel: U64 = 1011
+
+# ── Dynamic byte buffer & UTF-16 string helpers ────────────────────────────────
+struct ByteBuf
+  data: Ptr[U8]?
+  len: Usize
+  cap: Usize
+end
+
+@[nogc]
+def bb_init() -> ByteBuf
+  ByteBuf { data: nil, len: 0, cap: 0 }
+end
+
+@[nogc]
+def bb_free(b: Ptr[ByteBuf]) -> Void
+  if b.data != nil
+    c_free(bitcast[Ptr[Void]?](b.data))
+    b.data = nil
+  end
+  b.len = 0
+  b.cap = 0
+end
+
+@[nogc]
+def bb_reserve(b: Ptr[ByteBuf], need: Usize) -> Bool
+  if need <= b.cap return true end
+  nc: Usize = 4096
+  if b.cap > 0 nc = b.cap end
+  while nc < need
+    nc = nc * 2
+  end
+  np = c_realloc(bitcast[Ptr[Void]?](b.data), nc)
+  if np == nil return false end
+  b.data = bitcast[Ptr[U8]?](np)
+  b.cap = nc
+  true
+end
+
+@[nogc]
+def bb_resize(b: Ptr[ByteBuf], sz: Usize) -> Bool
+  if !bb_reserve(b, sz) return false end
+  b.len = sz
+  true
+end
+
+@[nogc]
+def bb_append(b: Ptr[ByteBuf], src: Ptr[Void], n: Usize) -> Bool
+  if n == 0 return true end
+  if !bb_reserve(b, b.len + n) return false end
+  d_opt = b.data
+  if d_opt == nil return false end
+  d: Ptr[U8] = d_opt
+  _ = c_memcpy(bitcast[Ptr[Void]](&d[b.len]), src, n)
+  b.len = b.len + n
+  true
+end
+
+struct WStr
+  data: Ptr[U16]?
+  len: Usize
+  cap: Usize
+end
+
+@[nogc]
+def ws_init() -> WStr
+  WStr { data: nil, len: 0, cap: 0 }
+end
+
+@[nogc]
+def ws_free(s: Ptr[WStr]) -> Void
+  if s.data != nil
+    c_free(bitcast[Ptr[Void]?](s.data))
+    s.data = nil
+  end
+  s.len = 0
+  s.cap = 0
+end
+
+@[nogc]
+def wstrlen(p: Ptr[U16]) -> Usize
+  n: Usize = 0
+  while p[n] != 0
+    n = n + 1
+  end
+  n
+end
+
+@[nogc]
+def wstreq(a: Ptr[U16], b: Ptr[U16]) -> Bool
+  i: Usize = 0
+  while true
+    ca = a[i]
+    cb = b[i]
+    if ca != cb return false end
+    if ca == 0 return true end
+    i = i + 1
+  end
+  false
+end
+
+@[nogc]
+def ws_reserve(s: Ptr[WStr], need: Usize) -> Bool
+  req = need + 1
+  if req <= s.cap return true end
+  nc: Usize = 256
+  if s.cap > 0 nc = s.cap end
+  while nc < req
+    nc = nc * 2
+  end
+  np = c_realloc(bitcast[Ptr[Void]?](s.data), nc * 2)
+  if np == nil return false end
+  s.data = bitcast[Ptr[U16]?](np)
+  s.cap = nc
+  true
+end
+
+@[nogc]
+def ws_append_n(s: Ptr[WStr], src: Ptr[U16], n: Usize) -> Bool
+  if !ws_reserve(s, s.len + n) return false end
+  d_opt = s.data
+  if d_opt == nil return false end
+  d: Ptr[U16] = d_opt
+  if n > 0
+    _ = c_memcpy(bitcast[Ptr[Void]](&d[s.len]), bitcast[Ptr[Void]](src), n * 2)
+  end
+  s.len = s.len + n
+  d[s.len] = 0
+  true
+end
+
+@[nogc]
+def ws_append(s: Ptr[WStr], src: Ptr[U16]) -> Bool
+  ws_append_n(s, src, wstrlen(src))
+end
+
+@[nogc]
+def ws_append_ch(s: Ptr[WStr], ch: U16) -> Bool
+  tmp: U16 = ch
+  ws_append_n(s, &tmp, 1)
+end
+
+@[nogc]
+def ws_from(src: Ptr[U16]) -> WStr
+  s = ws_init()
+  _ = ws_append(&s, src)
+  s
+end
+
+@[nogc]
+def ws_cstr(s: Ptr[WStr]) -> Ptr[U16]
+  d_opt = s.data
+  if d_opt != nil
+    d: Ptr[U16] = d_opt
+    return d
+  end
+  utf16("")
+end
+
+@[nogc]
+def ws_join_path(base: Ptr[U16], child: Ptr[U16]) -> WStr
+  out = ws_from(base)
+  if out.len > 0
+    d_opt = out.data
+    if d_opt != nil
+      d: Ptr[U16] = d_opt
+      last = d[out.len - 1]
+      if last != 92 and last != 47
+        _ = ws_append_ch(&out, 92)
+      end
+    end
+  end
+  _ = ws_append(&out, child)
+  out
+end
+
+@[nogc]
+def ws_parent_path(path: Ptr[U16]) -> WStr
+  n = wstrlen(path)
+  end_idx = n
+  while end_idx > 0
+    c = path[end_idx - 1]
+    if c == 92 or c == 47
+      end_idx = end_idx - 1
+      break
+    end
+    end_idx = end_idx - 1
+  end
+  out = ws_init()
+  _ = ws_append_n(&out, path, end_idx)
+  out
+end
+
+@[nogc]
+def utf8_to_wide(src: Ptr[U8], len: Usize) -> WStr
+  out = ws_init()
+  if len == 0 return out end
+  n = w32_mb_to_wc(cp_utf8, 0, src, len.to_i32, nil, 0)
+  if n <= 0 return out end
+  if !ws_reserve(&out, n.to_usize) return out end
+  d_opt = out.data
+  if d_opt == nil return out end
+  d: Ptr[U16] = d_opt
+  _ = w32_mb_to_wc(cp_utf8, 0, src, len.to_i32, d, n)
+  out.len = n.to_usize
+  d[out.len] = 0
+  out
+end
+
+@[nogc]
+def wide_to_utf8(src: Ptr[U16], len: Usize) -> ByteBuf
+  out = bb_init()
+  if len == 0 return out end
+  n = w32_wc_to_mb(cp_utf8, 0, src, len.to_i32, nil, 0, nil, nil)
+  if n <= 0 return out end
+  if !bb_resize(&out, n.to_usize + 1) return out end
+  d_opt = out.data
+  if d_opt == nil return out end
+  d: Ptr[U8] = d_opt
+  _ = w32_wc_to_mb(cp_utf8, 0, src, len.to_i32, d, n, nil, nil)
+  d[n.to_usize] = 0
+  out.len = n.to_usize
+  out
+end
+
+@[nogc]
+def is_invalid_handle(h: Ptr[Void]?) -> Bool
+  if h == nil return true end
+  bitcast[U64](h) == 0xFFFFFFFFFFFFFFFF
+end
+
+@[nogc]
+def write_console_utf8(std_id: U32, bytes: Ptr[U8], len: Usize) -> Void
+  h = w32_get_std_handle(std_id)
+  if is_invalid_handle(h) return end
+  written: U32 = 0
+  _ = w32_write_file(h, bitcast[Ptr[Void]](bytes), len.to_u32, &written, nil)
+end
+
+@[nogc]
+def write_console_wstr(std_id: U32, text: Ptr[U16]) -> Void
+  u8 = wide_to_utf8(text, wstrlen(text))
+  d_opt = u8.data
+  if d_opt != nil and u8.len > 0
+    d: Ptr[U8] = d_opt
+    write_console_utf8(std_id, d, u8.len)
+  end
+  bb_free(&u8)
+end
+
+@[nogc]
+def append_u64_dec(dst: Ptr[WStr], val: U64) -> Void
+  digits = StaticArray[U16, 24].zero()
+  n: Usize = 0
+  v: U64 = val
+  if v == 0
+    _ = ws_append_ch(dst, 48)
+    return
+  end
+  while v > 0
+    digits[n] = (48 + (v % 10)).to_u16
+    v = v / 10
+    n = n + 1
+  end
+  while n > 0
+    n = n - 1
+    _ = ws_append_ch(dst, digits[n])
+  end
+end
+
+# ── CRC-32 (IEEE 802.3, polynomial 0xEDB88320) ─────────────────────────────────
+@[nogc]
+def compute_crc32(data: Ptr[U8], len: Usize) -> U32
+  table = StaticArray[U32, 256].zero()
+  i: U32 = 0
+  while i < 256
+    c: U32 = i
+    k: I32 = 0
+    while k < 8
+      if (c & 1) != 0
+        c = 0xEDB88320 ^ (c >> 1)
+      else
+        c = c >> 1
+      end
+      k = k + 1
+    end
+    table[i.to_usize] = c
+    i = i + 1
+  end
+  crc: U32 = 0xFFFFFFFF
+  j: Usize = 0
+  while j < len
+    idx = ((crc ^ data[j].to_u32) & 0xFF).to_usize
+    crc = table[idx] ^ (crc >> 8)
+    j = j + 1
+  end
+  crc ^ 0xFFFFFFFF
+end
+
+# ── Known folders & filesystem utilities ───────────────────────────────────────
+@[nogc]
+def get_known_folder(id: Ptr[WinGuid]) -> WStr
+  raw: Ptr[U16]? = nil
+  hr = w32_sh_get_known_folder_path(id, 0, nil, &raw)
+  if hr >= 0 and raw != nil
+    p: Ptr[U16] = raw
+    res = ws_from(p)
+    w32_co_task_mem_free(bitcast[Ptr[Void]?](p))
+    return res
+  end
+  ws_init()
+end
+
+@[nogc]
+def get_self_exe_path() -> WStr
+  cap: Usize = 1024
+  while cap <= 65536
+    s = ws_init()
+    if !ws_reserve(&s, cap) return ws_init() end
+    d_opt = s.data
+    if d_opt == nil return ws_init() end
+    d: Ptr[U16] = d_opt
+    len = w32_get_module_file_name(nil, d, cap.to_u32).to_usize
+    if len == 0
+      ws_free(&s)
+      return ws_init()
+    end
+    if len < cap - 1
+      s.len = len
+      d[len] = 0
+      return s
+    end
+    ws_free(&s)
+    cap = cap * 2
+  end
+  ws_init()
+end
+
+@[nogc]
+def get_default_install_dir() -> WStr
+  fid = WinGuid { data1: 0xF1B32785, data2: 0x6FBA, data3: 0x4FCF, data4: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91] }
+  local_app = get_known_folder(&fid)
+  res = ws_init()
+  if local_app.len == 0
+    res = ws_join_path(utf16("C:\\Program Files"), utf16("Osmium Engine"))
+  else
+    res = ws_join_path(ws_cstr(&local_app), utf16("Osmium Engine"))
+  end
+  ws_free(&local_app)
+  res
+end
+
+@[nogc]
+def path_exists(path: Ptr[U16]) -> Bool
+  w32_get_file_attributes(path) != invalid_file_attributes
+end
+
+@[nogc]
+def path_is_dir(path: Ptr[U16]) -> Bool
+  a = w32_get_file_attributes(path)
+  a != invalid_file_attributes and (a & file_attribute_directory) != 0
+end
+
+@[nogc]
+def create_directories_recursive(path: Ptr[U16]) -> Bool
+  len = wstrlen(path)
+  if len == 0 return true end
+  if path_is_dir(path) return true end
+  buf = ws_from(path)
+  d_opt = buf.data
+  if d_opt == nil return false end
+  d: Ptr[U16] = d_opt
+  i: Usize = 0
+  if len >= 3 and d[1] == 58 and (d[2] == 92 or d[2] == 47)
+    i = 3
+  end
+  while i < len
+    if d[i] == 92 or d[i] == 47
+      saved = d[i]
+      d[i] = 0
+      if !path_is_dir(d)
+        _ = w32_create_directory(d, nil)
+      end
+      d[i] = saved
+    end
+    i = i + 1
+  end
+  if !path_is_dir(d)
+    _ = w32_create_directory(d, nil)
+  end
+  ok = path_is_dir(d)
+  ws_free(&buf)
+  ok
+end
+
+@[nogc]
+def remove_all_recursive(path: Ptr[U16]) -> Void
+  a = w32_get_file_attributes(path)
+  if a == invalid_file_attributes return end
+  if (a & file_attribute_directory) == 0
+    _ = w32_delete_file(path)
+    return
+  end
+  pat = ws_join_path(path, utf16("*"))
+  fd = Win32FindDataW {
+    dw_file_attributes: 0,
+    pad_times: StaticArray[U32, 10].zero(),
+    c_file_name: StaticArray[U16, 260].zero(),
+    c_alternate_file_name: StaticArray[U16, 14].zero()
+  }
+  h = w32_find_first_file(ws_cstr(&pat), &fd)
+  ws_free(&pat)
+  if !is_invalid_handle(h)
+    while true
+      name = &fd.c_file_name[0]
+      is_dot = name[0] == 46 and name[1] == 0
+      is_dotdot = name[0] == 46 and name[1] == 46 and name[2] == 0
+      if !is_dot and !is_dotdot
+        child = ws_join_path(path, name)
+        if (fd.dw_file_attributes & file_attribute_directory) != 0
+          remove_all_recursive(ws_cstr(&child))
+        else
+          _ = w32_delete_file(ws_cstr(&child))
+        end
+        ws_free(&child)
+      end
+      if w32_find_next_file(h, &fd) == 0 break end
+    end
+    _ = w32_find_close(h)
+  end
+  _ = w32_remove_directory(path)
+end
+
+@[nogc]
+def read_file_bytes(path: Ptr[U16], out: Ptr[ByteBuf]) -> Bool
+  h = w32_create_file(path, generic_read, file_share_read, nil, open_existing, file_attribute_normal, nil)
+  if is_invalid_handle(h) return false end
+  sz: I64 = 0
+  if w32_get_file_size_ex(h, &sz) == 0 or sz < 0
+    _ = w32_close_handle(h)
+    return false
+  end
+  total = sz.to_usize
+  if !bb_resize(out, total)
+    _ = w32_close_handle(h)
+    return false
+  end
+  done: Usize = 0
+  d_opt = out.data
+  if total > 0 and d_opt == nil
+    _ = w32_close_handle(h)
+    return false
+  end
+  if d_opt != nil
+    d: Ptr[U8] = d_opt
+    while done < total
+      rem = total - done
+      chunk: U32 = rem.to_u32
+      if rem > 0x40000000 chunk = 0x40000000 end
+      got: U32 = 0
+      if w32_read_file(h, bitcast[Ptr[Void]](&d[done]), chunk, &got, nil) == 0 or got == 0
+        _ = w32_close_handle(h)
+        return false
+      end
+      done = done + got.to_usize
+    end
+  end
+  _ = w32_close_handle(h)
+  true
+end
+
+@[nogc]
+def write_file_chunks(h: Ptr[Void]?, data: Ptr[U8], len: Usize) -> Bool
+  done: Usize = 0
+  while done < len
+    rem = len - done
+    chunk: U32 = rem.to_u32
+    if rem > 0x40000000 chunk = 0x40000000 end
+    wrote: U32 = 0
+    if w32_write_file(h, bitcast[Ptr[Void]](&data[done]), chunk, &wrote, nil) == 0 or wrote != chunk
+      return false
+    end
+    done = done + wrote.to_usize
+  end
+  true
+end
+
+@[nogc]
+def write_file_bytes(path: Ptr[U16], data_opt: Ptr[U8]?, len: Usize) -> Bool
+  h = w32_create_file(path, generic_write, 0, nil, create_always, file_attribute_normal, nil)
+  if is_invalid_handle(h) return false end
+  ok: Bool = true
+  if len > 0
+    if data_opt == nil
+      ok = false
+    else
+      d: Ptr[U8] = data_opt
+      ok = write_file_chunks(h, d, len)
+    end
+  end
+  _ = w32_close_handle(h)
+  ok
+end
+
+# ── LZMS compression & decompression (cabinet.dll) ─────────────────────────────
+@[nogc]
+def compress_lzms(raw: Ptr[ByteBuf], out_comp: Ptr[ByteBuf]) -> Bool
+  comp: Ptr[Void]? = nil
+  if w32_create_compressor(compress_algorithm_lzms, nil, &comp) == 0 or comp == nil
+    return false
+  end
+  comp_size: Usize = 0
+  raw_ptr = bitcast[Ptr[Void]?](raw.data)
+  _ = w32_compress(comp, raw_ptr, raw.len, nil, 0, &comp_size)
+  if comp_size == 0
+    _ = w32_close_compressor(comp)
+    return false
+  end
+  if !bb_resize(out_comp, comp_size)
+    _ = w32_close_compressor(comp)
+    return false
+  end
+  actual: Usize = 0
+  ok = w32_compress(comp, raw_ptr, raw.len, bitcast[Ptr[Void]?](out_comp.data), out_comp.len, &actual)
+  _ = w32_close_compressor(comp)
+  if ok == 0 return false end
+  out_comp.len = actual
+  true
+end
+
+@[nogc]
+def decompress_lzms(comp_data: Ptr[U8], comp_size: Usize, expected_raw: Usize, out_raw: Ptr[ByteBuf]) -> Bool
+  dec: Ptr[Void]? = nil
+  if w32_create_decompressor(compress_algorithm_lzms, nil, &dec) == 0 or dec == nil
+    return false
+  end
+  if !bb_resize(out_raw, expected_raw)
+    _ = w32_close_decompressor(dec)
+    return false
+  end
+  actual: Usize = 0
+  ok = w32_decompress(dec, bitcast[Ptr[Void]?](comp_data), comp_size, bitcast[Ptr[Void]?](out_raw.data), expected_raw, &actual)
+  _ = w32_close_decompressor(dec)
+  if ok == 0 or actual != expected_raw return false end
+  true
+end
+
+# ── OSPK archive structures & file list ────────────────────────────────────────
+struct FilePair
+  full_path: WStr
+  rel_generic_u8: ByteBuf
+end
+
+struct FileList
+  items: Ptr[FilePair]?
+  len: Usize
+  cap: Usize
+end
+
+@[nogc]
+def fl_free(fl: Ptr[FileList]) -> Void
+  arr_opt = fl.items
+  if arr_opt != nil
+    arr: Ptr[FilePair] = arr_opt
+    i: Usize = 0
+    while i < fl.len
+      ws_free(&arr[i].full_path)
+      bb_free(&arr[i].rel_generic_u8)
+      i = i + 1
+    end
+    c_free(bitcast[Ptr[Void]?](arr))
+  end
+  fl.items = nil
+  fl.len = 0
+  fl.cap = 0
+end
+
+@[nogc]
+def fl_push(fl: Ptr[FileList], full: WStr, rel_u8: ByteBuf) -> Bool
+  if fl.len == fl.cap
+    nc: Usize = 64
+    if fl.cap > 0 nc = fl.cap * 2 end
+    np = c_realloc(bitcast[Ptr[Void]?](fl.items), nc * sizeof[FilePair]())
+    if np == nil return false end
+    fl.items = bitcast[Ptr[FilePair]?](np)
+    fl.cap = nc
+  end
+  arr_opt = fl.items
+  if arr_opt == nil return false end
+  arr: Ptr[FilePair] = arr_opt
+  arr[fl.len] = FilePair { full_path: full, rel_generic_u8: rel_u8 }
+  fl.len = fl.len + 1
+  true
+end
+
+@[nogc]
+def collect_files_recursive(dir_w: Ptr[U16], rel_prefix_w: Ptr[U16], out: Ptr[FileList]) -> Bool
+  pat = ws_join_path(dir_w, utf16("*"))
+  fd = Win32FindDataW {
+    dw_file_attributes: 0,
+    pad_times: StaticArray[U32, 10].zero(),
+    c_file_name: StaticArray[U16, 260].zero(),
+    c_alternate_file_name: StaticArray[U16, 14].zero()
+  }
+  h = w32_find_first_file(ws_cstr(&pat), &fd)
+  ws_free(&pat)
+  if is_invalid_handle(h) return true end
+
+  ok: Bool = true
+  while ok
+    name = &fd.c_file_name[0]
+    is_dot = name[0] == 46 and name[1] == 0
+    is_dotdot = name[0] == 46 and name[1] == 46 and name[2] == 0
+    if !is_dot and !is_dotdot
+      full = ws_join_path(dir_w, name)
+      rel = ws_from(rel_prefix_w)
+      if rel.len > 0
+        _ = ws_append_ch(&rel, 47)
+      end
+      _ = ws_append(&rel, name)
+      if (fd.dw_file_attributes & file_attribute_directory) != 0
+        ok = collect_files_recursive(ws_cstr(&full), ws_cstr(&rel), out)
+        ws_free(&full)
+        ws_free(&rel)
+      else
+        rel_u8 = wide_to_utf8(ws_cstr(&rel), rel.len)
+        ws_free(&rel)
+        if !fl_push(out, full, rel_u8)
+          ok = false
+        end
+      end
+    end
+    if w32_find_next_file(h, &fd) == 0 break end
+  end
+  _ = w32_find_close(h)
+  ok
+end
+
+@[nogc]
+def fl_cmp(a: Ptr[FilePair], b: Ptr[FilePair]) -> I32
+  pa_opt = a.rel_generic_u8.data
+  pb_opt = b.rel_generic_u8.data
+  if pa_opt == nil or pb_opt == nil return 0 end
+  pa: Ptr[U8] = pa_opt
+  pb: Ptr[U8] = pb_opt
+  min_len = a.rel_generic_u8.len
+  if b.rel_generic_u8.len < min_len min_len = b.rel_generic_u8.len end
+  r = c_memcmp(bitcast[Ptr[Void]](pa), bitcast[Ptr[Void]](pb), min_len)
+  if r != 0 return r end
+  if a.rel_generic_u8.len < b.rel_generic_u8.len return -1 end
+  if a.rel_generic_u8.len > b.rel_generic_u8.len return 1 end
+  0
+end
+
+@[nogc]
+def fl_sort(fl: Ptr[FileList]) -> Void
+  arr_opt = fl.items
+  if arr_opt == nil or fl.len < 2 return end
+  arr: Ptr[FilePair] = arr_opt
+  i: Usize = 1
+  while i < fl.len
+    key = arr[i]
+    j = i
+    while j > 0
+      key_copy = key
+      if fl_cmp(&arr[j - 1], &key_copy) <= 0 break end
+      arr[j] = arr[j - 1]
+      j = j - 1
+    end
+    arr[j] = key
+    i = i + 1
+  end
+end
+
+@[nogc]
+def pack_directory_to_installer(src_dir: Ptr[U16], out_exe: Ptr[U16]) -> Bool
+  if !path_is_dir(src_dir)
+    write_console_wstr(std_error_handle, utf16("Source directory does not exist: "))
+    write_console_wstr(std_error_handle, src_dir)
+    write_console_wstr(std_error_handle, utf16("\n"))
+    return false
+  end
+
+  fl = FileList { items: nil, len: 0, cap: 0 }
+  if !collect_files_recursive(src_dir, utf16(""), &fl)
+    fl_free(&fl)
+    return false
+  end
+  fl_sort(&fl)
+
+  archive = bb_init()
+  _ = bb_reserve(&archive, 16 * 1024 * 1024)
+  magic_arch: StaticArray[U8, 4] = [79, 83, 80, 75] # "OSPK"
+  _ = bb_append(&archive, bitcast[Ptr[Void]](&magic_arch[0]), 4)
+  file_count: U32 = fl.len.to_u32
+  _ = bb_append(&archive, bitcast[Ptr[Void]](&file_count), 4)
+
+  arr_opt = fl.items
+  if arr_opt != nil
+    arr: Ptr[FilePair] = arr_opt
+    i: Usize = 0
+    while i < fl.len
+      content = bb_init()
+      if !read_file_bytes(ws_cstr(&arr[i].full_path), &content)
+        write_console_wstr(std_error_handle, utf16("Failed to read file: "))
+        write_console_wstr(std_error_handle, ws_cstr(&arr[i].full_path))
+        write_console_wstr(std_error_handle, utf16("\n"))
+        bb_free(&content)
+        bb_free(&archive)
+        fl_free(&fl)
+        return false
+      end
+      name_len: U32 = arr[i].rel_generic_u8.len.to_u32
+      data_len: U64 = content.len.to_u64
+      _ = bb_append(&archive, bitcast[Ptr[Void]](&name_len), 4)
+      rptr_opt = arr[i].rel_generic_u8.data
+      if rptr_opt != nil and name_len > 0
+        rptr: Ptr[U8] = rptr_opt
+        _ = bb_append(&archive, bitcast[Ptr[Void]](rptr), name_len.to_usize)
+      end
+      _ = bb_append(&archive, bitcast[Ptr[Void]](&data_len), 8)
+      cptr_opt = content.data
+      if cptr_opt != nil and content.len > 0
+        cptr: Ptr[U8] = cptr_opt
+        _ = bb_append(&archive, bitcast[Ptr[Void]](cptr), content.len)
+      end
+      bb_free(&content)
+      i = i + 1
+    end
+  end
+  fl_free(&fl)
+
+  compressed = bb_init()
+  if !compress_lzms(&archive, &compressed)
+    write_console_wstr(std_error_handle, utf16("LZMS compression failed\n"))
+    bb_free(&archive)
+    bb_free(&compressed)
+    return false
+  end
+
+  self_path = get_self_exe_path()
+  stub_bytes = bb_init()
+  read_ok = read_file_bytes(ws_cstr(&self_path), &stub_bytes)
+  ws_free(&self_path)
+  if !read_ok or stub_bytes.len == 0
+    write_console_wstr(std_error_handle, utf16("Failed to read installer stub executable\n"))
+    bb_free(&stub_bytes)
+    bb_free(&archive)
+    bb_free(&compressed)
+    return false
+  end
+
+  # Strip any previously appended payload if re-packing
+  if stub_bytes.len > sizeof[PayloadTrailer]()
+    sd_opt = stub_bytes.data
+    if sd_opt != nil
+      sd: Ptr[U8] = sd_opt
+      existing = PayloadTrailer {
+        magic: StaticArray[U8, 8].zero(),
+        payload_offset: 0, compressed_size: 0, raw_size: 0, crc32: 0, version: 0
+      }
+      _ = c_memcpy(bitcast[Ptr[Void]](&existing), bitcast[Ptr[Void]](&sd[stub_bytes.len - sizeof[PayloadTrailer]()]), sizeof[PayloadTrailer]())
+      if c_memcmp(bitcast[Ptr[Void]](&existing.magic[0]), bitcast[Ptr[Void]]("OSMIUMPK".cstr), 8) == 0 and existing.payload_offset.to_usize < stub_bytes.len
+        stub_bytes.len = existing.payload_offset.to_usize
+      end
+    end
+  end
+
+  trailer = PayloadTrailer {
+    magic: [79, 83, 77, 73, 85, 77, 80, 75], # "OSMIUMPK"
+    payload_offset: stub_bytes.len.to_u64,
+    compressed_size: compressed.len.to_u64,
+    raw_size: archive.len.to_u64,
+    crc32: 0,
+    version: 1
+  }
+  cdata_opt = compressed.data
+  if cdata_opt != nil
+    cdata: Ptr[U8] = cdata_opt
+    trailer.crc32 = compute_crc32(cdata, compressed.len)
+  end
+
+  parent = ws_parent_path(out_exe)
+  if parent.len > 0
+    _ = create_directories_recursive(ws_cstr(&parent))
+  end
+  ws_free(&parent)
+
+  h = w32_create_file(out_exe, generic_write, 0, nil, create_always, file_attribute_normal, nil)
+  if is_invalid_handle(h)
+    write_console_wstr(std_error_handle, utf16("Cannot create output installer: "))
+    write_console_wstr(std_error_handle, out_exe)
+    write_console_wstr(std_error_handle, utf16("\n"))
+    bb_free(&stub_bytes)
+    bb_free(&archive)
+    bb_free(&compressed)
+    return false
+  end
+
+  ok: Bool = true
+  sdata_opt = stub_bytes.data
+  if sdata_opt != nil and stub_bytes.len > 0
+    sdata: Ptr[U8] = sdata_opt
+    ok = ok and write_file_chunks(h, sdata, stub_bytes.len)
+  end
+  if cdata_opt != nil and compressed.len > 0
+    cdata2: Ptr[U8] = cdata_opt
+    ok = ok and write_file_chunks(h, cdata2, compressed.len)
+  end
+  ok = ok and write_file_chunks(h, bitcast[Ptr[U8]](&trailer), sizeof[PayloadTrailer]())
+  _ = w32_close_handle(h)
+
+  if ok
+    msg = ws_from(utf16("Packed "))
+    append_u64_dec(&msg, file_count.to_u64)
+    _ = ws_append(&msg, utf16(" files ("))
+    append_u64_dec(&msg, archive.len.to_u64)
+    _ = ws_append(&msg, utf16(" bytes raw -> "))
+    append_u64_dec(&msg, compressed.len.to_u64)
+    _ = ws_append(&msg, utf16(" bytes LZMS) into "))
+    _ = ws_append(&msg, out_exe)
+    _ = ws_append(&msg, utf16("\n"))
+    write_console_wstr(std_output_handle, ws_cstr(&msg))
+    ws_free(&msg)
+  end
+
+  bb_free(&stub_bytes)
+  bb_free(&archive)
+  bb_free(&compressed)
+  ok
+end
+
+struct ArchiveEntry
+  rel_ptr: Ptr[U8]
+  rel_len: Usize
+  data: Ptr[U8]
+  size: U64
+end
+
+struct EntryList
+  items: Ptr[ArchiveEntry]?
+  len: Usize
+  cap: Usize
+end
+
+@[nogc]
+def el_free(el: Ptr[EntryList]) -> Void
+  if el.items != nil
+    c_free(bitcast[Ptr[Void]?](el.items))
+    el.items = nil
+  end
+  el.len = 0
+  el.cap = 0
+end
+
+@[nogc]
+def el_reserve(el: Ptr[EntryList], cap: Usize) -> Bool
+  if cap <= el.cap return true end
+  np = c_realloc(bitcast[Ptr[Void]?](el.items), cap * sizeof[ArchiveEntry]())
+  if np == nil return false end
+  el.items = bitcast[Ptr[ArchiveEntry]?](np)
+  el.cap = cap
+  true
+end
+
+@[nogc]
+def has_path_traversal(rel: Ptr[U8], len: Usize) -> Bool
+  if len > 0 and (rel[0] == 47 or rel[0] == 92) return true end
+  i: Usize = 0
+  while i + 1 < len
+    if rel[i] == 46 and rel[i + 1] == 46 return true end
+    i = i + 1
+  end
+  false
+end
+
+@[nogc]
+def load_embedded_archive(out_raw: Ptr[ByteBuf], out_entries: Ptr[EntryList], out_err: Ptr[WStr]) -> Bool
+  self_path = get_self_exe_path()
+  exe_bytes = bb_init()
+  read_ok = read_file_bytes(ws_cstr(&self_path), &exe_bytes)
+  ws_free(&self_path)
+  if !read_ok or exe_bytes.len <= sizeof[PayloadTrailer]()
+    bb_free(&exe_bytes)
+    _ = ws_append(out_err, utf16("Installer executable has no embedded payload."))
+    return false
+  end
+
+  ed_opt = exe_bytes.data
+  if ed_opt == nil
+    bb_free(&exe_bytes)
+    _ = ws_append(out_err, utf16("Installer executable has no embedded payload."))
+    return false
+  end
+  ed: Ptr[U8] = ed_opt
+
+  trailer = PayloadTrailer {
+    magic: StaticArray[U8, 8].zero(),
+    payload_offset: 0, compressed_size: 0, raw_size: 0, crc32: 0, version: 0
+  }
+  _ = c_memcpy(bitcast[Ptr[Void]](&trailer), bitcast[Ptr[Void]](&ed[exe_bytes.len - sizeof[PayloadTrailer]()]), sizeof[PayloadTrailer]())
+  if c_memcmp(bitcast[Ptr[Void]](&trailer.magic[0]), bitcast[Ptr[Void]]("OSMIUMPK".cstr), 8) != 0 or trailer.version != 1
+    bb_free(&exe_bytes)
+    _ = ws_append(out_err, utf16("Missing or invalid Osmium installer payload signature."))
+    return false
+  end
+  if trailer.payload_offset + trailer.compressed_size + sizeof[PayloadTrailer]().to_u64 != exe_bytes.len.to_u64
+    bb_free(&exe_bytes)
+    _ = ws_append(out_err, utf16("Installer payload offsets do not match file size."))
+    return false
+  end
+
+  comp_ptr = &ed[trailer.payload_offset.to_usize]
+  actual_crc = compute_crc32(comp_ptr, trailer.compressed_size.to_usize)
+  if actual_crc != trailer.crc32
+    bb_free(&exe_bytes)
+    _ = ws_append(out_err, utf16("Installer payload CRC-32 checksum verification failed."))
+    return false
+  end
+
+  if !decompress_lzms(comp_ptr, trailer.compressed_size.to_usize, trailer.raw_size.to_usize, out_raw)
+    bb_free(&exe_bytes)
+    _ = ws_append(out_err, utf16("Failed to decompress LZMS installer payload."))
+    return false
+  end
+  bb_free(&exe_bytes)
+
+  rd_opt = out_raw.data
+  if rd_opt == nil
+    _ = ws_append(out_err, utf16("Corrupted OSPK archive header."))
+    return false
+  end
+  rd: Ptr[U8] = rd_opt
+  if out_raw.len < 8 or c_memcmp(bitcast[Ptr[Void]](rd), bitcast[Ptr[Void]]("OSPK".cstr), 4) != 0
+    _ = ws_append(out_err, utf16("Corrupted OSPK archive header."))
+    return false
+  end
+
+  file_count: U32 = 0
+  _ = c_memcpy(bitcast[Ptr[Void]](&file_count), bitcast[Ptr[Void]](&rd[4]), 4)
+  if file_count > 0 and !el_reserve(out_entries, file_count.to_usize)
+    _ = ws_append(out_err, utf16("Out of memory parsing OSPK archive."))
+    return false
+  end
+  out_entries.len = 0
+
+  pos: Usize = 8
+  i: U32 = 0
+  while i < file_count
+    if pos + 4 > out_raw.len
+      _ = ws_append(out_err, utf16("Unexpected end of OSPK archive (name_len)."))
+      return false
+    end
+    name_len: U32 = 0
+    _ = c_memcpy(bitcast[Ptr[Void]](&name_len), bitcast[Ptr[Void]](&rd[pos]), 4)
+    pos = pos + 4
+    if pos + name_len.to_usize + 8 > out_raw.len
+      _ = ws_append(out_err, utf16("Unexpected end of OSPK archive (entry header)."))
+      return false
+    end
+    rel_ptr = &rd[pos]
+    pos = pos + name_len.to_usize
+    data_len: U64 = 0
+    _ = c_memcpy(bitcast[Ptr[Void]](&data_len), bitcast[Ptr[Void]](&rd[pos]), 8)
+    pos = pos + 8
+    if pos + data_len.to_usize > out_raw.len
+      _ = ws_append(out_err, utf16("Unexpected end of OSPK archive (entry bytes)."))
+      return false
+    end
+    if has_path_traversal(rel_ptr, name_len.to_usize)
+      _ = ws_append(out_err, utf16("Unsafe relative path detected in archive."))
+      return false
+    end
+    arr_opt = out_entries.items
+    if arr_opt != nil
+      arr: Ptr[ArchiveEntry] = arr_opt
+      arr[out_entries.len] = ArchiveEntry {
+        rel_ptr: rel_ptr,
+        rel_len: name_len.to_usize,
+        data: &rd[pos],
+        size: data_len
+      }
+      out_entries.len = out_entries.len + 1
+    end
+    pos = pos + data_len.to_usize
+    i = i + 1
+  end
+  true
+end
+
+# ── COM IShellLinkW + IPersistFile shortcut creation ───────────────────────────
+@[nogc]
+def com_vtbl_slot(obj: Ptr[Void], idx: Usize) -> Ptr[Void]
+  vtbl_ptr = bitcast[Ptr[Ptr[Ptr[Void]]]](obj)
+  vtbl = vtbl_ptr[0]
+  vtbl[idx]
+end
+
+@[nogc]
+def create_shortcut(lnk_path: Ptr[U16], target_exe: Ptr[U16], work_dir: Ptr[U16], desc: Ptr[U16]) -> Bool
+  parent = ws_parent_path(lnk_path)
+  if parent.len > 0
+    _ = create_directories_recursive(ws_cstr(&parent))
+  end
+  ws_free(&parent)
+
+  clsid_sl = WinGuid { data1: 0x00021401, data2: 0x0000, data3: 0x0000, data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] }
+  iid_slw  = WinGuid { data1: 0x000214F9, data2: 0x0000, data3: 0x0000, data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] }
+  iid_pf   = WinGuid { data1: 0x0000010B, data2: 0x0000, data3: 0x0000, data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] }
+
+  psl_opt: Ptr[Void]? = nil
+  hr = w32_co_create_instance(&clsid_sl, nil, clsctx_inproc_server, &iid_slw, &psl_opt)
+  if hr < 0 or psl_opt == nil return false end
+  psl = bitcast[Ptr[Void]]((&psl_opt).volatile_load())
+
+  fn_set_path    = bitcast[ComSetWStrFn](com_vtbl_slot(psl, 20))
+  fn_set_workdir = bitcast[ComSetWStrFn](com_vtbl_slot(psl, 9))
+  fn_set_desc    = bitcast[ComSetWStrFn](com_vtbl_slot(psl, 7))
+  fn_qi          = bitcast[ComQueryInterfaceFn](com_vtbl_slot(psl, 0))
+  fn_rel         = bitcast[ComReleaseFn](com_vtbl_slot(psl, 2))
+
+  _ = fn_set_path(psl, target_exe)
+  _ = fn_set_workdir(psl, work_dir)
+  _ = fn_set_desc(psl, desc)
+
+  ppf_opt: Ptr[Void]? = nil
+  hr2 = fn_qi(psl, &iid_pf, &ppf_opt)
+  ok: Bool = false
+  if hr2 >= 0 and ppf_opt != nil
+    ppf: Ptr[Void] = ppf_opt
+    fn_save   = bitcast[ComPersistSaveFn](com_vtbl_slot(ppf, 6))
+    fn_pf_rel = bitcast[ComReleaseFn](com_vtbl_slot(ppf, 2))
+    ok = fn_save(ppf, lnk_path, 1) >= 0
+    _ = fn_pf_rel(ppf)
+  end
+  _ = fn_rel(psl)
+  ok
+end
+
+# ── Uninstall registry entry ───────────────────────────────────────────────────
+@[nogc]
+def hkcu() -> Ptr[Void]?
+  bitcast[Ptr[Void]?](0x80000001.to_u64)
+end
+
+@[nogc]
+def reg_set_wstr(hkey: Ptr[Void]?, name: Ptr[U16], val: Ptr[U16]) -> Void
+  cb = ((wstrlen(val) + 1) * 2).to_u32
+  _ = w32_reg_set_value_ex(hkey, name, 0, reg_sz, bitcast[Ptr[Void]](val), cb)
+end
+
+@[nogc]
+def write_uninstall_registry(install_dir: Ptr[U16], total_kb: U64) -> Void
+  hkey: Ptr[Void]? = nil
+  subkey: Ptr[U16] = utf16("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OsmiumEngine")
+  if w32_reg_create_key_ex(hkcu(), subkey, 0, nil, 0, key_write, nil, &hkey, nil) != error_success
+    return
+  end
+  uninst_exe = ws_join_path(install_dir, utf16("OsmiumEngine-Setup.exe"))
+  uninst_cmd = ws_from(utf16("\""))
+  _ = ws_append(&uninst_cmd, ws_cstr(&uninst_exe))
+  _ = ws_append(&uninst_cmd, utf16("\" --uninstall"))
+
+  editor_dir = ws_join_path(install_dir, utf16("editor"))
+  icon_path  = ws_join_path(ws_cstr(&editor_dir), utf16("Osmium.Editor.exe"))
+
+  reg_set_wstr(hkey, utf16("DisplayName"), utf16("Osmium Engine 0.0.14"))
+  reg_set_wstr(hkey, utf16("DisplayVersion"), utf16("0.0.14"))
+  reg_set_wstr(hkey, utf16("Publisher"), utf16("buntatoes"))
+  reg_set_wstr(hkey, utf16("InstallLocation"), install_dir)
+  reg_set_wstr(hkey, utf16("UninstallString"), ws_cstr(&uninst_cmd))
+  reg_set_wstr(hkey, utf16("DisplayIcon"), ws_cstr(&icon_path))
+
+  one: U32 = 1
+  est_sz: U32 = total_kb.to_u32
+  _ = w32_reg_set_value_ex(hkey, utf16("NoModify"), 0, reg_dword, bitcast[Ptr[Void]](&one), 4)
+  _ = w32_reg_set_value_ex(hkey, utf16("NoRepair"), 0, reg_dword, bitcast[Ptr[Void]](&one), 4)
+  _ = w32_reg_set_value_ex(hkey, utf16("EstimatedSize"), 0, reg_dword, bitcast[Ptr[Void]](&est_sz), 4)
+  _ = w32_reg_close_key(hkey)
+
+  ws_free(&uninst_exe)
+  ws_free(&uninst_cmd)
+  ws_free(&editor_dir)
+  ws_free(&icon_path)
+end
+
+# ── Install & Uninstall workflows ──────────────────────────────────────────────
+@[nogc]
+def perform_install(install_dir: Ptr[U16], create_start_menu: Bool, create_desktop: Bool, progress_bar: Ptr[Void]?, status_label: Ptr[Void]?, out_err: Ptr[WStr]) -> Bool
+  raw_archive = bb_init()
+  entries = EntryList { items: nil, len: 0, cap: 0 }
+  if !load_embedded_archive(&raw_archive, &entries, out_err)
+    bb_free(&raw_archive)
+    el_free(&entries)
+    return false
+  end
+
+  if !create_directories_recursive(install_dir)
+    bb_free(&raw_archive)
+    el_free(&entries)
+    _ = ws_append(out_err, utf16("Could not create installation folder."))
+    return false
+  end
+
+  if progress_bar != nil
+    _ = w32_send_message(progress_bar, pbm_setrange32, 0, (entries.len + 2).to_i64)
+    _ = w32_send_message(progress_bar, pbm_setpos, 0, 0)
+  end
+
+  total_bytes: U64 = 0
+  arr_opt = entries.items
+  if arr_opt != nil
+    arr: Ptr[ArchiveEntry] = arr_opt
+    i: Usize = 0
+    while i < entries.len
+      e = arr[i]
+      rel_w = utf8_to_wide(e.rel_ptr, e.rel_len)
+      rwd_opt = rel_w.data
+      if rwd_opt != nil
+        rwd: Ptr[U16] = rwd_opt
+        k: Usize = 0
+        while k < rel_w.len
+          if rwd[k] == 47
+            rwd[k] = 92
+          end
+          k = k + 1
+        end
+      end
+      dst = ws_join_path(install_dir, ws_cstr(&rel_w))
+      par = ws_parent_path(ws_cstr(&dst))
+      if par.len > 0
+        _ = create_directories_recursive(ws_cstr(&par))
+      end
+      ws_free(&par)
+
+      if !write_file_bytes(ws_cstr(&dst), e.data, e.size.to_usize)
+        _ = ws_append(out_err, utf16("Failed to write file: "))
+        _ = ws_append(out_err, ws_cstr(&dst))
+        ws_free(&dst)
+        ws_free(&rel_w)
+        bb_free(&raw_archive)
+        el_free(&entries)
+        return false
+      end
+      ws_free(&dst)
+      total_bytes = total_bytes + e.size
+      if progress_bar != nil
+        _ = w32_send_message(progress_bar, pbm_setpos, (i + 1).to_u64, 0)
+      end
+      if status_label != nil and ((i & 3) == 0 or i + 1 == entries.len)
+        msg = ws_from(utf16("Extracting: "))
+        _ = ws_append(&msg, ws_cstr(&rel_w))
+        _ = w32_set_window_text(status_label, ws_cstr(&msg))
+        ws_free(&msg)
+      end
+      ws_free(&rel_w)
+      i = i + 1
+    end
+  end
+
+  self_src = get_self_exe_path()
+  self_dst = ws_join_path(install_dir, utf16("OsmiumEngine-Setup.exe"))
+  _ = w32_copy_file(ws_cstr(&self_src), ws_cstr(&self_dst), 0)
+  ws_free(&self_src)
+
+  editor_dir = ws_join_path(install_dir, utf16("editor"))
+  editor_exe = ws_join_path(ws_cstr(&editor_dir), utf16("Osmium.Editor.exe"))
+  ow_dir     = ws_join_path(install_dir, utf16("open_world_sandbox"))
+  ow_exe     = ws_join_path(ws_cstr(&ow_dir), utf16("osmium_player.exe"))
+  s2d_dir    = ws_join_path(install_dir, utf16("sandbox_2d_vulkan"))
+  s2d_exe    = ws_join_path(ws_cstr(&s2d_dir), utf16("osmium_player.exe"))
+
+  if create_start_menu
+    fid_prog = WinGuid { data1: 0xA77F5D77, data2: 0x2E2B, data3: 0x44C3, data4: [0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51] }
+    progs = get_known_folder(&fid_prog)
+    if progs.len > 0
+      sm_dir = ws_join_path(ws_cstr(&progs), utf16("Osmium Engine"))
+      lnk1 = ws_join_path(ws_cstr(&sm_dir), utf16("Osmium Editor.lnk"))
+      lnk2 = ws_join_path(ws_cstr(&sm_dir), utf16("Open World Sandbox (3D).lnk"))
+      lnk3 = ws_join_path(ws_cstr(&sm_dir), utf16("2D Sandbox (Vulkan).lnk"))
+      lnk4 = ws_join_path(ws_cstr(&sm_dir), utf16("Uninstall Osmium Engine.lnk"))
+      _ = create_shortcut(ws_cstr(&lnk1), ws_cstr(&editor_exe), ws_cstr(&editor_dir), utf16("Osmium Engine Dual-Mode 2D/3D Editor"))
+      _ = create_shortcut(ws_cstr(&lnk2), ws_cstr(&ow_exe), ws_cstr(&ow_dir), utf16("Osmium Engine 3D Open-World Sandbox (Vulkan)"))
+      _ = create_shortcut(ws_cstr(&lnk3), ws_cstr(&s2d_exe), ws_cstr(&s2d_dir), utf16("Osmium Engine 2D Sandbox (Vulkan)"))
+      _ = create_shortcut(ws_cstr(&lnk4), ws_cstr(&self_dst), install_dir, utf16("Uninstall Osmium Engine"))
+      ws_free(&lnk1)
+      ws_free(&lnk2)
+      ws_free(&lnk3)
+      ws_free(&lnk4)
+      ws_free(&sm_dir)
+    end
+    ws_free(&progs)
+  end
+
+  if create_desktop
+    fid_desk = WinGuid { data1: 0xB4BFCC3A, data2: 0xDB2C, data3: 0x424C, data4: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41] }
+    desk = get_known_folder(&fid_desk)
+    if desk.len > 0
+      lnk_d = ws_join_path(ws_cstr(&desk), utf16("Osmium Editor.lnk"))
+      _ = create_shortcut(ws_cstr(&lnk_d), ws_cstr(&editor_exe), ws_cstr(&editor_dir), utf16("Osmium Engine Dual-Mode 2D/3D Editor"))
+      ws_free(&lnk_d)
+    end
+    ws_free(&desk)
+  end
+
+  write_uninstall_registry(install_dir, (total_bytes / 1024) + 1)
+  if progress_bar != nil
+    _ = w32_send_message(progress_bar, pbm_setpos, (entries.len + 2).to_u64, 0)
+  end
+  if status_label != nil
+    _ = w32_set_window_text(status_label, utf16("Installation complete."))
+  end
+
+  ws_free(&self_dst)
+  ws_free(&editor_dir)
+  ws_free(&editor_exe)
+  ws_free(&ow_dir)
+  ws_free(&ow_exe)
+  ws_free(&s2d_dir)
+  ws_free(&s2d_exe)
+  bb_free(&raw_archive)
+  el_free(&entries)
+  true
+end
+
+@[nogc]
+def perform_uninstall(silent: Bool) -> I32
+  install_loc = ws_init()
+  hkey: Ptr[Void]? = nil
+  subkey: Ptr[U16] = utf16("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OsmiumEngine")
+  if w32_reg_open_key_ex(hkcu(), subkey, 0, key_read, &hkey) == error_success
+    buf = StaticArray[U16, 1024].zero()
+    sz: U32 = 2048
+    if w32_reg_query_value_ex(hkey, utf16("InstallLocation"), nil, nil, bitcast[Ptr[Void]](&buf[0]), &sz) == error_success
+      install_loc = ws_from(&buf[0])
+    end
+    _ = w32_reg_close_key(hkey)
+  end
+
+  self_path = get_self_exe_path()
+  if install_loc.len == 0
+    install_loc = ws_parent_path(ws_cstr(&self_path))
+  end
+
+  if !silent
+    prompt = ws_from(utf16("Uninstall Osmium Engine from:\n"))
+    _ = ws_append(&prompt, ws_cstr(&install_loc))
+    _ = ws_append(&prompt, utf16("?"))
+    ans = w32_message_box(nil, ws_cstr(&prompt), utf16("Osmium Engine Uninstaller"), mb_yesno | mb_iconquestion)
+    ws_free(&prompt)
+    if ans != idyes
+      ws_free(&install_loc)
+      ws_free(&self_path)
+      return 0
+    end
+  end
+
+  fid_prog = WinGuid { data1: 0xA77F5D77, data2: 0x2E2B, data3: 0x44C3, data4: [0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51] }
+  progs = get_known_folder(&fid_prog)
+  if progs.len > 0
+    sm = ws_join_path(ws_cstr(&progs), utf16("Osmium Engine"))
+    remove_all_recursive(ws_cstr(&sm))
+    ws_free(&sm)
+  end
+  ws_free(&progs)
+
+  fid_desk = WinGuid { data1: 0xB4BFCC3A, data2: 0xDB2C, data3: 0x424C, data4: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41] }
+  desk = get_known_folder(&fid_desk)
+  if desk.len > 0
+    dlnk = ws_join_path(ws_cstr(&desk), utf16("Osmium Editor.lnk"))
+    _ = w32_delete_file(ws_cstr(&dlnk))
+    ws_free(&dlnk)
+  end
+  ws_free(&desk)
+
+  _ = w32_reg_delete_key(hkcu(), subkey)
+
+  s1 = ws_join_path(ws_cstr(&install_loc), utf16("editor"))
+  s2 = ws_join_path(ws_cstr(&install_loc), utf16("open_world_sandbox"))
+  s3 = ws_join_path(ws_cstr(&install_loc), utf16("sandbox_2d_vulkan"))
+  s4 = ws_join_path(ws_cstr(&install_loc), utf16("sandbox_2d_d3d11"))
+  f1 = ws_join_path(ws_cstr(&install_loc), utf16("README.txt"))
+  f2 = ws_join_path(ws_cstr(&install_loc), utf16("LICENSE"))
+  remove_all_recursive(ws_cstr(&s1))
+  remove_all_recursive(ws_cstr(&s2))
+  remove_all_recursive(ws_cstr(&s3))
+  remove_all_recursive(ws_cstr(&s4))
+  _ = w32_delete_file(ws_cstr(&f1))
+  _ = w32_delete_file(ws_cstr(&f2))
+  ws_free(&s1)
+  ws_free(&s2)
+  ws_free(&s3)
+  ws_free(&s4)
+  ws_free(&f1)
+  ws_free(&f2)
+
+  if path_exists(ws_cstr(&self_path))
+    cmd = ws_from(utf16("cmd.exe /C ping 127.0.0.1 -n 2 > nul & del /F /Q \""))
+    _ = ws_append(&cmd, ws_cstr(&self_path))
+    _ = ws_append(&cmd, utf16("\" & rmdir \""))
+    _ = ws_append(&cmd, ws_cstr(&install_loc))
+    _ = ws_append(&cmd, utf16("\""))
+
+    si = WinStartupInfoW {
+      cb: sizeof[WinStartupInfoW]().to_u32, pad0: 0,
+      lp_reserved: nil, lp_desktop: nil, lp_title: nil,
+      dw_x: 0, dw_y: 0, dw_x_size: 0, dw_y_size: 0,
+      dw_x_count_chars: 0, dw_y_count_chars: 0, dw_fill_attribute: 0,
+      dw_flags: startf_useshowwindow, w_show_window: sw_hide, cb_reserved2: 0, pad1: 0,
+      lp_reserved2: nil, h_std_input: nil, h_std_output: nil, h_std_error: nil
+    }
+    pi = WinProcessInfo { h_process: nil, h_thread: nil, dw_process_id: 0, dw_thread_id: 0 }
+    if w32_create_process(nil, cmd.data, nil, nil, 0, create_no_window, nil, nil, &si, &pi) != 0
+      _ = w32_close_handle(pi.h_thread)
+      _ = w32_close_handle(pi.h_process)
+    end
+    ws_free(&cmd)
+  end
+
+  ws_free(&install_loc)
+  ws_free(&self_path)
+
+  if !silent
+    _ = w32_message_box(nil, utf16("Osmium Engine has been uninstalled."), utf16("Osmium Engine Uninstaller"), mb_ok | mb_iconinformation)
+  end
+  0
+end
+
+# ── Win32 Setup Wizard UI ──────────────────────────────────────────────────────
+struct WizardState
+  hwnd: Ptr[Void]?
+  edit_dir: Ptr[Void]?
+  chk_start: Ptr[Void]?
+  chk_desk: Ptr[Void]?
+  chk_launch: Ptr[Void]?
+  chk_accept: Ptr[Void]?
+  progress: Ptr[Void]?
+  status: Ptr[Void]?
+  btn_install: Ptr[Void]?
+  btn_cancel: Ptr[Void]?
+  font_ui: Ptr[Void]?
+  font_title: Ptr[Void]?
+  installed: Bool
+end
+
+@[nogc]
+def license_summary_w() -> Ptr[U16]
+  utf16("APACHE LICENSE, VERSION 2.0 (https://www.apache.org/licenses/LICENSE-2.0)\r\nCopyright 2026 buntatoes\r\n\r\nOsmium Engine is open-source software licensed under the Apache License, Version 2.0. See LICENSE for the full license text.\r\n\r\n1. PERMISSIONS: You may use, copy, modify, sublicense, and distribute the software and derivative works for personal or commercial purposes under the Apache License 2.0.\r\n2. CONDITIONS: Preserve copyright, license, and attribution notices in distributions and state significant changes in modified files.\r\n3. THIRD-PARTY COMPONENTS: Included media assets in starter_assets/ are dedicated under CC0 1.0 Universal; external dependencies remain governed by their own licenses (see THIRD_PARTY_LICENSES.md).\r\n4. NO WARRANTY: Provided AS IS without warranty of any kind.")
+end
+
+@[nogc]
+def set_ctrl_font(c: Ptr[Void]?, f: Ptr[Void]?) -> Void
+  _ = w32_send_message(c, wm_setfont, bitcast[U64](f), 1)
+end
+
+@[nogc] @[callconv("winapi")]
+def wizard_wnd_proc(hwnd: Ptr[Void]?, msg: U32, wp: U64, lp: I64) -> I64
+  st_raw = bitcast[Ptr[WizardState]?](w32_get_window_long_ptr(hwnd, gwlp_userdata))
+  if msg == wm_create
+    cs = bitcast[Ptr[WinCreateStructW]](lp)
+    st_opt = bitcast[Ptr[WizardState]?](cs.lp_create_params)
+    if st_opt == nil return 0 end
+    st: Ptr[WizardState] = st_opt
+    _ = w32_set_window_long_ptr(hwnd, gwlp_userdata, bitcast[I64](st))
+    st.hwnd = hwnd
+
+    st.font_ui = w32_create_font(-15, 0, 0, 0, fw_normal, 0, 0, 0, default_charset, 0, 0, cleartype_quality, 0, utf16("Segoe UI"))
+    st.font_title = w32_create_font(-22, 0, 0, 0, fw_semibold, 0, 0, 0, default_charset, 0, 0, cleartype_quality, 0, utf16("Segoe UI"))
+    hinst = cs.h_instance
+
+    h_title = w32_create_window_ex(0, utf16("STATIC"), utf16("Osmium Engine v0.0.14 Setup (Windows x64)"), ws_child | ws_visible, 20, 16, 520, 30, hwnd, nil, hinst, nil)
+    set_ctrl_font(h_title, st.font_title)
+
+    h_sub = w32_create_window_ex(0, utf16("STATIC"), utf16("2D, Simulation & 3D Open-World Game Engine  |  Apache License 2.0"), ws_child | ws_visible, 20, 48, 540, 20, hwnd, nil, hinst, nil)
+    set_ctrl_font(h_sub, st.font_ui)
+
+    h_lic = w32_create_window_ex(ws_ex_clientedge, utf16("EDIT"), license_summary_w(), ws_child | ws_visible | ws_vscroll | es_multiline | es_readonly | es_autovscroll, 20, 78, 544, 148, hwnd, bitcast[Ptr[Void]?](idc_edit_license), hinst, nil)
+    set_ctrl_font(h_lic, st.font_ui)
+
+    st.chk_accept = w32_create_window_ex(0, utf16("BUTTON"), utf16("I accept the Apache License 2.0 terms"), ws_child | ws_visible | bs_autocheckbox, 20, 234, 420, 22, hwnd, bitcast[Ptr[Void]?](idc_chk_accept), hinst, nil)
+    set_ctrl_font(st.chk_accept, st.font_ui)
+
+    h_dir_lbl = w32_create_window_ex(0, utf16("STATIC"), utf16("Destination Folder:"), ws_child | ws_visible, 20, 268, 160, 20, hwnd, nil, hinst, nil)
+    set_ctrl_font(h_dir_lbl, st.font_ui)
+
+    def_dir = get_default_install_dir()
+    st.edit_dir = w32_create_window_ex(ws_ex_clientedge, utf16("EDIT"), ws_cstr(&def_dir), ws_child | ws_visible | es_autohscroll, 20, 290, 444, 26, hwnd, bitcast[Ptr[Void]?](idc_edit_dir), hinst, nil)
+    ws_free(&def_dir)
+    set_ctrl_font(st.edit_dir, st.font_ui)
+
+    h_browse = w32_create_window_ex(0, utf16("BUTTON"), utf16("Browse..."), ws_child | ws_visible | bs_pushbutton, 474, 289, 90, 28, hwnd, bitcast[Ptr[Void]?](idc_btn_browse), hinst, nil)
+    set_ctrl_font(h_browse, st.font_ui)
+
+    st.chk_start = w32_create_window_ex(0, utf16("BUTTON"), utf16("Create Start Menu shortcuts"), ws_child | ws_visible | bs_autocheckbox, 20, 328, 240, 22, hwnd, bitcast[Ptr[Void]?](idc_chk_startmenu), hinst, nil)
+    _ = w32_send_message(st.chk_start, bm_setcheck, bst_checked, 0)
+    set_ctrl_font(st.chk_start, st.font_ui)
+
+    st.chk_desk = w32_create_window_ex(0, utf16("BUTTON"), utf16("Create Desktop shortcut (Osmium Editor)"), ws_child | ws_visible | bs_autocheckbox, 275, 328, 290, 22, hwnd, bitcast[Ptr[Void]?](idc_chk_desktop), hinst, nil)
+    _ = w32_send_message(st.chk_desk, bm_setcheck, bst_checked, 0)
+    set_ctrl_font(st.chk_desk, st.font_ui)
+
+    st.chk_launch = w32_create_window_ex(0, utf16("BUTTON"), utf16("Launch Osmium Editor after installation (requires .NET 10 Desktop Runtime x64)"), ws_child | ws_visible | bs_autocheckbox, 20, 354, 540, 22, hwnd, bitcast[Ptr[Void]?](idc_chk_launch), hinst, nil)
+    _ = w32_send_message(st.chk_launch, bm_setcheck, bst_checked, 0)
+    set_ctrl_font(st.chk_launch, st.font_ui)
+
+    st.progress = w32_create_window_ex(0, utf16("msctls_progress32"), nil, ws_child | ws_visible, 20, 388, 544, 20, hwnd, bitcast[Ptr[Void]?](idc_progress), hinst, nil)
+
+    st.status = w32_create_window_ex(0, utf16("STATIC"), utf16("Accept the license terms to begin installation."), ws_child | ws_visible, 20, 414, 340, 22, hwnd, bitcast[Ptr[Void]?](idc_status), hinst, nil)
+    set_ctrl_font(st.status, st.font_ui)
+
+    st.btn_install = w32_create_window_ex(0, utf16("BUTTON"), utf16("Install"), ws_child | ws_visible | bs_defpushbutton | ws_disabled, 374, 412, 92, 30, hwnd, bitcast[Ptr[Void]?](idc_btn_install), hinst, nil)
+    set_ctrl_font(st.btn_install, st.font_ui)
+
+    st.btn_cancel = w32_create_window_ex(0, utf16("BUTTON"), utf16("Cancel"), ws_child | ws_visible | bs_pushbutton, 474, 412, 90, 30, hwnd, bitcast[Ptr[Void]?](idc_btn_cancel), hinst, nil)
+    set_ctrl_font(st.btn_cancel, st.font_ui)
+    return 0
+  end
+
+  if msg == wm_command
+    if st_raw == nil return w32_def_window_proc(hwnd, msg, wp, lp) end
+    st: Ptr[WizardState] = st_raw
+    cid = wp & 0xFFFF
+    if cid == idc_chk_accept
+      ok = w32_send_message(st.chk_accept, bm_getcheck, 0, 0) == bst_checked.to_i64
+      en: I32 = 0
+      if ok and !st.installed en = 1 end
+      _ = w32_enable_window(st.btn_install, en)
+      if ok and !st.installed
+        _ = w32_set_window_text(st.status, utf16("Ready to install Osmium Engine v0.0.14."))
+      end
+    elsif cid == idc_btn_browse
+      bi = WinBrowseInfoW {
+        hwnd_owner: hwnd, pidl_root: nil, psz_display_name: nil,
+        lpsz_title: utf16("Choose installation folder for Osmium Engine"),
+        ul_flags: bif_returnonlyfsdirs | bif_newdialogstyle,
+        pad0: 0, lpfn: nil, l_param: 0, i_image: 0, pad1: 0
+      }
+      pidl = w32_sh_browse_for_folder(&bi)
+      if pidl != nil
+        path_buf = StaticArray[U16, 260].zero()
+        if w32_sh_get_path_from_id_list(pidl, &path_buf[0]) != 0
+          chosen = ws_join_path(&path_buf[0], utf16("Osmium Engine"))
+          _ = w32_set_window_text(st.edit_dir, ws_cstr(&chosen))
+          ws_free(&chosen)
+        end
+        w32_co_task_mem_free(pidl)
+      end
+    elsif cid == idc_btn_install
+      if st.installed
+        _ = w32_destroy_window(hwnd)
+        return 0
+      end
+      dir_buf = StaticArray[U16, 1024].zero()
+      _ = w32_get_window_text(st.edit_dir, &dir_buf[0], 1024)
+      if dir_buf[0] == 0
+        _ = w32_message_box(hwnd, utf16("Please enter a valid installation directory."), utf16("Osmium Setup"), mb_ok | mb_iconwarning)
+        return 0
+      end
+      _ = w32_enable_window(st.btn_install, 0)
+      _ = w32_enable_window(st.btn_cancel, 0)
+      sm = w32_send_message(st.chk_start, bm_getcheck, 0, 0) == bst_checked.to_i64
+      dk = w32_send_message(st.chk_desk, bm_getcheck, 0, 0) == bst_checked.to_i64
+      launch = w32_send_message(st.chk_launch, bm_getcheck, 0, 0) == bst_checked.to_i64
+
+      err = ws_init()
+      if !perform_install(&dir_buf[0], sm, dk, st.progress, st.status, &err)
+        _ = w32_enable_window(st.btn_install, 1)
+        _ = w32_enable_window(st.btn_cancel, 1)
+        _ = w32_message_box(hwnd, ws_cstr(&err), utf16("Osmium Setup Error"), mb_ok | mb_iconerror)
+        ws_free(&err)
+        return 0
+      end
+      ws_free(&err)
+
+      st.installed = true
+      _ = w32_set_window_text(st.btn_install, utf16("Finish"))
+      _ = w32_enable_window(st.btn_install, 1)
+      if launch
+        ed_dir = ws_join_path(&dir_buf[0], utf16("editor"))
+        ed_exe = ws_join_path(ws_cstr(&ed_dir), utf16("Osmium.Editor.exe"))
+        _ = w32_shell_execute(nil, utf16("open"), ws_cstr(&ed_exe), nil, ws_cstr(&ed_dir), sw_shownormal)
+        ws_free(&ed_exe)
+        ws_free(&ed_dir)
+      end
+    elsif cid == idc_btn_cancel
+      _ = w32_destroy_window(hwnd)
+    end
+    return 0
+  end
+
+  if msg == wm_destroy
+    if st_raw != nil
+      st: Ptr[WizardState] = st_raw
+      if st.font_ui != nil _ = w32_delete_object(st.font_ui) end
+      if st.font_title != nil _ = w32_delete_object(st.font_title) end
+    end
+    w32_post_quit_message(0)
+    return 0
+  end
+
+  w32_def_window_proc(hwnd, msg, wp, lp)
+end
+
+@[nogc]
+def run_gui_wizard(hinst: Ptr[Void]?) -> I32
+  icc = WinInitCommonControlsEx {
+    dw_size: sizeof[WinInitCommonControlsEx]().to_u32,
+    dw_icc: icc_progress_class | icc_standard_classes
+  }
+  _ = w32_init_common_controls_ex(&icc)
+
+  wc = WinWndClassExW {
+    cb_size: sizeof[WinWndClassExW]().to_u32,
+    style: 0,
+    lpfn_wnd_proc: bitcast[Ptr[Void]?](&wizard_wnd_proc),
+    cb_cls_extra: 0,
+    cb_wnd_extra: 0,
+    h_instance: hinst,
+    h_icon: nil,
+    h_cursor: w32_load_cursor(nil, bitcast[Ptr[U16]?](32512.to_u64)),
+    h_br_background: bitcast[Ptr[Void]?](color_btnface_plus_1),
+    lpsz_menu_name: nil,
+    lpsz_class_name: utf16("OsmiumSetupWizardClass"),
+    h_icon_sm: nil
+  }
+  _ = w32_register_class_ex(&wc)
+
+  state = WizardState {
+    hwnd: nil, edit_dir: nil, chk_start: nil, chk_desk: nil, chk_launch: nil,
+    chk_accept: nil, progress: nil, status: nil, btn_install: nil, btn_cancel: nil,
+    font_ui: nil, font_title: nil, installed: false
+  }
+  win_w: I32 = 600
+  win_h: I32 = 496
+  sx = (w32_get_system_metrics(sm_cxscreen) - win_w) / 2
+  sy = (w32_get_system_metrics(sm_cyscreen) - win_h) / 2
+
+  hwnd = w32_create_window_ex(
+    0, utf16("OsmiumSetupWizardClass"), utf16("Osmium Engine v0.0.14 Setup"),
+    ws_overlapped | ws_caption | ws_sysmenu | ws_minimizebox | ws_visible,
+    sx, sy, win_w, win_h, nil, nil, hinst, bitcast[Ptr[Void]?](&state)
+  )
+  if hwnd == nil return 1 end
+
+  msg = WinMsg { hwnd: nil, message: 0, pad0: 0, w_param: 0, l_param: 0, time: 0, pt_x: 0, pt_y: 0, pad1: 0 }
+  while w32_get_message(&msg, nil, 0, 0) > 0
+    _ = w32_translate_message(&msg)
+    _ = w32_dispatch_message(&msg)
+  end
+  0
+end
+
+# ── Windows GUI Entry Point ────────────────────────────────────────────────────
+@[export("wWinMain")] @[nogc] @[callconv("winapi")]
+def wwin_main(hinst: Ptr[Void]?, prev_hinst: Ptr[Void]?, cmd_line: Ptr[U16]?, show_cmd: I32) -> I32
+  _ = prev_hinst
+  _ = cmd_line
+  _ = show_cmd
+  _ = w32_co_initialize_ex(nil, coinit_apartmentthreaded)
+
+  argc: I32 = 0
+  argv_opt = w32_command_line_to_argv(w32_get_command_line(), &argc)
+  silent: Bool = false
+  uninstall: Bool = false
+  verify: Bool = false
+  pack_mode: Bool = false
+  pack_src = ws_init()
+  pack_out = ws_init()
+  custom_dir = ws_init()
+
+  if argv_opt != nil
+    argv: Ptr[Ptr[U16]] = argv_opt
+    i: I32 = 1
+    while i < argc
+      a = argv[i.to_usize]
+      if wstreq(a, utf16("--silent")) or wstreq(a, utf16("/S"))
+        silent = true
+      elsif wstreq(a, utf16("--uninstall")) or wstreq(a, utf16("/U"))
+        uninstall = true
+      elsif wstreq(a, utf16("--verify"))
+        verify = true
+      elsif wstreq(a, utf16("--pack")) and i + 2 < argc
+        pack_mode = true
+        ws_free(&pack_src)
+        ws_free(&pack_out)
+        i = i + 1
+        pack_src = ws_from(argv[i.to_usize])
+        i = i + 1
+        pack_out = ws_from(argv[i.to_usize])
+      elsif wstreq(a, utf16("--dir")) and i + 1 < argc
+        ws_free(&custom_dir)
+        i = i + 1
+        custom_dir = ws_from(argv[i.to_usize])
+      end
+      i = i + 1
+    end
+    _ = w32_local_free(bitcast[Ptr[Void]?](argv))
+  end
+
+  rc: I32 = 0
+  if pack_mode
+    if pack_directory_to_installer(ws_cstr(&pack_src), ws_cstr(&pack_out))
+      rc = 0
+    else
+      rc = 1
+    end
+  elsif verify
+    raw = bb_init()
+    entries = EntryList { items: nil, len: 0, cap: 0 }
+    err = ws_init()
+    if !load_embedded_archive(&raw, &entries, &err)
+      write_console_wstr(std_error_handle, utf16("VERIFY FAIL: "))
+      write_console_wstr(std_error_handle, ws_cstr(&err))
+      write_console_wstr(std_error_handle, utf16("\n"))
+      rc = 1
+    else
+      total_sz: U64 = 0
+      arr_opt = entries.items
+      if arr_opt != nil
+        arr: Ptr[ArchiveEntry] = arr_opt
+        i: Usize = 0
+        while i < entries.len
+          total_sz = total_sz + arr[i].size
+          i = i + 1
+        end
+      end
+      ok_msg = ws_from(utf16("VERIFY PASS: "))
+      append_u64_dec(&ok_msg, entries.len.to_u64)
+      _ = ws_append(&ok_msg, utf16(" files, "))
+      append_u64_dec(&ok_msg, total_sz)
+      _ = ws_append(&ok_msg, utf16(" bytes uncompressed\n"))
+      write_console_wstr(std_output_handle, ws_cstr(&ok_msg))
+      ws_free(&ok_msg)
+      rc = 0
+    end
+    bb_free(&raw)
+    el_free(&entries)
+    ws_free(&err)
+  elsif uninstall
+    rc = perform_uninstall(silent)
+  elsif silent
+    target = ws_init()
+    if custom_dir.len == 0
+      target = get_default_install_dir()
+    else
+      target = ws_from(ws_cstr(&custom_dir))
+    end
+    err = ws_init()
+    if !perform_install(ws_cstr(&target), true, false, nil, nil, &err)
+      write_console_wstr(std_error_handle, utf16("INSTALL FAIL: "))
+      write_console_wstr(std_error_handle, ws_cstr(&err))
+      write_console_wstr(std_error_handle, utf16("\n"))
+      rc = 1
+    end
+    ws_free(&target)
+    ws_free(&err)
+  else
+    rc = run_gui_wizard(hinst)
+  end
+
+  ws_free(&pack_src)
+  ws_free(&pack_out)
+  ws_free(&custom_dir)
+  w32_co_uninitialize()
+  rc
+end

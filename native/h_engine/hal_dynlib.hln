@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Cross-platform dynamic library loader HAL (replaces native/c_hal/dynlib.c).
+
+extern "C" def osm_dl_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_dl_free(ptr: Ptr[U8]?) -> Void = "free"
+
+@[cfg(windows)]
+extern "C" def osm_mb_to_wc(cp: U32, flags: U32, src: Ptr[U8], srclen: I32, dst: Ptr[U16]?, dstlen: I32) -> I32 = "MultiByteToWideChar"
+@[cfg(windows)]
+extern "C" def osm_load_library_w(path: Ptr[U16]) -> Ptr[U8]? = "LoadLibraryW"
+@[cfg(windows)]
+extern "C" def osm_free_library(mod: Ptr[U8]) -> I32 = "FreeLibrary"
+@[cfg(windows)]
+extern "C" def osm_get_proc_address(mod: Ptr[U8], sym: Ptr[U8]) -> Ptr[U8]? = "GetProcAddress"
+
+@[cfg(not(windows))]
+extern "C" def osm_dlopen(path: Ptr[U8], flags: I32) -> Ptr[U8]? = "dlopen"
+@[cfg(not(windows))]
+extern "C" def osm_dlclose(handle: Ptr[U8]) -> I32 = "dlclose"
+@[cfg(not(windows))]
+extern "C" def osm_dlsym(handle: Ptr[U8], sym: Ptr[U8]) -> Ptr[U8]? = "dlsym"
+
+# RTLD_NOW | RTLD_LOCAL: RTLD_NOW=2, RTLD_LOCAL=0 on Linux/FreeBSD (0x4 on macOS)
+@[cfg(macos)]
+const osm_rtld_now_local: I32 = 6
+@[cfg(not(macos))]
+const osm_rtld_now_local: I32 = 2
+
+@[repr(C)]
+struct OsmiumDynLib
+  handle: Ptr[U8]?
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_dynlib_open")]
+def osmium_dynlib_open(path_utf8: Ptr[U8]?) -> Ptr[OsmiumDynLib]?
+  if path_utf8 == nil
+    return nil
+  end
+  p: Ptr[U8] = path_utf8
+  if p[0] == 0
+    return nil
+  end
+  wide_len = osm_mb_to_wc(65001, 0, p, -1, nil, 0)
+  if wide_len <= 0
+    return nil
+  end
+  wraw_opt = osm_dl_malloc(wide_len.to_usize * 2)
+  if wraw_opt == nil
+    return nil
+  end
+  wpath = bitcast[Ptr[U16]](wraw_opt)
+  _ = osm_mb_to_wc(65001, 0, p, -1, wpath, wide_len)
+  mod_opt = osm_load_library_w(wpath)
+  osm_dl_free(wraw_opt)
+  if mod_opt == nil
+    return nil
+  end
+  mod: Ptr[U8] = mod_opt
+  lib_raw_opt = osm_dl_malloc(sizeof[OsmiumDynLib]())
+  if lib_raw_opt == nil
+    _ = osm_free_library(mod)
+    return nil
+  end
+  lib = bitcast[Ptr[OsmiumDynLib]](lib_raw_opt)
+  lib.handle = mod
+  lib
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_dynlib_close")]
+def osmium_dynlib_close(lib: Ptr[OsmiumDynLib]?) -> Void
+  if lib == nil
+    return
+  end
+  lp: Ptr[OsmiumDynLib] = lib
+  h_opt = lp.handle
+  if h_opt != nil
+    _ = osm_free_library(h_opt)
+  end
+  osm_dl_free(bitcast[Ptr[U8]?](lp))
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_dynlib_symbol")]
+def osmium_dynlib_symbol(lib: Ptr[OsmiumDynLib]?, symbol_name: Ptr[U8]?) -> Ptr[U8]?
+  if lib == nil or symbol_name == nil
+    return nil
+  end
+  lp: Ptr[OsmiumDynLib] = lib
+  h_opt = lp.handle
+  if h_opt == nil
+    return nil
+  end
+  osm_get_proc_address(h_opt, symbol_name)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_dynlib_open")]
+def osmium_dynlib_open(path_utf8: Ptr[U8]?) -> Ptr[OsmiumDynLib]?
+  if path_utf8 == nil
+    return nil
+  end
+  p: Ptr[U8] = path_utf8
+  if p[0] == 0
+    return nil
+  end
+  h_opt = osm_dlopen(p, osm_rtld_now_local)
+  if h_opt == nil
+    return nil
+  end
+  h: Ptr[U8] = h_opt
+  lib_raw_opt = osm_dl_malloc(sizeof[OsmiumDynLib]())
+  if lib_raw_opt == nil
+    _ = osm_dlclose(h)
+    return nil
+  end
+  lib = bitcast[Ptr[OsmiumDynLib]](lib_raw_opt)
+  lib.handle = h
+  lib
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_dynlib_close")]
+def osmium_dynlib_close(lib: Ptr[OsmiumDynLib]?) -> Void
+  if lib == nil
+    return
+  end
+  lp: Ptr[OsmiumDynLib] = lib
+  h_opt = lp.handle
+  if h_opt != nil
+    _ = osm_dlclose(h_opt)
+  end
+  osm_dl_free(bitcast[Ptr[U8]?](lp))
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_dynlib_symbol")]
+def osmium_dynlib_symbol(lib: Ptr[OsmiumDynLib]?, symbol_name: Ptr[U8]?) -> Ptr[U8]?
+  if lib == nil or symbol_name == nil
+    return nil
+  end
+  lp: Ptr[OsmiumDynLib] = lib
+  h_opt = lp.handle
+  if h_opt == nil
+    return nil
+  end
+  osm_dlsym(h_opt, symbol_name)
+end

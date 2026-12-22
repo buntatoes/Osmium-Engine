@@ -7,7 +7,8 @@ Osmium Engine builds against or distributes the external packages and media asse
 | Component | License | Scope |
 | :--- | :--- | :--- |
 | **`hllibs` (`hlwin`, `hlgraphics`, `hlgui`)** | Apache-2.0 | H windowing, 2D graphics, and immediate-mode GUI packages used by `tools/osmium_editor/` |
-| **AMD FidelityFX FSR 1.0 (EASU / RCAS)** | MIT | Spatial upscaling and contrast-adaptive sharpening formulas used in `native/shaders/tonemap3d.frag` |
+| **AMD FidelityFX FSR 1.0 (EASU / RCAS)** | MIT | Spatial upscaling and contrast-adaptive sharpening fallback formulas used in `native/shaders/tonemap3d.frag` |
+| **AgX Filmic Tonemapper (`minimal_agx_shader`, Benjamin Wrensch)** | MIT | AgX analytical contrast polynomial and inset/outset matrices used in `native/shaders/tonemap3d.frag` (based on Troy Sobotka's AgX color transform) |
 | **Starter Assets (`starter_assets/`, `samples/sandbox_2d/assets/cc0/`)** | CC0 1.0 Universal (Public Domain) | Included sample textures, sprites, models, UI, and audio |
 
 ## Optional Runtime System Libraries & External Toolchains (Not Bundled)
@@ -18,7 +19,7 @@ Osmium Engine does not bundle, statically link, or redistribute the libraries an
 | :--- | :--- | :--- |
 | **System Vulkan Loader & ICD** (`libvulkan.so.1`, `libvulkan.so`, `vulkan-1.dll`) | Apache-2.0 / MIT / Vendor ICD | Dynamically loaded at runtime by `native/h_engine/vk_context.hln`. Vulkan ABI types and constants are defined directly in H with no vendored Khronos C headers. |
 | **Optional Audio Decoders** (`libvorbisfile`, `libmpg123`) | BSD-3-Clause (`libvorbisfile`), LGPL-2.1 (`libmpg123`) | Optionally loaded at runtime via `dlopen` / `LoadLibraryA` by `native/h_engine/audio_codecs.hln` to decode OGG Vorbis (`libvorbisfile.so.3` / `vorbisfile.dll`) and MP3 (`libmpg123.so.0` / `mpg123.dll`) if installed on the host. WAV, FLAC, QOA, and AIFF decoding are built directly into Osmium Engine in pure H. |
-| **Host OS Display, Graphics & Audio Libraries** | OS / System | Dynamically loaded from the host OS when available: `libX11.so.6`, `libpulse-simple.so.0`, and `libasound.so.2` on Unix; `d3d11.dll`, `dxgi.dll`, `d3dcompiler_47.dll`, `ole32.dll`, `winmm.dll`, and `cabinet.dll` on Windows. |
+| **Host OS Display, Graphics, Audio & Input Libraries** | OS / System | Dynamically loaded from the host OS when available: `libX11.so.6`, `libpulse-simple.so.0`, and `libasound.so.2` on Unix; `d3d11.dll`, `dxgi.dll`, `d3dcompiler_47.dll`, `ole32.dll`, `winmm.dll`, `cabinet.dll`, `xinput1_4.dll`, and `xinput9_1_0.dll` on Windows. |
 | **External Shader Compiler** (`glslc` / `glslangValidator`) | Apache-2.0 (external process) | Invoked as a standalone external tool when compiling GLSL shaders to SPIR-V. |
 
 ---
@@ -33,8 +34,40 @@ Licensed under the **Apache License, Version 2.0** (full text below).
 
 ## AMD FidelityFX FSR 1.0 (MIT License)
 
+Used in `native/shaders/tonemap3d.frag`.
+
 ```text
 Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+---
+
+## AgX Filmic Tonemapper (`minimal_agx_shader`, MIT License)
+
+Analytical AgX contrast polynomial and inset/outset matrices used in `native/shaders/tonemap3d.frag`, adapted from Benjamin Wrensch's `minimal_agx_shader` (`https://iolite-engine.com/blog_posts/minimal_agx_implementation`), based on Troy Sobotka's AgX color transform.
+
+```text
+MIT License
+
+Copyright (c) 2024 Missing Deadlines (Benjamin Wrensch)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

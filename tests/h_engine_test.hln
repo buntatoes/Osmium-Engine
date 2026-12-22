@@ -1247,3 +1247,44 @@ def test_oext_decal_texture_and_instancer_albedo() -> Void
     t.assert_eq_u64(bs[0].albedo_tex.to_u64, 55, "batch albedo_tex == 55")
   end
 end
+
+def test_decal_and_ragdoll_nan_dt_guards() -> Void
+  dmgr = osmium_h_decal_create()
+  t.assert(dmgr != nil, "decal manager created")
+  defer osmium_h_decal_destroy(dmgr)
+
+  zero_f: F32 = 0.0
+  nan_f = zero_f / zero_f
+  inf_f = 1.0.to_f32 / zero_f
+
+  d = OsmiumDecalDesc3D.zero()
+  d.world_position = OsmiumVec3d { x: 0.0, y: 0.0, z: 0.0 }
+  d.rotation = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  d.half_extents = OsmiumVec3 { x: 0.5.to_f32, y: 0.5.to_f32, z: 0.5.to_f32 }
+  d.color = OsmiumColorRgba8 { r: 255, g: 255, b: 255, a: 255 }
+  d.lifetime_sec = nan_f
+  did = osmium_h_decal_spawn(dmgr, &d)
+  t.assert(did > 0, "decal spawned with sanitized NaN lifetime")
+
+  osmium_h_decal_tick(dmgr, nan_f)
+  osmium_h_decal_tick(dmgr, inf_f)
+  t.assert_eq_u64(osmium_h_decal_active_count(dmgr).to_u64, 1, "NaN/Inf tick leaves decal active")
+  center = OsmiumVec3d { x: 0.0, y: 0.0, z: 0.0 }
+  t.assert_eq_u64(osmium_h_decal3d_count_radius(dmgr, &center, nan_f, 0).to_u64, 0, "NaN radius count returns 0")
+  t.assert_eq_u64(osmium_h_decal3d_clear_radius(dmgr, &center, inf_f, 0).to_u64, 0, "Inf radius clear returns 0")
+  osmium_h_decal_tick(dmgr, 1.0.to_f32)
+  t.assert_eq_u64(osmium_h_decal_active_count(dmgr).to_u64, 1, "sanitized NaN lifetime persists as 0.0")
+  if dmgr != nil
+    dm: Ptr[OsmiumDecalManagerH] = dmgr
+    t.assert(dm.entries[0].age_sec == 1.0.to_f32 or dm.entries[256].age_sec == 1.0.to_f32, "decal age stayed finite after NaN/Inf ticks")
+  end
+
+  # Verify ragdoll step ignores NaN / Inf dt
+  rsys = osmium_h_rag_sys_create()
+  phys = osmium_h_phys3d_create()
+  t.assert(rsys != nil and phys != nil, "ragdoll & phys created")
+  defer osmium_h_rag_sys_destroy(rsys)
+  defer osmium_h_phys3d_destroy(phys)
+  t.assert_eq_u64(osmium_h_rag_sys_step_active_control(rsys, phys, nan_f, nil, nil, 0).to_u64, 0, "ragdoll rejects NaN dt")
+  t.assert_eq_u64(osmium_h_rag_sys_step_active_control(rsys, phys, inf_f, nil, nil, 0).to_u64, 0, "ragdoll rejects Inf dt")
+end

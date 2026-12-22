@@ -30,6 +30,11 @@ layout(location = 4) flat in uint in_seed;
 
 layout(location = 0) out vec4 out_hdr;
 
+vec3 safe_norm3(vec3 v, vec3 fallback) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-10) ? (v * inversesqrt(l2)) : fallback;
+}
+
 float hash21(vec2 p) {
     p = fract(p * vec2(127.1, 311.7));
     p += dot(p, p + 34.5);
@@ -93,14 +98,15 @@ void main() {
     if (kind == 0) {
         // SoftGlow: bright radial HDR energy/ember/magic orb
         float core = exp(-r * r * 6.5);
-        float halo = pow(clamp(1.0 - r, 0.0, 1.0), 2.2) * 0.55;
+        float halo = pow(max(clamp(1.0 - r, 0.0, 1.0), 1e-6), 2.2) * 0.55;
         mask = clamp(core + halo, 0.0, 1.0);
         col *= (0.75 + core * 1.35);
     } else if (kind == 1) {
         // SmokeCloud: volumetric FBM billowing puff with directional sun shading
         float n = fbm3(in_uv * 2.1 + vec2(seed, -life_t * 1.15));
         float edge = 1.0 - smoothstep(0.22, 0.98, r + (n - 0.5) * 0.42);
-        float fake_lit = clamp(0.55 + 0.45 * dot(normalize(vec3(in_uv, 0.65)), normalize(-ubo.sun_dir_int.xyz)), 0.25, 1.15);
+        vec3 sun_neg = safe_norm3(-ubo.sun_dir_int.xyz, vec3(0.0, -1.0, 0.0));
+        float fake_lit = clamp(0.55 + 0.45 * dot(normalize(vec3(in_uv, 0.65)), sun_neg), 0.25, 1.15);
         col = col * (ubo.amb_col_fog_start.rgb * 0.65 + ubo.sun_col_amb.rgb * fake_lit * 0.65);
         mask = edge * (0.68 + 0.32 * n);
     } else if (kind == 2) {
@@ -135,14 +141,15 @@ void main() {
         mask *= (1.0 - smoothstep(0.88, 1.0, r));
     } else if (kind == 6) {
         // DustMote: tiny soft atmospheric speck
-        mask = pow(clamp(1.0 - r, 0.0, 1.0), 1.8) * (0.7 + 0.3 * sin(t_anim * 2.5 + seed));
+        mask = pow(max(clamp(1.0 - r, 0.0, 1.0), 1e-6), 1.8) * (0.7 + 0.3 * sin(t_anim * 2.5 + seed));
     } else {
         // DebrisChunk (kind == 7): faceted spinning chunk with crisp silhouette & sun lighting
         float ang = atan(in_uv.y, in_uv.x);
         float facet = 0.68 + 0.24 * cos(ang * 5.0 + seed);
         if (r > facet) discard;
         vec3 nrm = normalize(vec3(in_uv * 1.2, sqrt(max(0.05, 1.0 - r * r))));
-        float ndl = clamp(dot(nrm, normalize(-ubo.sun_dir_int.xyz)) * 0.55 + 0.45, 0.25, 1.0);
+        vec3 sun_neg = safe_norm3(-ubo.sun_dir_int.xyz, vec3(0.0, -1.0, 0.0));
+        float ndl = clamp(dot(nrm, sun_neg) * 0.55 + 0.45, 0.25, 1.0);
         col *= ndl;
         mask = 1.0 - smoothstep(facet - 0.08, facet, r);
     }

@@ -1,7 +1,9 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
 
-// Directional edge-adaptive Lanczos-2 spatial upscaler in perceptual sqrt HDR
-// space with anisotropy clamping and strict local 2x2 anti-ringing deringing.
+// 2x2 structure-tensor elliptical Lanczos-2 spatial upscaler in perceptual
+// sqrt HDR space with local 2x2 anti-ringing deringing.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -16,6 +18,8 @@ layout(push_constant) uniform SpatialPush {
     float hdr_scale;
 } pc;
 
+const float PI = 3.14159265358979323846;
+
 vec3 sanitize_hdr(vec3 c) {
     vec3 safe = vec3(
         (isnan(c.r) || isinf(c.r)) ? 0.0 : c.r,
@@ -25,8 +29,27 @@ vec3 sanitize_hdr(vec3 c) {
     return clamp(safe, vec3(0.0), vec3(65504.0));
 }
 
-float luma_sqrt(vec3 c) {
-    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+float luma_sqrt_from_sq(vec3 c_sq) {
+    return sqrt(max(dot(c_sq * c_sq, vec3(0.2126, 0.7152, 0.0722)), 0.0));
+}
+
+float sinc(float u) {
+    float a = abs(u);
+    if (a < 1e-5) {
+        return 1.0;
+    }
+    float pu = PI * a;
+    return sin(pu) / pu;
+}
+
+float lanczos2(float r) {
+    if (r >= 2.0) {
+        return 0.0;
+    }
+    if (r <= 1e-5) {
+        return 1.0;
+    }
+    return sinc(r) * sinc(r * 0.5);
 }
 
 vec3 fetch_sqrt(ivec2 coord) {
@@ -49,53 +72,6 @@ vec3 fetch_sqrt(ivec2 coord) {
     return sqrt(lin);
 }
 
-void add_directional_tap(
-    inout vec3 accum,
-    inout float weight_sum,
-    vec3 color_sq,
-    vec2 delta,
-    vec2 dir,
-    vec2 inv_len,
-    float lob,
-    float clp
-) {
-    vec2 rot = vec2(
-        delta.x * dir.x + delta.y * dir.y,
-        -delta.x * dir.y + delta.y * dir.x
-    );
-    rot *= inv_len;
-    float d2 = min(dot(rot, rot), clp);
-    // Clipped Lanczos-2 polynomial matching zero crossings at r=1 and r=sqrt(1/lob).
-    float w_b = 0.4 * d2 - 1.0;
-    float w_a = lob * d2 - 1.0;
-    float w_base = w_b * w_b * 1.5625 - 0.5625;
-    float w_lob = w_a * w_a;
-    float w = w_base * w_lob;
-    accum += color_sq * w;
-    weight_sum += w;
-}
-
-void accumulate_dir_gradient(
-    inout vec2 dir,
-    inout float aniso_len,
-    vec2 weight_pair,
-    float l_c,
-    float l_n,
-    float l_s,
-    float l_w,
-    float l_e
-) {
-    float dc = l_e - l_w;
-    float dz = l_s - l_n;
-    float denom_x = max(abs(dc), max(abs(l_e - l_c), abs(l_c - l_w)));
-    float denom_y = max(abs(dz), max(abs(l_s - l_c), abs(l_c - l_n)));
-    float lx = clamp(denom_x > 1e-5 ? abs(dc) / denom_x : 0.0, 0.0, 1.0);
-    float ly = clamp(denom_y > 1e-5 ? abs(dz) / denom_y : 0.0, 0.0, 1.0);
-    float w = weight_pair.x * weight_pair.y;
-    dir += vec2(dc, dz) * w;
-    aniso_len += (lx * lx + ly * ly) * 0.5 * w;
-}
-
 void main() {
     ivec2 out_coord = ivec2(gl_GlobalInvocationID.xy);
     if (out_coord.x >= int(pc.output_size.x) || out_coord.y >= int(pc.output_size.y)) {
@@ -109,81 +85,90 @@ void main() {
     vec2 frac = pp - fp;
     ivec2 base = ivec2(fp);
 
-    // 12-tap neighborhood around the 2x2 core (f, g, j, k).
-    vec3 b = fetch_sqrt(base + ivec2(0, -1));
-    vec3 c = fetch_sqrt(base + ivec2(1, -1));
-    vec3 e = fetch_sqrt(base + ivec2(-1, 0));
-    vec3 f = fetch_sqrt(base + ivec2(0, 0));
-    vec3 g = fetch_sqrt(base + ivec2(1, 0));
-    vec3 h = fetch_sqrt(base + ivec2(2, 0));
-    vec3 i = fetch_sqrt(base + ivec2(-1, 1));
-    vec3 j = fetch_sqrt(base + ivec2(0, 1));
-    vec3 k = fetch_sqrt(base + ivec2(1, 1));
-    vec3 l = fetch_sqrt(base + ivec2(2, 1));
-    vec3 n = fetch_sqrt(base + ivec2(0, 2));
-    vec3 o = fetch_sqrt(base + ivec2(1, 2));
+    // Sample the full 4x4 source neighborhood around the mapped texel center.
+    vec3 tap[16];
+    float lum[16];
+    for (int ty = 0; ty < 4; ++ty) {
+        for (int tx = 0; tx < 4; ++tx) {
+            int idx = ty * 4 + tx;
+            vec3 c_sq = fetch_sqrt(base + ivec2(tx - 1, ty - 1));
+            tap[idx] = c_sq;
+            lum[idx] = luma_sqrt_from_sq(c_sq);
+        }
+    }
 
-    float lb = luma_sqrt(b);
-    float lc = luma_sqrt(c);
-    float le = luma_sqrt(e);
-    float lf = luma_sqrt(f);
-    float lg = luma_sqrt(g);
-    float lh = luma_sqrt(h);
-    float li = luma_sqrt(i);
-    float lj = luma_sqrt(j);
-    float lk = luma_sqrt(k);
-    float ll = luma_sqrt(l);
-    float ln = luma_sqrt(n);
-    float lo = luma_sqrt(o);
+    // Compute 3x3 Sobel gradients across the 2x2 core neighborhood and
+    // accumulate the 2x2 structure tensor J = [[Jxx, Jxy], [Jxy, Jyy]].
+    float jxx = 0.0;
+    float jxy = 0.0;
+    float jyy = 0.0;
 
-    vec2 dir = vec2(0.0);
-    float aniso_len = 0.0;
-    accumulate_dir_gradient(dir, aniso_len, vec2(1.0 - frac.x, 1.0 - frac.y), lf, lb, lj, le, lg);
-    accumulate_dir_gradient(dir, aniso_len, vec2(frac.x, 1.0 - frac.y), lg, lc, lk, lf, lh);
-    accumulate_dir_gradient(dir, aniso_len, vec2(1.0 - frac.x, frac.y), lj, lf, ln, li, lk);
-    accumulate_dir_gradient(dir, aniso_len, vec2(frac.x, frac.y), lk, lg, lo, lj, ll);
+    for (int cy = 1; cy <= 2; ++cy) {
+        float wy = (cy == 1) ? (1.0 - frac.y) : frac.y;
+        for (int cx = 1; cx <= 2; ++cx) {
+            float wx = (cx == 1) ? (1.0 - frac.x) : frac.x;
+            float w = wx * wy;
 
-    // Diagonal stability check dampens needle stretching across 1px corners.
-    float diag_a = abs(lf - lk);
-    float diag_b = abs(lg - lj);
-    float corner_damp = 1.0 - clamp(abs(diag_a - diag_b) / max(diag_a + diag_b, 1e-4), 0.0, 0.35);
+            float tl = lum[(cy - 1) * 4 + (cx - 1)];
+            float tm = lum[(cy - 1) * 4 + cx];
+            float tr = lum[(cy - 1) * 4 + (cx + 1)];
+            float ml = lum[cy * 4 + (cx - 1)];
+            float mr = lum[cy * 4 + (cx + 1)];
+            float bl = lum[(cy + 1) * 4 + (cx - 1)];
+            float bm = lum[(cy + 1) * 4 + cx];
+            float br = lum[(cy + 1) * 4 + (cx + 1)];
 
-    float dir_r = dot(dir, dir);
-    bool flat_dir = dir_r < 1e-6;
-    vec2 edge_dir = flat_dir ? vec2(1.0, 0.0) : dir * inversesqrt(dir_r);
-    float aniso = flat_dir ? 0.0 : clamp(aniso_len * aniso_len * corner_damp, 0.0, 1.0);
+            float gx = (-tl + tr - 2.0 * ml + 2.0 * mr - bl + br) * 0.25;
+            float gy = (-tl - 2.0 * tm - tr + bl + 2.0 * bm + br) * 0.25;
 
-    // Clamp stretch cleanly to [1.0, 2.0] to preserve thin diagonals without aliasing.
-    float stretch = clamp(1.0 / (max(abs(edge_dir.x), abs(edge_dir.y)) + 1e-5), 1.0, 2.0);
-    vec2 inv_len = vec2(
-        1.0 + (stretch - 1.0) * aniso,
-        1.0 - 0.5 * aniso
-    );
-    float lob_ctrl = clamp(pc.lobe_strength, 0.0, 1.0);
-    float target_lob = mix(0.32, 0.21, lob_ctrl);
-    float lob = mix(0.5, target_lob, aniso);
-    float clp = 1.0 / lob;
+            jxx += w * gx * gx;
+            jxy += w * gx * gy;
+            jyy += w * gy * gy;
+        }
+    }
+
+    // Closed-form eigenvalues, coherence, and principal edge-tangent frame.
+    float trace = jxx + jyy;
+    float diff = jxx - jyy;
+    float disc = sqrt(max(diff * diff + 4.0 * jxy * jxy, 0.0));
+    float l1 = 0.5 * (trace + disc);
+    float l2 = max(0.5 * (trace - disc), 0.0);
+    float coh = clamp((l1 - l2) / max(l1 + l2, 1e-6), 0.0, 1.0);
+
+    vec2 grad_vec = (diff >= 0.0) ? vec2(l1 - jyy, jxy) : vec2(jxy, l1 - jxx);
+    float grad_len2 = dot(grad_vec, grad_vec);
+    vec2 normal_dir = (grad_len2 > 1e-12) ? (grad_vec * inversesqrt(grad_len2)) : vec2(0.0, 1.0);
+    vec2 tangent_dir = vec2(-normal_dir.y, normal_dir.x);
+
+    // Elliptical footprint along edges, crisp across edges.
+    float scale_t = 1.0 / (1.0 + 0.65 * coh);
+    float scale_n = 1.0 / (1.0 - 0.30 * coh);
 
     vec3 accum = vec3(0.0);
     float w_sum = 0.0;
-    add_directional_tap(accum, w_sum, b, vec2(0.0, -1.0) - frac, edge_dir, inv_len, lob, clp);
-    add_directional_tap(accum, w_sum, c, vec2(1.0, -1.0) - frac, edge_dir, inv_len, lob, clp);
-    add_directional_tap(accum, w_sum, e, vec2(-1.0, 0.0) - frac, edge_dir, inv_len, lob, clp);
-    add_directional_tap(accum, w_sum, f, vec2(0.0, 0.0) - frac, edge_dir, inv_len, lob, clp);
-    add_directional_tap(accum, w_sum, g, vec2(1.0, 0.0) - frac, edge_dir, inv_len, lob, clp);
-    add_directional_tap(accum, w_sum, h, vec2(2.0, 0.0) - frac, edge_dir, inv_len, lob, clp);
-    add_directional_tap(accum, w_sum, i, vec2(-1.0, 1.0) - frac, edge_dir, inv_len, lob, clp);
-    add_directional_tap(accum, w_sum, j, vec2(0.0, 1.0) - frac, edge_dir, inv_len, lob, clp);
-    add_directional_tap(accum, w_sum, k, vec2(1.0, 1.0) - frac, edge_dir, inv_len, lob, clp);
-    add_directional_tap(accum, w_sum, l, vec2(2.0, 1.0) - frac, edge_dir, inv_len, lob, clp);
-    add_directional_tap(accum, w_sum, n, vec2(0.0, 2.0) - frac, edge_dir, inv_len, lob, clp);
-    add_directional_tap(accum, w_sum, o, vec2(1.0, 2.0) - frac, edge_dir, inv_len, lob, clp);
+    for (int ty = 0; ty < 4; ++ty) {
+        for (int tx = 0; tx < 4; ++tx) {
+            vec2 delta = vec2(float(tx - 1), float(ty - 1)) - frac;
+            float u_t = dot(delta, tangent_dir) * scale_t;
+            float u_n = dot(delta, normal_dir) * scale_n;
+            float r = sqrt(u_t * u_t + u_n * u_n);
+            float w = lanczos2(r);
+            accum += tap[ty * 4 + tx] * w;
+            w_sum += w;
+        }
+    }
 
-    vec3 filtered = (abs(w_sum) > 1e-5) ? (accum / w_sum) : mix(mix(f, g, frac.x), mix(j, k, frac.x), frac.y);
+    vec3 c00 = tap[5];
+    vec3 c10 = tap[6];
+    vec3 c01 = tap[9];
+    vec3 c11 = tap[10];
+    vec3 filtered = (abs(w_sum) > 1e-5)
+        ? (accum / w_sum)
+        : mix(mix(c00, c10, frac.x), mix(c01, c11, frac.x), frac.y);
 
-    // Strict local 2x2 deringing clamp in perceptual sqrt HDR space prevents ringing halos.
-    vec3 min4 = min(min(f, g), min(j, k));
-    vec3 max4 = max(max(f, g), max(j, k));
+    // Local 2x2 min/max anti-ringing clamp in sqrt HDR space.
+    vec3 min4 = min(min(c00, c10), min(c01, c11));
+    vec3 max4 = max(max(c00, c10), max(c01, c11));
     vec3 clamped = clamp(filtered, min4, max4);
 
     float inv_scale = 1.0 / max(pc.hdr_scale, 1e-4);

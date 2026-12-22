@@ -92,9 +92,16 @@ float hash21(vec2 p) {
 }
 
 vec2 hash22(vec2 p) {
-    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.xx + p3.yz) * p3.zy);
+    uvec2 v = floatBitsToUint(p + vec2(0.0));
+    v ^= (v >> 16u);
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= (v >> 16u);
+    v.x += v.y * 1664525u;
+    v.y += v.x * 1664525u;
+    v ^= (v >> 16u);
+    return vec2(v & 0x00FFFFFFu) * (1.0 / 16777216.0);
 }
 
 float value_noise2(vec2 p) {
@@ -639,7 +646,8 @@ void main() {
     bool used_triplanar = (in_uv_mode == 3u);
 
     if (used_triplanar) {
-        vec3 tw = pow(abs(geom_N), vec3(4.0));
+        vec3 n2_tri = geom_N * geom_N;
+        vec3 tw = n2_tri * n2_tri;
         tw /= max(tw.x + tw.y + tw.z, 1e-4);
         vec2 uv_scale = obj.pbr_params.zw;
         vec2 uvx = vec2(world_pos.z, -world_pos.y) * uv_scale;
@@ -880,7 +888,7 @@ void main() {
     vec3 ao_mb = multi_bounce_ao(ao, albedo);
     float sky_vis = mix(0.62, 1.0, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
 
-    vec3 sun_L = normalize(ubo.sun_dir_int.xyz);
+    vec3 sun_L = safe_norm3(ubo.sun_dir_int.xyz, vec3(0.0, 1.0, 0.0));
     vec3 sun_rad = ubo.sun_col_amb.rgb * ubo.sun_dir_int.w;
     float shadow = sample_csm_shadow(in_rel_pos, N, sun_L);
     // Subtle normal-slope cavity shadowing for deep bricks/cobbles/panel seams

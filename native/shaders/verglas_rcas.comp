@@ -1,7 +1,9 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
 
-// 5-tap luminance-adaptive robust contrast-adaptive sharpening (RCAS) in
-// perceptual sqrt HDR space with anti-halo clamping and noise suppression.
+// Contrast-damped 5-tap perceptual Laplacian sharpener in sqrt HDR space
+// with smooth noise suppression, halo damping, and local min/max clamping.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -70,37 +72,23 @@ void main() {
     float lw = luma_709(w);
     float le = luma_709(e);
 
-    float min_l = min(min(ln, ls), min(lw, le));
-    float max_l = max(max(ln, ls), max(lw, le));
-    float ring_max = max(max_l, lc);
-    float ring_min = min(min_l, lc);
-    float local_range = max(ring_max - ring_min, 0.0);
+    float min_luma = min(lc, min(min(ln, ls), min(lw, le)));
+    float max_luma = max(lc, max(max(ln, ls), max(lw, le)));
+    float local_span = max(max_luma - min_luma, 0.0);
 
-    // Sub-pixel detail lift scales smoothly across mid-contrast edges and tapers on extreme steps.
-    float norm_scale = max(ring_max * 1.15, 1.0);
-    float hi_head = max(ring_min, 0.0) / max(4.0 * ring_max, 1e-4);
-    float lo_head = max(norm_scale - ring_max, 0.0) / max(4.0 * (norm_scale - ring_min), 1e-4);
-    float limit_peak = (pc.peak_limit > 0.0) ? min(pc.peak_limit, 0.24) : 0.1875;
-    float max_lobe = min(min(hi_head, lo_head), limit_peak);
+    vec3 avg = 0.25 * (n + s_px + w + e);
+    vec3 detail = c - avg;
 
-    // Attenuate sharpening on extreme hard contrast edges to eliminate halo ringing.
-    float rel_contrast = local_range / max(norm_scale, 0.1);
-    float halo_taper = 1.0 - smoothstep(0.45, 0.95, rel_contrast) * 0.35;
+    float noise_lo = (pc.noise_floor > 0.0) ? pc.noise_floor : 0.015;
+    float noise_hi = max(noise_lo * 4.0, 0.06);
+    float noise_gate = smoothstep(noise_lo, noise_hi, local_span);
+    float halo_damp = 1.0 / (1.0 + 3.5 * local_span);
 
-    // Suppress sharpening on very low-contrast sensor/dither noise.
-    float floor_val = max(pc.noise_floor, 0.0);
-    float noise_mask = 1.0;
-    if (floor_val > 0.0) {
-        noise_mask = clamp((local_range - floor_val * 0.25) / max(floor_val, 1e-4), 0.0, 1.0);
-    }
+    float max_gain = (pc.peak_limit > 0.0) ? clamp(pc.peak_limit, 0.0, 1.5) : 1.15;
+    float gain = s * max_gain;
 
-    float attenuation = s * exp2(-(1.0 - s) * 2.0);
-    float lobe = -max_lobe * attenuation * noise_mask * halo_taper;
-    float inv_denom = 1.0 / max(1.0 + 4.0 * lobe, 1e-4);
-
-    vec3 sharp_sq = (c + lobe * (n + s_px + w + e)) * inv_denom;
-    vec3 clamped_sq = clamp(sharp_sq, min_rgb, max_rgb);
-    vec3 out_lin = sanitize_hdr(clamped_sq * clamped_sq);
+    vec3 out_sqrt = clamp(c + detail * (gain * noise_gate * halo_damp), min_rgb, max_rgb);
+    vec3 out_lin = sanitize_hdr(out_sqrt * out_sqrt);
 
     imageStore(u_output_color, coord, vec4(out_lin, 1.0));
 }

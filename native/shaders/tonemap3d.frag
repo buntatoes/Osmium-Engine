@@ -17,7 +17,31 @@ layout(push_constant) uniform TonemapPush {
 layout(location = 0) in vec2 in_uv;
 layout(location = 0) out vec4 out_color;
 
-// AgX saturation-preserving filmic tonemapper (Troy Sobotka / Godot 4 analytical fit)
+// AgX saturation-preserving filmic tonemapper
+// Analytical polynomial approximation and inset/outset matrices adapted from
+// Benjamin Wrensch's minimal_agx_shader (https://iolite-engine.com/blog_posts/minimal_agx_implementation),
+// based on Troy Sobotka's AgX color transform.
+//
+// MIT License
+// Copyright (c) 2024 Missing Deadlines (Benjamin Wrensch)
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
 vec3 agx_default_contrast_approx(vec3 x) {
     vec3 x2 = x * x;
     vec3 x4 = x2 * x2;

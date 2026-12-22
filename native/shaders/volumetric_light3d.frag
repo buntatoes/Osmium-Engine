@@ -48,9 +48,17 @@ vec3 clamp_preserve_hue(vec3 c, float max_val) {
 }
 
 float hash31(vec3 p) {
-    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
-    p += dot(p, p.yxz + 33.33);
-    return fract((p.x + p.y) * p.z);
+    uvec3 v = floatBitsToUint(p + vec3(0.0));
+    v ^= (v >> 16u);
+    uint h = v.x * 1664525u + 1013904223u;
+    h ^= (h >> 16u);
+    h = (h + v.y) * 1664525u + 1013904223u;
+    h ^= (h >> 16u);
+    h = (h + v.z) * 1664525u + 1013904223u;
+    h ^= (h >> 16u);
+    h = h * 1664525u + 1013904223u;
+    h ^= (h >> 16u);
+    return float(h & 0x00FFFFFFu) * (1.0 / 16777216.0);
 }
 
 float value_noise3(vec3 p) {

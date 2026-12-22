@@ -70,6 +70,11 @@ layout(location = 0) out vec4 out_hdr;
 
 const float PI = 3.14159265359;
 
+vec3 safe_norm3(vec3 v, vec3 fallback) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-10) ? (v * inversesqrt(l2)) : fallback;
+}
+
 float sample_csm_shadow(vec3 rel_pos, vec3 N, vec3 sun_dir) {
     if (ubo.flags.x < 0.5) return 1.0;
     float dist = length(rel_pos);
@@ -103,7 +108,7 @@ float sample_csm_shadow(vec3 rel_pos, vec3 N, vec3 sun_dir) {
 
 void main() {
     GpuObject3D obj = objects[in_inst_id];
-    vec3 N = normalize(in_normal);
+    vec3 N = safe_norm3(in_normal, vec3(0.0, 1.0, 0.0));
     vec4 splat = texture(u_splat_tex, in_uv);
 
     vec4 w = splat;
@@ -118,11 +123,11 @@ void main() {
     float wsum = max(w.r + w.g + w.b + w.a, 1e-4);
     w /= wsum;
 
-    vec3 c0 = pow(texture(u_layer_albedo_0, in_detail_uv).rgb * vec3(0.24, 0.42, 0.18), vec3(2.2));
-    vec3 c1 = pow(texture(u_layer_albedo_1, in_detail_uv).rgb * vec3(0.45, 0.43, 0.41), vec3(2.2));
-    vec3 c2 = pow(texture(u_layer_albedo_2, in_detail_uv).rgb * vec3(0.62, 0.56, 0.40), vec3(2.2));
-    vec3 c3 = pow(texture(u_layer_albedo_3, in_detail_uv).rgb * vec3(0.18, 0.19, 0.21), vec3(2.2));
-    vec3 albedo = (c0 * w.r + c1 * w.g + c2 * w.b + c3 * w.a) * pow(obj.base_color.rgb, vec3(2.2));
+    vec3 c0 = pow(max(texture(u_layer_albedo_0, in_detail_uv).rgb * vec3(0.24, 0.42, 0.18), vec3(1e-6)), vec3(2.2));
+    vec3 c1 = pow(max(texture(u_layer_albedo_1, in_detail_uv).rgb * vec3(0.45, 0.43, 0.41), vec3(1e-6)), vec3(2.2));
+    vec3 c2 = pow(max(texture(u_layer_albedo_2, in_detail_uv).rgb * vec3(0.62, 0.56, 0.40), vec3(1e-6)), vec3(2.2));
+    vec3 c3 = pow(max(texture(u_layer_albedo_3, in_detail_uv).rgb * vec3(0.18, 0.19, 0.21), vec3(1e-6)), vec3(2.2));
+    vec3 albedo = (c0 * w.r + c1 * w.g + c2 * w.b + c3 * w.a) * pow(max(obj.base_color.rgb, vec3(1e-6)), vec3(2.2));
 
     // Weather response on terrain
     float rain_w = clamp(ubo.weather_params.x, 0.0, 1.0);
@@ -130,7 +135,7 @@ void main() {
     albedo *= mix(1.0, 0.62, rain_w * 0.75);
     albedo = mix(albedo, vec3(0.84, 0.88, 0.95), smoothstep(0.55, 0.90, N.y) * snow_w * 0.85);
 
-    vec3 sun_L = normalize(ubo.sun_dir_int.xyz);
+    vec3 sun_L = safe_norm3(ubo.sun_dir_int.xyz, vec3(0.0, 1.0, 0.0));
     float shadow = sample_csm_shadow(in_rel_pos, N, sun_L);
     float ndl = max(dot(N, sun_L), 0.0);
     vec3 Lo = (albedo / PI) * ubo.sun_col_amb.rgb * ubo.sun_dir_int.w * ndl * shadow;

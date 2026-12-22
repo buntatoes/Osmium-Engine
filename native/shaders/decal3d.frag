@@ -174,7 +174,8 @@ void main() {
         vec3 H = safe_norm3(V + sun_L, surf_n);
         float ndh = max(dot(surf_n, H), 0.0);
         float gloss_r = mix(0.18, 0.07, decal_wet);
-        float a2 = pow(gloss_r * gloss_r, 2.0);
+        float gloss_r2 = gloss_r * gloss_r;
+        float a2 = gloss_r2 * gloss_r2;
         float d_den = ndh * ndh * (a2 - 1.0) + 1.0;
         float sun_spec = (a2 / max(3.14159265 * d_den * d_den, 1e-5)) * wet_fresnel * 0.14 * ndl;
         col = splat_rgb * scene_lit * mix(1.0, 0.80, decal_wet)
@@ -222,7 +223,8 @@ void main() {
                 vec3 H = safe_norm3(V + sun_L, surf_n);
                 float ndh = max(dot(surf_n, H), 0.0);
                 float r_wet = mix(0.26, 0.09, rain_w);
-                float a2 = pow(r_wet * r_wet, 2.0);
+                float r_wet2 = r_wet * r_wet;
+                float a2 = r_wet2 * r_wet2;
                 float d_den = ndh * ndh * (a2 - 1.0) + 1.0;
                 float spec_wet = (a2 / max(3.14159265 * d_den * d_den, 1e-5)) * wet_fresnel * 0.12 * ndl;
                 col += wet_sky_sheen * wet_fresnel * wet_core * (0.02 + 0.065 * rain_w)

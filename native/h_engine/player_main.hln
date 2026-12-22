@@ -23,7 +23,6 @@ extern "C" def pl_free(ptr: Ptr[U8]?) -> Void = "free"
 extern "C" def pl_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
 extern "C" def pl_strcmp(a: Ptr[U8], b: Ptr[U8]) -> I32 = "strcmp"
 extern "C" def pl_strlen(s: Ptr[U8]) -> Usize = "strlen"
-extern "C" def pl_strtoull(s: Ptr[U8], endp: Ptr[Ptr[U8]?], base: I32) -> U64 = "strtoull"
 extern "C" def pl_strtod(s: Ptr[U8], endp: Ptr[Ptr[U8]?]) -> F64 = "strtod"
 extern "C" def pl_puts(s: Ptr[U8]) -> I32 = "puts"
 extern "C" def pl_printf(fmt: Ptr[U8], ...) -> I32 = "printf"
@@ -149,7 +148,11 @@ def pl_dirname_inplace(buf: Ptr[U8]) -> Void
   while len > 0
     len -= 1
     if buf[len] == 47 or buf[len] == 92
-      buf[len] = 0
+      if len == 0
+        buf[1] = 0
+      else
+        buf[len] = 0
+      end
       return
     end
   end
@@ -249,18 +252,37 @@ def pl_find_first_native_script(dir: Ptr[U8], out_path: Ptr[U8], cap: Usize) -> 
   found
 end
 
+@[cfg(freebsd)]
+@[nogc]
+def pl_dirent_name_offset() -> Usize
+  24
+end
+
+@[cfg(macos)]
+@[nogc]
+def pl_dirent_name_offset() -> Usize
+  21
+end
+
+@[cfg(not(any(freebsd, macos)))]
+@[nogc]
+def pl_dirent_name_offset() -> Usize
+  19
+end
+
 @[cfg(not(windows))]
 @[nogc]
 def pl_find_first_native_script(dir: Ptr[U8], out_path: Ptr[U8], cap: Usize) -> Bool
   d_opt = pl_posix_opendir(dir)
   if d_opt == nil return false end
   d: Ptr[Void] = d_opt
+  name_off = pl_dirent_name_offset()
   found = false
   while true
     e_opt = pl_posix_readdir(d)
     if e_opt == nil break end
     e: Ptr[U8] = e_opt
-    nm = &e[19]
+    nm = &e[name_off]
     if pl_ends_with(nm, "_script.so".cstr) or pl_ends_with(nm, "_script.dylib".cstr)
       found = pl_join2(out_path, cap, dir, nm)
       break
@@ -431,12 +453,18 @@ end
 @[nogc]
 def pl_parse_u64(s: Ptr[U8], out_v: Ptr[U64]) -> Bool
   if s[0] == 0 return false end
-  endp: Ptr[U8]? = nil
-  v = pl_strtoull(s, &endp, 10)
-  if endp == nil return false end
-  ep = bitcast[Ptr[U8]]((&endp).volatile_load())
-  if ep[0] != 0 return false end
-  out_v.* = v
+  max_u64: U64 = 0xFFFFFFFFFFFFFFFF
+  acc: U64 = 0
+  i: Usize = 0
+  while s[i] != 0
+    c = s[i]
+    if c < 48 or c > 57 return false end
+    d = (c - 48).to_u64
+    if acc > (max_u64 - d) / 10 return false end
+    acc = acc * 10 + d
+    i += 1
+  end
+  out_v.* = acc
   true
 end
 
@@ -751,9 +779,9 @@ def player_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
       now = osmium_clock_now_seconds()
       dt = (now - prev_time).to_f32
       prev_time = now
-      if dt <= 0.0.to_f32
+      if !(dt > 0.0.to_f32)
         dt = (1.0 / 60.0).to_f32
-      elsif dt > 0.1.to_f32
+      elsif !(dt <= 0.1.to_f32)
         dt = 0.1.to_f32
       end
     end

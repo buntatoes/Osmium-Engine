@@ -44,7 +44,7 @@ extern "C" def osmium_engine_api(engine: Ptr[Void]) -> Ptr[Ptr[Void]?]? = "osmiu
 extern "C" def osmium_engine_load_scene_file(engine: Ptr[Void], path: Ptr[U8]) -> I32 = "osmium_engine_load_scene_file"
 extern "C" def osmium_engine_step(engine: Ptr[Void], dt: F32) -> I32 = "osmium_engine_step"
 
-# OsmiumEngineApi ABI v10 function pointer slot indices (offsetof / 8)
+# OsmiumEngineApi ABI v13 function pointer slot indices (offsetof / 8)
 const osm_api_slot_capture_png: Usize = 206  # offset 1648
 const osm_api_slot_export_json: Usize = 207  # offset 1656
 const osm_api_slot_exec_agent: Usize  = 208  # offset 1664
@@ -63,11 +63,14 @@ def ar_read_text_file(path: Ptr[U8]) -> Ptr[U8]?
     return nil
   end
   sz = ar_ftell(fp)
-  if sz < 0
+  if sz < 0 or sz > 67108864
     _ = ar_fclose(fp)
     return nil
   end
-  _ = ar_fseek(fp, 0, 0)
+  if ar_fseek(fp, 0, 0) != 0
+    _ = ar_fclose(fp)
+    return nil
+  end
   buf_opt = ar_malloc(sz.to_usize + 1)
   if buf_opt == nil
     _ = ar_fclose(fp)
@@ -75,7 +78,12 @@ def ar_read_text_file(path: Ptr[U8]) -> Ptr[U8]?
   end
   buf: Ptr[U8] = buf_opt
   if sz > 0
-    _ = ar_fread(buf, 1, sz.to_usize, fp)
+    got = ar_fread(buf, 1, sz.to_usize, fp)
+    if got != sz.to_usize
+      ar_free(buf_opt)
+      _ = ar_fclose(fp)
+      return nil
+    end
   end
   buf[sz.to_usize] = 0
   _ = ar_fclose(fp)
@@ -128,6 +136,22 @@ def ar_write_text_file(path: Ptr[U8], text: Ptr[U8]) -> Bool
 end
 
 @[nogc]
+def ar_parse_i32_strict(s: Ptr[U8], out_v: Ptr[I32]) -> Bool
+  if s[0] == 0 return false end
+  acc: I64 = 0
+  i: Usize = 0
+  while s[i] != 0
+    c = s[i]
+    if c < 48 or c > 57 return false end
+    acc = acc * 10 + (c - 48).to_i64
+    if acc > 2147483647 return false end
+    i += 1
+  end
+  out_v.* = acc.to_i32
+  true
+end
+
+@[nogc]
 @[export("main")]
 def agent_runner_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
   scene_path: Ptr[U8]? = nil
@@ -158,26 +182,47 @@ def agent_runner_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
       i += 1; out_json = argv[i.to_usize]
     elsif ar_strcmp(arg, "--width".cstr) == 0 and i + 1 < argc
       i += 1
-      v = ar_atoi(argv[i.to_usize])
+      v: I32 = 0
+      if !ar_parse_i32_strict(argv[i.to_usize], &v) or v > 16384
+        _ = ar_puts("{\"ok\":false,\"error\":\"invalid --width value\"}".cstr)
+        return 1
+      end
       if v < 64 v = 64 end
       width = v.to_u32
     elsif ar_strcmp(arg, "--height".cstr) == 0 and i + 1 < argc
       i += 1
-      v = ar_atoi(argv[i.to_usize])
+      v: I32 = 0
+      if !ar_parse_i32_strict(argv[i.to_usize], &v) or v > 16384
+        _ = ar_puts("{\"ok\":false,\"error\":\"invalid --height value\"}".cstr)
+        return 1
+      end
       if v < 64 v = 64 end
       height = v.to_u32
     elsif ar_strcmp(arg, "--steps".cstr) == 0 and i + 1 < argc
       i += 1
-      v = ar_atoi(argv[i.to_usize])
-      if v < 0 v = 0 end
+      v: I32 = 0
+      if !ar_parse_i32_strict(argv[i.to_usize], &v)
+        _ = ar_puts("{\"ok\":false,\"error\":\"invalid --steps value\"}".cstr)
+        return 1
+      end
       steps = v
     elsif ar_strcmp(arg, "--fixed-dt".cstr) == 0 and i + 1 < argc
       i += 1
       endp: Ptr[U8]? = nil
       dtv = ar_strtod(argv[i.to_usize], &endp)
-      if dtv >= 0.0001 and dtv <= 0.25
-        fixed_dt = dtv.to_f32
+      if endp == nil
+        _ = ar_puts("{\"ok\":false,\"error\":\"invalid --fixed-dt value\"}".cstr)
+        return 1
       end
+      ep = bitcast[Ptr[U8]]((&endp).volatile_load())
+      if ep[0] != 0 or !(dtv >= 0.0001 and dtv <= 0.25)
+        _ = ar_puts("{\"ok\":false,\"error\":\"invalid --fixed-dt value (expected 0.0001..0.25)\"}".cstr)
+        return 1
+      end
+      fixed_dt = dtv.to_f32
+    else
+      _ = ar_puts("{\"ok\":false,\"error\":\"unknown or incomplete CLI option\"}".cstr)
+      return 1
     end
     i += 1
   end
@@ -214,6 +259,11 @@ def agent_runner_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
     cf: Ptr[U8] = cmd_file
     if cf[0] != 0
       file_payload = ar_read_text_file(cf)
+      if file_payload == nil
+        _ = ar_puts("{\"ok\":false,\"error\":\"failed reading --cmd file\"}".cstr)
+        osmium_engine_destroy(engine)
+        return 1
+      end
       payload = file_payload
     end
   end
@@ -235,7 +285,9 @@ def agent_runner_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
 
   s: I32 = 0
   while s < steps
-    _ = osmium_engine_step(engine, fixed_dt)
+    if osmium_engine_step(engine, fixed_dt) == 0
+      break
+    end
     s += 1
   end
 
@@ -250,27 +302,35 @@ def agent_runner_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
     end
   end
 
+  json_ok = true
   if api_opt != nil
     api: Ptr[Ptr[Void]?] = api_opt
     exp_opt = api[osm_api_slot_export_json]
     if exp_opt != nil
       exp_fn = bitcast[ArExportJsonFn](exp_opt)
       needed = exp_fn(engine, nil, 0)
-      jbuf_opt = ar_calloc(needed.to_usize + 16, 1)
-      if jbuf_opt != nil
-        jbuf: Ptr[U8] = jbuf_opt
-        _ = exp_fn(engine, jbuf, needed + 16)
-        if out_json != nil
-          oj: Ptr[U8] = out_json
-          if oj[0] != 0
-            _ = ar_write_text_file(oj, jbuf)
+      alloc_sz: Usize = needed.to_usize + 16
+      if needed > 0xFFFFFFEF
+        json_ok = false
+      else
+        jbuf_opt = ar_calloc(alloc_sz, 1)
+        if jbuf_opt != nil
+          jbuf: Ptr[U8] = jbuf_opt
+          _ = exp_fn(engine, jbuf, alloc_sz.to_u32)
+          if out_json != nil
+            oj: Ptr[U8] = out_json
+            if oj[0] != 0
+              json_ok = ar_write_text_file(oj, jbuf)
+            else
+              _ = ar_puts(jbuf)
+            end
           else
             _ = ar_puts(jbuf)
           end
+          ar_free(jbuf_opt)
         else
-          _ = ar_puts(jbuf)
+          json_ok = false
         end
-        ar_free(jbuf_opt)
       end
     end
   end
@@ -284,6 +344,6 @@ def agent_runner_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
 
   if rbuf_opt != nil ar_free(rbuf_opt) end
   osmium_engine_destroy(engine)
-  if png_ok return 0 end
+  if png_ok and json_ok return 0 end
   2
 end

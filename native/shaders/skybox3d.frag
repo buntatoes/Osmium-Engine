@@ -81,8 +81,13 @@ vec3 sample_skybox_seamless(vec3 dir) {
     return pow(max(textureGrad(u_skybox_tex, eq_uv, dx, dy).rgb, vec3(0.0)), vec3(2.2));
 }
 
+vec3 safe_norm3(vec3 v, vec3 fallback) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-10) ? (v * inversesqrt(l2)) : fallback;
+}
+
 vec3 eval_dynamic_sky(vec3 dir, vec3 env_lin, float rain_w, bool include_stars, float time_s) {
-    vec3 sun_dir = normalize(ubo.sun_dir_int.xyz);
+    vec3 sun_dir = safe_norm3(ubo.sun_dir_int.xyz, vec3(0.0, 1.0, 0.0));
     float cos_theta = max(dot(dir, sun_dir), 0.0);
 
     // Derive continuous time-of-day weights directly from live UBO sky/sun uniforms
@@ -227,8 +232,8 @@ vec3 eval_dynamic_sky(vec3 dir, vec3 env_lin, float rain_w, bool include_stars, 
 
 void main() {
     vec4 far_pt = ubo.inv_view_proj_rot * vec4(in_ndc, 1.0, 1.0);
-    vec3 dir = normalize(far_pt.xyz / max(abs(far_pt.w), 1e-5));
-    vec3 sun_dir = normalize(ubo.sun_dir_int.xyz);
+    vec3 dir = safe_norm3(far_pt.xyz / max(abs(far_pt.w), 1e-5), vec3(0.0, 0.0, -1.0));
+    vec3 sun_dir = safe_norm3(ubo.sun_dir_int.xyz, vec3(0.0, 1.0, 0.0));
 
     float up = clamp(dir.y, 0.0, 1.0);
     float horizon_t = pow(1.0 - up, 2.6);

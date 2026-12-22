@@ -1,0 +1,209 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
+// Half-resolution depth- and normal-aware bilateral upsampler for SSR, SSAO,
+// and volumetric light shafts. Uses strictly explicit textureLod(..., 0.0)
+// sampling with zero implicit-derivative or divergent fwidth/texture() calls.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_half_signal;
+layout(set = 0, binding = 1) uniform sampler2D u_half_depth;
+layout(set = 0, binding = 2) uniform sampler2D u_full_depth;
+layout(set = 0, binding = 3) uniform sampler2D u_half_normal;
+layout(set = 0, binding = 4) uniform sampler2D u_full_normal;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D u_out_full;
+
+layout(push_constant) uniform BilateralUpsamplePush {
+    uint mode;          // 0 = SSR, 1 = SSAO, 2 = volumetric shafts
+    float depth_sigma;  // relative linear depth sigma
+    float normal_power; // cosine similarity exponent
+    float near_z;       // perspective near plane
+    float far_z;        // perspective far plane
+    uint _pad0;         // std430 alignment pad before uvec2
+    uvec2 res_full;     // output full-res dimensions
+    uvec2 res_half;     // input half-res dimensions
+} pc;
+
+const uint MODE_SSR = 0u;
+const uint MODE_SSAO = 1u;
+const uint MODE_VOLUMETRIC = 2u;
+
+vec4 sanitize_signal(vec4 v, uint mode) {
+    vec4 safe = vec4(
+        (isnan(v.r) || isinf(v.r)) ? 0.0 : v.r,
+        (isnan(v.g) || isinf(v.g)) ? 0.0 : v.g,
+        (isnan(v.b) || isinf(v.b)) ? 0.0 : v.b,
+        (isnan(v.a) || isinf(v.a)) ? 0.0 : v.a
+    );
+    if (mode == MODE_SSAO) {
+        float ao = clamp(safe.r, 0.0, 1.0);
+        return vec4(ao, ao, ao, 1.0);
+    }
+    return clamp(safe, vec4(0.0), vec4(65504.0));
+}
+
+float linearize_depth(float raw_d, float near_z, float far_z) {
+    float z = clamp(raw_d, 0.0, 1.0);
+    float n = max(near_z, 1e-4);
+    float f = max(far_z, n + 1e-3);
+    return (n * f) / max(f - z * (f - n), 1e-5);
+}
+
+bool decode_normal(vec3 encoded, out vec3 out_n) {
+    vec3 n = encoded * 2.0 - vec3(1.0);
+    float len2 = dot(n, n);
+    if (!(len2 > 1e-6) || isnan(len2) || isinf(len2)) {
+        out_n = vec3(0.0, 1.0, 0.0);
+        return false;
+    }
+    out_n = n * inversesqrt(len2);
+    return true;
+}
+
+vec2 half_texel_uv(ivec2 coord, ivec2 max_coord, vec2 inv_half) {
+    ivec2 cl = clamp(coord, ivec2(0), max_coord);
+    vec2 half_min = 0.5 * inv_half;
+    vec2 half_max = vec2(1.0) - half_min;
+    return clamp((vec2(cl) + vec2(0.5)) * inv_half, half_min, half_max);
+}
+
+float joint_weight(
+    float z_full,
+    float z_tap,
+    vec3 n_full,
+    bool has_n_full,
+    vec3 n_tap,
+    bool has_n_tap,
+    float sigma,
+    float normal_pow,
+    uint mode,
+    out float out_rel_dz
+) {
+    float denom_z = max(z_full, max(pc.near_z, 1e-4));
+    float rel_dz = abs(z_tap - z_full) / denom_z;
+    out_rel_dz = rel_dz;
+
+    float inv_var = 1.0 / max(2.0 * sigma * sigma, 1e-6);
+    float depth_arg = clamp(-(rel_dz * rel_dz) * inv_var, -80.0, 0.0);
+    float w_d = exp(depth_arg);
+
+    float w_n = 1.0;
+    if (has_n_full && has_n_tap && normal_pow > 0.0) {
+        float ndot = clamp(dot(n_full, n_tap), 0.0, 1.0);
+        float p = (mode == MODE_VOLUMETRIC) ? min(normal_pow, 4.0) : normal_pow;
+        w_n = pow(max(ndot, 1e-4), p);
+        if (mode == MODE_VOLUMETRIC) {
+            w_n = mix(1.0, w_n, 0.25);
+        }
+    }
+    return w_d * w_n;
+}
+
+void main() {
+    ivec2 out_coord = ivec2(gl_GlobalInvocationID.xy);
+    if (out_coord.x >= int(pc.res_full.x) || out_coord.y >= int(pc.res_full.y)) {
+        return;
+    }
+    if (pc.res_full.x == 0u || pc.res_full.y == 0u || pc.res_half.x == 0u || pc.res_half.y == 0u) {
+        return;
+    }
+
+    vec2 full_sz = vec2(pc.res_full);
+    vec2 half_sz = vec2(pc.res_half);
+    vec2 inv_full = vec2(1.0) / full_sz;
+    vec2 inv_half = vec2(1.0) / half_sz;
+    ivec2 max_half = max(ivec2(pc.res_half) - ivec2(1), ivec2(0));
+
+    vec2 uv_full = (vec2(out_coord) + vec2(0.5)) * inv_full;
+    float d_full_raw = textureLod(u_full_depth, uv_full, 0.0).r;
+    float z_full = linearize_depth(d_full_raw, pc.near_z, pc.far_z);
+
+    vec3 n_full;
+    bool has_n_full = decode_normal(textureLod(u_full_normal, uv_full, 0.0).rgb, n_full);
+
+    float sigma = max(pc.depth_sigma, 1e-4);
+    float normal_pow = max(pc.normal_power, 0.0);
+
+    vec2 half_pos = uv_full * half_sz - vec2(0.5);
+    vec2 base_f = floor(half_pos);
+    vec2 frac = clamp(half_pos - base_f, vec2(0.0), vec2(1.0));
+    ivec2 base = ivec2(base_f);
+
+    float bilin[4];
+    bilin[0] = (1.0 - frac.x) * (1.0 - frac.y);
+    bilin[1] = frac.x * (1.0 - frac.y);
+    bilin[2] = (1.0 - frac.x) * frac.y;
+    bilin[3] = frac.x * frac.y;
+
+    ivec2 offsets[4];
+    offsets[0] = ivec2(0, 0);
+    offsets[1] = ivec2(1, 0);
+    offsets[2] = ivec2(0, 1);
+    offsets[3] = ivec2(1, 1);
+
+    vec4 accum = vec4(0.0);
+    float w_sum = 0.0;
+    vec4 best_val = vec4(0.0);
+    float best_rel_dz = 1e30;
+
+    // Primary 2x2 bilateral tap footprint.
+    for (int i = 0; i < 4; ++i) {
+        vec2 uv_tap = half_texel_uv(base + offsets[i], max_half, inv_half);
+        vec4 s_tap = sanitize_signal(textureLod(u_half_signal, uv_tap, 0.0), pc.mode);
+        float z_tap = linearize_depth(textureLod(u_half_depth, uv_tap, 0.0).r, pc.near_z, pc.far_z);
+        vec3 n_tap;
+        bool has_n_tap = decode_normal(textureLod(u_half_normal, uv_tap, 0.0).rgb, n_tap);
+
+        float rel_dz;
+        float w = bilin[i] * joint_weight(
+            z_full, z_tap, n_full, has_n_full, n_tap, has_n_tap,
+            sigma, normal_pow, pc.mode, rel_dz
+        );
+        accum += s_tap * w;
+        w_sum += w;
+
+        if (rel_dz < best_rel_dz) {
+            best_rel_dz = rel_dz;
+            best_val = s_tap;
+        }
+    }
+
+    // Cross-fallback along cardinal neighbors for silhouettes and thin geometry.
+    if (w_sum < 1e-4) {
+        ivec2 center = ivec2(floor(uv_full * half_sz));
+        ivec2 cross_ofs[4];
+        cross_ofs[0] = ivec2(-1, 0);
+        cross_ofs[1] = ivec2(1, 0);
+        cross_ofs[2] = ivec2(0, -1);
+        cross_ofs[3] = ivec2(0, 1);
+
+        accum = vec4(0.0);
+        w_sum = 0.0;
+        float relax_sigma = sigma * 2.0;
+        float relax_npow = normal_pow * 0.5;
+        for (int i = 0; i < 4; ++i) {
+            vec2 uv_tap = half_texel_uv(center + cross_ofs[i], max_half, inv_half);
+            vec4 s_tap = sanitize_signal(textureLod(u_half_signal, uv_tap, 0.0), pc.mode);
+            float z_tap = linearize_depth(textureLod(u_half_depth, uv_tap, 0.0).r, pc.near_z, pc.far_z);
+            vec3 n_tap;
+            bool has_n_tap = decode_normal(textureLod(u_half_normal, uv_tap, 0.0).rgb, n_tap);
+
+            float rel_dz;
+            float w = joint_weight(
+                z_full, z_tap, n_full, has_n_full, n_tap, has_n_tap,
+                relax_sigma, relax_npow, pc.mode, rel_dz
+            );
+            accum += s_tap * w;
+            w_sum += w;
+
+            if (rel_dz < best_rel_dz) {
+                best_rel_dz = rel_dz;
+                best_val = s_tap;
+            }
+        }
+    }
+
+    vec4 out_val = (w_sum > 1e-5) ? (accum / w_sum) : best_val;
+    imageStore(u_out_full, out_coord, sanitize_signal(out_val, pc.mode));
+}

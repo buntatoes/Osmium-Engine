@@ -1,0 +1,714 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit tests for pure-H @[nogc] SFNT/TTF outline parser/rasterizer/atlas
+# and XPBD/Verlet rope & cloth constraint solvers.
+
+import "std/test" as t
+import "std/fs" as fs
+import "ui_font_ttf" as uft
+import "verlet_constraints" as vc
+
+def push_u8(buf: Array[U8], v: U8) -> Void
+  buf.push(v)
+end
+
+def push_be_u16(buf: Array[U8], v: U32) -> Void
+  buf.push(((v >> 8) & 0xFF).to_u8)
+  buf.push((v & 0xFF).to_u8)
+end
+
+def push_be_i16(buf: Array[U8], v: I32) -> Void
+  u = (v & 0xFFFF).to_u32
+  push_be_u16(buf, u)
+end
+
+def push_be_u32(buf: Array[U8], v: U32) -> Void
+  buf.push(((v >> 24) & 0xFF).to_u8)
+  buf.push(((v >> 16) & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+  buf.push((v & 0xFF).to_u8)
+end
+
+def pad4(buf: Array[U8]) -> Void
+  while (buf.len % 4) != 0
+    buf.push(0)
+  end
+end
+
+def set_be_u32(buf: Array[U8], off: Usize, v: U32) -> Void
+  buf[off] = ((v >> 24) & 0xFF).to_u8
+  buf[off + 1] = ((v >> 16) & 0xFF).to_u8
+  buf[off + 2] = ((v >> 8) & 0xFF).to_u8
+  buf[off + 3] = (v & 0xFF).to_u8
+end
+
+def make_tag(a: U8, b: U8, c: U8, d: U8) -> U32
+  (a.to_u32 << 24) | (b.to_u32 << 16) | (c.to_u32 << 8) | d.to_u32
+end
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+# Build a synthetic SFNT/TTF containing:
+#   gid 0: .notdef (empty)
+#   gid 1: ' ' (0x20, empty, adv=300)
+#   gid 2: 'A' (0x41, simple solid square [100,0..700,700], adv=800)
+#   gid 3: 'O' (0x4F, quadratic Bezier ring using 8 off-curve points, adv=820)
+#   gid 4: 'C' (0x43, compound glyph header num_contours=-1, adv=650)
+# plus optional kern format 0 pair (gid 2, gid 3) -> -40.
+def build_synthetic_ttf(long_loca: Bool) -> Array[U8]
+  # 1. cmap table (platform 3, encoding 1 -> format 4)
+  # Segments: 0x20..0x20 (delta=-31 -> 1), 0x41..0x41 (delta=-63 -> 2),
+  #           0x43..0x43 (delta=-63 -> 4), 0x4F..0x4F (delta=-76 -> 3), 0xFFFF..0xFFFF (delta=1 -> 0)
+  cmap = Array[U8].new()
+  push_be_u16(cmap, 0) # version
+  push_be_u16(cmap, 1) # numTables
+  push_be_u16(cmap, 3) # platformID
+  push_be_u16(cmap, 1) # encodingID
+  push_be_u32(cmap, 12) # subtable offset
+  # Format 4 subtable: segCount = 5, length = 16 + 4*10 = 56
+  push_be_u16(cmap, 4)
+  push_be_u16(cmap, 56)
+  push_be_u16(cmap, 0) # language
+  push_be_u16(cmap, 10) # segCountX2
+  push_be_u16(cmap, 8) # searchRange
+  push_be_u16(cmap, 2) # entrySelector
+  push_be_u16(cmap, 2) # rangeShift
+  # endCode
+  push_be_u16(cmap, 0x0020)
+  push_be_u16(cmap, 0x0041)
+  push_be_u16(cmap, 0x0043)
+  push_be_u16(cmap, 0x004F)
+  push_be_u16(cmap, 0xFFFF)
+  push_be_u16(cmap, 0) # reservedPad
+  # startCode
+  push_be_u16(cmap, 0x0020)
+  push_be_u16(cmap, 0x0041)
+  push_be_u16(cmap, 0x0043)
+  push_be_u16(cmap, 0x004F)
+  push_be_u16(cmap, 0xFFFF)
+  # idDelta
+  push_be_i16(cmap, 1 - 0x20)
+  push_be_i16(cmap, 2 - 0x41)
+  push_be_i16(cmap, 4 - 0x43)
+  push_be_i16(cmap, 3 - 0x4F)
+  push_be_i16(cmap, 1)
+  # idRangeOffset (all 0)
+  push_be_u16(cmap, 0)
+  push_be_u16(cmap, 0)
+  push_be_u16(cmap, 0)
+  push_be_u16(cmap, 0)
+  push_be_u16(cmap, 0)
+
+  # 2. glyf table
+  glyf = Array[U8].new()
+  off0: U32 = 0
+  # gid 0 empty
+  off1: U32 = glyf.len.to_u32
+  # gid 1 empty (space)
+  off2: U32 = glyf.len.to_u32
+  # gid 2: simple square [100,0] -> [700,0] -> [700,700] -> [100,700]
+  push_be_i16(glyf, 1) # numContours
+  push_be_i16(glyf, 100); push_be_i16(glyf, 0); push_be_i16(glyf, 700); push_be_i16(glyf, 700)
+  push_be_u16(glyf, 3) # endPtsOfContours[0]
+  push_be_u16(glyf, 0) # instructionLength
+  # 4 flags: all on-curve (0x01), using 16-bit deltas (short bits clear)
+  push_u8(glyf, 0x01); push_u8(glyf, 0x01); push_u8(glyf, 0x01); push_u8(glyf, 0x01)
+  # X deltas: +100, +600, 0, -600
+  push_be_i16(glyf, 100); push_be_i16(glyf, 600); push_be_i16(glyf, 0); push_be_i16(glyf, -600)
+  # Y deltas: 0, 0, +700, 0
+  push_be_i16(glyf, 0); push_be_i16(glyf, 0); push_be_i16(glyf, 700); push_be_i16(glyf, 0)
+  pad4(glyf)
+  off3: U32 = glyf.len.to_u32
+  # gid 3: all-off-curve quadratic Bezier loop (tests implicit on-curve midpoints!)
+  # Points around [400, 350] radius 320:
+  # (720,350), (720,670), (400,670), (80,670), (80,350), (80,30), (400,30), (720,30)
+  push_be_i16(glyf, 1)
+  push_be_i16(glyf, 80); push_be_i16(glyf, 30); push_be_i16(glyf, 720); push_be_i16(glyf, 670)
+  push_be_u16(glyf, 7) # endPtsOfContours[0]
+  push_be_u16(glyf, 0) # instructionLength
+  # Repeat flag: 0x08 with count 7 -> 8 identical flags of value 0x08 (all off-curve, 16-bit deltas)
+  push_u8(glyf, 0x08); push_u8(glyf, 7)
+  # X deltas: +720, 0, -320, -320, 0, 0, +320, +320
+  push_be_i16(glyf, 720); push_be_i16(glyf, 0); push_be_i16(glyf, -320); push_be_i16(glyf, -320)
+  push_be_i16(glyf, 0); push_be_i16(glyf, 0); push_be_i16(glyf, 320); push_be_i16(glyf, 320)
+  # Y deltas: +350, +320, 0, 0, -320, -320, 0, 0
+  push_be_i16(glyf, 350); push_be_i16(glyf, 320); push_be_i16(glyf, 0); push_be_i16(glyf, 0)
+  push_be_i16(glyf, -320); push_be_i16(glyf, -320); push_be_i16(glyf, 0); push_be_i16(glyf, 0)
+  pad4(glyf)
+  off4: U32 = glyf.len.to_u32
+  # gid 4: compound glyph header (numContours = -1)
+  push_be_i16(glyf, -1)
+  push_be_i16(glyf, 50); push_be_i16(glyf, 0); push_be_i16(glyf, 550); push_be_i16(glyf, 700)
+  # Minimal dummy component bytes
+  push_be_u16(glyf, 0x0003); push_be_u16(glyf, 2); push_be_u16(glyf, 0)
+  pad4(glyf)
+  off5: U32 = glyf.len.to_u32
+
+  # 3. head table (54 bytes)
+  head = Array[U8].new()
+  push_be_u32(head, 0x00010000) # version
+  push_be_u32(head, 0x00010000) # fontRevision
+  push_be_u32(head, 0) # checkSumAdjustment
+  push_be_u32(head, 0x5F0F3CF5) # magicNumber
+  push_be_u16(head, 0) # flags
+  push_be_u16(head, 1000) # unitsPerEm
+  push_be_u32(head, 0); push_be_u32(head, 0) # created
+  push_be_u32(head, 0); push_be_u32(head, 0) # modified
+  push_be_i16(head, 0); push_be_i16(head, -200); push_be_i16(head, 820); push_be_i16(head, 800)
+  push_be_u16(head, 0) # macStyle
+  push_be_u16(head, 8) # lowestRecPPEM
+  push_be_i16(head, 2) # fontDirectionHint
+  if long_loca
+    push_be_i16(head, 1)
+  else
+    push_be_i16(head, 0)
+  end
+  push_be_i16(head, 0) # glyphDataFormat
+
+  # 4. hhea table (36 bytes)
+  hhea = Array[U8].new()
+  push_be_u32(hhea, 0x00010000)
+  push_be_i16(hhea, 800) # ascent
+  push_be_i16(hhea, -200) # descent
+  push_be_i16(hhea, 100) # lineGap
+  push_be_u16(hhea, 820) # advanceWidthMax
+  push_be_i16(hhea, 0); push_be_i16(hhea, 0); push_be_i16(hhea, 720)
+  push_be_i16(hhea, 1); push_be_i16(hhea, 0); push_be_i16(hhea, 0)
+  push_be_i16(hhea, 0); push_be_i16(hhea, 0); push_be_i16(hhea, 0); push_be_i16(hhea, 0)
+  push_be_i16(hhea, 0) # metricDataFormat
+  push_be_u16(hhea, 5) # numOfLongHorMetrics
+
+  # 5. hmtx table (5 * 4 bytes)
+  hmtx = Array[U8].new()
+  push_be_u16(hmtx, 500); push_be_i16(hmtx, 0) # gid 0
+  push_be_u16(hmtx, 300); push_be_i16(hmtx, 0) # gid 1 ' '
+  push_be_u16(hmtx, 800); push_be_i16(hmtx, 100) # gid 2 'A'
+  push_be_u16(hmtx, 820); push_be_i16(hmtx, 80) # gid 3 'O'
+  push_be_u16(hmtx, 650); push_be_i16(hmtx, 50) # gid 4 'C'
+
+  # 6. kern table format 0: (gid 2, gid 3) -> -40
+  kern = Array[U8].new()
+  push_be_u16(kern, 0) # version
+  push_be_u16(kern, 1) # nTables
+  push_be_u16(kern, 0) # subtable version
+  push_be_u16(kern, 20) # length = 14 + 6
+  push_be_u16(kern, 0x0001) # format 0, horizontal
+  push_be_u16(kern, 1) # nPairs
+  push_be_u16(kern, 6) # searchRange
+  push_be_u16(kern, 0) # entrySelector
+  push_be_u16(kern, 0) # rangeShift
+  push_be_u16(kern, 2) # left gid 'A'
+  push_be_u16(kern, 3) # right gid 'O'
+  push_be_i16(kern, -40) # value
+
+  # 7. loca table
+  loca = Array[U8].new()
+  if long_loca
+    push_be_u32(loca, off0); push_be_u32(loca, off1); push_be_u32(loca, off2)
+    push_be_u32(loca, off3); push_be_u32(loca, off4); push_be_u32(loca, off5)
+  else
+    push_be_u16(loca, off0 / 2); push_be_u16(loca, off1 / 2); push_be_u16(loca, off2 / 2)
+    push_be_u16(loca, off3 / 2); push_be_u16(loca, off4 / 2); push_be_u16(loca, off5 / 2)
+  end
+
+  # 8. maxp table
+  maxp = Array[U8].new()
+  push_be_u32(maxp, 0x00005000) # version 0.5
+  push_be_u16(maxp, 5) # numGlyphs
+
+  # Assemble SFNT file (8 tables => 12 + 128 = 140 bytes header)
+  out = Array[U8].new()
+  push_be_u32(out, 0x00010000)
+  push_be_u16(out, 8)
+  push_be_u16(out, 128)
+  push_be_u16(out, 3)
+  push_be_u16(out, 0)
+
+  # Reserve 8 * 16 directory entries
+  dir_base: Usize = out.len
+  for _ in 0..128
+    out.push(0)
+  end
+
+  # Helper inline append order matching tags: cmap, glyf, head, hhea, hmtx, kern, loca, maxp
+  tables = Array[Array[U8]].new()
+  tags = Array[U32].new()
+  tables.push(cmap); tags.push(make_tag(99, 109, 97, 112))
+  tables.push(glyf); tags.push(make_tag(103, 108, 121, 102))
+  tables.push(head); tags.push(make_tag(104, 101, 97, 100))
+  tables.push(hhea); tags.push(make_tag(104, 104, 101, 97))
+  tables.push(hmtx); tags.push(make_tag(104, 109, 116, 120))
+  tables.push(kern); tags.push(make_tag(107, 101, 114, 110))
+  tables.push(loca); tags.push(make_tag(108, 111, 99, 97))
+  tables.push(maxp); tags.push(make_tag(109, 97, 120, 112))
+
+  for ti in 0..8
+    tb = tables[ti]
+    pad4(out)
+    t_off = out.len.to_u32
+    t_len = tb.len.to_u32
+    for bi in 0..tb.len
+      out.push(tb[bi])
+    end
+    rec = dir_base + ti * 16
+    set_be_u32(out, rec, tags[ti])
+    set_be_u32(out, rec + 4, 0)
+    set_be_u32(out, rec + 8, t_off)
+    set_be_u32(out, rec + 12, t_len)
+  end
+  pad4(out)
+  out
+end
+
+def rects_overlap(a: uft.UftAtlasRect, b: uft.UftAtlasRect, pad: I32) -> Bool
+  if a.w == 0 or a.h == 0 or b.w == 0 or b.h == 0 return false end
+  if a.x + a.w + pad <= b.x return false end
+  if b.x + b.w + pad <= a.x return false end
+  if a.y + a.h + pad <= b.y return false end
+  if b.y + b.h + pad <= a.y return false end
+  true
+end
+
+def zero_font() -> uft.UftFont
+  uft.UftFont {
+    data: nil, data_len: 0,
+    head_off: 0, head_len: 0, maxp_off: 0, maxp_len: 0,
+    hhea_off: 0, hhea_len: 0, hmtx_off: 0, hmtx_len: 0,
+    cmap_off: 0, cmap_len: 0, cmap_sub_off: 0, cmap_sub_len: 0,
+    loca_off: 0, loca_len: 0, glyf_off: 0, glyf_len: 0,
+    kern_off: 0, kern_len: 0,
+    units_per_em: 0, index_to_loc_format: 0, num_glyphs: 0, num_h_metrics: 0,
+    ascent: 0, descent: 0, line_gap: 0,
+    bbox_x_min: 0, bbox_y_min: 0, bbox_x_max: 0, bbox_y_max: 0,
+    valid: 0, has_kern: 0, pad: 0
+  }
+end
+
+def zero_rect() -> uft.UftAtlasRect
+  uft.UftAtlasRect {
+    x: 0, y: 0, w: 0, h: 0, x_off: 0, y_off: 0,
+    advance_px: 0.0, codepoint: 0, glyph_index: 0, is_fallback: 0, valid: 0
+  }
+end
+
+def zero_metrics() -> uft.UftGlyphMetrics
+  uft.UftGlyphMetrics {
+    glyph_index: 0, is_compound: 0, is_empty: 0,
+    advance_width: 0, left_side_bearing: 0,
+    x_min: 0, y_min: 0, x_max: 0, y_max: 0
+  }
+end
+
+def zero_bmp() -> uft.UftGlyphBitmap
+  uft.UftGlyphBitmap {
+    width: 0, height: 0, x_off: 0, y_off: 0,
+    advance_px: 0.0, is_fallback: 0, pad: StaticArray[U8, 3].zero()
+  }
+end
+
+def make_scratch() -> Array[uft.UftRasterScratch]
+  arr = Array[uft.UftRasterScratch].new()
+  arr.push(uft.UftRasterScratch {
+    pts_x: StaticArray[F32, 512].zero(),
+    pts_y: StaticArray[F32, 512].zero(),
+    pts_on: StaticArray[U8, 512].zero(),
+    contour_ends: StaticArray[U16, 64].zero(),
+    edge_x0: StaticArray[F32, 2048].zero(),
+    edge_y0: StaticArray[F32, 2048].zero(),
+    edge_x1: StaticArray[F32, 2048].zero(),
+    edge_y1: StaticArray[F32, 2048].zero(),
+    cross_x: StaticArray[F32, 128].zero(),
+    cross_dir: StaticArray[I8, 128].zero(),
+    row_cov: StaticArray[U8, 256].zero(),
+    edge_count: 0, point_count: 0, contour_count: 0
+  })
+  arr
+end
+
+def test_synthetic_ttf_metrics_raster_atlas_and_kerning() -> Void
+  for mode in 0..2
+    ttf = build_synthetic_ttf(mode == 1)
+    s = ttf.as_slice()
+    font = zero_font()
+    rc = uft.uft_font_init(&font, s.ptr, s.len)
+    t.assert(rc == uft.uft_status_ok(), "synthetic ttf init ok")
+    t.assert(font.units_per_em == 1000, "units per em == 1000")
+    t.assert(font.num_glyphs == 5, "num_glyphs == 5")
+
+    t.assert(uft.uft_find_glyph_index(&font, 32) == 1, "space maps to gid 1")
+    t.assert(uft.uft_find_glyph_index(&font, 65) == 2, "'A' maps to gid 2")
+    t.assert(uft.uft_find_glyph_index(&font, 79) == 3, "'O' maps to gid 3")
+    t.assert(uft.uft_find_glyph_index(&font, 67) == 4, "'C' maps to gid 4")
+    t.assert(uft.uft_find_glyph_index(&font, 90) == 0, "unmapped 'Z' returns .notdef 0")
+
+    m_a = zero_metrics()
+    t.assert(uft.uft_get_glyph_metrics(&font, 2, &m_a) == uft.uft_status_ok(), "metrics 'A' ok")
+    t.assert(m_a.advance_width == 800 and m_a.x_min == 100 and m_a.x_max == 700, "exact 'A' metrics")
+
+    m_c = zero_metrics()
+    t.assert(uft.uft_get_glyph_metrics(&font, 4, &m_c) == uft.uft_status_ok(), "metrics 'C' ok")
+    t.assert(m_c.is_compound == 1 and m_c.advance_width == 650, "compound flag and advance preserved")
+
+    scratch_box = make_scratch()
+    scratch_ptr = scratch_box.as_slice().ptr
+
+    # Rasterize square glyph 'A' at 20px
+    buf = Array[U8].new()
+    for _ in 0..(64 * 64) buf.push(0) end
+    bs = buf.as_slice()
+    bmp = zero_bmp()
+    rc = uft.uft_rasterize_glyph(&font, scratch_ptr, 2, 20.0, bs.ptr, bs.len, 64, &bmp)
+    t.assert(rc == uft.uft_status_ok(), "rasterize 'A' ok")
+    t.assert(bmp.width == 12 and bmp.height == 14, "'A' exact pixel dimensions")
+    t.assert(bmp.is_fallback == 0, "'A' not fallback")
+    t.assert(bs[(7 * 64 + 6).to_usize] == 255, "'A' interior solid coverage")
+
+    # Rasterize curve glyph 'O' at 32px -> verify solid interior AND antialiased edge!
+    for i in 0..bs.len buf[i] = 0 end
+    bmp_o = zero_bmp()
+    rc = uft.uft_rasterize_glyph(&font, scratch_ptr, 3, 32.0, bs.ptr, bs.len, 64, &bmp_o)
+    t.assert(rc == uft.uft_status_ok(), "rasterize 'O' ok")
+    t.assert(bmp_o.width >= 18 and bmp_o.height >= 18, "'O' dimensions reasonable")
+    saw_solid = false
+    saw_aa = false
+    for y in 0..bmp_o.height
+      for x in 0..bmp_o.width
+        v = bs[(y * 64 + x).to_usize]
+        if v == 255 saw_solid = true end
+        if v > 0 and v < 255 saw_aa = true end
+      end
+    end
+    t.assert(saw_solid and saw_aa, "'O' quadratic curve yields solid interior + 4x4 AA edge pixels")
+
+    # Rasterize compound glyph 'C' -> graceful hollow fallback box
+    for i in 0..bs.len buf[i] = 0 end
+    bmp_c = zero_bmp()
+    rc = uft.uft_rasterize_glyph(&font, scratch_ptr, 4, 24.0, bs.ptr, bs.len, 64, &bmp_c)
+    t.assert(rc == uft.uft_status_ok(), "compound 'C' fallback ok")
+    t.assert(bmp_c.is_fallback == 1, "compound glyph marks fallback")
+    t.assert(bs[0] == 255 and bs[(2 * 64 + 2).to_usize] == 0, "fallback box border solid and interior hollow")
+
+    # Kerning and text measure
+    msg = "AO"
+    w_ao = uft.uft_measure_text_px(&font, msg.cstr, 2, 20.0)
+    expected_ao: F32 = (800.0 + 820.0 - 40.0) * (20.0 / 1000.0)
+    t.assert(abs_f32(w_ao - expected_ao) < 0.001.to_f32, "kerning + advance measurement exact")
+
+    multi = "AO\nA"
+    w_multi = uft.uft_measure_text_px(&font, multi.cstr, 4, 20.0)
+    t.assert(abs_f32(w_multi - expected_ao) < 0.001.to_f32, "multiline returns max line width")
+
+    # Shelf atlas packing with non-overlap verification
+    atlas_px = Array[U8].new()
+    for _ in 0..(128 * 64) atlas_px.push(0) end
+    as_sl = atlas_px.as_slice()
+    atlas = uft.UftAtlas { pixels: nil, width: 0, height: 0, cursor_x: 0, cursor_y: 0, shelf_h: 0, padding: 0 }
+    t.assert(uft.uft_atlas_init(&atlas, as_sl.ptr, 128, 64, 1) == uft.uft_status_ok(), "atlas init ok")
+
+    r_sp = zero_rect(); r_a = zero_rect(); r_o = zero_rect(); r_c = zero_rect()
+    t.assert(uft.uft_atlas_pack_glyph(&font, &atlas, scratch_ptr, 32, 24.0, &r_sp) == uft.uft_status_ok(), "pack space ok")
+    t.assert(r_sp.w == 0 and r_sp.h == 0 and r_sp.advance_px > 0.0.to_f32, "space has 0 bitmap and positive advance")
+    t.assert(uft.uft_atlas_pack_glyph(&font, &atlas, scratch_ptr, 65, 24.0, &r_a) == uft.uft_status_ok(), "pack 'A' ok")
+    t.assert(uft.uft_atlas_pack_glyph(&font, &atlas, scratch_ptr, 79, 24.0, &r_o) == uft.uft_status_ok(), "pack 'O' ok")
+    t.assert(uft.uft_atlas_pack_glyph(&font, &atlas, scratch_ptr, 67, 24.0, &r_c) == uft.uft_status_ok(), "pack 'C' ok")
+    t.assert(!rects_overlap(r_a, r_o, 1), "'A' and 'O' do not overlap with gutter")
+    t.assert(!rects_overlap(r_a, r_c, 1), "'A' and 'C' do not overlap with gutter")
+    t.assert(!rects_overlap(r_o, r_c, 1), "'O' and 'C' do not overlap with gutter")
+
+    # Overflow rejection when atlas is too small
+    tiny_px = Array[U8].new()
+    for _ in 0..64 tiny_px.push(0) end
+    tiny = uft.UftAtlas { pixels: nil, width: 0, height: 0, cursor_x: 0, cursor_y: 0, shelf_h: 0, padding: 0 }
+    t.assert(uft.uft_atlas_init(&tiny, tiny_px.as_slice().ptr, 8, 8, 1) == uft.uft_status_ok(), "tiny atlas init ok")
+    r_fail = zero_rect()
+    t.assert(uft.uft_atlas_pack_glyph(&font, &tiny, scratch_ptr, 65, 24.0, &r_fail) == uft.uft_status_no_space(), "tiny atlas rejects oversized glyph")
+  end
+end
+
+def test_ttf_corrupt_and_truncated_fuzz_rejection() -> Void
+  ttf = build_synthetic_ttf(false)
+  full_len = ttf.len
+  font = zero_font()
+  scratch_box = make_scratch()
+  scratch_ptr = scratch_box.as_slice().ptr
+  out_buf = Array[U8].new()
+  for _ in 0..(64 * 64) out_buf.push(0) end
+  out_sl = out_buf.as_slice()
+  bmp = zero_bmp()
+
+  # Null and empty inputs
+  t.assert(uft.uft_font_init(&font, nil, 0) != uft.uft_status_ok(), "null buffer rejected")
+  t.assert(uft.uft_font_init(&font, ttf.as_slice().ptr, 0) != uft.uft_status_ok(), "zero len rejected")
+
+  # Every strict prefix truncation must fail safely or never read OOB
+  for trunc in 1..full_len
+    rc = uft.uft_font_init(&font, ttf.as_slice().ptr, trunc)
+    if rc == uft.uft_status_ok()
+      _ = uft.uft_find_glyph_index(&font, 65)
+      _ = uft.uft_rasterize_glyph(&font, scratch_ptr, 2, 18.0, out_sl.ptr, out_sl.len, 64, &bmp)
+      _ = uft.uft_rasterize_glyph(&font, scratch_ptr, 3, 18.0, out_sl.ptr, out_sl.len, 64, &bmp)
+      _ = uft.uft_measure_text_px(&font, "AO".cstr, 2, 18.0)
+    end
+  end
+
+  # Deterministic mutation fuzzing across header, directory, cmap, loca, glyf
+  state: U32 = 0x13579BDF
+  for iter in 0..200
+    mut_buf = Array[U8].new()
+    for i in 0..full_len mut_buf.push(ttf[i]) end
+    state = state ^ (state << 13)
+    state = state ^ (state >> 17)
+    state = state ^ (state << 5)
+    pos = (state.to_usize) % full_len
+    mut_buf[pos] = mut_buf[pos] ^ ((iter * 37 + 0xA5) & 0xFF).to_u8
+    rc = uft.uft_font_init(&font, mut_buf.as_slice().ptr, full_len)
+    if rc == uft.uft_status_ok()
+      for cp in [32, 65, 67, 79, 65535]
+        g = uft.uft_find_glyph_index(&font, cp.to_u32)
+        _ = uft.uft_rasterize_glyph(&font, scratch_ptr, g, 20.0, out_sl.ptr, out_sl.len, 64, &bmp)
+      end
+      _ = uft.uft_measure_text_px(&font, "AOC\nA".cstr, 5, 20.0)
+    end
+  end
+
+  # Bad SFNT scaler ('OTTO') rejected cleanly
+  otto = Array[U8].new()
+  for i in 0..full_len otto.push(ttf[i]) end
+  otto[0] = 79; otto[1] = 84; otto[2] = 84; otto[3] = 79
+  t.assert(uft.uft_font_init(&font, otto.as_slice().ptr, full_len) != uft.uft_status_ok(), "OTTO CFF header rejected")
+end
+
+def test_opportunistic_system_ttf() -> Void
+  candidates = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+  ]
+  loaded_path = ""
+  font_bytes = Array[U8].new()
+  for p in candidates
+    if loaded_path == "" and fs.exists(p)
+      match fs.read_bytes(p)
+      when .ok(data)
+        if data.len > 1024
+          font_bytes = data
+          loaded_path = p
+        end
+      when .err(_)
+      end
+    end
+  end
+  if loaded_path == ""
+    return
+  end
+
+  bs = font_bytes.as_slice()
+  font = zero_font()
+  t.assert(uft.uft_font_init(&font, bs.ptr, bs.len) == uft.uft_status_ok(), "real system ttf init ok")
+  t.assert(font.num_glyphs > 100, "real system ttf has >100 glyphs")
+
+  scratch_box = make_scratch()
+  scratch_ptr = scratch_box.as_slice().ptr
+  atlas_px = Array[U8].new()
+  for _ in 0..(512 * 512) atlas_px.push(0) end
+  atlas = uft.UftAtlas { pixels: nil, width: 0, height: 0, cursor_x: 0, cursor_y: 0, shelf_h: 0, padding: 0 }
+  t.assert(uft.uft_atlas_init(&atlas, atlas_px.as_slice().ptr, 512, 512, 1) == uft.uft_status_ok(), "system atlas init ok")
+
+  rects = Array[uft.UftAtlasRect].new()
+  aa_hits = 0
+  for cp in 32..127
+    r = zero_rect()
+    rc = uft.uft_atlas_pack_glyph(&font, &atlas, scratch_ptr, cp.to_u32, 24.0, &r)
+    t.assert(rc == uft.uft_status_ok(), "pack ASCII glyph from system ttf")
+    rects.push(r)
+    if cp == 79 or cp == 103 or cp == 65 # 'O', 'g', 'A'
+      t.assert(r.w > 4 and r.h > 4, "system glyph has non-empty dimensions")
+      apx = atlas_px.as_slice()
+      for ry in 0..r.h
+        for rx in 0..r.w
+          v = apx[((r.y + ry) * 512 + (r.x + rx)).to_usize]
+          if v > 0 and v < 255 aa_hits += 1 end
+        end
+      end
+    end
+  end
+  t.assert(aa_hits > 10, "system glyphs produce antialiased 4x4 coverage pixels")
+
+  for i in 0..rects.len
+    for j in (i + 1)..rects.len
+      t.assert(!rects_overlap(rects[i], rects[j], 1), "system atlas rects do not overlap")
+    end
+  end
+
+  hello = "Hello World"
+  w_hello = uft.uft_measure_text_px(&font, hello.cstr, hello.len.to_usize, 24.0)
+  t.assert(w_hello > 50.0.to_f32 and w_hello < 400.0.to_f32, "system font text measurement sane")
+end
+
+def test_verlet_rope_pin_sag_floor_wind_and_safety() -> Void
+  rope = vc.VcRope {
+    pos: StaticArray[vc.VcVec3, 32].zero(),
+    prev_pos: StaticArray[vc.VcVec3, 32].zero(),
+    vel: StaticArray[vc.VcVec3, 32].zero(),
+    inv_mass: StaticArray[F32, 32].zero(),
+    pinned: StaticArray[U8, 32].zero(),
+    lambda: StaticArray[F32, 31].zero(),
+    colliders: StaticArray[vc.VcAabb, 8].zero(),
+    node_count: 0, collider_count: 0, substeps: 6,
+    segment_len: 0.0, compliance: 0.0, damping: 0.04, node_radius: 0.02,
+    gravity: vc.vc_v3(0.0, -9.81, 0.0), wind: vc.vc_v3(0.0, 0.0, 0.0),
+    wind_gust_freq: 0.0, wind_gust_amp: 0.0, time_sec: 0.0,
+    floor_y: 0.0, floor_enabled: 0, pad: StaticArray[U8, 3].zero()
+  }
+  a = vc.vc_v3(0.0, 5.0, 0.0)
+  b = vc.vc_v3(10.0, 5.0, 0.0)
+  t.assert(vc.vc_rope_init(&rope, 17, a, b, 1.15) == 0, "rope init ok")
+
+  for _ in 0..240
+    t.assert(vc.vc_rope_step(&rope, 0.0166667) == 0, "rope step ok")
+  end
+  p0 = vc.vc_rope_get_node(&rope, 0)
+  p1 = vc.vc_rope_get_node(&rope, 16)
+  t.assert(abs_f32(p0.x - a.x) < 0.0001.to_f32 and abs_f32(p0.y - a.y) < 0.0001.to_f32, "start endpoint holds exact")
+  t.assert(abs_f32(p1.x - b.x) < 0.0001.to_f32 and abs_f32(p1.y - b.y) < 0.0001.to_f32, "end endpoint holds exact")
+
+  mid = vc.vc_rope_midpoint(&rope)
+  t.assert(mid.y < 3.5.to_f32, "catenary sag drops well below chord midpoint")
+  total_len = vc.vc_rope_total_length(&rope)
+  t.assert(abs_f32(total_len - 11.5.to_f32) < 0.35.to_f32, "rope total length converges near rest length")
+
+  # Floor plane prevents penetration
+  t.assert(vc.vc_rope_init(&rope, 17, a, b, 1.6) == 0, "slack rope init ok")
+  t.assert(vc.vc_rope_set_floor(&rope, true, 2.0) == 0, "floor set ok")
+  for _ in 0..180
+    _ = vc.vc_rope_step(&rope, 0.0166667)
+  end
+  for i in 0..17
+    pi = vc.vc_rope_get_node(&rope, i.to_u32)
+    t.assert(pi.y >= 2.019.to_f32, "rope node does not penetrate floor plane")
+  end
+
+  # AABB collider prevents penetration
+  t.assert(vc.vc_rope_init(&rope, 17, a, b, 1.35) == 0, "aabb rope init ok")
+  t.assert(vc.vc_rope_add_aabb(&rope, vc.vc_v3(3.5, 0.0, -1.0), vc.vc_v3(6.5, 4.2, 1.0)) == 0, "aabb added")
+  for _ in 0..180
+    _ = vc.vc_rope_step(&rope, 0.0166667)
+  end
+  for i in 0..17
+    pi = vc.vc_rope_get_node(&rope, i.to_u32)
+    inside = (pi.x > 3.51.to_f32 and pi.x < 6.49.to_f32 and pi.y > 0.01.to_f32 and pi.y < 4.19.to_f32 and pi.z > -0.99.to_f32 and pi.z < 0.99.to_f32)
+    t.assert(!inside, "rope node stays outside AABB collider")
+  end
+
+  # Wind deflects mid-span smoothly along +Z
+  t.assert(vc.vc_rope_init(&rope, 17, a, b, 1.2) == 0, "wind rope init ok")
+  vc.vc_rope_set_wind(&rope, vc.vc_v3(0.0, 0.0, 12.0), 1.5, 0.25)
+  for _ in 0..120
+    _ = vc.vc_rope_step(&rope, 0.0166667)
+  end
+  mid_w = vc.vc_rope_midpoint(&rope)
+  t.assert(mid_w.z > 0.5.to_f32, "wind deflects rope mid-span in +Z")
+  t.assert(vc.vc_rope_is_finite(&rope), "wind rope remains finite")
+
+  # Degenerate dt safety: 0, negative, NaN, Inf, large 0.25
+  zero_f: F32 = 0.0
+  nan_f = zero_f / zero_f
+  inf_f = 1.0.to_f32 / zero_f
+  _ = vc.vc_rope_step(&rope, 0.0)
+  _ = vc.vc_rope_step(&rope, -0.05)
+  _ = vc.vc_rope_step(&rope, nan_f)
+  _ = vc.vc_rope_step(&rope, inf_f)
+  _ = vc.vc_rope_step(&rope, 0.25)
+  t.assert(vc.vc_rope_is_finite(&rope), "rope remains finite across degenerate dt values")
+  p0_s = vc.vc_rope_get_node(&rope, 0)
+  t.assert(abs_f32(p0_s.x - a.x) < 0.0001.to_f32 and abs_f32(p0_s.y - a.y) < 0.0001.to_f32, "anchor stays exact after degenerate dt")
+end
+
+def test_verlet_cloth_drape_wind_normals_and_safety() -> Void
+  cloth = vc.VcCloth {
+    pos: StaticArray[vc.VcVec3, 144].zero(),
+    prev_pos: StaticArray[vc.VcVec3, 144].zero(),
+    vel: StaticArray[vc.VcVec3, 144].zero(),
+    normals: StaticArray[vc.VcVec3, 144].zero(),
+    inv_mass: StaticArray[F32, 144].zero(),
+    pinned: StaticArray[U8, 144].zero(),
+    colliders: StaticArray[vc.VcAabb, 8].zero(),
+    cols: 0, rows: 0, collider_count: 0, substeps: 4,
+    dx: 0.0, dy: 0.0,
+    struct_compliance: 0.0, shear_compliance: 0.0002, bend_compliance: 0.002,
+    damping: 0.05, node_radius: 0.02,
+    gravity: vc.vc_v3(0.0, -9.81, 0.0), wind: vc.vc_v3(0.0, 0.0, 0.0),
+    wind_turb_freq: 0.0, wind_turb_amp: 0.0, time_sec: 0.0,
+    floor_y: 0.0, floor_enabled: 0, pad: StaticArray[U8, 3].zero()
+  }
+
+  # 1) Initialize 12x12 horizontal sheet pinned along top edge (row == 0)
+  # with realistic fabric air drag so it settles downward as a draped tarp.
+  tl = vc.vc_v3(0.0, 4.0, 0.0)
+  rc = vc.vc_cloth_init(&cloth, 12, 12, tl, vc.vc_v3(1.0, 0.0, 0.0), vc.vc_v3(0.0, 0.0, 1.0), 2.2, 2.2, 2)
+  t.assert(rc == 0, "12x12 cloth init ok")
+  vc.vc_cloth_set_params(&cloth, vc.vc_v3(0.0, -9.81, 0.0), 1.8, 0.0, 0.0002, 0.002, 4, 0.02)
+
+  for _ in 0..180
+    t.assert(vc.vc_cloth_step(&cloth, 0.0166667) == 0, "cloth step ok")
+  end
+
+  # Top edge must hold exact; bottom edge drapes below y = 4.0
+  for col in 0..12
+    pt = vc.vc_cloth_get_node(&cloth, col.to_u32, 0)
+    ex = col.to_f32 * (2.2.to_f32 / 11.0.to_f32)
+    t.assert(abs_f32(pt.x - ex) < 0.0001.to_f32 and abs_f32(pt.y - 4.0.to_f32) < 0.0001.to_f32 and abs_f32(pt.z) < 0.0001.to_f32, "cloth top edge pin exact")
+  end
+  bot = vc.vc_cloth_get_node(&cloth, 6, 11)
+  t.assert(bot.y < 2.2.to_f32, "cloth drapes downward under gravity")
+
+  # 2) Hanging vertical tarp: wind billows sheet dynamically in +Z.
+  rc = vc.vc_cloth_init(&cloth, 12, 12, tl, vc.vc_v3(1.0, 0.0, 0.0), vc.vc_v3(0.0, -1.0, 0.0), 2.2, 2.2, 2)
+  t.assert(rc == 0, "vertical cloth init ok")
+  vc.vc_cloth_set_params(&cloth, vc.vc_v3(0.0, -9.81, 0.0), 0.6, 0.0, 0.0002, 0.002, 4, 0.02)
+  z_before = vc.vc_cloth_get_node(&cloth, 6, 11).z
+  vc.vc_cloth_set_wind(&cloth, vc.vc_v3(0.0, 0.0, 14.0), 2.0, 0.55)
+  for _ in 0..60
+    _ = vc.vc_cloth_step(&cloth, 0.0166667)
+  end
+  z_mid = vc.vc_cloth_get_node(&cloth, 6, 11).z
+  for _ in 0..45
+    _ = vc.vc_cloth_step(&cloth, 0.0166667)
+  end
+  z_after = vc.vc_cloth_get_node(&cloth, 6, 11).z
+  t.assert(z_mid > z_before + 0.35.to_f32 and z_after > z_before + 0.25.to_f32, "wind billows cloth dynamically")
+  t.assert(abs_f32(z_after - z_mid) > 0.005.to_f32, "turbulent wind keeps cloth moving dynamically")
+
+  # 3) Unit normals finite and normalized across entire grid
+  t.assert(vc.vc_cloth_is_finite(&cloth), "cloth state finite")
+  for row in 0..12
+    for col in 0..12
+      n = vc.vc_cloth_get_normal(&cloth, col.to_u32, row.to_u32)
+      nlen = vc.vc_sqrt_f32(n.x * n.x + n.y * n.y + n.z * n.z)
+      t.assert(vc.vc_is_finite(nlen) and abs_f32(nlen - 1.0.to_f32) < 0.002.to_f32, "cloth vertex normal unit length")
+    end
+  end
+
+  # 4) Floor plane prevents corner-pinned tarp from penetrating floor
+  t.assert(vc.vc_cloth_init(&cloth, 8, 8, vc.vc_v3(0.0, 1.0, 0.0), vc.vc_v3(1.0, 0.0, 0.0), vc.vc_v3(0.0, -1.0, 0.0), 2.0, 2.0, 1) == 0, "corner cloth init ok")
+  t.assert(vc.vc_cloth_set_floor(&cloth, true, 0.2) == 0, "cloth floor ok")
+  for _ in 0..90
+    _ = vc.vc_cloth_step(&cloth, 0.0166667)
+  end
+  for row in 0..8
+    for col in 0..8
+      pt = vc.vc_cloth_get_node(&cloth, col.to_u32, row.to_u32)
+      t.assert(pt.y >= 0.219.to_f32, "cloth node respects floor plane")
+    end
+  end
+
+  # 5) Degenerate dt safety
+  zero_f: F32 = 0.0
+  nan_f = zero_f / zero_f
+  _ = vc.vc_cloth_step(&cloth, 0.0)
+  _ = vc.vc_cloth_step(&cloth, nan_f)
+  _ = vc.vc_cloth_step(&cloth, 0.25)
+  t.assert(vc.vc_cloth_is_finite(&cloth), "cloth survives degenerate dt inputs")
+end

@@ -1,0 +1,375 @@
+# SPDX-License-Identifier: Apache-2.0
+# Regression tests for camera_rig_ext.hln: orthonormal roll basis and view matrices,
+# bank-right sign convention, extreme pitch/roll finiteness, independent viewmodel
+# projection and depth remapping, roll smoothing, and single-pass clip guard.
+
+import "std/test" as t
+import "math_3d"
+import "camera_rig_ext"
+
+def is_finite_f32(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+def approx_f32(a: F32, b: F32, eps: F32) -> Bool
+  is_finite_f32(a) and is_finite_f32(b) and abs_f32(a - b) <= eps
+end
+
+def deg2rad(d: F32) -> F32
+  d * (cam_ext_pi() / 180.0.to_f32)
+end
+
+def det3_view(v: OsmiumMat4) -> F32
+  a00 = v.m[0]; a01 = v.m[4]; a02 = v.m[8]
+  a10 = v.m[1]; a11 = v.m[5]; a12 = v.m[9]
+  a20 = v.m[2]; a21 = v.m[6]; a22 = v.m[10]
+  a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)
+end
+
+def assert_mat4_finite(m: OsmiumMat4) -> Void
+  i: Usize = 0
+  while i < 16
+    t.assert(is_finite_f32(m.m[i]), "matrix element must be finite")
+    i += 1
+  end
+end
+
+def assert_view_orthonormal(v: OsmiumMat4, eps: F32) -> Void
+  assert_mat4_finite(v)
+  r0 = OsmiumVec3 { x: v.m[0], y: v.m[4], z: v.m[8] }
+  r1 = OsmiumVec3 { x: v.m[1], y: v.m[5], z: v.m[9] }
+  r2 = OsmiumVec3 { x: v.m[2], y: v.m[6], z: v.m[10] }
+  t.assert(approx_f32(osm_vec3_dot(r0, r0), 1.0.to_f32, eps), "row0 unit length")
+  t.assert(approx_f32(osm_vec3_dot(r1, r1), 1.0.to_f32, eps), "row1 unit length")
+  t.assert(approx_f32(osm_vec3_dot(r2, r2), 1.0.to_f32, eps), "row2 unit length")
+  t.assert(approx_f32(osm_vec3_dot(r0, r1), 0.0.to_f32, eps), "row0 ortho row1")
+  t.assert(approx_f32(osm_vec3_dot(r0, r2), 0.0.to_f32, eps), "row0 ortho row2")
+  t.assert(approx_f32(osm_vec3_dot(r1, r2), 0.0.to_f32, eps), "row1 ortho row2")
+  t.assert(approx_f32(det3_view(v), 1.0.to_f32, eps), "view rotation det must be +1")
+  t.assert(approx_f32(v.m[3], 0.0.to_f32, eps), "m[3] == 0")
+  t.assert(approx_f32(v.m[7], 0.0.to_f32, eps), "m[7] == 0")
+  t.assert(approx_f32(v.m[11], 0.0.to_f32, eps), "m[11] == 0")
+  t.assert(approx_f32(v.m[15], 1.0.to_f32, eps), "m[15] == 1")
+end
+
+def mul_mat4_vec4(m: OsmiumMat4, x: F32, y: F32, z: F32, w: F32) -> OsmiumVec4
+  OsmiumVec4 {
+    x: m.m[0] * x + m.m[4] * y + m.m[8] * z + m.m[12] * w,
+    y: m.m[1] * x + m.m[5] * y + m.m[9] * z + m.m[13] * w,
+    z: m.m[2] * x + m.m[6] * y + m.m[10] * z + m.m[14] * w,
+    w: m.m[3] * x + m.m[7] * y + m.m[11] * z + m.m[15] * w
+  }
+end
+
+def project_ndc(proj: OsmiumMat4, view: OsmiumMat4, p: OsmiumVec3) -> OsmiumVec3
+  p_mut = proj
+  v_mut = view
+  vp = OsmiumMat4.zero()
+  osm_mat4_mul(&p_mut, &v_mut, &vp)
+  c = mul_mat4_vec4(vp, p.x, p.y, p.z, 1.0.to_f32)
+  inv_w = 1.0.to_f32 / c.w
+  OsmiumVec3 { x: c.x * inv_w, y: c.y * inv_w, z: c.z * inv_w }
+end
+
+def test_layouts_and_defaults() -> Void
+  t.assert(sizeof[CamExtBasis]() == 36, "CamExtBasis is 36 bytes")
+  t.assert(sizeof[CamExtViewportDepthConfig]() == 24, "CamExtViewportDepthConfig matches 24-byte VkViewport")
+  t.assert(approx_f32(cam_ext_default_vm_fov_deg(), 60.0.to_f32, 0.0001.to_f32), "default vm fov")
+  t.assert(approx_f32(cam_ext_default_vm_near_z(), 0.03.to_f32, 0.0001.to_f32), "default vm near")
+  t.assert(approx_f32(cam_ext_default_vm_far_z(), 8.0.to_f32, 0.0001.to_f32), "default vm far")
+  t.assert(approx_f32(cam_ext_default_vm_depth_max(), 0.08.to_f32, 0.0001.to_f32), "default vm depth max")
+end
+
+def test_quat_matches_engine_euler_and_basis() -> Void
+  yaws: StaticArray[F32, 5] = [-135.0.to_f32, -45.0.to_f32, 0.0.to_f32, 60.0.to_f32, 175.0.to_f32]
+  pitches: StaticArray[F32, 5] = [-89.0.to_f32, -32.0.to_f32, 0.0.to_f32, 37.0.to_f32, 89.0.to_f32]
+  rolls: StaticArray[F32, 5] = [-180.0.to_f32, -25.0.to_f32, 0.0.to_f32, 18.0.to_f32, 180.0.to_f32]
+
+  yi: Usize = 0
+  while yi < 5
+    yaw = deg2rad(yaws[yi])
+    pi: Usize = 0
+    while pi < 5
+      pitch = deg2rad(pitches[pi])
+      ri: Usize = 0
+      while ri < 5
+        roll = deg2rad(rolls[ri])
+        q = cam_ext_quat_from_ypr(yaw, pitch, roll)
+        q_ref = OsmiumQuat.zero()
+        osmium_h_quat_from_euler(pitch, -yaw, -roll, &q_ref)
+        dot = q.x * q_ref.x + q.y * q_ref.y + q.z * q_ref.z + q.w * q_ref.w
+        t.assert(approx_f32(abs_f32(dot), 1.0.to_f32, 0.0001.to_f32), "quat matches qy(-yaw)*qx(pitch)*qz(-roll)")
+
+        b = cam_ext_basis_vectors(yaw, pitch, roll)
+        f_ref = osm_camera3d_forward(yaw, pitch)
+        t.assert(approx_f32(osm_vec3_dot(b.forward, f_ref), 1.0.to_f32, 0.0001.to_f32), "forward invariant to roll")
+        t.assert(approx_f32(osm_vec3_dot(b.right, b.right), 1.0.to_f32, 0.0001.to_f32), "basis right unit")
+        t.assert(approx_f32(osm_vec3_dot(b.up, b.up), 1.0.to_f32, 0.0001.to_f32), "basis up unit")
+        t.assert(approx_f32(osm_vec3_dot(b.right, b.up), 0.0.to_f32, 0.0001.to_f32), "basis right ortho up")
+        t.assert(approx_f32(osm_vec3_dot(b.right, b.forward), 0.0.to_f32, 0.0001.to_f32), "basis right ortho fwd")
+        t.assert(approx_f32(osm_vec3_dot(b.up, b.forward), 0.0.to_f32, 0.0001.to_f32), "basis up ortho fwd")
+
+        cross_ru = osm_vec3_cross(b.right, b.up)
+        neg_f = OsmiumVec3 { x: -b.forward.x, y: -b.forward.y, z: -b.forward.z }
+        t.assert(approx_f32(osm_vec3_dot(cross_ru, neg_f), 1.0.to_f32, 0.0001.to_f32), "right-handed basis")
+        ri += 1
+      end
+      pi += 1
+    end
+    yi += 1
+  end
+end
+
+def test_view_matrix_orthonormal_and_modes() -> Void
+  eye = OsmiumVec3 { x: 14.5.to_f32, y: -3.25.to_f32, z: 42.0.to_f32 }
+  eye_d = OsmiumVec3d { x: 1000014.5, y: -3.25, z: -2000042.0 }
+  yaw = deg2rad(38.0.to_f32)
+  pitch = deg2rad(-21.0.to_f32)
+  roll = deg2rad(14.0.to_f32)
+
+  v_orig = cam_ext_build_view_matrix_roll_origin(yaw, pitch, roll)
+  assert_view_orthonormal(v_orig, 0.0001.to_f32)
+  t.assert(approx_f32(v_orig.m[12], 0.0.to_f32, 0.00001.to_f32), "origin view tx == 0")
+  t.assert(approx_f32(v_orig.m[13], 0.0.to_f32, 0.00001.to_f32), "origin view ty == 0")
+  t.assert(approx_f32(v_orig.m[14], 0.0.to_f32, 0.00001.to_f32), "origin view tz == 0")
+
+  v_world = cam_ext_build_view_matrix_roll(eye, yaw, pitch, roll)
+  assert_view_orthonormal(v_world, 0.0001.to_f32)
+  eye_v = mul_mat4_vec4(v_world, eye.x, eye.y, eye.z, 1.0.to_f32)
+  t.assert(approx_f32(eye_v.x, 0.0.to_f32, 0.001.to_f32), "eye maps to x=0")
+  t.assert(approx_f32(eye_v.y, 0.0.to_f32, 0.001.to_f32), "eye maps to y=0")
+  t.assert(approx_f32(eye_v.z, 0.0.to_f32, 0.001.to_f32), "eye maps to z=0")
+
+  # Verify large-world F64 translation precision
+  v_f64 = cam_ext_build_view_matrix_roll_world_f64(eye_d, yaw, pitch, roll)
+  assert_view_orthonormal(v_f64, 0.0001.to_f32)
+  b = cam_ext_basis_vectors(yaw, pitch, roll)
+  expected_tx = (-(b.right.x.to_f64 * eye_d.x + b.right.y.to_f64 * eye_d.y + b.right.z.to_f64 * eye_d.z)).to_f32
+  expected_ty = (-(b.up.x.to_f64 * eye_d.x + b.up.y.to_f64 * eye_d.y + b.up.z.to_f64 * eye_d.z)).to_f32
+  expected_tz = (b.forward.x.to_f64 * eye_d.x + b.forward.y.to_f64 * eye_d.y + b.forward.z.to_f64 * eye_d.z).to_f32
+  t.assert(approx_f32(v_f64.m[12], expected_tx, 0.1.to_f32), "f64 eye tx matches")
+  t.assert(approx_f32(v_f64.m[13], expected_ty, 0.1.to_f32), "f64 eye ty matches")
+  t.assert(approx_f32(v_f64.m[14], expected_tz, 0.1.to_f32), "f64 eye tz matches")
+
+  # Zero roll must match osmium_h_mat4_look_at exactly
+  v_zero_roll = cam_ext_build_view_matrix_roll_origin(yaw, pitch, 0.0.to_f32)
+  fwd = osm_camera3d_forward(yaw, pitch)
+  eye0 = OsmiumVec3.zero()
+  up_w = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  v_ref = OsmiumMat4.zero()
+  osmium_h_mat4_look_at(&eye0, &fwd, &up_w, &v_ref)
+  i: Usize = 0
+  while i < 16
+    t.assert(approx_f32(v_zero_roll.m[i], v_ref.m[i], 0.0001.to_f32), "zero roll matches look_at")
+    i += 1
+  end
+end
+
+def test_bank_right_roll_sign_convention() -> Void
+  roll = deg2rad(30.0.to_f32)
+  b = cam_ext_basis_vectors(0.0.to_f32, 0.0.to_f32, roll)
+  # Banking RIGHT (CW looking along -Z, roll_z = -roll_rad):
+  # right wing (+X) dips DOWN (-Y); camera up (+Y) leans RIGHT (+X).
+  t.assert(approx_f32(b.right.x, 0.8660254.to_f32, 0.0001.to_f32), "bank right R.x = cos(30)")
+  t.assert(approx_f32(b.right.y, -0.5.to_f32, 0.0001.to_f32), "bank right R.y = -sin(30)")
+  t.assert(approx_f32(b.up.x, 0.5.to_f32, 0.0001.to_f32), "bank right U.x = +sin(30)")
+  t.assert(approx_f32(b.up.y, 0.8660254.to_f32, 0.0001.to_f32), "bank right U.y = cos(30)")
+  t.assert(approx_f32(b.forward.z, -1.0.to_f32, 0.0001.to_f32), "bank right forward unchanged")
+
+  # Verify screen-space NDC tilt under Vulkan Y-flip projection:
+  # Right horizon point appears higher on screen (ndc.y < 0); top vertical point shifts left (ndc.x < 0).
+  v_pos = cam_ext_build_view_matrix_roll_origin(0.0.to_f32, 0.0.to_f32, roll)
+  proj = cam_ext_viewmodel_proj(60.0.to_f32, 1.0.to_f32, 0.03.to_f32, 20.0.to_f32)
+  p_right = project_ndc(proj, v_pos, OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: -2.0.to_f32 })
+  p_up = project_ndc(proj, v_pos, OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: -2.0.to_f32 })
+  t.assert(p_right.y < 0.0.to_f32, "positive roll raises right horizon in Vulkan NDC")
+  t.assert(p_up.x < 0.0.to_f32, "positive roll tilts vertical pole left in Vulkan NDC")
+
+  # Negative roll mirrors bank direction cleanly.
+  v_neg = cam_ext_build_view_matrix_roll_origin(0.0.to_f32, 0.0.to_f32, -roll)
+  p_right_n = project_ndc(proj, v_neg, OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: -2.0.to_f32 })
+  t.assert(p_right_n.y > 0.0.to_f32, "negative roll drops right horizon in Vulkan NDC")
+  t.assert(approx_f32(p_right.y, -p_right_n.y, 0.0001.to_f32), "roll sign symmetric")
+end
+
+def test_extreme_pitch_and_roll_finite() -> Void
+  pitches: StaticArray[F32, 4] = [-89.0.to_f32, -89.9.to_f32, 89.0.to_f32, 89.9.to_f32]
+  rolls: StaticArray[F32, 5] = [-180.0.to_f32, -90.0.to_f32, 0.0.to_f32, 90.0.to_f32, 180.0.to_f32]
+
+  pi: Usize = 0
+  while pi < 4
+    ri: Usize = 0
+    while ri < 5
+      v = cam_ext_build_view_matrix_roll_origin(deg2rad(123.4.to_f32), deg2rad(pitches[pi]), deg2rad(rolls[ri]))
+      assert_view_orthonormal(v, 0.0002.to_f32)
+      ri += 1
+    end
+    pi += 1
+  end
+
+  # Verify roll = +-180 deg exactly inverts right and up while preserving forward
+  b0 = cam_ext_basis_vectors(deg2rad(25.0.to_f32), deg2rad(89.0.to_f32), 0.0.to_f32)
+  bp = cam_ext_basis_vectors(deg2rad(25.0.to_f32), deg2rad(89.0.to_f32), deg2rad(180.0.to_f32))
+  bn = cam_ext_basis_vectors(deg2rad(25.0.to_f32), deg2rad(89.0.to_f32), deg2rad(-180.0.to_f32))
+  t.assert(approx_f32(osm_vec3_dot(bp.right, b0.right), -1.0.to_f32, 0.0001.to_f32), "+180 flips right")
+  t.assert(approx_f32(osm_vec3_dot(bp.up, b0.up), -1.0.to_f32, 0.0001.to_f32), "+180 flips up")
+  t.assert(approx_f32(osm_vec3_dot(bp.forward, b0.forward), 1.0.to_f32, 0.0001.to_f32), "+180 preserves forward")
+  t.assert(approx_f32(osm_vec3_dot(bn.right, b0.right), -1.0.to_f32, 0.0001.to_f32), "-180 flips right")
+  t.assert(approx_f32(osm_vec3_dot(bn.up, b0.up), -1.0.to_f32, 0.0001.to_f32), "-180 flips up")
+  t.assert(approx_f32(osm_vec3_dot(bn.forward, b0.forward), 1.0.to_f32, 0.0001.to_f32), "-180 preserves forward")
+
+  # NaN inputs sanitize cleanly to identity orientation
+  nan_v = 0.0.to_f32 / 0.0.to_f32
+  v_nan = cam_ext_build_view_matrix_roll(OsmiumVec3 { x: nan_v, y: 0.0.to_f32, z: 0.0.to_f32 }, nan_v, nan_v, nan_v)
+  assert_view_orthonormal(v_nan, 0.0001.to_f32)
+end
+
+def test_viewmodel_proj_invariance_and_depth() -> Void
+  aspect = 16.0.to_f32 / 9.0.to_f32
+  vm_fov = 58.0.to_f32
+  vm_near = 0.03.to_f32
+  vm_far = 8.0.to_f32
+  p_vm = cam_ext_viewmodel_proj(vm_fov, aspect, vm_near, vm_far)
+  assert_mat4_finite(p_vm)
+  t.assert(p_vm.m[5] < 0.0.to_f32, "Vulkan Y-flip m[5] < 0")
+  t.assert(approx_f32(p_vm.m[11], -1.0.to_f32, 0.00001.to_f32), "perspective w = -z")
+
+  # Depth endpoints [0, 1]
+  c_near = mul_mat4_vec4(p_vm, 0.0.to_f32, 0.0.to_f32, -vm_near, 1.0.to_f32)
+  c_far = mul_mat4_vec4(p_vm, 0.0.to_f32, 0.0.to_f32, -vm_far, 1.0.to_f32)
+  t.assert(approx_f32(c_near.z / c_near.w, 0.0.to_f32, 0.0001.to_f32), "near plane maps to z_ndc = 0")
+  t.assert(approx_f32(c_far.z / c_far.w, 1.0.to_f32, 0.0001.to_f32), "far plane maps to z_ndc = 1")
+
+  # Confirm viewmodel matches osmium_h_mat4_perspective_vk identically
+  p_ref = OsmiumMat4.zero()
+  osmium_h_mat4_perspective_vk(deg2rad(vm_fov), aspect, vm_near, vm_far, &p_ref)
+  i: Usize = 0
+  while i < 16
+    t.assert(approx_f32(p_vm.m[i], p_ref.m[i], 0.00001.to_f32), "vm proj matches engine Vulkan perspective")
+    i += 1
+  end
+
+  # Viewmodel framing stays strictly invariant across world FOV 60..110 deg
+  world_fovs: StaticArray[F32, 5] = [60.0.to_f32, 75.0.to_f32, 90.0.to_f32, 100.0.to_f32, 110.0.to_f32]
+  id_view = cam_ext_build_view_matrix_roll_origin(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  weapon_pt = OsmiumVec3 { x: 0.24.to_f32, y: -0.17.to_f32, z: -0.44.to_f32 }
+  ndc_base = project_ndc(p_vm, id_view, weapon_pt)
+  wf: Usize = 0
+  while wf < 5
+    p_world = OsmiumMat4.zero()
+    osmium_h_mat4_perspective_vk(deg2rad(world_fovs[wf]), aspect, 0.05.to_f32, 2000.0.to_f32, &p_world)
+    ndc_world = project_ndc(p_world, id_view, weapon_pt)
+    if wf > 0
+      t.assert(abs_f32(ndc_world.x - ndc_base.x) > 0.001.to_f32, "world FOV distorts weapon projection")
+    end
+    ndc_vm_now = project_ndc(cam_ext_viewmodel_proj(vm_fov, aspect, vm_near, vm_far), id_view, weapon_pt)
+    t.assert(approx_f32(ndc_vm_now.x, ndc_base.x, 0.000001.to_f32), "vm ndc.x invariant across world FOV")
+    t.assert(approx_f32(ndc_vm_now.y, ndc_base.y, 0.000001.to_f32), "vm ndc.y invariant across world FOV")
+    t.assert(approx_f32(ndc_vm_now.z, ndc_base.z, 0.000001.to_f32), "vm ndc.z invariant across world FOV")
+    wf += 1
+  end
+
+  # Tight near planes 0.02..0.04m produce finite non-inverted matrices
+  nears: StaticArray[F32, 3] = [0.02.to_f32, 0.03.to_f32, 0.04.to_f32]
+  ni: Usize = 0
+  while ni < 3
+    pn = cam_ext_viewmodel_proj(60.0.to_f32, aspect, nears[ni], 6.0.to_f32)
+    assert_mat4_finite(pn)
+    cn = mul_mat4_vec4(pn, 0.0.to_f32, 0.0.to_f32, -nears[ni], 1.0.to_f32)
+    t.assert(approx_f32(cn.z / cn.w, 0.0.to_f32, 0.0001.to_f32), "tight near maps to 0")
+    ni += 1
+  end
+end
+
+def test_depth_remap_and_viewport_config() -> Void
+  scale_max = 0.08.to_f32
+  t.assert(approx_f32(cam_ext_viewmodel_depth_remap(0.0.to_f32, scale_max), 0.0.to_f32, 0.000001.to_f32), "remap 0 -> 0")
+  t.assert(approx_f32(cam_ext_viewmodel_depth_remap(1.0.to_f32, scale_max), scale_max, 0.000001.to_f32), "remap 1 -> 0.08")
+  t.assert(approx_f32(cam_ext_viewmodel_depth_remap(-0.5.to_f32, scale_max), 0.0.to_f32, 0.000001.to_f32), "remap clamps < 0")
+  t.assert(approx_f32(cam_ext_viewmodel_depth_remap(1.5.to_f32, scale_max), scale_max, 0.000001.to_f32), "remap clamps > 1")
+
+  # Strict monotonicity across [0, 1]
+  prev = cam_ext_viewmodel_depth_remap(0.0.to_f32, scale_max)
+  step: I32 = 1
+  while step <= 100
+    z = step.to_f32 * 0.01.to_f32
+    cur = cam_ext_viewmodel_depth_remap(z, scale_max)
+    t.assert(cur > prev, "depth remap strictly monotonic")
+    t.assert(cur <= scale_max + 0.000001.to_f32, "depth remap bounded by scale_max")
+    prev = cur
+    step += 1
+  end
+
+  vp_vm = cam_ext_viewmodel_viewport(1920.0.to_f32, 1080.0.to_f32, 0.08.to_f32)
+  t.assert(approx_f32(vp_vm.width, 1920.0.to_f32, 0.01.to_f32), "vm vp width")
+  t.assert(approx_f32(vp_vm.height, 1080.0.to_f32, 0.01.to_f32), "vm vp height")
+  t.assert(approx_f32(vp_vm.min_depth, 0.0.to_f32, 0.000001.to_f32), "vm vp min_depth == 0")
+  t.assert(approx_f32(vp_vm.max_depth, 0.08.to_f32, 0.000001.to_f32), "vm vp max_depth == 0.08")
+
+  vp_w = cam_ext_world_viewport(1920.0.to_f32, 1080.0.to_f32)
+  t.assert(approx_f32(vp_w.min_depth, 0.0.to_f32, 0.000001.to_f32), "world vp min_depth == 0")
+  t.assert(approx_f32(vp_w.max_depth, 1.0.to_f32, 0.000001.to_f32), "world vp max_depth == 1")
+
+  # Confirm world depth at 0.06m (world near=0.05, far=2000) clears remapped viewmodel [0, 0.08]
+  p_world = OsmiumMat4.zero()
+  osmium_h_mat4_perspective_vk(deg2rad(90.0.to_f32), 16.0.to_f32 / 9.0.to_f32, 0.05.to_f32, 2000.0.to_f32, &p_world)
+  cw = mul_mat4_vec4(p_world, 0.0.to_f32, 0.0.to_f32, -0.06.to_f32, 1.0.to_f32)
+  t.assert((cw.z / cw.w) > scale_max, "world wall at 0.06m stays behind remapped viewmodel")
+end
+
+def test_roll_clamp_and_step_smoother() -> Void
+  lim = deg2rad(7.0.to_f32)
+  t.assert(approx_f32(cam_ext_clamp_roll(deg2rad(20.0.to_f32), lim), lim, 0.00001.to_f32), "clamp high")
+  t.assert(approx_f32(cam_ext_clamp_roll(deg2rad(-20.0.to_f32), lim), -lim, 0.00001.to_f32), "clamp low")
+  t.assert(approx_f32(cam_ext_clamp_roll(deg2rad(3.0.to_f32), lim), deg2rad(3.0.to_f32), 0.00001.to_f32), "clamp pass")
+  t.assert(approx_f32(cam_ext_clamp_roll(0.1.to_f32, -1.0.to_f32), 0.0.to_f32, 0.00001.to_f32), "negative limit -> 0")
+
+  nan_v = 0.0.to_f32 / 0.0.to_f32
+  t.assert(approx_f32(cam_ext_clamp_roll(nan_v, lim), 0.0.to_f32, 0.00001.to_f32), "clamp NaN -> 0")
+
+  # Frame-rate independence: 1 x 60ms step == 6 x 10ms steps
+  r1 = cam_ext_step_roll(0.0.to_f32, lim, 12.0.to_f32, 0.06.to_f32)
+  r6 = 0.0.to_f32
+  k: I32 = 0
+  while k < 6
+    r6 = cam_ext_step_roll(r6, lim, 12.0.to_f32, 0.01.to_f32)
+    k += 1
+  end
+  t.assert(approx_f32(r1, r6, 0.0001.to_f32), "step_roll frame-rate independent")
+  t.assert(r1 > 0.0.to_f32 and r1 < lim, "step_roll moves smoothly without overshoot")
+  t.assert(approx_f32(cam_ext_step_roll(r1, lim, 12.0.to_f32, 0.0.to_f32), r1, 0.00001.to_f32), "dt=0 holds value")
+  t.assert(approx_f32(cam_ext_step_roll(r1, lim, 0.0.to_f32, 0.016.to_f32), r1, 0.00001.to_f32), "rate=0 holds value")
+  t.assert(approx_f32(cam_ext_step_roll(0.0.to_f32, lim, 12.0.to_f32, 10.0.to_f32), lim, 0.00001.to_f32), "large k snaps to target")
+  t.assert(approx_f32(cam_ext_step_roll(r1, nan_v, 12.0.to_f32, 0.016.to_f32), r1, 0.00001.to_f32), "NaN target holds value")
+end
+
+def test_viewmodel_clip_guard() -> Void
+  wlen = 0.75.to_f32
+  near_z = 0.04.to_f32
+  t.assert(approx_f32(cam_ext_viewmodel_clip_guard(-1.0.to_f32, wlen, near_z), 0.0.to_f32, 0.00001.to_f32), "no hit -> 0")
+  t.assert(approx_f32(cam_ext_viewmodel_clip_guard(2.0.to_f32, wlen, near_z), 0.0.to_f32, 0.00001.to_f32), "far wall -> 0")
+  t.assert(approx_f32(cam_ext_viewmodel_clip_guard(wlen + near_z, wlen, near_z), 0.0.to_f32, 0.00001.to_f32), "exact clearance -> 0")
+  t.assert(approx_f32(cam_ext_viewmodel_clip_guard(0.50.to_f32, wlen, near_z), 0.29.to_f32, 0.0001.to_f32), "partial pullback leaves near_z gap")
+  t.assert(approx_f32(cam_ext_viewmodel_clip_guard(0.0.to_f32, wlen, near_z), wlen, 0.0001.to_f32), "flush wall clamps at weapon_len")
+  t.assert(approx_f32(cam_ext_viewmodel_clip_guard(0.01.to_f32, wlen, near_z), wlen, 0.0001.to_f32), "inside near clamps at weapon_len")
+  t.assert(approx_f32(cam_ext_viewmodel_clip_guard(0.2.to_f32, 0.0.to_f32, near_z), 0.0.to_f32, 0.00001.to_f32), "zero weapon_len -> 0")
+
+  nan_v = 0.0.to_f32 / 0.0.to_f32
+  t.assert(approx_f32(cam_ext_viewmodel_clip_guard(nan_v, wlen, near_z), 0.0.to_f32, 0.00001.to_f32), "NaN hit -> 0")
+
+  # Monotonically decreases as wall moves away
+  prev = cam_ext_viewmodel_clip_guard(0.05.to_f32, wlen, near_z)
+  i: I32 = 1
+  while i <= 15
+    d = 0.05.to_f32 + i.to_f32 * 0.05.to_f32
+    cur = cam_ext_viewmodel_clip_guard(d, wlen, near_z)
+    t.assert(cur <= prev + 0.000001.to_f32, "clip guard monotonically non-increasing")
+    prev = cur
+    i += 1
+  end
+end

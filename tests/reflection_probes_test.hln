@@ -1,0 +1,353 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Deterministic unit tests for box-projected local reflection probes.
+
+import "std/test" as t
+import "reflection_probes" as rp
+
+def approx_eq(a: F32, b: F32, eps: F32) -> Bool
+  rp.rp_absf(a - b) <= eps
+end
+
+def vec3_approx_eq(a: rp.ProbeVec3, b: rp.ProbeVec3, eps: F32) -> Bool
+  approx_eq(a.x, b.x, eps) and approx_eq(a.y, b.y, eps) and approx_eq(a.z, b.z, eps)
+end
+
+def expect_norm_unit(v: rp.ProbeVec3) -> Bool
+  len = rp.rp_sqrtf(rp.rp_dot(v, v))
+  rp.rp_vec3_is_finite(v) and approx_eq(len, 1.0.to_f32, 0.001.to_f32)
+end
+
+def setup_scene_probes(reg: Ptr[rp.ProbeRegistry]) -> Void
+  rp.rp_registry_init(reg)
+  # 0: Enclosed Tunnel Portal (high priority interior box)
+  _ = rp.rp_register_probe(
+    reg,
+    rp.rp_vec3(-26.0.to_f32, 2.0.to_f32, -37.2.to_f32),
+    rp.rp_vec3(-28.8.to_f32, 0.0.to_f32, -43.7.to_f32),
+    rp.rp_vec3(-23.2.to_f32, 4.2.to_f32, -31.5.to_f32),
+    2.0.to_f32,
+    2,
+    1.0.to_f32
+  )
+  # 1: North Courtyard
+  _ = rp.rp_register_probe(
+    reg,
+    rp.rp_vec3(-10.0.to_f32, 2.6.to_f32, -20.5.to_f32),
+    rp.rp_vec3(-34.0.to_f32, 0.0.to_f32, -33.5.to_f32),
+    rp.rp_vec3(26.0.to_f32, 14.0.to_f32, -10.5.to_f32),
+    4.0.to_f32,
+    1,
+    0.9.to_f32
+  )
+  # 2: Sunken Basin
+  _ = rp.rp_register_probe(
+    reg,
+    rp.rp_vec3(6.0.to_f32, -1.1.to_f32, 0.0.to_f32),
+    rp.rp_vec3(-64.0.to_f32, -3.55.to_f32, -12.5.to_f32),
+    rp.rp_vec3(64.5.to_f32, 6.0.to_f32, 12.5.to_f32),
+    3.0.to_f32,
+    1,
+    0.95.to_f32
+  )
+  # 3: South Courtyard
+  _ = rp.rp_register_probe(
+    reg,
+    rp.rp_vec3(0.0.to_f32, 2.5.to_f32, 22.5.to_f32),
+    rp.rp_vec3(-36.0.to_f32, 0.0.to_f32, 10.5.to_f32),
+    rp.rp_vec3(34.0.to_f32, 12.0.to_f32, 43.9.to_f32),
+    4.0.to_f32,
+    1,
+    0.85.to_f32
+  )
+end
+
+def test_gpu_struct_sizes_match_std140() -> Void
+  t.assert(sizeof[rp.ProbeVec3]() == 12.to_usize, "ProbeVec3 must be 12 bytes")
+  t.assert(sizeof[rp.ReflectionProbe]() == 56.to_usize, "ReflectionProbe must be 56 bytes")
+  t.assert(sizeof[rp.ProbeBlendResult]() == 24.to_usize, "ProbeBlendResult must be 24 bytes")
+  t.assert(sizeof[rp.ProbeBakeJob]() == 12.to_usize, "ProbeBakeJob must be 12 bytes")
+  t.assert(sizeof[rp.ProbeGpuEntry]() == 64.to_usize, "ProbeGpuEntry must be 64 bytes")
+  t.assert(sizeof[rp.ProbeBlockGpuUbo]() == 1040.to_usize, "ProbeBlockGpuUbo must be 1040 bytes")
+  t.assert(rp.rp_gpu_ubo_bytes() == 1040.to_u64, "rp_gpu_ubo_bytes must be 1040")
+end
+
+def test_box_projection_all_six_faces_exact_parallax() -> Void
+  bmin = rp.rp_vec3(-4.0.to_f32, -2.0.to_f32, -6.0.to_f32)
+  bmax = rp.rp_vec3(4.0.to_f32, 6.0.to_f32, 6.0.to_f32)
+  probe = rp.rp_vec3(1.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+  origin = rp.rp_vec3(-1.0.to_f32, 2.0.to_f32, 1.0.to_f32)
+
+  # +X face at x=4: t=5, hit=(4,2,1), dir=normalize(3,2,2)
+  d_px = rp.rp_box_project_dir(origin, rp.rp_vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), probe, bmin, bmax)
+  exp_px = rp.rp_safe_norm(rp.rp_vec3(3.0.to_f32, 2.0.to_f32, 2.0.to_f32), rp.rp_vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  t.assert(vec3_approx_eq(d_px, exp_px, 0.001.to_f32), "+X face parallax mismatch")
+
+  # -X face at x=-4: t=3, hit=(-4,2,1), dir=normalize(-5,2,2)
+  d_nx = rp.rp_box_project_dir(origin, rp.rp_vec3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32), probe, bmin, bmax)
+  exp_nx = rp.rp_safe_norm(rp.rp_vec3(-5.0.to_f32, 2.0.to_f32, 2.0.to_f32), rp.rp_vec3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  t.assert(vec3_approx_eq(d_nx, exp_nx, 0.001.to_f32), "-X face parallax mismatch")
+
+  # +Y face at y=6: t=4, hit=(-1,6,1), dir=normalize(-2,6,2)
+  d_py = rp.rp_box_project_dir(origin, rp.rp_vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), probe, bmin, bmax)
+  exp_py = rp.rp_safe_norm(rp.rp_vec3(-2.0.to_f32, 6.0.to_f32, 2.0.to_f32), rp.rp_vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  t.assert(vec3_approx_eq(d_py, exp_py, 0.001.to_f32), "+Y face parallax mismatch")
+
+  # -Y face at y=-2: t=4, hit=(-1,-2,1), dir=normalize(-2,-2,2)
+  d_ny = rp.rp_box_project_dir(origin, rp.rp_vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32), probe, bmin, bmax)
+  exp_ny = rp.rp_safe_norm(rp.rp_vec3(-2.0.to_f32, -2.0.to_f32, 2.0.to_f32), rp.rp_vec3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32))
+  t.assert(vec3_approx_eq(d_ny, exp_ny, 0.001.to_f32), "-Y face parallax mismatch")
+
+  # +Z face at z=6: t=5, hit=(-1,2,6), dir=normalize(-2,2,7)
+  d_pz = rp.rp_box_project_dir(origin, rp.rp_vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), probe, bmin, bmax)
+  exp_pz = rp.rp_safe_norm(rp.rp_vec3(-2.0.to_f32, 2.0.to_f32, 7.0.to_f32), rp.rp_vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32))
+  t.assert(vec3_approx_eq(d_pz, exp_pz, 0.001.to_f32), "+Z face parallax mismatch")
+
+  # -Z face at z=-6: t=7, hit=(-1,2,-6), dir=normalize(-2,2,-5)
+  d_nz = rp.rp_box_project_dir(origin, rp.rp_vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32), probe, bmin, bmax)
+  exp_nz = rp.rp_safe_norm(rp.rp_vec3(-2.0.to_f32, 2.0.to_f32, -5.0.to_f32), rp.rp_vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  t.assert(vec3_approx_eq(d_nz, exp_nz, 0.001.to_f32), "-Z face parallax mismatch")
+
+  # Diagonal ray hitting +X face first: origin=(0,0,0), probe=(0,0,0), dir=normalize(2,1,0)
+  d_diag = rp.rp_box_project_dir(
+    rp.rp_vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    rp.rp_vec3(2.0.to_f32, 1.0.to_f32, 0.0.to_f32),
+    rp.rp_vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    rp.rp_vec3(-4.0.to_f32, -4.0.to_f32, -4.0.to_f32),
+    rp.rp_vec3(4.0.to_f32, 4.0.to_f32, 4.0.to_f32)
+  )
+  exp_diag = rp.rp_safe_norm(rp.rp_vec3(2.0.to_f32, 1.0.to_f32, 0.0.to_f32), rp.rp_vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  t.assert(vec3_approx_eq(d_diag, exp_diag, 0.001.to_f32), "diagonal ray centered probe mismatch")
+end
+
+def test_box_projection_outside_origins_and_degenerate_inputs() -> Void
+  bmin = rp.rp_vec3(-5.0.to_f32, -5.0.to_f32, -5.0.to_f32)
+  bmax = rp.rp_vec3(5.0.to_f32, 5.0.to_f32, 5.0.to_f32)
+  probe = rp.rp_vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+
+  # Outside pointing INTO the box hits far wall (+X = 5) cleanly.
+  r_in = rp.rp_vec3(1.0.to_f32, 0.25.to_f32, 0.0.to_f32)
+  r_in_n = rp.rp_safe_norm(r_in, rp.rp_vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  d_in = rp.rp_box_project_dir(rp.rp_vec3(-6.0.to_f32, 0.0.to_f32, 0.0.to_f32), r_in, probe, bmin, bmax)
+  t_x = 11.0.to_f32 / r_in_n.x
+  exp_in = rp.rp_safe_norm(rp.rp_vec3(5.0.to_f32, r_in_n.y * t_x, 0.0.to_f32), r_in_n)
+  t.assert(vec3_approx_eq(d_in, exp_in, 0.002.to_f32), "outside inward ray mismatch")
+  t.assert(rp.rp_dot(d_in, r_in_n) > 0.0.to_f32, "outside inward ray must point forward")
+
+  # Outside pointing AWAY from the box must NOT invert direction.
+  r_away = rp.rp_vec3(1.0.to_f32, 0.2.to_f32, 0.0.to_f32)
+  r_away_n = rp.rp_safe_norm(r_away, rp.rp_vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  d_away = rp.rp_box_project_dir(rp.rp_vec3(6.0.to_f32, 0.0.to_f32, 0.0.to_f32), r_away, probe, bmin, bmax)
+  t.assert(vec3_approx_eq(d_away, r_away_n, 0.001.to_f32), "outside outward ray must return normalized R")
+  t.assert(rp.rp_dot(d_away, r_away_n) > 0.99.to_f32, "outside outward ray must not invert")
+
+  # Outside, axis-parallel miss returns normalized reflection dir with no NaN.
+  r_miss = rp.rp_vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  d_miss = rp.rp_box_project_dir(rp.rp_vec3(8.0.to_f32, 0.0.to_f32, 0.0.to_f32), r_miss, probe, bmin, bmax)
+  t.assert(vec3_approx_eq(d_miss, r_miss, 0.001.to_f32), "axis-parallel miss mismatch")
+
+  # Zero reflection vector falls back safely to +Y.
+  d_zero = rp.rp_box_project_dir(probe, rp.rp_vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), probe, bmin, bmax)
+  t.assert(vec3_approx_eq(d_zero, rp.rp_vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.001.to_f32), "zero dir fallback mismatch")
+
+  # On-boundary ray pointing outward returns forward direction.
+  d_bdry = rp.rp_box_project_dir(rp.rp_vec3(5.0.to_f32, 0.0.to_f32, 0.0.to_f32), rp.rp_vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), probe, bmin, bmax)
+  t.assert(vec3_approx_eq(d_bdry, rp.rp_vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "boundary outward ray mismatch")
+
+  # Zero-volume degenerate box returns normalized input direction.
+  d_deg = rp.rp_box_project_dir(probe, rp.rp_vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32), probe, probe, probe)
+  t.assert(expect_norm_unit(d_deg), "degenerate box result must be unit length")
+  t.assert(vec3_approx_eq(d_deg, rp.rp_vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32), 0.001.to_f32), "degenerate box dir mismatch")
+
+  # NaN / Inf inputs remain finite and fall back cleanly.
+  nan_v = 0.0.to_f32 / 0.0.to_f32
+  inf_v = 1.0.to_f32 / 0.0.to_f32
+  t.assert(!rp.rp_is_finite(nan_v), "nan must not be finite")
+  t.assert(!rp.rp_is_finite(inf_v), "inf must not be finite")
+  d_nan = rp.rp_box_project_dir(rp.rp_vec3(nan_v, 0.0.to_f32, 0.0.to_f32), rp.rp_vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), probe, bmin, bmax)
+  t.assert(expect_norm_unit(d_nan), "nan origin must yield finite unit dir")
+  d_nan_r = rp.rp_box_project_dir(probe, rp.rp_vec3(nan_v, inf_v, 0.0.to_f32), probe, bmin, bmax)
+  t.assert(expect_norm_unit(d_nan_r), "nan/inf ray must yield finite unit dir")
+end
+
+def test_blend_weights_partition_of_unity_and_priority_override() -> Void
+  bmin = rp.rp_vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  bmax = rp.rp_vec3(10.0.to_f32, 10.0.to_f32, 10.0.to_f32)
+  t.assert(approx_eq(rp.rp_probe_blend_weight(rp.rp_vec3(-0.1.to_f32, 5.0.to_f32, 5.0.to_f32), bmin, bmax, 2.0.to_f32), 0.0.to_f32, 0.0001.to_f32), "outside weight must be 0")
+  t.assert(approx_eq(rp.rp_probe_blend_weight(rp.rp_vec3(0.0.to_f32, 5.0.to_f32, 5.0.to_f32), bmin, bmax, 2.0.to_f32), 0.0.to_f32, 0.0001.to_f32), "boundary weight must be 0")
+  t.assert(approx_eq(rp.rp_probe_blend_weight(rp.rp_vec3(1.0.to_f32, 5.0.to_f32, 5.0.to_f32), bmin, bmax, 2.0.to_f32), 0.5.to_f32, 0.0001.to_f32), "midpoint weight must be 0.5")
+  t.assert(approx_eq(rp.rp_probe_blend_weight(rp.rp_vec3(2.0.to_f32, 5.0.to_f32, 5.0.to_f32), bmin, bmax, 2.0.to_f32), 1.0.to_f32, 0.0001.to_f32), "interior weight must be 1")
+  t.assert(approx_eq(rp.rp_probe_blend_weight(rp.rp_vec3(0.1.to_f32, 5.0.to_f32, 5.0.to_f32), bmin, bmax, 0.0.to_f32), 1.0.to_f32, 0.0001.to_f32), "zero blend_dist must step to 1")
+
+  reg = rp.ProbeRegistry.zero()
+  setup_scene_probes(&reg)
+  t.assert(rp.rp_registry_count(&reg) == 4.to_u32, "scene registry must contain 4 probes")
+
+  # Outside every probe box -> pure sky fallback
+  b_sky = rp.rp_select_blend_probes(&reg, rp.rp_vec3(-60.0.to_f32, 20.0.to_f32, -40.0.to_f32))
+  t.assert(b_sky.count == 0.to_u32, "outside point must select 0 probes")
+  t.assert(approx_eq(b_sky.sky_w, 1.0.to_f32, 0.0001.to_f32), "outside sky weight must be 1")
+
+  # Deep inside Enclosed Tunnel (priority 2) overlapping North Courtyard (priority 1)
+  b_tun = rp.rp_select_blend_probes(&reg, rp.rp_vec3(-26.0.to_f32, 2.0.to_f32, -37.2.to_f32))
+  t.assert(b_tun.idx0 == 0, "tunnel interior must prioritize probe 0")
+  t.assert(approx_eq(b_tun.w0, 1.0.to_f32, 0.0001.to_f32), "tunnel interior weight must be 1")
+  t.assert(approx_eq(b_tun.w1, 0.0.to_f32, 0.0001.to_f32), "tunnel interior secondary weight must be 0")
+  t.assert(approx_eq(b_tun.w0 + b_tun.w1 + b_tun.sky_w, 1.0.to_f32, 0.0001.to_f32), "tunnel weights must sum to 1")
+
+  # At tunnel portal overlap (z=-32.5, 1.0m inside tunnel box and 1.0m inside courtyard box)
+  b_portal = rp.rp_select_blend_probes(&reg, rp.rp_vec3(-26.0.to_f32, 2.0.to_f32, -32.5.to_f32))
+  t.assert(b_portal.count == 2.to_u32, "portal overlap must select 2 probes")
+  t.assert(b_portal.idx0 == 0, "portal overlap idx0 must be tunnel")
+  t.assert(b_portal.idx1 == 1, "portal overlap idx1 must be courtyard")
+  t.assert(approx_eq(b_portal.w0, 0.5.to_f32, 0.001.to_f32), "portal midpoint tunnel weight must be 0.5")
+  t.assert(b_portal.w1 > 0.0.to_f32 and b_portal.w1 <= 0.5.to_f32, "portal secondary weight bounded by 1-w0")
+  t.assert(b_portal.w0 + b_portal.w1 <= 1.0001.to_f32, "probe weights must stay <= 1")
+  t.assert(approx_eq(b_portal.w0 + b_portal.w1 + b_portal.sky_w, 1.0.to_f32, 0.0001.to_f32), "portal weights must sum to 1")
+
+  # Deep inside North Courtyard -> 100% probe 1
+  b_nc = rp.rp_select_blend_probes(&reg, rp.rp_vec3(-10.0.to_f32, 5.0.to_f32, -20.0.to_f32))
+  t.assert(b_nc.idx0 == 1, "courtyard must select probe 1")
+  t.assert(approx_eq(b_nc.w0, 1.0.to_f32, 0.0001.to_f32), "courtyard weight must be 1")
+
+  # Equal-priority overlap between North Courtyard (zmax=-10.5) and Sunken Basin (zmin=-12.5)
+  b_quay = rp.rp_select_blend_probes(&reg, rp.rp_vec3(0.0.to_f32, 2.0.to_f32, -11.5.to_f32))
+  t.assert(b_quay.count == 2.to_u32, "north edge overlap must select 2 probes")
+  t.assert((b_quay.idx0 == 1 and b_quay.idx1 == 2) or (b_quay.idx0 == 2 and b_quay.idx1 == 1), "north edge must blend courtyard and basin")
+  t.assert(b_quay.w0 > 0.05.to_f32 and b_quay.w1 > 0.05.to_f32, "north edge weights must both be positive")
+  t.assert(b_quay.w0 + b_quay.w1 <= 1.0001.to_f32, "north edge weights sum <= 1")
+  t.assert(approx_eq(b_quay.w0 + b_quay.w1 + b_quay.sky_w, 1.0.to_f32, 0.0001.to_f32), "north edge weights sum to 1")
+
+  # Equal-priority overlap between Sunken Basin (zmax=12.5) and South Courtyard (zmin=10.5)
+  b_south_quay = rp.rp_select_blend_probes(&reg, rp.rp_vec3(0.0.to_f32, 2.0.to_f32, 11.5.to_f32))
+  t.assert(b_south_quay.count == 2.to_u32, "south edge overlap must select 2 probes")
+  t.assert(approx_eq(b_south_quay.w0 + b_south_quay.w1 + b_south_quay.sky_w, 1.0.to_f32, 0.0001.to_f32), "south edge weights sum to 1")
+
+  # Three-probe overlap selects strictly top-2 and preserves partition of unity
+  _ = rp.rp_register_probe(
+    &reg,
+    rp.rp_vec3(-26.0.to_f32, 2.0.to_f32, -33.0.to_f32),
+    rp.rp_vec3(-29.0.to_f32, 0.0.to_f32, -36.0.to_f32),
+    rp.rp_vec3(-23.0.to_f32, 4.0.to_f32, -30.0.to_f32),
+    1.5.to_f32,
+    5,
+    1.0.to_f32
+  )
+  b3 = rp.rp_select_blend_probes(&reg, rp.rp_vec3(-26.0.to_f32, 2.0.to_f32, -32.5.to_f32))
+  t.assert(b3.count == 2.to_u32, "3-probe overlap must cap at 2")
+  t.assert(b3.idx0 == 4, "highest priority probe 4 must win idx0")
+  t.assert(b3.idx1 == 0, "second priority probe 0 must win idx1")
+  t.assert(approx_eq(b3.w0, 1.0.to_f32, 0.0001.to_f32), "probe 4 deep inside overrides to 1.0")
+  t.assert(approx_eq(b3.w1, 0.0.to_f32, 0.0001.to_f32), "probe 0 weight drops to 0.0")
+end
+
+def test_amortized_scheduler_tod_order_and_midnight_wrap() -> Void
+  reg = rp.ProbeRegistry.zero()
+  setup_scene_probes(&reg)
+
+  # Camera right at tunnel exit (-26, 1.85, -33.2): probe 0 must bake first.
+  cam = rp.rp_vec3(-26.0.to_f32, 1.85.to_f32, -33.2.to_f32)
+  f: I32 = 0
+  while f < 6
+    job = rp.rp_schedule_face_bake(&reg, 12.0.to_f32, cam, false)
+    t.assert(job.has_work == 1.to_u8, "initial bake must have work")
+    t.assert(job.probe_idx == 0, "closest highest-importance probe 0 must bake first")
+    t.assert(job.face_idx == f, "faces must bake strictly 0..5")
+    if f < 5
+      t.assert(job.completed_probe == 0.to_u8, "probe must not complete before face 5")
+      t.assert(job.remaining_faces == (5 - f).to_u8, "remaining_faces countdown mismatch")
+    else
+      t.assert(job.completed_probe == 1.to_u8, "probe must complete on face 5")
+      t.assert(job.remaining_faces == 0.to_u8, "remaining_faces must be 0 on completion")
+    end
+    f = f + 1
+  end
+
+  # Pack GPU UBO mid-init: probe 0 is ready, probes 1..3 are not yet ready.
+  ubo = rp.ProbeBlockGpuUbo.zero()
+  ready_cnt = rp.rp_pack_gpu_ubo(&reg, 5.0.to_f32, 1.0.to_f32, true, &ubo)
+  t.assert(ready_cnt == 1.to_u32, "only probe 0 should be ready mid-init")
+  t.assert(approx_eq(ubo.header[0], 4.0.to_f32, 0.0001.to_f32), "header probe_count mismatch")
+  t.assert(approx_eq(ubo.probes[0].meta[1], 1.0.to_f32, 0.0001.to_f32), "probe 0 ready flag must be 1")
+  t.assert(approx_eq(ubo.probes[1].meta[1], 0.0.to_f32, 0.0001.to_f32), "probe 1 ready flag must be 0")
+  t.assert(approx_eq(ubo.probes[0].pos_blend[0], -26.0.to_f32, 0.0001.to_f32), "probe 0 capture x mismatch")
+  t.assert(approx_eq(ubo.probes[0].pos_blend[3], 2.0.to_f32, 0.0001.to_f32), "probe 0 blend_dist mismatch")
+  t.assert(approx_eq(ubo.probes[0].box_min_prio[3], 2.0.to_f32, 0.0001.to_f32), "probe 0 priority mismatch")
+
+  # Remaining 3 probes bake 6 faces each in distance/importance order: 1, 2, 3.
+  step: U32 = 0
+  while step < 18
+    job = rp.rp_schedule_face_bake(&reg, 12.0.to_f32, cam, false)
+    t.assert(job.has_work == 1.to_u8, "remaining probes must bake")
+    exp_probe = (1 + (step / 6)).to_i32
+    t.assert(job.probe_idx == exp_probe, "unexpected probe bake order")
+    step = step + 1
+  end
+
+  # All probes baked -> idle at +0.07h (< 0.08h threshold).
+  idle_job = rp.rp_schedule_face_bake(&reg, 12.07.to_f32, cam, false)
+  t.assert(idle_job.has_work == 0.to_u8, "delta < 0.08h must stay idle")
+  t.assert(rp.rp_pack_gpu_ubo(&reg, 5.0.to_f32, 1.0.to_f32, true, &ubo) == 4.to_u32, "all 4 probes must be ready")
+
+  # Exact +0.08h triggers dirty refresh across all 4 probes even while ToD drifts gently.
+  step = 0
+  while step < 24
+    scrub_tod = 12.08.to_f32 + step.to_f32 * 0.002.to_f32
+    job = rp.rp_schedule_face_bake(&reg, scrub_tod, cam, false)
+    t.assert(job.has_work == 1.to_u8, "ToD refresh must bake 1 face/frame")
+    t.assert(job.face_idx == (step % 6).to_i32, "face order must remain 0..5 during refresh")
+    step = step + 1
+  end
+  t.assert(rp.rp_schedule_face_bake(&reg, 12.13.to_f32, cam, false).has_work == 0.to_u8, "post-refresh must return idle")
+
+  # Aggressive scrub (+0.02h/frame) must still complete probe 0 faces 0..5 without resetting mid-bake.
+  step = 0
+  while step < 6
+    fast_tod = 12.25.to_f32 + step.to_f32 * 0.02.to_f32
+    job = rp.rp_schedule_face_bake(&reg, fast_tod, cam, false)
+    t.assert(job.has_work == 1.to_u8, "fast scrub must have work")
+    t.assert(job.probe_idx == 0, "fast scrub must prioritize closest probe 0")
+    t.assert(job.face_idx == step.to_i32, "fast scrub must not starve upper faces of probe 0")
+    step = step + 1
+  end
+
+  # Midnight wrap test: force_cut at 23.97h, bake all 24 faces.
+  step = 0
+  while step < 24
+    j = rp.rp_schedule_face_bake(&reg, 23.97.to_f32, cam, step == 0)
+    t.assert(j.has_work == 1.to_u8, "force_cut must rebake all faces")
+    step = step + 1
+  end
+  t.assert(rp.rp_schedule_face_bake(&reg, 0.03.to_f32, cam, false).has_work == 0.to_u8, "midnight wrap 0.06h must stay idle")
+  t.assert(rp.rp_schedule_face_bake(&reg, 0.06.to_f32, cam, false).has_work == 1.to_u8, "midnight wrap 0.09h must refresh")
+end
+
+def test_registry_enforces_capacity_limit() -> Void
+  reg = rp.ProbeRegistry.zero()
+  rp.rp_registry_init(&reg)
+  i: I32 = 0
+  while i < 16
+    id = rp.rp_register_probe(
+      &reg,
+      rp.rp_vec3(i.to_f32, 1.0.to_f32, 0.0.to_f32),
+      rp.rp_vec3(i.to_f32 - 1.0.to_f32, 0.0.to_f32, -1.0.to_f32),
+      rp.rp_vec3(i.to_f32 + 1.0.to_f32, 2.0.to_f32, 1.0.to_f32),
+      0.5.to_f32,
+      0,
+      1.0.to_f32
+    )
+    t.assert(id == i, "sequential registration id mismatch")
+    i = i + 1
+  end
+  overflow = rp.rp_register_probe(
+    &reg,
+    rp.rp_vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    rp.rp_vec3(-1.0.to_f32, -1.0.to_f32, -1.0.to_f32),
+    rp.rp_vec3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32),
+    0.5.to_f32,
+    0,
+    1.0.to_f32
+  )
+  t.assert(overflow == -1, "17th probe must be rejected")
+  t.assert(rp.rp_registry_count(&reg) == 16.to_u32, "registry count must cap at 16")
+end

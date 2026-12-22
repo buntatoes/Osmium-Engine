@@ -1,0 +1,784 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Standalone @[nogc] Vulkan timestamp profiler with ring-buffered VkQueryPool
+# slot tracking, wrap-safe tick conversion, rolling pass statistics, and the
+# shared push-constant layout for bilateral half-resolution upsampling.
+
+# ── Constants (exposed as @[nogc] getters for cross-module visibility) ─────────
+const gp_max_frames_const: U32 = 3
+const gp_max_passes_const: U32 = 16
+const gp_slots_per_frame_const: U32 = 32
+const gp_total_pairs_const: U32 = 48
+const gp_total_queries_const: U32 = 96
+const gp_history_len_const: U32 = 128
+
+const gp_vk_success: I32 = 0
+const gp_vk_not_ready: I32 = 2
+const gp_vk_stype_query_pool_ci: U32 = 11
+const gp_vk_query_type_timestamp: U32 = 2
+const gp_vk_query_result_64_bit: U32 = 1
+const gp_vk_query_result_with_avail_bit: U32 = 4
+const gp_vk_stage_top_of_pipe_bit: U32 = 1
+const gp_vk_stage_bottom_of_pipe_bit: U32 = 8192
+
+const gp_pass_shadow_id: U32 = 0
+const gp_pass_spot_shadow_id: U32 = 1
+const gp_pass_main_hdr_id: U32 = 2
+const gp_pass_decal_id: U32 = 3
+const gp_pass_puddles_id: U32 = 4
+const gp_pass_water_id: U32 = 5
+const gp_pass_volumetric_id: U32 = 6
+const gp_pass_particles_id: U32 = 7
+const gp_pass_verglas_aa_id: U32 = 8
+const gp_pass_bloom_id: U32 = 9
+const gp_pass_tonemap_id: U32 = 10
+const gp_pass_ui_id: U32 = 11
+const gp_pass_custom0_id: U32 = 12
+const gp_pass_custom1_id: U32 = 13
+const gp_pass_custom2_id: U32 = 14
+const gp_pass_custom3_id: U32 = 15
+const gp_pass_builtin_count_const: U32 = 12
+
+const gp_upsample_ssr_id: U32 = 0
+const gp_upsample_ssao_id: U32 = 1
+const gp_upsample_volumetric_id: U32 = 2
+
+@[nogc] def gp_max_frames_in_flight() -> U32 gp_max_frames_const end
+@[nogc] def gp_max_passes() -> U32 gp_max_passes_const end
+@[nogc] def gp_slots_per_frame() -> U32 gp_slots_per_frame_const end
+@[nogc] def gp_total_slot_pairs() -> U32 gp_total_pairs_const end
+@[nogc] def gp_total_queries() -> U32 gp_total_queries_const end
+@[nogc] def gp_history_len() -> U32 gp_history_len_const end
+
+@[nogc] def gp_pass_shadow() -> U32 gp_pass_shadow_id end
+@[nogc] def gp_pass_spot_shadow() -> U32 gp_pass_spot_shadow_id end
+@[nogc] def gp_pass_main_hdr() -> U32 gp_pass_main_hdr_id end
+@[nogc] def gp_pass_decal() -> U32 gp_pass_decal_id end
+@[nogc] def gp_pass_puddles() -> U32 gp_pass_puddles_id end
+@[nogc] def gp_pass_water() -> U32 gp_pass_water_id end
+@[nogc] def gp_pass_volumetric() -> U32 gp_pass_volumetric_id end
+@[nogc] def gp_pass_particles() -> U32 gp_pass_particles_id end
+@[nogc] def gp_pass_verglas_aa() -> U32 gp_pass_verglas_aa_id end
+@[nogc] def gp_pass_bloom() -> U32 gp_pass_bloom_id end
+@[nogc] def gp_pass_tonemap() -> U32 gp_pass_tonemap_id end
+@[nogc] def gp_pass_ui() -> U32 gp_pass_ui_id end
+@[nogc] def gp_pass_custom0() -> U32 gp_pass_custom0_id end
+@[nogc] def gp_pass_custom1() -> U32 gp_pass_custom1_id end
+@[nogc] def gp_pass_custom2() -> U32 gp_pass_custom2_id end
+@[nogc] def gp_pass_custom3() -> U32 gp_pass_custom3_id end
+@[nogc] def gp_pass_builtin_count() -> U32 gp_pass_builtin_count_const end
+
+@[nogc] def gp_upsample_mode_ssr() -> U32 gp_upsample_ssr_id end
+@[nogc] def gp_upsample_mode_ssao() -> U32 gp_upsample_ssao_id end
+@[nogc] def gp_upsample_mode_volumetric() -> U32 gp_upsample_volumetric_id end
+
+@[nogc] def gp_vk_stage_top_of_pipe() -> U32 gp_vk_stage_top_of_pipe_bit end
+@[nogc] def gp_vk_stage_bottom_of_pipe() -> U32 gp_vk_stage_bottom_of_pipe_bit end
+
+# ── Vulkan 64-bit C-ABI & Push-Constant Structs ───────────────────────────────
+@[repr(C)]
+struct GpVkQueryPoolCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  query_type: U32
+  query_count: U32
+  pipeline_statistics: U32
+end
+static_assert(sizeof[GpVkQueryPoolCreateInfo]() == 32, "GpVkQueryPoolCreateInfo must be 32 bytes")
+
+@[repr(C)]
+struct GpQueryResultPair
+  value: U64
+  availability: U64
+end
+static_assert(sizeof[GpQueryResultPair]() == 16, "GpQueryResultPair must be 16 bytes")
+
+# Matches bilateral_upsample.comp push_constant block (std430 layout):
+#   0: uint  mode          (0=SSR, 1=SSAO, 2=volumetric)
+#   4: float depth_sigma
+#   8: float normal_power
+#  12: float near_z
+#  16: float far_z
+#  20: uint  pad0          (aligns uvec2 res_full to 8-byte boundary)
+#  24: uvec2 res_full
+#  32: uvec2 res_half
+@[repr(C)]
+struct BilateralUpsamplePush
+  mode: U32
+  depth_sigma: F32
+  normal_power: F32
+  near_z: F32
+  far_z: F32
+  pad0: U32
+  res_full: StaticArray[U32, 2]
+  res_half: StaticArray[U32, 2]
+end
+static_assert(sizeof[BilateralUpsamplePush]() == 40, "BilateralUpsamplePush must be 40 bytes")
+
+# ── Function Pointer Typedefs ─────────────────────────────────────────────────
+@[cfg(windows)]
+type GpPfnCreateQueryPool = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[GpVkQueryPoolCreateInfo], Ptr[Void]?, Ptr[U64]) -> I32
+@[cfg(not(windows))]
+type GpPfnCreateQueryPool = @[nogc] Fn(U64, Ptr[GpVkQueryPoolCreateInfo], Ptr[Void]?, Ptr[U64]) -> I32
+
+@[cfg(windows)]
+type GpPfnDestroyQueryPool = @[nogc] @[callconv("winapi")] Fn(U64, U64, Ptr[Void]?) -> Void
+@[cfg(not(windows))]
+type GpPfnDestroyQueryPool = @[nogc] Fn(U64, U64, Ptr[Void]?) -> Void
+
+@[cfg(windows)]
+type GpPfnCmdResetQueryPool = @[nogc] @[callconv("winapi")] Fn(U64, U64, U32, U32) -> Void
+@[cfg(not(windows))]
+type GpPfnCmdResetQueryPool = @[nogc] Fn(U64, U64, U32, U32) -> Void
+
+@[cfg(windows)]
+type GpPfnCmdWriteTimestamp = @[nogc] @[callconv("winapi")] Fn(U64, U32, U64, U32) -> Void
+@[cfg(not(windows))]
+type GpPfnCmdWriteTimestamp = @[nogc] Fn(U64, U32, U64, U32) -> Void
+
+@[cfg(windows)]
+type GpPfnGetQueryPoolResults = @[nogc] @[callconv("winapi")] Fn(U64, U64, U32, U32, Usize, Ptr[Void], U64, U32) -> I32
+@[cfg(not(windows))]
+type GpPfnGetQueryPoolResults = @[nogc] Fn(U64, U64, U32, U32, Usize, Ptr[Void], U64, U32) -> I32
+
+# ── Profiler State ────────────────────────────────────────────────────────────
+@[repr(C)]
+struct GpuPassStats
+  last_ms: F32
+  avg_ms: F32
+  p99_ms: F32
+  max_ms: F32
+  samples: U64
+  hist: StaticArray[F32, 128]
+  hist_pos: U32
+  hist_count: U32
+end
+
+@[repr(C)]
+struct GpuProfiler
+  enabled: U8
+  in_frame: U8
+  pad0: StaticArray[U8, 2]
+  ring_depth: U32
+  active_slot: U32
+  valid_bits: U32
+  timestamp_period_ns: F32
+  last_total_ms: F32
+  tick_mask: U64
+  frame_seq: U64
+  resolved_frames: U64
+
+  device: U64
+  query_pool: U64
+  pfn_create_query_pool: Ptr[Void]?
+  pfn_destroy_query_pool: Ptr[Void]?
+  pfn_cmd_reset_query_pool: Ptr[Void]?
+  pfn_cmd_write_timestamp: Ptr[Void]?
+  pfn_get_query_pool_results: Ptr[Void]?
+
+  slot_submitted: StaticArray[U8, 3]
+  pad1: StaticArray[U8, 5]
+  slot_begin_mask: StaticArray[U32, 3]
+  slot_mask: StaticArray[U32, 3]
+  pad2: U32
+
+  stats: StaticArray[GpuPassStats, 16]
+  total_stats: GpuPassStats
+end
+
+# ── Push-Constant Helper ──────────────────────────────────────────────────────
+@[nogc]
+def gp_make_bilateral_push(
+  mode: U32,
+  depth_sigma: F32,
+  normal_power: F32,
+  near_z: F32,
+  far_z: F32,
+  full_w: U32,
+  full_h: U32,
+  half_w: U32,
+  half_h: U32
+) -> BilateralUpsamplePush
+  BilateralUpsamplePush {
+    mode: mode,
+    depth_sigma: depth_sigma,
+    normal_power: normal_power,
+    near_z: near_z,
+    far_z: far_z,
+    pad0: 0,
+    res_full: [full_w, full_h],
+    res_half: [half_w, half_h]
+  }
+end
+
+# ── Pass Naming ───────────────────────────────────────────────────────────────
+@[nogc]
+def gp_pass_name(pass_id: U32) -> Ptr[U8]
+  if pass_id == gp_pass_shadow_id return "shadow" end
+  if pass_id == gp_pass_spot_shadow_id return "spot_shadow" end
+  if pass_id == gp_pass_main_hdr_id return "main_hdr" end
+  if pass_id == gp_pass_decal_id return "decal" end
+  if pass_id == gp_pass_puddles_id return "puddles" end
+  if pass_id == gp_pass_water_id return "water" end
+  if pass_id == gp_pass_volumetric_id return "volumetric" end
+  if pass_id == gp_pass_particles_id return "particles" end
+  if pass_id == gp_pass_verglas_aa_id return "verglas_aa" end
+  if pass_id == gp_pass_bloom_id return "bloom" end
+  if pass_id == gp_pass_tonemap_id return "tonemap" end
+  if pass_id == gp_pass_ui_id return "ui" end
+  if pass_id == gp_pass_custom0_id return "custom0" end
+  if pass_id == gp_pass_custom1_id return "custom1" end
+  if pass_id == gp_pass_custom2_id return "custom2" end
+  if pass_id == gp_pass_custom3_id return "custom3" end
+  "unknown"
+end
+
+# ── Tick Wrapping & Conversion ────────────────────────────────────────────────
+@[nogc]
+def gp_valid_bits_mask(valid_bits: U32) -> U64
+  if valid_bits == 0 return 0 end
+  if valid_bits >= 64 return 0xFFFFFFFFFFFFFFFF end
+  (1.to_u64 << valid_bits.to_u64) - 1
+end
+
+@[nogc]
+def gp_period_valid(period_ns: F32) -> Bool
+  # Reject zero, negative, and NaN/Inf periods without relying on libm isnan().
+  (period_ns > 0.0) and (period_ns < 1000000000000.0)
+end
+
+@[nogc]
+def gp_ticks_to_ms(begin_tick: U64, end_tick: U64, timestamp_period_ns: F32, valid_bits: U32) -> F64
+  mask = gp_valid_bits_mask(valid_bits)
+  if mask == 0 or !gp_period_valid(timestamp_period_ns)
+    return 0.0
+  end
+  b = begin_tick & mask
+  e = end_tick & mask
+  delta = (e - b) & mask
+  (delta.to_f64 * timestamp_period_ns.to_f64) * 0.000001
+end
+
+# ── Rolling Statistics (zero heap allocation) ─────────────────────────────────
+@[nogc]
+priv def gp_reset_pass_stats(st: Ptr[GpuPassStats]) -> Void
+  st.last_ms = 0.0
+  st.avg_ms = 0.0
+  st.p99_ms = 0.0
+  st.max_ms = 0.0
+  st.samples = 0
+  st.hist_pos = 0
+  st.hist_count = 0
+  i: Usize = 0
+  while i < gp_history_len_const.to_usize
+    st.hist[i] = 0.0
+    i += 1
+  end
+end
+
+@[nogc]
+priv def gp_compute_p99(st: Ptr[GpuPassStats]) -> F32
+  cnt = st.hist_count
+  if cnt == 0 return 0.0 end
+  if cnt == 1 return st.hist[0] end
+
+  sorted = StaticArray[F32, 128].zero()
+  i: U32 = 0
+  while i < cnt
+    val = st.hist[i.to_usize]
+    j = i
+    while j > 0 and sorted[(j - 1).to_usize] > val
+      sorted[j.to_usize] = sorted[(j - 1).to_usize]
+      j -= 1
+    end
+    sorted[j.to_usize] = val
+    i += 1
+  end
+
+  # Nearest-rank 99th percentile: ceil(0.99 * cnt) - 1
+  rank = (cnt * 99 + 99) / 100
+  idx: U32 = 0
+  if rank > 0 idx = rank - 1 end
+  if idx >= cnt idx = cnt - 1 end
+  sorted[idx.to_usize]
+end
+
+@[nogc]
+def gp_record_sample(st: Ptr[GpuPassStats], ms: F32) -> Void
+  # Reject negative, NaN, and Inf values.
+  if !(ms >= 0.0) or !(ms < 1000000000.0)
+    return
+  end
+  st.last_ms = ms
+  if st.samples == 0 or ms > st.max_ms
+    st.max_ms = ms
+  end
+  st.samples += 1
+
+  pos = st.hist_pos.to_usize
+  st.hist[pos] = ms
+  st.hist_pos = (st.hist_pos + 1) % gp_history_len_const
+  if st.hist_count < gp_history_len_const
+    st.hist_count += 1
+  end
+
+  sum: F64 = 0.0
+  i: U32 = 0
+  while i < st.hist_count
+    sum += st.hist[i.to_usize].to_f64
+    i += 1
+  end
+  st.avg_ms = (sum / st.hist_count.to_f64).to_f32
+  st.p99_ms = gp_compute_p99(st)
+end
+
+# ── Lifecycle ─────────────────────────────────────────────────────────────────
+@[nogc]
+def gp_reset_stats(p: Ptr[GpuProfiler]) -> Void
+  p.last_total_ms = 0.0
+  p.resolved_frames = 0
+  i: Usize = 0
+  while i < gp_max_passes_const.to_usize
+    gp_reset_pass_stats(&p.stats[i])
+    i += 1
+  end
+  gp_reset_pass_stats(&p.total_stats)
+end
+
+@[nogc]
+def gp_init_disabled(p: Ptr[GpuProfiler]) -> Void
+  p.enabled = 0
+  p.in_frame = 0
+  p.pad0[0] = 0
+  p.pad0[1] = 0
+  p.ring_depth = gp_max_frames_const
+  p.active_slot = 0
+  p.valid_bits = 0
+  p.timestamp_period_ns = 0.0
+  p.last_total_ms = 0.0
+  p.tick_mask = 0
+  p.frame_seq = 0
+  p.resolved_frames = 0
+  p.device = 0
+  p.query_pool = 0
+  p.pfn_create_query_pool = nil
+  p.pfn_destroy_query_pool = nil
+  p.pfn_cmd_reset_query_pool = nil
+  p.pfn_cmd_write_timestamp = nil
+  p.pfn_get_query_pool_results = nil
+  si: Usize = 0
+  while si < gp_max_frames_const.to_usize
+    p.slot_submitted[si] = 0
+    p.slot_begin_mask[si] = 0
+    p.slot_mask[si] = 0
+    si += 1
+  end
+  pi: Usize = 0
+  while pi < 5
+    p.pad1[pi] = 0
+    pi += 1
+  end
+  p.pad2 = 0
+  gp_reset_stats(p)
+end
+
+@[nogc]
+priv def gp_clamp_ring_depth(ring_depth: U32) -> U32
+  if ring_depth == 0 return gp_max_frames_const end
+  if ring_depth > gp_max_frames_const return gp_max_frames_const end
+  ring_depth
+end
+
+@[nogc]
+def gp_init_cpu_mock(
+  p: Ptr[GpuProfiler],
+  timestamp_period_ns: F32,
+  valid_bits: U32,
+  ring_depth: U32
+) -> Bool
+  gp_init_disabled(p)
+  mask = gp_valid_bits_mask(valid_bits)
+  if mask == 0 or !gp_period_valid(timestamp_period_ns)
+    return false
+  end
+  p.ring_depth = gp_clamp_ring_depth(ring_depth)
+  p.valid_bits = valid_bits
+  p.timestamp_period_ns = timestamp_period_ns
+  p.tick_mask = mask
+  p.enabled = 1
+  true
+end
+
+@[nogc]
+def gp_init_vulkan(
+  p: Ptr[GpuProfiler],
+  device: U64,
+  timestamp_period_ns: F32,
+  valid_bits: U32,
+  ring_depth: U32,
+  pfn_create_query_pool: Ptr[Void]?,
+  pfn_destroy_query_pool: Ptr[Void]?,
+  pfn_cmd_reset_query_pool: Ptr[Void]?,
+  pfn_cmd_write_timestamp: Ptr[Void]?,
+  pfn_get_query_pool_results: Ptr[Void]?
+) -> Bool
+  gp_init_disabled(p)
+  mask = gp_valid_bits_mask(valid_bits)
+  if device == 0 or mask == 0 or !gp_period_valid(timestamp_period_ns)
+    return false
+  end
+  if pfn_create_query_pool == nil or pfn_destroy_query_pool == nil or pfn_cmd_reset_query_pool == nil
+    return false
+  end
+  if pfn_cmd_write_timestamp == nil or pfn_get_query_pool_results == nil
+    return false
+  end
+
+  depth = gp_clamp_ring_depth(ring_depth)
+  q_count = depth * gp_slots_per_frame_const
+  qpci = GpVkQueryPoolCreateInfo {
+    s_type: gp_vk_stype_query_pool_ci,
+    pad0: 0,
+    p_next: nil,
+    flags: 0,
+    query_type: gp_vk_query_type_timestamp,
+    query_count: q_count,
+    pipeline_statistics: 0
+  }
+  pool: U64 = 0
+  fp_create = bitcast[GpPfnCreateQueryPool](pfn_create_query_pool)
+  if fp_create(device, &qpci, nil, &pool) != gp_vk_success or pool == 0
+    return false
+  end
+
+  p.device = device
+  p.query_pool = pool
+  p.pfn_create_query_pool = pfn_create_query_pool
+  p.pfn_destroy_query_pool = pfn_destroy_query_pool
+  p.pfn_cmd_reset_query_pool = pfn_cmd_reset_query_pool
+  p.pfn_cmd_write_timestamp = pfn_cmd_write_timestamp
+  p.pfn_get_query_pool_results = pfn_get_query_pool_results
+  p.ring_depth = depth
+  p.valid_bits = valid_bits
+  p.timestamp_period_ns = timestamp_period_ns
+  p.tick_mask = mask
+  p.enabled = 1
+  true
+end
+
+@[nogc]
+def gp_shutdown(p: Ptr[GpuProfiler]) -> Void
+  if p.device != 0 and p.query_pool != 0 and p.pfn_destroy_query_pool != nil
+    fp_destroy = bitcast[GpPfnDestroyQueryPool](p.pfn_destroy_query_pool)
+    fp_destroy(p.device, p.query_pool, nil)
+  end
+  p.query_pool = 0
+  p.device = 0
+  p.enabled = 0
+  p.in_frame = 0
+end
+
+# ── Ring-Buffered Slot Resolution & Recording ─────────────────────────────────
+@[nogc]
+def gp_resolve_slot_pairs(
+  p: Ptr[GpuProfiler],
+  slot: U32,
+  pairs: Ptr[GpQueryResultPair],
+  pair_count: U32
+) -> U32
+  if p.enabled == 0 or slot >= p.ring_depth
+    return 0
+  end
+  su = slot.to_usize
+  if p.slot_submitted[su] == 0
+    return 0
+  end
+  mask = p.slot_mask[su]
+  if mask == 0
+    return 0
+  end
+
+  resolved: U32 = 0
+  frame_sum: F64 = 0.0
+  pass_id: U32 = 0
+  while pass_id < gp_max_passes_const
+    bit: U32 = 1 << pass_id
+    if (mask & bit) != 0
+      b_idx = pass_id * 2
+      e_idx = b_idx + 1
+      if e_idx < pair_count
+        bp = &pairs[b_idx.to_usize]
+        ep = &pairs[e_idx.to_usize]
+        if bp.availability != 0 and ep.availability != 0
+          ms_f64 = gp_ticks_to_ms(bp.value, ep.value, p.timestamp_period_ns, p.valid_bits)
+          ms_f32 = ms_f64.to_f32
+          gp_record_sample(&p.stats[pass_id.to_usize], ms_f32)
+          frame_sum += ms_f64
+          resolved += 1
+        end
+      end
+    end
+    pass_id += 1
+  end
+
+  if resolved > 0
+    tot_f32 = frame_sum.to_f32
+    p.last_total_ms = tot_f32
+    gp_record_sample(&p.total_stats, tot_f32)
+    p.resolved_frames += 1
+  end
+  resolved
+end
+
+@[nogc]
+def gp_resolve_active_slot_vulkan(p: Ptr[GpuProfiler], slot: U32) -> U32
+  if p.enabled == 0 or p.query_pool == 0 or p.device == 0
+    return 0
+  end
+  get_opt = p.pfn_get_query_pool_results
+  if get_opt == nil return 0 end
+  su = slot.to_usize
+  if p.slot_submitted[su] == 0 or p.slot_mask[su] == 0
+    return 0
+  end
+
+  pairs = StaticArray[GpQueryResultPair, 32].zero()
+  first_q = slot * gp_slots_per_frame_const
+  q_count = gp_slots_per_frame_const
+  flags = gp_vk_query_result_64_bit | gp_vk_query_result_with_avail_bit
+  data_bytes = (q_count.to_usize) * sizeof[GpQueryResultPair]()
+  stride = sizeof[GpQueryResultPair]().to_u64
+
+  fp_get = bitcast[GpPfnGetQueryPoolResults](get_opt)
+  # Non-blocking readback (no VK_QUERY_RESULT_WAIT_BIT).
+  rc = fp_get(p.device, p.query_pool, first_q, q_count, data_bytes, bitcast[Ptr[Void]](&pairs[0]), stride, flags)
+  if rc != gp_vk_success and rc != gp_vk_not_ready
+    return 0
+  end
+  gp_resolve_slot_pairs(p, slot, &pairs[0], q_count)
+end
+
+@[nogc]
+def gp_begin_frame(p: Ptr[GpuProfiler], cmd: U64) -> Bool
+  if p.enabled == 0
+    return false
+  end
+  slot = (p.frame_seq % p.ring_depth.to_u64).to_u32
+  su = slot.to_usize
+
+  # Read back frame (frame_seq - ring_depth) before reusing this ring slot.
+  if p.query_pool != 0 and p.slot_submitted[su] != 0
+    _ = gp_resolve_active_slot_vulkan(p, slot)
+  end
+
+  if p.query_pool != 0 and p.pfn_cmd_reset_query_pool != nil and cmd != 0
+    fp_reset = bitcast[GpPfnCmdResetQueryPool](p.pfn_cmd_reset_query_pool)
+    fp_reset(cmd, p.query_pool, slot * gp_slots_per_frame_const, gp_slots_per_frame_const)
+  end
+
+  p.active_slot = slot
+  p.slot_submitted[su] = 0
+  p.slot_begin_mask[su] = 0
+  p.slot_mask[su] = 0
+  p.in_frame = 1
+  true
+end
+
+@[nogc]
+def gp_begin_pass_stage(p: Ptr[GpuProfiler], cmd: U64, pass_id: U32, pipeline_stage: U32) -> Void
+  if p.enabled == 0 or p.in_frame == 0 or pass_id >= gp_max_passes_const
+    return
+  end
+  su = p.active_slot.to_usize
+  q_idx = p.active_slot * gp_slots_per_frame_const + pass_id * 2
+  if p.query_pool != 0 and p.pfn_cmd_write_timestamp != nil and cmd != 0
+    fp_ts = bitcast[GpPfnCmdWriteTimestamp](p.pfn_cmd_write_timestamp)
+    fp_ts(cmd, pipeline_stage, p.query_pool, q_idx)
+  end
+  bit: U32 = 1 << pass_id
+  p.slot_begin_mask[su] = p.slot_begin_mask[su] | bit
+end
+
+@[nogc]
+def gp_begin_pass(p: Ptr[GpuProfiler], cmd: U64, pass_id: U32) -> Void
+  gp_begin_pass_stage(p, cmd, pass_id, gp_vk_stage_top_of_pipe_bit)
+end
+
+@[nogc]
+def gp_end_pass_stage(p: Ptr[GpuProfiler], cmd: U64, pass_id: U32, pipeline_stage: U32) -> Void
+  if p.enabled == 0 or p.in_frame == 0 or pass_id >= gp_max_passes_const
+    return
+  end
+  su = p.active_slot.to_usize
+  bit: U32 = 1 << pass_id
+  if (p.slot_begin_mask[su] & bit) == 0
+    return
+  end
+  q_idx = p.active_slot * gp_slots_per_frame_const + pass_id * 2 + 1
+  if p.query_pool != 0 and p.pfn_cmd_write_timestamp != nil and cmd != 0
+    fp_ts = bitcast[GpPfnCmdWriteTimestamp](p.pfn_cmd_write_timestamp)
+    fp_ts(cmd, pipeline_stage, p.query_pool, q_idx)
+  end
+  p.slot_mask[su] = p.slot_mask[su] | bit
+end
+
+@[nogc]
+def gp_end_pass(p: Ptr[GpuProfiler], cmd: U64, pass_id: U32) -> Void
+  gp_end_pass_stage(p, cmd, pass_id, gp_vk_stage_bottom_of_pipe_bit)
+end
+
+@[nogc]
+def gp_end_frame(p: Ptr[GpuProfiler]) -> Void
+  if p.enabled == 0 or p.in_frame == 0
+    return
+  end
+  su = p.active_slot.to_usize
+  p.slot_submitted[su] = 1
+  p.in_frame = 0
+  p.frame_seq += 1
+end
+
+@[nogc]
+def gp_get_pass_stats(p: Ptr[GpuProfiler], pass_id: U32, out_stats: Ptr[GpuPassStats]) -> Bool
+  if pass_id >= gp_max_passes_const
+    return false
+  end
+  src = &p.stats[pass_id.to_usize]
+  out_stats.last_ms = src.last_ms
+  out_stats.avg_ms = src.avg_ms
+  out_stats.p99_ms = src.p99_ms
+  out_stats.max_ms = src.max_ms
+  out_stats.samples = src.samples
+  out_stats.hist_pos = src.hist_pos
+  out_stats.hist_count = src.hist_count
+  i: Usize = 0
+  while i < gp_history_len_const.to_usize
+    out_stats.hist[i] = src.hist[i]
+    i += 1
+  end
+  true
+end
+
+# ── Zero-libc Telemetry Formatting ────────────────────────────────────────────
+@[nogc]
+priv def gp_buf_push_ch(dst: Ptr[U8], cap: Usize, io_len: Ptr[Usize], ch: U8) -> Void
+  cur = io_len[0]
+  if cur + 1 >= cap return end
+  dst[cur] = ch
+  io_len[0] = cur + 1
+  dst[cur + 1] = 0
+end
+
+@[nogc]
+priv def gp_buf_push_str(dst: Ptr[U8], cap: Usize, io_len: Ptr[Usize], s: Ptr[U8]) -> Void
+  i: Usize = 0
+  while s[i] != 0 and io_len[0] + 1 < cap
+    dst[io_len[0]] = s[i]
+    io_len[0] = io_len[0] + 1
+    i += 1
+  end
+  if cap > 0
+    dst[io_len[0]] = 0
+  end
+end
+
+@[nogc]
+priv def gp_buf_push_u64(dst: Ptr[U8], cap: Usize, io_len: Ptr[Usize], v_in: U64) -> Void
+  if v_in == 0
+    gp_buf_push_ch(dst, cap, io_len, 48)
+    return
+  end
+  digits = StaticArray[U8, 24].zero()
+  n: Usize = 0
+  v = v_in
+  while v > 0 and n < 24
+    d = (v % 10).to_u8
+    digits[n] = 48 + d
+    v = v / 10
+    n += 1
+  end
+  while n > 0
+    n -= 1
+    gp_buf_push_ch(dst, cap, io_len, digits[n])
+  end
+end
+
+@[nogc]
+priv def gp_buf_push_ms2(dst: Ptr[U8], cap: Usize, io_len: Ptr[Usize], val_in: F32) -> Void
+  val = val_in
+  if !(val >= 0.0) val = 0.0 end
+  if val > 999999.0 val = 999999.0 end
+  scaled = (val.to_f64 * 100.0 + 0.5).to_u64
+  whole = scaled / 100
+  frac = scaled % 100
+  gp_buf_push_u64(dst, cap, io_len, whole)
+  gp_buf_push_ch(dst, cap, io_len, 46)
+  gp_buf_push_ch(dst, cap, io_len, 48 + (frac / 10).to_u8)
+  gp_buf_push_ch(dst, cap, io_len, 48 + (frac % 10).to_u8)
+end
+
+@[nogc]
+def gp_format_summary(p: Ptr[GpuProfiler], dst_opt: Ptr[U8]?, cap: Usize) -> Usize
+  if dst_opt == nil or cap == 0
+    return 0
+  end
+  dst: Ptr[U8] = dst_opt
+  dst[0] = 0
+  len: Usize = 0
+  if p.enabled == 0
+    gp_buf_push_str(dst, cap, &len, "GPU: disabled (timestamps unsupported)")
+    return len
+  end
+
+  gp_buf_push_str(dst, cap, &len, "GPU[f=")
+  gp_buf_push_u64(dst, cap, &len, p.resolved_frames)
+  gp_buf_push_str(dst, cap, &len, " tot=")
+  gp_buf_push_ms2(dst, cap, &len, p.total_stats.last_ms)
+  gp_buf_push_str(dst, cap, &len, "ms p99=")
+  gp_buf_push_ms2(dst, cap, &len, p.total_stats.p99_ms)
+  gp_buf_push_str(dst, cap, &len, "ms]:")
+
+  any_pass = false
+  pass_id: U32 = 0
+  while pass_id < gp_max_passes_const
+    st = &p.stats[pass_id.to_usize]
+    if st.samples > 0
+      any_pass = true
+      gp_buf_push_ch(dst, cap, &len, 32)
+      gp_buf_push_str(dst, cap, &len, gp_pass_name(pass_id))
+      gp_buf_push_ch(dst, cap, &len, 61)
+      gp_buf_push_ms2(dst, cap, &len, st.last_ms)
+    end
+    pass_id += 1
+  end
+  if !any_pass
+    gp_buf_push_str(dst, cap, &len, " warming")
+  end
+  len
+end
+
+@[nogc]
+def gp_format_pass_detail(p: Ptr[GpuProfiler], pass_id: U32, dst_opt: Ptr[U8]?, cap: Usize) -> Usize
+  if dst_opt == nil or cap == 0 or pass_id >= gp_max_passes_const
+    return 0
+  end
+  dst: Ptr[U8] = dst_opt
+  dst[0] = 0
+  len: Usize = 0
+  st = &p.stats[pass_id.to_usize]
+  gp_buf_push_str(dst, cap, &len, gp_pass_name(pass_id))
+  gp_buf_push_str(dst, cap, &len, ": last=")
+  gp_buf_push_ms2(dst, cap, &len, st.last_ms)
+  gp_buf_push_str(dst, cap, &len, " avg=")
+  gp_buf_push_ms2(dst, cap, &len, st.avg_ms)
+  gp_buf_push_str(dst, cap, &len, " p99=")
+  gp_buf_push_ms2(dst, cap, &len, st.p99_ms)
+  gp_buf_push_str(dst, cap, &len, " max=")
+  gp_buf_push_ms2(dst, cap, &len, st.max_ms)
+  gp_buf_push_str(dst, cap, &len, " ms (n=")
+  gp_buf_push_u64(dst, cap, &len, st.samples)
+  gp_buf_push_ch(dst, cap, &len, 41)
+  len
+end

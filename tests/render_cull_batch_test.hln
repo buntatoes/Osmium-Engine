@@ -1,0 +1,739 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit, property, CSM cache, and 1,793-entity scene-layout batching tests for
+# native/h_engine/render_cull_batch.hln.
+
+import "std/test" as t
+import "math_3d" as m3d
+import "render_cull_batch" as rcb
+
+extern "C" def rcb_t_malloc(sz: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def rcb_t_free(p: Ptr[U8]?) -> Void = "free"
+extern "C" def rcb_t_printf(fmt: Ptr[U8], a: U32, b: U32, c: U32, d: U32) -> I32 = "printf"
+extern "C" def rcb_t_printf_f(fmt: Ptr[U8], a: U32, b: U32, c: F64) -> I32 = "printf"
+extern "C" def rcb_t_printf_csm(fmt: Ptr[U8], c: U32, vis: U32, batches: U32, hits: U32, misses: U32) -> I32 = "printf"
+
+const test_pi: F32 = 3.14159265359.to_f32
+
+def deg_to_rad(d: F32) -> F32
+  d * (test_pi / 180.0.to_f32)
+end
+
+def fabs_f(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+def rng_next(state: Ptr[U64]) -> U64
+  x = state.*
+  x = x ^ (x << 13)
+  x = x ^ (x >> 7)
+  x = x ^ (x << 17)
+  state.* = x
+  x
+end
+
+def rng_f32(state: Ptr[U64], lo: F32, hi: F32) -> F32
+  v = (rng_next(state) & 0xFFFFFF).to_f32 / 16777215.0.to_f32
+  lo + (hi - lo) * v
+end
+
+def build_cam_vp(yaw_rad: F32, pitch_rad: F32, fov_deg: F32, aspect: F32, near_z: F32, far_z: F32, out_vp: Ptr[m3d.OsmiumMat4]) -> Void
+  fwd = m3d.osm_camera3d_forward(yaw_rad, pitch_rad)
+  eye = m3d.OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  up = m3d.OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  view = m3d.OsmiumMat4.zero()
+  m3d.osmium_h_mat4_look_at(&eye, &fwd, &up, &view)
+  proj = m3d.OsmiumMat4.zero()
+  m3d.osmium_h_mat4_perspective_vk(deg_to_rad(fov_deg), aspect, near_z, far_z, &proj)
+  m3d.osm_mat4_mul(&proj, &view, out_vp)
+end
+
+def mat4_mul_vec4(m: Ptr[m3d.OsmiumMat4], x: F32, y: F32, z: F32, w: F32) -> m3d.OsmiumVec4
+  m3d.OsmiumVec4 {
+    x: m.m[0] * x + m.m[4] * y + m.m[8] * z + m.m[12] * w,
+    y: m.m[1] * x + m.m[5] * y + m.m[9] * z + m.m[13] * w,
+    z: m.m[2] * x + m.m[6] * y + m.m[10] * z + m.m[14] * w,
+    w: m.m[3] * x + m.m[7] * y + m.m[11] * z + m.m[15] * w
+  }
+end
+
+def point_in_vk_clip(vp: Ptr[m3d.OsmiumMat4], p: m3d.OsmiumVec3) -> Bool
+  c = mat4_mul_vec4(vp, p.x, p.y, p.z, 1.0.to_f32)
+  if c.w <= 0.00001.to_f32 return false end
+  eps: F32 = 0.0001.to_f32
+  c.x >= -(c.w + eps) and c.x <= (c.w + eps) and c.y >= -(c.w + eps) and c.y <= (c.w + eps) and c.z >= -eps and c.z <= (c.w + eps)
+end
+
+def make_aabb(cx: F32, cy: F32, cz: F32, hx: F32, hy: F32, hz: F32) -> rcb.RcbAabb
+  rcb.RcbAabb {
+    min_pt: m3d.OsmiumVec3 { x: cx - hx, y: cy - hy, z: cz - hz },
+    max_pt: m3d.OsmiumVec3 { x: cx + hx, y: cy + hy, z: cz + hz }
+  }
+end
+
+def check_frustum_normalized(f: Ptr[rcb.RcbFrustum]) -> Bool
+  i: Usize = 0
+  while i < 6
+    p = f.planes[i]
+    len = m3d.osm_sqrtf(p.nx * p.nx + p.ny * p.ny + p.nz * p.nz)
+    if fabs_f(len - 1.0.to_f32) > 0.0005.to_f32
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def make_scene_camera() -> m3d.OsmiumCamera3D
+  m3d.OsmiumCamera3D {
+    position: m3d.OsmiumVec3d { x: -26.0, y: 1.85, z: -33.2 },
+    orbit_target: m3d.OsmiumVec3d { x: -10.0, y: 1.2, z: -2.0 },
+    yaw_rad: deg_to_rad(148.0.to_f32),
+    pitch_rad: deg_to_rad(-4.5.to_f32),
+    fov_y_deg: 75.0.to_f32,
+    near_z: 0.08.to_f32,
+    far_z: 520.0.to_f32,
+    orbit_distance: 1.0.to_f32,
+    exposure: 1.04.to_f32,
+    fog_start: 18.0.to_f32,
+    fog_density: 0.0046.to_f32,
+    spring_arm_radius: 0.25.to_f32,
+    mode: 0,
+    sky_zenith: m3d.OsmiumColorRgba8 { r: 122, g: 138, b: 150, a: 255 },
+    sky_horizon: m3d.OsmiumColorRgba8 { r: 174, g: 184, b: 188, a: 255 },
+    fog_color: m3d.OsmiumColorRgba8 { r: 138, g: 150, b: 158, a: 255 }
+  }
+end
+
+def scene_mesh_count(idx: U32) -> U32
+  if idx == 0 return 694 end
+  if idx == 1 return 98 end
+  if idx == 2 return 79 end
+  if idx == 3 return 46 end
+  if idx == 4 return 32 end
+  if idx == 5 return 31 end
+  if idx == 6 return 29 end
+  if idx == 7 return 25 end
+  if idx == 8 return 24 end
+  if idx == 9 return 23 end
+  if idx == 10 return 22 end
+  if idx == 11 return 21 end
+  if idx == 12 return 19 end
+  if idx == 13 return 16 end
+  if idx == 14 return 15 end
+  if idx < 40 return 7 end
+  if idx < 64 return 5 end
+  if idx < 79 return 4 end
+  if idx < 84 return 3 end
+  0
+end
+
+def test_vulkan_frustum_planes_and_depth_bounds() -> Void
+  vp = m3d.OsmiumMat4.zero()
+  build_cam_vp(0.0.to_f32, 0.0.to_f32, 75.0.to_f32, 16.0.to_f32 / 9.0.to_f32, 0.08.to_f32, 520.0.to_f32, &vp)
+  fr = rcb.RcbFrustum.zero()
+  rcb.rcb_extract_frustum_vk(&vp, &fr)
+
+  t.assert(check_frustum_normalized(&fr), "perspective frustum planes must be unit length")
+  t.assert(rcb.rcb_test_sphere(&fr, m3d.OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 2.0.to_f32 }, 1.0.to_f32) == rcb.rcb_cull_outside(), "sphere behind camera must cull")
+  t.assert(rcb.rcb_test_sphere(&fr, m3d.OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -0.02.to_f32 }, 0.03.to_f32) == rcb.rcb_cull_outside(), "sphere before Vulkan near=0 must cull")
+  t.assert(rcb.rcb_test_sphere(&fr, m3d.OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -0.08.to_f32 }, 0.05.to_f32) == rcb.rcb_cull_intersect(), "sphere straddling near plane must intersect")
+
+  b_in = make_aabb(0.0.to_f32, 0.0.to_f32, -25.0.to_f32, 1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  t.assert(rcb.rcb_test_aabb(&fr, b_in.min_pt, b_in.max_pt) == rcb.rcb_cull_inside(), "centered box inside frustum must classify INSIDE")
+
+  b_far_hit = make_aabb(0.0.to_f32, 0.0.to_f32, -520.0.to_f32, 1.0.to_f32, 1.0.to_f32, 2.0.to_f32)
+  b_far_out = make_aabb(0.0.to_f32, 0.0.to_f32, -525.0.to_f32, 1.0.to_f32, 1.0.to_f32, 2.0.to_f32)
+  t.assert(rcb.rcb_test_aabb(&fr, b_far_hit.min_pt, b_far_hit.max_pt) == rcb.rcb_cull_intersect(), "box straddling Vulkan far=1 must intersect")
+  t.assert(rcb.rcb_test_aabb(&fr, b_far_out.min_pt, b_far_out.max_pt) == rcb.rcb_cull_outside(), "box beyond Vulkan far=1 must cull")
+
+  b_left = make_aabb(-20.0.to_f32, 0.0.to_f32, -10.0.to_f32, 1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  b_right = make_aabb(20.0.to_f32, 0.0.to_f32, -10.0.to_f32, 1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  b_up = make_aabb(0.0.to_f32, 15.0.to_f32, -10.0.to_f32, 1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  b_down = make_aabb(0.0.to_f32, -15.0.to_f32, -10.0.to_f32, 1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  b_up_in = make_aabb(0.0.to_f32, 7.0.to_f32, -10.0.to_f32, 0.5.to_f32, 0.5.to_f32, 0.5.to_f32)
+  b_down_in = make_aabb(0.0.to_f32, -7.0.to_f32, -10.0.to_f32, 0.5.to_f32, 0.5.to_f32, 0.5.to_f32)
+  t.assert(rcb.rcb_test_aabb(&fr, b_left.min_pt, b_left.max_pt) == rcb.rcb_cull_outside(), "left box must cull")
+  t.assert(rcb.rcb_test_aabb(&fr, b_right.min_pt, b_right.max_pt) == rcb.rcb_cull_outside(), "right box must cull")
+  t.assert(rcb.rcb_test_aabb(&fr, b_up.min_pt, b_up.max_pt) == rcb.rcb_cull_outside(), "top box must cull")
+  t.assert(rcb.rcb_test_aabb(&fr, b_down.min_pt, b_down.max_pt) == rcb.rcb_cull_outside(), "bottom box must cull")
+  t.assert(rcb.rcb_test_aabb(&fr, b_up_in.min_pt, b_up_in.max_pt) != rcb.rcb_cull_outside(), "upper inside box must pass (Y-flip symmetry)")
+  t.assert(rcb.rcb_test_aabb(&fr, b_down_in.min_pt, b_down_in.max_pt) != rcb.rcb_cull_outside(), "lower inside box must pass (Y-flip symmetry)")
+
+  # Orthographic Vulkan [0, 1] matrix (matches CSM shadow maps)
+  ortho = m3d.OsmiumMat4.zero()
+  m3d.osmium_h_mat4_ortho_vk(-20.0.to_f32, 20.0.to_f32, -20.0.to_f32, 20.0.to_f32, 1.0.to_f32, 100.0.to_f32, &ortho)
+  ofr = rcb.RcbFrustum.zero()
+  rcb.rcb_extract_frustum_vk(&ortho, &ofr)
+  t.assert(check_frustum_normalized(&ofr), "ortho frustum planes must be unit length")
+  ob_in = make_aabb(0.0.to_f32, 0.0.to_f32, -50.0.to_f32, 2.0.to_f32, 2.0.to_f32, 2.0.to_f32)
+  ob_near_out = make_aabb(0.0.to_f32, 0.0.to_f32, -0.2.to_f32, 0.4.to_f32, 0.4.to_f32, 0.4.to_f32)
+  ob_far_out = make_aabb(0.0.to_f32, 0.0.to_f32, -105.0.to_f32, 2.0.to_f32, 2.0.to_f32, 2.0.to_f32)
+  ob_side_out = make_aabb(25.0.to_f32, 0.0.to_f32, -50.0.to_f32, 2.0.to_f32, 2.0.to_f32, 2.0.to_f32)
+  t.assert(rcb.rcb_test_aabb(&ofr, ob_in.min_pt, ob_in.max_pt) == rcb.rcb_cull_inside(), "ortho center box must be INSIDE")
+  t.assert(rcb.rcb_test_aabb(&ofr, ob_near_out.min_pt, ob_near_out.max_pt) == rcb.rcb_cull_outside(), "ortho near-out box must cull")
+  t.assert(rcb.rcb_test_aabb(&ofr, ob_far_out.min_pt, ob_far_out.max_pt) == rcb.rcb_cull_outside(), "ortho far-out box must cull")
+  t.assert(rcb.rcb_test_aabb(&ofr, ob_side_out.min_pt, ob_side_out.max_pt) == rcb.rcb_cull_outside(), "ortho side-out box must cull")
+
+  # Degenerate zero matrix produces neutral planes (fail-safe visible)
+  zero_m = m3d.OsmiumMat4.zero()
+  zfr = rcb.RcbFrustum.zero()
+  rcb.rcb_extract_frustum_vk(&zero_m, &zfr)
+  t.assert(rcb.rcb_test_aabb(&zfr, b_left.min_pt, b_left.max_pt) != rcb.rcb_cull_outside(), "degenerate zero VP must fail-safe visible")
+end
+
+def test_zero_false_negatives_rotated_straddling_boxes() -> Void
+  vp = m3d.OsmiumMat4.zero()
+  fr = rcb.RcbFrustum.zero()
+  seed: U64 = 0xC0FFEE123456789A
+  false_negatives: U32 = 0
+  obb_vs_mat4_mismatch: U32 = 0
+  obb_tighter_hits: U32 = 0
+  aabb_vis_count: U32 = 0
+  obb_vis_count: U32 = 0
+
+  trial: U32 = 0
+  while trial < 4000
+    yaw = rng_f32(&seed, -test_pi, test_pi)
+    pitch = rng_f32(&seed, -1.0.to_f32, 1.0.to_f32)
+    if (trial % 40) == 0
+      build_cam_vp(yaw, pitch, 75.0.to_f32, 16.0.to_f32 / 9.0.to_f32, 0.08.to_f32, 180.0.to_f32, &vp)
+      rcb.rcb_extract_frustum_vk(&vp, &fr)
+    end
+
+    pos = m3d.OsmiumVec3 {
+      x: rng_f32(&seed, -80.0.to_f32, 80.0.to_f32),
+      y: rng_f32(&seed, -40.0.to_f32, 40.0.to_f32),
+      z: rng_f32(&seed, -80.0.to_f32, 80.0.to_f32)
+    }
+    rot = m3d.OsmiumQuat.zero()
+    m3d.osmium_h_quat_from_euler(
+      rng_f32(&seed, -test_pi, test_pi),
+      rng_f32(&seed, -test_pi, test_pi),
+      rng_f32(&seed, -test_pi, test_pi),
+      &rot
+    )
+    scl = m3d.OsmiumVec3 {
+      x: rng_f32(&seed, -6.0.to_f32, 6.0.to_f32),
+      y: rng_f32(&seed, 0.2.to_f32, 8.0.to_f32),
+      z: rng_f32(&seed, 0.2.to_f32, 12.0.to_f32)
+    }
+    if fabs_f(scl.x) < 0.2.to_f32 scl.x = 0.5.to_f32 end
+
+    lmin = m3d.OsmiumVec3 {
+      x: rng_f32(&seed, -2.5.to_f32, -0.1.to_f32),
+      y: rng_f32(&seed, -2.5.to_f32, -0.1.to_f32),
+      z: rng_f32(&seed, -2.5.to_f32, -0.1.to_f32)
+    }
+    lmax = m3d.OsmiumVec3 {
+      x: rng_f32(&seed, 0.1.to_f32, 2.5.to_f32),
+      y: rng_f32(&seed, 0.1.to_f32, 2.5.to_f32),
+      z: rng_f32(&seed, 0.1.to_f32, 2.5.to_f32)
+    }
+
+    model = m3d.OsmiumMat4.zero()
+    m3d.osm_mat4_trs(pos, rot, scl, &model)
+    waabb = rcb.rcb_local_aabb_to_world_aabb(pos, rot, scl, lmin, lmax)
+
+    r_obb = rcb.rcb_test_obb_world(&fr, pos, rot, scl, lmin, lmax)
+    r_mat = rcb.rcb_test_obb_mat4(&fr, &model, lmin, lmax)
+    r_aabb = rcb.rcb_test_aabb(&fr, waabb.min_pt, waabb.max_pt)
+
+    sc = m3d.OsmiumVec3 {
+      x: (waabb.min_pt.x + waabb.max_pt.x) * 0.5.to_f32,
+      y: (waabb.min_pt.y + waabb.max_pt.y) * 0.5.to_f32,
+      z: (waabb.min_pt.z + waabb.max_pt.z) * 0.5.to_f32
+    }
+    sd = m3d.OsmiumVec3 {
+      x: (waabb.max_pt.x - waabb.min_pt.x) * 0.5.to_f32,
+      y: (waabb.max_pt.y - waabb.min_pt.y) * 0.5.to_f32,
+      z: (waabb.max_pt.z - waabb.min_pt.z) * 0.5.to_f32
+    }
+    sr = m3d.osm_sqrtf(sd.x * sd.x + sd.y * sd.y + sd.z * sd.z)
+    r_sph = rcb.rcb_test_sphere(&fr, sc, sr)
+
+    if (r_obb == rcb.rcb_cull_outside()) != (r_mat == rcb.rcb_cull_outside())
+      obb_vs_mat4_mismatch += 1
+    end
+    if r_aabb != rcb.rcb_cull_outside() aabb_vis_count += 1 end
+    if r_obb != rcb.rcb_cull_outside() obb_vis_count += 1 end
+    if r_aabb != rcb.rcb_cull_outside() and r_obb == rcb.rcb_cull_outside()
+      obb_tighter_hits += 1
+    end
+
+    any_corner_in = false
+    cx_i: U32 = 0
+    while cx_i < 8
+      lx = lmin.x
+      if (cx_i & 1) != 0 lx = lmax.x end
+      ly = lmin.y
+      if (cx_i & 2) != 0 ly = lmax.y end
+      lz = lmin.z
+      if (cx_i & 4) != 0 lz = lmax.z end
+      wc = mat4_mul_vec4(&model, lx, ly, lz, 1.0.to_f32)
+      wp = m3d.OsmiumVec3 { x: wc.x, y: wc.y, z: wc.z }
+      if point_in_vk_clip(&vp, wp)
+        any_corner_in = true
+        break
+      end
+      cx_i += 1
+    end
+
+    if any_corner_in
+      if r_obb == rcb.rcb_cull_outside() or r_mat == rcb.rcb_cull_outside() or r_aabb == rcb.rcb_cull_outside() or r_sph == rcb.rcb_cull_outside()
+        false_negatives += 1
+      end
+    end
+    trial += 1
+  end
+
+  t.assert(false_negatives == 0, "zero false negatives required across 4000 rotated OBB/AABB/sphere tests")
+  t.assert(obb_vs_mat4_mismatch == 0, "rcb_test_obb_world and rcb_test_obb_mat4 must agree on cull outcome")
+  t.assert(obb_vis_count <= aabb_vis_count, "OBB culling must be at least as tight as world AABB culling")
+  _ = rcb_t_printf("[rcb-test] 4000 random rotated boxes: aabb_vis=%u obb_vis=%u obb_extra_culled=%u false_neg=%u\n".cstr, aabb_vis_count, obb_vis_count, obb_tighter_hits, false_negatives)
+end
+
+def test_csm_shadow_cache_cadence_snap_and_invalidation() -> Void
+  cache = rcb.RcbShadowCache.zero()
+  rcb.rcb_shadow_cache_init(&cache, 2048)
+  t.assert(rcb.rcb_shadow_cache_should_render(&cache, 0), "c0 must start dirty")
+  t.assert(rcb.rcb_shadow_cache_should_render(&cache, 3), "c3 must start dirty")
+  t.assert((rcb.rcb_shadow_cache_dirty_reason(&cache, 2) & rcb.rcb_dirty_init()) != 0, "initial dirty reason must include init")
+
+  cam = make_scene_camera()
+  sun_dir = m3d.osm_vec3_normalize(
+    m3d.OsmiumVec3 { x: 0.44.to_f32, y: 0.68.to_f32, z: 0.58.to_f32 },
+    m3d.OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  )
+  csplits: StaticArray[F32, 4] = [170.0.to_f32 * 0.09.to_f32, 170.0.to_f32 * 0.24.to_f32, 170.0.to_f32 * 0.54.to_f32, 170.0.to_f32]
+  cvp = StaticArray[m3d.OsmiumMat4, 4].zero()
+  aspect = 16.0.to_f32 / 9.0.to_f32
+
+  mask0 = rcb.rcb_shadow_cache_update(&cache, &cam, &sun_dir, aspect, 2048, &csplits[0], 0, &cvp[0])
+  t.assert(mask0 == 0xF, "frame 0 must dirty all 4 cascades")
+  ci: U32 = 0
+  while ci < 4
+    rcb.rcb_shadow_cache_mark_rendered(&cache, ci, 0)
+    ci += 1
+  end
+
+  # Run 16 static frames confirming cadence c0=1f, c1=2f, c2=4f, c3=8f
+  renders: StaticArray[U32, 4] = [0, 0, 0, 0]
+  fr_i: U64 = 1
+  while fr_i <= 16
+    _ = rcb.rcb_shadow_cache_update(&cache, &cam, &sun_dir, aspect, 2048, &csplits[0], fr_i, &cvp[0])
+    c_k: U32 = 0
+    while c_k < 4
+      if rcb.rcb_shadow_cache_should_render(&cache, c_k)
+        renders[c_k.to_usize] += 1
+        rcb.rcb_shadow_cache_mark_rendered(&cache, c_k, fr_i)
+      end
+      c_k += 1
+    end
+    fr_i += 1
+  end
+  t.assert(renders[0] == 16, "c0 must render every frame (16/16)")
+  t.assert(renders[1] == 8, "c1 must render every 2 frames (8/16)")
+  t.assert(renders[2] == 4, "c2 must render every 4 frames (4/16)")
+  t.assert(renders[3] == 2, "c3 must render every 8 frames (2/16)")
+
+  # Sub-texel camera nudge keeps c3 clean cache hit & preserves world-space projection
+  probe_world = m3d.OsmiumVec3d { x: -10.0, y: 2.0, z: 10.0 }
+  before_rel = m3d.osm_vec3d_diff_f32(probe_world, cam.position)
+  before_ndc = mat4_mul_vec4(&cvp[3], before_rel.x, before_rel.y, before_rel.z, 1.0.to_f32)
+  anchor_u_before = cache.cascades[3].snap_texel_u
+  anchor_v_before = cache.cascades[3].snap_texel_v
+
+  cam_nudged = cam
+  cam_nudged.position.x = cam.position.x + 0.005
+  cam_nudged.position.z = cam.position.z - 0.005
+  _ = rcb.rcb_shadow_cache_update(&cache, &cam_nudged, &sun_dir, aspect, 2048, &csplits[0], 17, &cvp[0])
+  t.assert(!rcb.rcb_shadow_cache_should_render(&cache, 3), "sub-texel camera nudge must keep c3 cached")
+  t.assert(cache.cascades[3].snap_texel_u == anchor_u_before and cache.cascades[3].snap_texel_v == anchor_v_before, "c3 texel anchor must stay locked")
+  after_rel = m3d.osm_vec3d_diff_f32(probe_world, cam_nudged.position)
+  after_ndc = mat4_mul_vec4(&cvp[3], after_rel.x, after_rel.y, after_rel.z, 1.0.to_f32)
+  t.assert(fabs_f(before_ndc.x - after_ndc.x) < 0.0005.to_f32 and fabs_f(before_ndc.y - after_ndc.y) < 0.0005.to_f32, "cached world-space shadow projection must not swim under sub-texel motion")
+
+  # Tiny sun shift (< epsilon) keeps anchored snap basis -> clean cache hit!
+  sun_tiny = m3d.osm_vec3_normalize(
+    m3d.OsmiumVec3 { x: sun_dir.x + 0.0005.to_f32, y: sun_dir.y, z: sun_dir.z },
+    sun_dir
+  )
+  _ = rcb.rcb_shadow_cache_update(&cache, &cam, &sun_tiny, aspect, 2048, &csplits[0], 17, &cvp[0])
+  t.assert((rcb.rcb_shadow_cache_dirty_reason(&cache, 3) & rcb.rcb_dirty_sun_shift()) == 0, "sub-epsilon sun shift must not trigger sun dirty flag")
+  t.assert(!rcb.rcb_shadow_cache_should_render(&cache, 3), "sub-epsilon sun shift must preserve clean c3 cache hit")
+
+  # Distant mover outside shadow frustum causes zero invalidation
+  hits_before = cache.cascades[3].hit_count
+  miss_before = cache.cascades[3].miss_count
+  far_mask = rcb.rcb_shadow_cache_notify_mover_world(
+    &cache, cam.position,
+    m3d.OsmiumVec3d { x: 4000.0, y: 0.0, z: 4000.0 },
+    m3d.OsmiumVec3d { x: 4002.0, y: 2.0, z: 4002.0 }
+  )
+  t.assert(far_mask == 0, "mover outside shadow frustum must not invalidate any cascade")
+  t.assert(!rcb.rcb_shadow_cache_should_render(&cache, 3), "c3 must stay clean after distant mover")
+
+  # Dynamic mover overlapping c3 invalidates it and flips hit->miss telemetry
+  fwd_cam = m3d.osm_camera3d_forward(cam.yaw_rad, cam.pitch_rad)
+  mover_c = m3d.OsmiumVec3d {
+    x: cam.position.x + fwd_cam.x.to_f64 * 4.0,
+    y: cam.position.y,
+    z: cam.position.z + fwd_cam.z.to_f64 * 4.0
+  }
+  hit_mask = rcb.rcb_shadow_cache_notify_mover_world(
+    &cache, cam.position,
+    m3d.OsmiumVec3d { x: mover_c.x - 1.0, y: mover_c.y - 1.0, z: mover_c.z - 1.0 },
+    m3d.OsmiumVec3d { x: mover_c.x + 1.0, y: mover_c.y + 1.0, z: mover_c.z + 1.0 }
+  )
+  t.assert((hit_mask & 0xF) != 0, "mover in front of camera must invalidate overlapping cascade(s)")
+  t.assert((rcb.rcb_shadow_cache_dirty_reason(&cache, 3) & rcb.rcb_dirty_dynamic_mover()) != 0, "c3 must report dynamic mover dirty reason")
+  t.assert(cache.cascades[3].hit_count == hits_before - 1 and cache.cascades[3].miss_count == miss_before + 1, "hit/miss telemetry must update on mover invalidation")
+
+  # ToD sun scrub > epsilon invalidates all 4 cascades immediately
+  ci = 0
+  while ci < 4
+    rcb.rcb_shadow_cache_mark_rendered(&cache, ci, 17)
+    ci += 1
+  end
+  sun_tod = m3d.osm_vec3_normalize(
+    m3d.OsmiumVec3 { x: sun_dir.x + 0.05.to_f32, y: sun_dir.y - 0.03.to_f32, z: sun_dir.z },
+    sun_dir
+  )
+  mask_tod = rcb.rcb_shadow_cache_update(&cache, &cam, &sun_tod, aspect, 2048, &csplits[0], 18, &cvp[0])
+  t.assert(mask_tod == 0xF, "ToD sun shift > epsilon must dirty all 4 cascades")
+  t.assert((rcb.rcb_shadow_cache_dirty_reason(&cache, 3) & rcb.rcb_dirty_sun_shift()) != 0, "c3 must flag rcb_dirty_sun_shift")
+  t.assert(cache.cascades[3].dirty_static != 0, "c3 must flag dirty_static on sun shift")
+
+  # Large camera jump invalidates camera snap
+  ci = 0
+  while ci < 4
+    rcb.rcb_shadow_cache_mark_rendered(&cache, ci, 18)
+    ci += 1
+  end
+  cam_jump = cam
+  cam_jump.position.x = cam.position.x + 25.0
+  _ = rcb.rcb_shadow_cache_update(&cache, &cam_jump, &sun_tod, aspect, 2048, &csplits[0], 19, &cvp[0])
+  t.assert((rcb.rcb_shadow_cache_dirty_reason(&cache, 3) & rcb.rcb_dirty_camera_snap()) != 0, "large camera jump must flag camera snap dirty")
+
+  # Resolution change invalidates with rcb_dirty_resolution
+  ci = 0
+  while ci < 4
+    rcb.rcb_shadow_cache_mark_rendered(&cache, ci, 19)
+    ci += 1
+  end
+  _ = rcb.rcb_shadow_cache_update(&cache, &cam_jump, &sun_tod, aspect, 1024, &csplits[0], 20, &cvp[0])
+  t.assert((rcb.rcb_shadow_cache_dirty_reason(&cache, 2) & rcb.rcb_dirty_resolution()) != 0, "resolution change must flag rcb_dirty_resolution")
+end
+
+def test_sort_keys_stability_and_batch_collision_safety() -> Void
+  mk_a = rcb.rcb_hash_material_key(10, 11, 12, 0)
+  mk_b = rcb.rcb_hash_material_key(20, 21, 22, 0)
+  mk_col1: U64 = 0x0000000100000001
+  mk_col2: U64 = 0x0000000200000002
+  k_op0 = rcb.rcb_make_sort_key(rcb.rcb_pass_opaque(), 0, mk_a, 3, 100)
+  k_op1 = rcb.rcb_make_sort_key(rcb.rcb_pass_opaque(), 0, mk_a, 3, 500)
+  k_op2 = rcb.rcb_make_sort_key(rcb.rcb_pass_opaque(), 1, mk_a, 3, 10)
+  k_tr_far = rcb.rcb_make_sort_key_transparent(rcb.rcb_pass_transparent(), 0, mk_a, 1, 900)
+  k_tr_near = rcb.rcb_make_sort_key_transparent(rcb.rcb_pass_transparent(), 0, mk_a, 1, 100)
+  t.assert(k_op0 < k_op1, "front-to-back tiebreak for same opaque mesh+mat")
+  t.assert(k_op1 < k_op2, "pipeline_id must outrank mesh/material/depth")
+  t.assert(k_op2 < k_tr_far, "opaque pass must precede transparent pass")
+  t.assert(k_tr_far < k_tr_near, "transparent keys must sort strictly back-to-front")
+
+  sk_a = rcb.rcb_make_shadow_sort_key(0, mk_a, 7)
+  sk_b = rcb.rcb_make_shadow_sort_key(0, mk_b, 7)
+  sk_m = rcb.rcb_make_shadow_sort_key(1, mk_a, 7)
+  t.assert(sk_a == sk_b, "opaque shadow sort key must ignore material so same mesh coalesces")
+  t.assert(sk_a < sk_m, "alpha-mask shadow casters must sort after opaque casters")
+
+  raw_items = rcb_t_malloc(8 * sizeof[rcb.RcbDrawItem]())
+  raw_batches = rcb_t_malloc(8 * sizeof[rcb.RcbInstanceBatch]())
+  raw_ord = rcb_t_malloc(8 * 4)
+  t.assert(raw_items != nil and raw_batches != nil and raw_ord != nil, "small test alloc")
+  sit = bitcast[Ptr[rcb.RcbDrawItem]](raw_items)
+  sba = bitcast[Ptr[rcb.RcbInstanceBatch]](raw_batches)
+  sord = bitcast[Ptr[U32]](raw_ord)
+  sit[0] = rcb.RcbDrawItem { sort_key: rcb.rcb_make_sort_key(0, 0, mk_col1, 5, 10), mat_key: mk_col1, mesh_id: 5, obj_idx: 100, pipeline_id: 0, pass_bucket: 0, flags: 1 }
+  sit[1] = rcb.RcbDrawItem { sort_key: rcb.rcb_make_sort_key(0, 0, mk_col2, 5, 10), mat_key: mk_col2, mesh_id: 5, obj_idx: 101, pipeline_id: 0, pass_bucket: 0, flags: 1 }
+  sit[2] = rcb.RcbDrawItem { sort_key: rcb.rcb_make_sort_key(0, 0, mk_col1, 5, 20), mat_key: mk_col1, mesh_id: 5, obj_idx: 102, pipeline_id: 0, pass_bucket: 0, flags: 1 | rcb.rcb_draw_flag_no_instance() }
+  sit[3] = rcb.RcbDrawItem { sort_key: rcb.rcb_make_sort_key(0, 0, mk_a, 2, 10), mat_key: mk_a, mesh_id: 2, obj_idx: 103, pipeline_id: 0, pass_bucket: 0, flags: 0 }
+  sit[4] = rcb.RcbDrawItem { sort_key: rcb.rcb_make_sort_key(0, 0, mk_a, 2, 15), mat_key: mk_a, mesh_id: 2, obj_idx: 104, pipeline_id: 0, pass_bucket: 0, flags: rcb.rcb_draw_flag_cast_shadows() }
+  sit[5] = rcb.RcbDrawItem { sort_key: rcb.rcb_make_sort_key(0, 0, mk_a, 2, 20), mat_key: mk_a, mesh_id: 2, obj_idx: 105, pipeline_id: 0, pass_bucket: 0, flags: rcb.rcb_draw_flag_double_sided() }
+  rcb.rcb_sort_draw_items_insertion(sit, 6)
+  bcnt_s = rcb.rcb_build_instance_batches(sit, 6, sba, 8, sord)
+  t.assert(bcnt_s == 5, "collision + no_instance + double_sided must prevent invalid merging (expected 5 batches)")
+  rcb_t_free(raw_items)
+  rcb_t_free(raw_batches)
+  rcb_t_free(raw_ord)
+
+  # Verify radix sort matches insertion sort stability on 128 items with duplicate keys
+  n_stab: U32 = 128
+  r_a = rcb_t_malloc(n_stab.to_usize * sizeof[rcb.RcbDrawItem]())
+  r_b = rcb_t_malloc(n_stab.to_usize * sizeof[rcb.RcbDrawItem]())
+  r_s = rcb_t_malloc(n_stab.to_usize * sizeof[rcb.RcbDrawItem]())
+  if r_a == nil or r_b == nil or r_s == nil
+    t.assert(false, "stability test alloc failed")
+    return
+  end
+  ia = bitcast[Ptr[rcb.RcbDrawItem]](r_a)
+  ib = bitcast[Ptr[rcb.RcbDrawItem]](r_b)
+  isc = bitcast[Ptr[rcb.RcbDrawItem]](r_s)
+  st_seed: U64 = 0xDEADBEEF12345678
+  si: U32 = 0
+  while si < n_stab
+    k_v = rng_next(&st_seed) & 0xF
+    it = rcb.RcbDrawItem { sort_key: k_v, mat_key: 1, mesh_id: 1, obj_idx: si, pipeline_id: 0, pass_bucket: 0, flags: 0 }
+    ia[si.to_usize] = it
+    ib[si.to_usize] = it
+    si += 1
+  end
+  rcb.rcb_sort_draw_items_radix(ia, isc, n_stab)
+  rcb.rcb_sort_draw_items_insertion(ib, n_stab)
+  si = 0
+  while si < n_stab
+    t.assert(ia[si.to_usize].sort_key == ib[si.to_usize].sort_key and ia[si.to_usize].obj_idx == ib[si.to_usize].obj_idx, "radix sort must match stable insertion sort exactly")
+    si += 1
+  end
+  rcb_t_free(r_a)
+  rcb_t_free(r_b)
+  rcb_t_free(r_s)
+end
+
+def test_synthetic_scene_1793_entity_benchmark() -> Void
+  const total_vis: U32 = 1561
+  cam = make_scene_camera()
+  sun_dir = m3d.osm_vec3_normalize(
+    m3d.OsmiumVec3 { x: 0.44.to_f32, y: 0.68.to_f32, z: 0.58.to_f32 },
+    m3d.OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  )
+  csplits: StaticArray[F32, 4] = [170.0.to_f32 * 0.09.to_f32, 170.0.to_f32 * 0.24.to_f32, 170.0.to_f32 * 0.54.to_f32, 170.0.to_f32]
+  cvp = StaticArray[m3d.OsmiumMat4, 4].zero()
+  aspect = 16.0.to_f32 / 9.0.to_f32
+
+  mem_pos = rcb_t_malloc(total_vis.to_usize * sizeof[m3d.OsmiumVec3]())
+  mem_rot = rcb_t_malloc(total_vis.to_usize * sizeof[m3d.OsmiumQuat]())
+  mem_scl = rcb_t_malloc(total_vis.to_usize * sizeof[m3d.OsmiumVec3]())
+  mem_lmin = rcb_t_malloc(total_vis.to_usize * sizeof[m3d.OsmiumVec3]())
+  mem_lmax = rcb_t_malloc(total_vis.to_usize * sizeof[m3d.OsmiumVec3]())
+  mem_mid = rcb_t_malloc(total_vis.to_usize * 4)
+  mem_mat = rcb_t_malloc(total_vis.to_usize * 8)
+  mem_cs = rcb_t_malloc(total_vis.to_usize)
+  mem_items = rcb_t_malloc(total_vis.to_usize * sizeof[rcb.RcbDrawItem]())
+  mem_scratch = rcb_t_malloc(total_vis.to_usize * sizeof[rcb.RcbDrawItem]())
+  mem_batches = rcb_t_malloc(total_vis.to_usize * sizeof[rcb.RcbInstanceBatch]())
+  mem_order = rcb_t_malloc(total_vis.to_usize * 4)
+  t.assert(mem_pos != nil and mem_items != nil and mem_scratch != nil and mem_batches != nil and mem_order != nil, "bench alloc failed")
+
+  bpos = bitcast[Ptr[m3d.OsmiumVec3]](mem_pos)
+  brot = bitcast[Ptr[m3d.OsmiumQuat]](mem_rot)
+  bscl = bitcast[Ptr[m3d.OsmiumVec3]](mem_scl)
+  blmin = bitcast[Ptr[m3d.OsmiumVec3]](mem_lmin)
+  blmax = bitcast[Ptr[m3d.OsmiumVec3]](mem_lmax)
+  bmid = bitcast[Ptr[U32]](mem_mid)
+  bmat = bitcast[Ptr[U64]](mem_mat)
+  bcs = mem_cs
+  if bcs == nil return end
+  items = bitcast[Ptr[rcb.RcbDrawItem]](mem_items)
+  scratch = bitcast[Ptr[rcb.RcbDrawItem]](mem_scratch)
+  batches = bitcast[Ptr[rcb.RcbInstanceBatch]](mem_batches)
+  order = bitcast[Ptr[U32]](mem_order)
+
+  # Distribute 1,134 shadow casters proportionally across all 84 meshes (skipping large ground slabs)
+  bseed: U64 = 0x517CC1B727220A95
+  ei: U32 = 0
+  mesh_i: U32 = 0
+  cs_placed: U32 = 0
+  while mesh_i < 84 and ei < total_vis
+    mcnt = scene_mesh_count(mesh_i)
+    k_i: U32 = 0
+    while k_i < mcnt and ei < total_vis
+      eu = ei.to_usize
+      tex_variant: U32 = 0
+      if mesh_i == 0
+        tex_variant = k_i % 10
+      elsif mesh_i < 12
+        tex_variant = k_i % 2
+      end
+      bmid[eu] = mesh_i
+      bmat[eu] = rcb.rcb_hash_material_key(mesh_i + 1 + tex_variant * 100, mesh_i + 201, mesh_i + 401, 0)
+      cast_s: U8 = 0
+      is_ground_slab = (mesh_i == 0 and k_i < 24)
+      if !is_ground_slab and cs_placed < 1134
+        rem_slots = total_vis - ei
+        rem_need = 1134 - cs_placed
+        if rem_need >= rem_slots or ((ei * 73 + k_i * 19 + mesh_i * 31) % 100) < 75
+          cast_s = 1
+          cs_placed += 1
+        end
+      end
+      bcs[eu] = cast_s
+
+      wx = rng_f32(&bseed, -70.0.to_f32, 122.0.to_f32)
+      wy = rng_f32(&bseed, -4.0.to_f32, 32.0.to_f32)
+      wz = rng_f32(&bseed, -104.0.to_f32, 150.0.to_f32)
+      if is_ground_slab
+        bscl[eu] = m3d.OsmiumVec3 { x: rng_f32(&bseed, 10.0.to_f32, 40.0.to_f32), y: rng_f32(&bseed, 2.0.to_f32, 18.0.to_f32), z: rng_f32(&bseed, 10.0.to_f32, 40.0.to_f32) }
+      else
+        bscl[eu] = m3d.OsmiumVec3 { x: rng_f32(&bseed, 0.5.to_f32, 2.5.to_f32), y: rng_f32(&bseed, 0.5.to_f32, 3.0.to_f32), z: rng_f32(&bseed, 0.5.to_f32, 2.5.to_f32) }
+      end
+      bpos[eu] = m3d.OsmiumVec3 { x: wx - cam.position.x.to_f32, y: wy - cam.position.y.to_f32, z: wz - cam.position.z.to_f32 }
+      q_e = m3d.OsmiumQuat.zero()
+      m3d.osmium_h_quat_from_euler(0.0.to_f32, rng_f32(&bseed, -test_pi, test_pi), 0.0.to_f32, &q_e)
+      brot[eu] = q_e
+      blmin[eu] = m3d.OsmiumVec3 { x: -0.5.to_f32, y: -0.5.to_f32, z: -0.5.to_f32 }
+      blmax[eu] = m3d.OsmiumVec3 { x: 0.5.to_f32, y: 0.5.to_f32, z: 0.5.to_f32 }
+      ei += 1
+      k_i += 1
+    end
+    mesh_i += 1
+  end
+  while ei < total_vis
+    eu = ei.to_usize
+    bmid[eu] = ei % 84
+    bmat[eu] = rcb.rcb_hash_material_key((ei % 84) + 1, (ei % 84) + 201, (ei % 84) + 401, 0)
+    bcs[eu] = 0
+    if cs_placed < 1134
+      bcs[eu] = 1
+      cs_placed += 1
+    end
+    bpos[eu] = m3d.OsmiumVec3 {
+      x: rng_f32(&bseed, -70.0.to_f32, 122.0.to_f32) - cam.position.x.to_f32,
+      y: rng_f32(&bseed, -4.0.to_f32, 24.0.to_f32) - cam.position.y.to_f32,
+      z: rng_f32(&bseed, -104.0.to_f32, 150.0.to_f32) - cam.position.z.to_f32
+    }
+    brot[eu] = m3d.OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+    bscl[eu] = m3d.OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+    blmin[eu] = m3d.OsmiumVec3 { x: -0.5.to_f32, y: -0.5.to_f32, z: -0.5.to_f32 }
+    blmax[eu] = m3d.OsmiumVec3 { x: 0.5.to_f32, y: 0.5.to_f32, z: 0.5.to_f32 }
+    ei += 1
+  end
+
+  main_vp = m3d.OsmiumMat4.zero()
+  build_cam_vp(cam.yaw_rad, cam.pitch_rad, cam.fov_y_deg, aspect, cam.near_z, cam.far_z, &main_vp)
+  main_fr = rcb.RcbFrustum.zero()
+  rcb.rcb_extract_frustum_vk(&main_vp, &main_fr)
+
+  vis_cnt: U32 = 0
+  bi_i: U32 = 0
+  while bi_i < total_vis
+    bu = bi_i.to_usize
+    if rcb.rcb_test_obb_world(&main_fr, bpos[bu], brot[bu], bscl[bu], blmin[bu], blmax[bu]) != rcb.rcb_cull_outside()
+      d = m3d.osm_sqrtf(bpos[bu].x * bpos[bu].x + bpos[bu].y * bpos[bu].y + bpos[bu].z * bpos[bu].z)
+      dp = rcb.rcb_quantize_depth(d, 520.0.to_f32)
+      fl: U8 = 0
+      if bcs[bu] != 0 fl = rcb.rcb_draw_flag_cast_shadows() end
+      items[vis_cnt.to_usize] = rcb.RcbDrawItem {
+        sort_key: rcb.rcb_make_sort_key(rcb.rcb_pass_opaque(), 0, bmat[bu], bmid[bu], dp),
+        mat_key: bmat[bu],
+        mesh_id: bmid[bu],
+        obj_idx: bi_i,
+        pipeline_id: 0,
+        pass_bucket: rcb.rcb_pass_opaque(),
+        flags: fl
+      }
+      vis_cnt += 1
+    end
+    bi_i += 1
+  end
+
+  rcb.rcb_sort_draw_items_radix(items, scratch, vis_cnt)
+  si_k: U32 = 1
+  while si_k < vis_cnt
+    t.assert(items[(si_k - 1).to_usize].sort_key <= items[si_k.to_usize].sort_key, "radix sort must produce non-decreasing sort keys")
+    si_k += 1
+  end
+  main_batches = rcb.rcb_build_instance_batches(items, vis_cnt, batches, total_vis, order)
+  t.assert(main_batches > 0 and main_batches <= 120, "coalesced main HDR batches must collapse 1561 draws to <= 120")
+
+  sum_inst: U32 = 0
+  seen_raw = rcb_t_malloc(total_vis.to_usize)
+  if seen_raw == nil return end
+  zz: Usize = 0
+  while zz < total_vis.to_usize
+    seen_raw[zz] = 0
+    zz += 1
+  end
+  bk: U32 = 0
+  while bk < main_batches
+    sum_inst += batches[bk.to_usize].instance_count
+    bk += 1
+  end
+  t.assert(sum_inst == vis_cnt, "instance counts across batches must equal visible count")
+  ok_i: U32 = 0
+  while ok_i < vis_cnt
+    oi_v = order[ok_i.to_usize].to_usize
+    t.assert(oi_v < total_vis.to_usize and seen_raw[oi_v] == 0, "out_obj_order must be duplicate-free valid indices")
+    seen_raw[oi_v] = 1
+    ok_i += 1
+  end
+  rcb_t_free(seen_raw)
+
+  bcache = rcb.RcbShadowCache.zero()
+  rcb.rcb_shadow_cache_init(&bcache, 2048)
+  _ = rcb.rcb_shadow_cache_update(&bcache, &cam, &sun_dir, aspect, 2048, &csplits[0], 0, &cvp[0])
+
+  sh_total_cold: U32 = 0
+  sh_per_c: StaticArray[U32, 4] = [0, 0, 0, 0]
+  sc_i: U32 = 0
+  while sc_i < 4
+    c_fr = &bcache.cascades[sc_i.to_usize].frustum
+    c_vis: U32 = 0
+    bi_s: U32 = 0
+    while bi_s < total_vis
+      bu = bi_s.to_usize
+      if bcs[bu] != 0
+        if rcb.rcb_test_obb_world(c_fr, bpos[bu], brot[bu], bscl[bu], blmin[bu], blmax[bu]) != rcb.rcb_cull_outside()
+          items[c_vis.to_usize] = rcb.RcbDrawItem {
+            sort_key: rcb.rcb_make_shadow_sort_key(0, bmat[bu], bmid[bu]),
+            mat_key: bmat[bu],
+            mesh_id: bmid[bu],
+            obj_idx: bi_s,
+            pipeline_id: 0,
+            pass_bucket: rcb.rcb_pass_opaque(),
+            flags: rcb.rcb_draw_flag_cast_shadows()
+          }
+          c_vis += 1
+        end
+      end
+      bi_s += 1
+    end
+    rcb.rcb_sort_draw_items_radix(items, scratch, c_vis)
+    c_batches = rcb.rcb_build_shadow_batches(items, c_vis, batches, total_vis, order)
+    sh_per_c[sc_i.to_usize] = c_batches
+    sh_total_cold += c_batches
+    _ = rcb_t_printf_csm("[rcb-bench] c%u: shadow_vis=%u shadow_batches=%u hits=%u misses=%u\n".cstr, sc_i, c_vis, c_batches, 0, 1)
+    sc_i += 1
+  end
+
+  avg_sh_draws = sh_per_c[0].to_f64 + sh_per_c[1].to_f64 * 0.5 + sh_per_c[2].to_f64 * 0.25 + sh_per_c[3].to_f64 * 0.125
+  raw_mesh_draws: U32 = 4 * cs_placed + total_vis
+  cold_mesh_draws: U32 = sh_total_cold + main_batches
+  steady_mesh_draws: F64 = avg_sh_draws + main_batches.to_f64
+  red_main_pct = (1.0 - main_batches.to_f64 / total_vis.to_f64) * 100.0
+  red_cold_pct = (1.0 - cold_mesh_draws.to_f64 / raw_mesh_draws.to_f64) * 100.0
+  red_steady_pct = (1.0 - steady_mesh_draws / raw_mesh_draws.to_f64) * 100.0
+
+  _ = rcb_t_printf_f("[rcb-bench] casters=%u raw_total=%u main_vis_ratio=%.1f%%\n".cstr, cs_placed, raw_mesh_draws, (vis_cnt.to_f64 / total_vis.to_f64) * 100.0)
+  _ = rcb_t_printf_f("[rcb-bench] main HDR: raw=1561 frustum_vis=%u batches=%u (%.1f%% draw reduction)\n".cstr, vis_cnt, main_batches, red_main_pct)
+  _ = rcb_t_printf_f("[rcb-bench] cold total: sh_cold=%u main=%u (%.1f%% draw reduction)\n".cstr, sh_total_cold, main_batches, red_cold_pct)
+  _ = rcb_t_printf_f("[rcb-bench] steady avg: sh_avg_int=%u main=%u (%.1f%% draw reduction)\n".cstr, avg_sh_draws.to_u32, main_batches, red_steady_pct)
+
+  t.assert(cs_placed == 1134, "benchmark must place exactly 1,134 shadow casters")
+  t.assert(cold_mesh_draws < raw_mesh_draws / 8, "expected >8x draw-call reduction on cold frame")
+  t.assert(steady_mesh_draws < (raw_mesh_draws.to_f64 / 15.0), "expected >15x steady-state mesh draw reduction")
+
+  rcb_t_free(mem_pos)
+  rcb_t_free(mem_rot)
+  rcb_t_free(mem_scl)
+  rcb_t_free(mem_lmin)
+  rcb_t_free(mem_lmax)
+  rcb_t_free(mem_mid)
+  rcb_t_free(mem_mat)
+  rcb_t_free(mem_cs)
+  rcb_t_free(mem_items)
+  rcb_t_free(mem_scratch)
+  rcb_t_free(mem_batches)
+  rcb_t_free(mem_order)
+end

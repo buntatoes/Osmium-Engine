@@ -1,0 +1,429 @@
+# SPDX-License-Identifier: Apache-2.0
+# Unit tests for native/h_engine/gpu_profiler.hln and
+# bilateral_upsample.comp push-constant ABI parity.
+
+import "std/test" as t
+import "gpu_profiler" as gp
+
+extern "C" def gpt_strcmp(a: Ptr[U8], b: Ptr[U8]) -> I32 = "strcmp"
+extern "C" def gpt_strstr(hay: Ptr[U8], needle: Ptr[U8]) -> Ptr[U8]? = "strstr"
+extern "C" def gpt_strlen(s: Ptr[U8]) -> Usize = "strlen"
+
+def assert_near(actual: F64, expected: F64, eps: F64, label: String) -> Void
+  diff = actual - expected
+  if diff < 0.0 diff = -diff end
+  t.assert(diff <= eps, label)
+end
+
+def has_substr(hay: Ptr[U8], needle: Ptr[U8]) -> Bool
+  gpt_strstr(hay, needle) != nil
+end
+
+# ── Mock Vulkan Query Pool Callbacks (for zero-GPU ABI & flag verification) ───
+g_mock_create_fail: U8 = 0
+g_mock_create_query_count: U32 = 0
+g_mock_create_query_type: U32 = 0
+g_mock_create_stype: U32 = 0
+g_mock_destroy_calls: U32 = 0
+g_mock_reset_calls: U32 = 0
+g_mock_last_reset_first: U32 = 0
+g_mock_last_reset_count: U32 = 0
+g_mock_ts_calls: U32 = 0
+g_mock_last_ts_stage: U32 = 0
+g_mock_last_ts_query: U32 = 0
+g_mock_get_calls: U32 = 0
+g_mock_last_get_first: U32 = 0
+g_mock_last_get_count: U32 = 0
+g_mock_last_get_stride: U64 = 0
+g_mock_last_get_flags: U32 = 0
+g_mock_get_rc: I32 = 0
+g_mock_pairs: StaticArray[gp.GpQueryResultPair, 96] = StaticArray[gp.GpQueryResultPair, 96].zero()
+
+def mock_reset_globals() -> Void
+  g_mock_create_fail = 0
+  g_mock_create_query_count = 0
+  g_mock_create_query_type = 0
+  g_mock_create_stype = 0
+  g_mock_destroy_calls = 0
+  g_mock_reset_calls = 0
+  g_mock_last_reset_first = 0
+  g_mock_last_reset_count = 0
+  g_mock_ts_calls = 0
+  g_mock_last_ts_stage = 0
+  g_mock_last_ts_query = 0
+  g_mock_get_calls = 0
+  g_mock_last_get_first = 0
+  g_mock_last_get_count = 0
+  g_mock_last_get_stride = 0
+  g_mock_last_get_flags = 0
+  g_mock_get_rc = 0
+  i: Usize = 0
+  while i < 96
+    g_mock_pairs[i] = gp.GpQueryResultPair { value: 0, availability: 0 }
+    i += 1
+  end
+end
+
+@[nogc]
+def mock_create_query_pool(
+  dev: U64,
+  ci: Ptr[gp.GpVkQueryPoolCreateInfo],
+  alloc: Ptr[Void]?,
+  out_pool: Ptr[U64]
+) -> I32
+  _ = dev
+  _ = alloc
+  g_mock_create_stype = ci.s_type
+  g_mock_create_query_type = ci.query_type
+  g_mock_create_query_count = ci.query_count
+  if g_mock_create_fail != 0
+    out_pool[0] = 0
+    return -2
+  end
+  out_pool[0] = 0x12345678
+  0
+end
+
+@[nogc]
+def mock_destroy_query_pool(dev: U64, pool: U64, alloc: Ptr[Void]?) -> Void
+  _ = dev
+  _ = pool
+  _ = alloc
+  g_mock_destroy_calls += 1
+end
+
+@[nogc]
+def mock_cmd_reset_query_pool(cmd: U64, pool: U64, first_q: U32, count: U32) -> Void
+  _ = cmd
+  _ = pool
+  g_mock_reset_calls += 1
+  g_mock_last_reset_first = first_q
+  g_mock_last_reset_count = count
+end
+
+@[nogc]
+def mock_cmd_write_timestamp(cmd: U64, stage: U32, pool: U64, q_idx: U32) -> Void
+  _ = cmd
+  _ = pool
+  g_mock_ts_calls += 1
+  g_mock_last_ts_stage = stage
+  g_mock_last_ts_query = q_idx
+end
+
+@[nogc]
+def mock_get_query_pool_results(
+  dev: U64,
+  pool: U64,
+  first_q: U32,
+  count: U32,
+  data_sz: Usize,
+  dst_ptr: Ptr[Void],
+  stride: U64,
+  flags: U32
+) -> I32
+  _ = dev
+  _ = pool
+  _ = data_sz
+  g_mock_get_calls += 1
+  g_mock_last_get_first = first_q
+  g_mock_last_get_count = count
+  g_mock_last_get_stride = stride
+  g_mock_last_get_flags = flags
+  dst = bitcast[Ptr[gp.GpQueryResultPair]](dst_ptr)
+  i: U32 = 0
+  while i < count and (first_q + i) < 96
+    dst[i.to_usize] = g_mock_pairs[(first_q + i).to_usize]
+    i += 1
+  end
+  g_mock_get_rc
+end
+
+def test_bilateral_push_layout_and_constants() -> Void
+  t.assert_eq_u64(sizeof[gp.GpVkQueryPoolCreateInfo]().to_u64, 32, "GpVkQueryPoolCreateInfo size")
+  t.assert_eq_u64(sizeof[gp.GpQueryResultPair]().to_u64, 16, "GpQueryResultPair size")
+  t.assert_eq_u64(sizeof[gp.BilateralUpsamplePush]().to_u64, 40, "BilateralUpsamplePush size")
+  t.assert_eq_u64(gp.gp_max_frames_in_flight().to_u64, 3, "ring depth 3")
+  t.assert_eq_u64(gp.gp_max_passes().to_u64, 16, "16 pass markers")
+  t.assert_eq_u64(gp.gp_total_slot_pairs().to_u64, 48, "48 begin/end pairs")
+  t.assert_eq_u64(gp.gp_total_queries().to_u64, 96, "96 raw queries")
+
+  pc = gp.gp_make_bilateral_push(
+    gp.gp_upsample_mode_ssao(),
+    0.04.to_f32,
+    32.0.to_f32,
+    0.1.to_f32,
+    500.0.to_f32,
+    1920,
+    1080,
+    960,
+    540
+  )
+  base = bitcast[Ptr[U8]](&pc)
+  t.assert_eq_u64(bitcast[Ptr[U32]](&base[0])[0].to_u64, 1, "mode at offset 0")
+  assert_near(bitcast[Ptr[F32]](&base[4])[0].to_f64, 0.04, 0.00001, "depth_sigma at offset 4")
+  assert_near(bitcast[Ptr[F32]](&base[8])[0].to_f64, 32.0, 0.00001, "normal_power at offset 8")
+  assert_near(bitcast[Ptr[F32]](&base[12])[0].to_f64, 0.1, 0.00001, "near_z at offset 12")
+  assert_near(bitcast[Ptr[F32]](&base[16])[0].to_f64, 500.0, 0.00001, "far_z at offset 16")
+  t.assert_eq_u64(bitcast[Ptr[U32]](&base[20])[0].to_u64, 0, "pad0 at offset 20")
+  t.assert_eq_u64(bitcast[Ptr[U32]](&base[24])[0].to_u64, 1920, "res_full.x at offset 24")
+  t.assert_eq_u64(bitcast[Ptr[U32]](&base[28])[0].to_u64, 1080, "res_full.y at offset 28")
+  t.assert_eq_u64(bitcast[Ptr[U32]](&base[32])[0].to_u64, 960, "res_half.x at offset 32")
+  t.assert_eq_u64(bitcast[Ptr[U32]](&base[36])[0].to_u64, 540, "res_half.y at offset 36")
+end
+
+def test_valid_bits_wrapping_and_period_conversion() -> Void
+  # Masks
+  t.assert_eq_u64(gp.gp_valid_bits_mask(0), 0, "0 bits mask")
+  t.assert_eq_u64(gp.gp_valid_bits_mask(32), 0xFFFFFFFF, "32 bits mask")
+  t.assert_eq_u64(gp.gp_valid_bits_mask(48), 0x0000FFFFFFFFFFFF, "48 bits mask")
+  t.assert_eq_u64(gp.gp_valid_bits_mask(64), 0xFFFFFFFFFFFFFFFF, "64 bits mask")
+  t.assert_eq_u64(gp.gp_valid_bits_mask(72), 0xFFFFFFFFFFFFFFFF, "clamped >64 bits mask")
+
+  # 32-bit wrap across 0xFFFFFFFF -> 0
+  ms32 = gp.gp_ticks_to_ms(0xFFFFFF00, 0x00000100, 10.0.to_f32, 32)
+  assert_near(ms32, 0.00512, 0.0000001, "32-bit wrapped delta * 10ns")
+
+  # 32-bit upper garbage bits must be masked cleanly
+  ms32_junk = gp.gp_ticks_to_ms(0xAAAA0000FFFFFF00, 0xBBBB000000000100, 10.0.to_f32, 32)
+  assert_near(ms32_junk, 0.00512, 0.0000001, "32-bit masks upper junk bits")
+
+  # 48-bit wrap across 0x0000FFFFFFFFFFFF -> 0
+  ms48 = gp.gp_ticks_to_ms(0x0000FFFFFFFFF000, 0x0000000000001000, 1.0.to_f32, 48)
+  assert_near(ms48, 0.008192, 0.0000001, "48-bit wrapped delta * 1ns")
+
+  # 64-bit wrap across 0xFFFFFFFFFFFFFFFF -> 0
+  ms64 = gp.gp_ticks_to_ms(0xFFFFFFFFFFFF0000, 0x0000000000010000, 8.333333.to_f32, 64)
+  expected64 = 131072.0 * 8.333333 * 0.000001
+  assert_near(ms64, expected64, 0.00001, "64-bit wrapped delta * 8.333ns")
+
+  # Precision preserved when baseline timestamp is huge (subtract in U64 before F64)
+  ms_big = gp.gp_ticks_to_ms(0x1000000000000000, 0x10000000000F4240, 1.0.to_f32, 64)
+  assert_near(ms_big, 1.0, 0.000001, "large 64-bit base keeps 1.0ms precision")
+
+  # 40ns tick period: 250000 ticks == 10.0 ms
+  ms40 = gp.gp_ticks_to_ms(1000, 251000, 40.0.to_f32, 64)
+  assert_near(ms40, 10.0, 0.00001, "40ns period gives 10.0ms")
+
+  # Invalid period or valid_bits == 0 returns 0.0
+  assert_near(gp.gp_ticks_to_ms(10, 200, 10.0.to_f32, 0), 0.0, 0.0, "0 valid_bits returns 0")
+  assert_near(gp.gp_ticks_to_ms(10, 200, 0.0.to_f32, 64), 0.0, 0.0, "0 period returns 0")
+  assert_near(gp.gp_ticks_to_ms(10, 200, -5.0.to_f32, 64), 0.0, 0.0, "negative period returns 0")
+  zero_f: F32 = 0.0
+  nan_f: F32 = zero_f / zero_f
+  assert_near(gp.gp_ticks_to_ms(10, 200, nan_f, 64), 0.0, 0.0, "NaN period returns 0")
+end
+
+def test_ring_buffer_lag_and_mock_vulkan_flags() -> Void
+  mock_reset_globals()
+  p = gp.GpuProfiler.zero()
+  ok = gp.gp_init_vulkan(
+    &p,
+    0xCAFEBABE,
+    10.0.to_f32,
+    48,
+    3,
+    bitcast[Ptr[Void]](&mock_create_query_pool),
+    bitcast[Ptr[Void]](&mock_destroy_query_pool),
+    bitcast[Ptr[Void]](&mock_cmd_reset_query_pool),
+    bitcast[Ptr[Void]](&mock_cmd_write_timestamp),
+    bitcast[Ptr[Void]](&mock_get_query_pool_results)
+  )
+  t.assert(ok, "gp_init_vulkan succeeds with mock procs")
+  t.assert_eq_u64(g_mock_create_stype.to_u64, 11, "VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO")
+  t.assert_eq_u64(g_mock_create_query_type.to_u64, 2, "VK_QUERY_TYPE_TIMESTAMP")
+  t.assert_eq_u64(g_mock_create_query_count.to_u64, 96, "3 frames * 32 queries = 96")
+
+  # Frames 0, 1, 2 must NOT read back yet (ring_depth = 3).
+  f: U32 = 0
+  while f < 3
+    t.assert(gp.gp_begin_frame(&p, 0x1000 + f.to_u64), "begin frame")
+    t.assert_eq_u64(g_mock_get_calls.to_u64, 0, "zero readback before ring fills")
+    t.assert_eq_u64(g_mock_last_reset_first.to_u64, (f * 32).to_u64, "reset slot offset")
+    t.assert_eq_u64(g_mock_last_reset_count.to_u64, 32, "reset 32 queries per slot")
+
+    # Record shadow (pass 0) and main_hdr (pass 2)
+    gp.gp_begin_pass(&p, 0x1000 + f.to_u64, gp.gp_pass_shadow())
+    t.assert_eq_u64(g_mock_last_ts_stage.to_u64, gp.gp_vk_stage_top_of_pipe().to_u64, "begin uses TOP_OF_PIPE")
+    gp.gp_end_pass(&p, 0x1000 + f.to_u64, gp.gp_pass_shadow())
+    t.assert_eq_u64(g_mock_last_ts_stage.to_u64, gp.gp_vk_stage_bottom_of_pipe().to_u64, "end uses BOTTOM_OF_PIPE")
+
+    gp.gp_begin_pass(&p, 0x1000 + f.to_u64, gp.gp_pass_main_hdr())
+    gp.gp_end_pass(&p, 0x1000 + f.to_u64, gp.gp_pass_main_hdr())
+
+    # Unpaired begin (volumetric) must be ignored during resolution.
+    gp.gp_begin_pass(&p, 0x1000 + f.to_u64, gp.gp_pass_volumetric())
+    # End without begin (ui) must be ignored.
+    gp.gp_end_pass(&p, 0x1000 + f.to_u64, gp.gp_pass_ui())
+    gp.gp_end_frame(&p)
+    f += 1
+  end
+
+  # Populate slot 0 results (frame 0): shadow = 1.50 ms (150000 ticks @ 10ns), main_hdr = 4.25 ms.
+  g_mock_pairs[0] = gp.GpQueryResultPair { value: 1000, availability: 1 }
+  g_mock_pairs[1] = gp.GpQueryResultPair { value: 151000, availability: 1 }
+  g_mock_pairs[4] = gp.GpQueryResultPair { value: 200000, availability: 1 }
+  g_mock_pairs[5] = gp.GpQueryResultPair { value: 625000, availability: 1 }
+  # Volumetric (pass 6 -> indices 12,13) intentionally marked unavailable/unpaired
+  g_mock_pairs[12] = gp.GpQueryResultPair { value: 700000, availability: 1 }
+  g_mock_pairs[13] = gp.GpQueryResultPair { value: 900000, availability: 0 }
+
+  # Frame 3 reuses slot 0 -> reads frame 0 non-blocking!
+  t.assert(gp.gp_begin_frame(&p, 0x2000), "begin frame 3")
+  t.assert_eq_u64(g_mock_get_calls.to_u64, 1, "frame 3 reads back slot 0")
+  t.assert_eq_u64(g_mock_last_get_first.to_u64, 0, "reads slot 0 firstQuery=0")
+  t.assert_eq_u64(g_mock_last_get_count.to_u64, 32, "reads 32 queries")
+  t.assert_eq_u64(g_mock_last_get_stride, 16, "stride 16 bytes")
+  # Must include 64_BIT (1) | WITH_AVAILABILITY_BIT (4) = 5, must NOT include WAIT_BIT (2)
+  t.assert_eq_u64(g_mock_last_get_flags.to_u64, 5, "non-blocking availability flags (no WAIT_BIT)")
+  t.assert_eq_u64(p.resolved_frames, 1, "1 resolved frame")
+  assert_near(p.stats[0].last_ms.to_f64, 1.50, 0.001, "shadow last_ms")
+  assert_near(p.stats[2].last_ms.to_f64, 4.25, 0.001, "main_hdr last_ms")
+  assert_near(p.total_stats.last_ms.to_f64, 5.75, 0.001, "frame total_ms")
+  t.assert_eq_u64(p.stats[6].samples, 0, "unpaired volumetric ignored")
+  t.assert_eq_u64(p.stats[11].samples, 0, "begin-less ui ignored")
+  gp.gp_end_frame(&p)
+
+  # Frame 4 reuses slot 1 with VK_NOT_READY where shadow is available but main_hdr is not
+  g_mock_get_rc = 2
+  g_mock_pairs[32 + 0] = gp.GpQueryResultPair { value: 10000, availability: 1 }
+  g_mock_pairs[32 + 1] = gp.GpQueryResultPair { value: 210000, availability: 1 }
+  g_mock_pairs[32 + 4] = gp.GpQueryResultPair { value: 300000, availability: 1 }
+  g_mock_pairs[32 + 5] = gp.GpQueryResultPair { value: 900000, availability: 0 }
+
+  t.assert(gp.gp_begin_frame(&p, 0x2001), "begin frame 4")
+  t.assert_eq_u64(g_mock_last_get_first.to_u64, 32, "reads slot 1 firstQuery=32")
+  t.assert_eq_u64(p.stats[0].samples, 2, "shadow resolved even under VK_NOT_READY")
+  assert_near(p.stats[0].last_ms.to_f64, 2.00, 0.001, "shadow frame 1 last_ms")
+  t.assert_eq_u64(p.stats[2].samples, 1, "unavailable main_hdr skipped without blocking")
+  gp.gp_end_frame(&p)
+
+  gp.gp_shutdown(&p)
+  t.assert_eq_u64(g_mock_destroy_calls.to_u64, 1, "destroy query pool called once")
+  t.assert_eq_u64(p.enabled.to_u64, 0, "disabled after shutdown")
+end
+
+def test_rolling_avg_p99_max_and_bad_samples() -> Void
+  st = gp.GpuPassStats {
+    last_ms: 0.0, avg_ms: 0.0, p99_ms: 0.0, max_ms: 0.0,
+    samples: 0, hist: StaticArray[F32, 128].zero(), hist_pos: 0, hist_count: 0
+  }
+  # 99 samples of 1.0 ms + 1 outlier of 50.0 ms => avg = 1.49, p99 = 1.0, max = 50.0
+  i: U32 = 0
+  while i < 99
+    gp.gp_record_sample(&st, 1.0.to_f32)
+    i += 1
+  end
+  gp.gp_record_sample(&st, 50.0.to_f32)
+  t.assert_eq_u64(st.samples, 100, "100 samples")
+  assert_near(st.avg_ms.to_f64, 1.49, 0.001, "avg over 100 samples")
+  assert_near(st.p99_ms.to_f64, 1.0, 0.001, "nearest-rank p99 excludes single outlier at n=100")
+  assert_near(st.max_ms.to_f64, 50.0, 0.001, "max captures 50.0ms spike")
+
+  # Add a second 50.0ms outlier => n=101, rank=ceil(99.99)=100 -> idx=99 => p99=50.0!
+  gp.gp_record_sample(&st, 50.0.to_f32)
+  assert_near(st.p99_ms.to_f64, 50.0, 0.001, "nearest-rank p99 rises when >=2% are outliers")
+
+  # Negative / NaN / Inf samples must be ignored
+  zero_f: F32 = 0.0
+  nan_f: F32 = zero_f / zero_f
+  inf_f: F32 = 1.0.to_f32 / zero_f
+  gp.gp_record_sample(&st, -2.5.to_f32)
+  gp.gp_record_sample(&st, nan_f)
+  gp.gp_record_sample(&st, inf_f)
+  t.assert_eq_u64(st.samples, 101, "invalid samples ignored")
+
+  # Wrap past 128-entry ring buffer with 128 steady 2.0ms samples:
+  # rolling avg and p99 recover to 2.0, while max_ms keeps historical 50.0!
+  k: U32 = 0
+  while k < 128
+    gp.gp_record_sample(&st, 2.0.to_f32)
+    k += 1
+  end
+  t.assert_eq_u64(st.samples, 229, "total samples retained")
+  t.assert_eq_u64(st.hist_count.to_u64, 128, "rolling window capped at 128")
+  assert_near(st.avg_ms.to_f64, 2.0, 0.001, "rolling avg recovers to 2.0ms")
+  assert_near(st.p99_ms.to_f64, 2.0, 0.001, "rolling p99 recovers to 2.0ms")
+  assert_near(st.max_ms.to_f64, 50.0, 0.001, "all-time max preserved at 50.0ms")
+end
+
+def test_unsupported_gpu_fallback_and_formatting() -> Void
+  mock_reset_globals()
+  p = gp.GpuProfiler.zero()
+
+  # timestampValidBits == 0 -> disabled no-op
+  t.assert(!gp.gp_init_cpu_mock(&p, 10.0.to_f32, 0, 3), "valid_bits=0 disables profiler")
+  t.assert_eq_u64(p.enabled.to_u64, 0, "disabled flag")
+  t.assert(!gp.gp_begin_frame(&p, 123), "begin_frame no-op when disabled")
+  gp.gp_begin_pass(&p, 123, gp.gp_pass_shadow())
+  gp.gp_end_pass(&p, 123, gp.gp_pass_shadow())
+  gp.gp_end_frame(&p)
+  gp.gp_shutdown(&p)
+
+  buf = StaticArray[U8, 256].zero()
+  n_dis = gp.gp_format_summary(&p, &buf[0], 256)
+  t.assert(n_dis > 0, "disabled summary non-empty")
+  t.assert(has_substr(&buf[0], "disabled"), "disabled summary explains fallback")
+
+  # vkCreateQueryPool failure -> disabled no-op
+  g_mock_create_fail = 1
+  t.assert(!gp.gp_init_vulkan(
+    &p, 0x1, 10.0.to_f32, 64, 3,
+    bitcast[Ptr[Void]](&mock_create_query_pool),
+    bitcast[Ptr[Void]](&mock_destroy_query_pool),
+    bitcast[Ptr[Void]](&mock_cmd_reset_query_pool),
+    bitcast[Ptr[Void]](&mock_cmd_write_timestamp),
+    bitcast[Ptr[Void]](&mock_get_query_pool_results)
+  ), "create_query_pool failure disables profiler")
+  t.assert_eq_u64(p.query_pool, 0, "query_pool remains 0 on failure")
+
+  # Nil device / nil procs -> disabled no-op
+  g_mock_create_fail = 0
+  t.assert(!gp.gp_init_vulkan(
+    &p, 0, 10.0.to_f32, 64, 3,
+    bitcast[Ptr[Void]](&mock_create_query_pool),
+    bitcast[Ptr[Void]](&mock_destroy_query_pool),
+    bitcast[Ptr[Void]](&mock_cmd_reset_query_pool),
+    bitcast[Ptr[Void]](&mock_cmd_write_timestamp),
+    bitcast[Ptr[Void]](&mock_get_query_pool_results)
+  ), "device=0 disables profiler")
+  t.assert(!gp.gp_init_vulkan(&p, 0x1, 10.0.to_f32, 64, 3, nil, nil, nil, nil, nil), "nil procs disable profiler")
+
+  # Active summary formatting + truncation safety
+  t.assert(gp.gp_init_cpu_mock(&p, 10.0.to_f32, 64, 3), "cpu mock init succeeds")
+  n_warm = gp.gp_format_summary(&p, &buf[0], 256)
+  t.assert(n_warm > 0 and has_substr(&buf[0], "warming"), "warming label before first readback")
+
+  t.assert(gp.gp_begin_frame(&p, 0), "mock begin frame 0")
+  gp.gp_begin_pass(&p, 0, gp.gp_pass_water())
+  gp.gp_end_pass(&p, 0, gp.gp_pass_water())
+  gp.gp_begin_pass(&p, 0, gp.gp_pass_verglas_aa())
+  gp.gp_end_pass(&p, 0, gp.gp_pass_verglas_aa())
+  gp.gp_end_frame(&p)
+
+  pairs = StaticArray[gp.GpQueryResultPair, 32].zero()
+  pairs[10] = gp.GpQueryResultPair { value: 0, availability: 1 }
+  pairs[11] = gp.GpQueryResultPair { value: 123000, availability: 1 }
+  pairs[16] = gp.GpQueryResultPair { value: 0, availability: 1 }
+  pairs[17] = gp.GpQueryResultPair { value: 87000, availability: 1 }
+  got = gp.gp_resolve_slot_pairs(&p, 0, &pairs[0], 32)
+  t.assert_eq_u64(got.to_u64, 2, "2 passes resolved via mock slot")
+
+  n_sum = gp.gp_format_summary(&p, &buf[0], 256)
+  t.assert(n_sum > 0, "summary formatted")
+  t.assert(has_substr(&buf[0], "GPU[f=1 tot=2.10ms p99=2.10ms]:"), "summary header and total")
+  t.assert(has_substr(&buf[0], "water=1.23"), "water pass formatted")
+  t.assert(has_substr(&buf[0], "verglas_aa=0.87"), "verglas_aa pass formatted")
+
+  detail = StaticArray[U8, 128].zero()
+  n_det = gp.gp_format_pass_detail(&p, gp.gp_pass_water(), &detail[0], 128)
+  t.assert(n_det > 0, "pass detail formatted")
+  t.assert(has_substr(&detail[0], "water: last=1.23 avg=1.23 p99=1.23 max=1.23 ms (n=1)"), "detail exact text")
+
+  # Tiny buffer truncation stays NUL-terminated and in bounds
+  tiny = StaticArray[U8, 8].zero()
+  n_tiny = gp.gp_format_summary(&p, &tiny[0], 8)
+  t.assert(n_tiny <= 7, "tiny buffer length capped")
+  t.assert_eq_u64(tiny[n_tiny].to_u64, 0, "tiny buffer NUL-terminated")
+  t.assert_eq_u64(gp.gp_format_summary(&p, nil, 64).to_u64, 0, "nil dst returns 0")
+  t.assert_eq_u64(gp.gp_format_summary(&p, &tiny[0], 0).to_u64, 0, "zero cap returns 0")
+end

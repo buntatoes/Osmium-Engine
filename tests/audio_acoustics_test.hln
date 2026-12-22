@@ -1,0 +1,473 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Tests for pure-H @[nogc] acoustic occlusion, zone reverb presets,
+# biquad low-pass filter, and 4-line Hadamard FDN reverb.
+
+import "std/test" as t
+import "audio_acoustics" as aa
+
+extern "C" def aat_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def aat_free(ptr: Ptr[U8]?) -> Void = "free"
+
+@[nogc]
+def aat_abs_f32(v: F32) -> F32
+  if v < 0.0.to_f32 return -v end
+  v
+end
+
+@[nogc]
+def aat_abs_f64(v: F64) -> F64
+  if v < 0.0 return -v end
+  v
+end
+
+@[nogc]
+def aat_lcg_next(state: Ptr[U32]) -> F32
+  s = state.* * 1664525 + 1013904223
+  state.* = s
+  raw = ((s >> 8) & 0xFFFF).to_f32 / 32767.5.to_f32
+  raw - 1.0.to_f32
+end
+
+@[nogc]
+def aat_alloc_fdn() -> Ptr[aa.AaFdnReverb]?
+  raw = aat_calloc(1, sizeof[aa.AaFdnReverb]())
+  if raw == nil return nil end
+  bitcast[Ptr[aa.AaFdnReverb]?](raw)
+end
+
+@[nogc]
+def aat_free_fdn(p: Ptr[aa.AaFdnReverb]?) -> Void
+  if p != nil
+    aat_free(bitcast[Ptr[U8]?](p))
+  end
+end
+
+@[nogc]
+def aat_measure_lpf_sine_db(fc_hz: F32, freq_hz: F32, sr: F32) -> F32
+  coeffs = aa.aa_biquad_lpf_butterworth(fc_hz, sr)
+  st = aa.AaBiquadStereo.zero()
+  buf: StaticArray[F32, 2] = StaticArray[F32, 2].zero()
+  phase: F64 = 0.0
+  dp = 6.28318530717958647692 * freq_hz.to_f64 / sr.to_f64
+  in_sq: F64 = 0.0
+  out_sq: F64 = 0.0
+  i: U32 = 0
+  while i < 4800
+    s = aa.aa_sin_f64(phase).to_f32
+    buf[0] = s
+    buf[1] = s
+    aa.aa_biquad_process_stereo(&st, &coeffs, &buf[0], 1)
+    t.assert(aa.aa_is_finite_f32(buf[0]) and aa.aa_is_finite_f32(buf[1]), "filtered sine sample finite")
+    if i >= 2400
+      in_sq += (s * s).to_f64
+      out_sq += (buf[0] * buf[0]).to_f64
+    end
+    phase += dp
+    i += 1
+  end
+  in_rms = aa.aa_sqrt_f64(in_sq / 2400.0).to_f32
+  out_rms = aa.aa_sqrt_f64(out_sq / 2400.0).to_f32
+  aa.aa_gain_to_db(out_rms / in_rms)
+end
+
+@[nogc]
+def aat_measure_fdn_decay(preset: aa.AaZonePreset, out_late_energy: Ptr[F64], out_t30_rt60: Ptr[F64], out_hf_ratio: Ptr[F64]) -> Void
+  rev_opt = aat_alloc_fdn()
+  t.assert(rev_opt != nil, "allocated FDN reverb")
+  if rev_opt == nil return end
+  rev: Ptr[aa.AaFdnReverb] = rev_opt
+  defer aat_free_fdn(rev)
+
+  p = preset
+  p.reverb_wet = 1.0.to_f32
+  p.reverb_dry = 0.0.to_f32
+  aa.aa_fdn_init(rev, 48000.0.to_f32)
+  aa.aa_fdn_configure(rev, &p)
+
+  # Capture 3.0 seconds in 100-sample bins (1440 bins total -> tiny stack buffer).
+  const num_bins: Usize = 1440
+  const bin_frames: U32 = 100
+  bin_e: StaticArray[F64, 1440] = StaticArray[F64, 1440].zero()
+  blk: StaticArray[F32, 200] = StaticArray[F32, 200].zero()
+
+  late_e: F64 = 0.0
+  total_e: F64 = 0.0
+  diff_e: F64 = 0.0
+  prev_l: F32 = 0.0.to_f32
+
+  bi: Usize = 0
+  while bi < num_bins
+    fi: Usize = 0
+    while fi < bin_frames.to_usize
+      blk[fi * 2] = 0.0.to_f32
+      blk[fi * 2 + 1] = 0.0.to_f32
+      fi += 1
+    end
+    if bi == 0
+      blk[0] = 1.0.to_f32
+      blk[1] = 1.0.to_f32
+    end
+    aa.aa_fdn_process_stereo(rev, &blk[0], bin_frames)
+
+    be: F64 = 0.0
+    fi = 0
+    while fi < bin_frames.to_usize
+      sl = blk[fi * 2]
+      sr = blk[fi * 2 + 1]
+      t.assert(aa.aa_is_finite_f32(sl) and aa.aa_is_finite_f32(sr), "FDN impulse sample finite")
+      t.assert(aat_abs_f32(sl) <= 4.0.to_f32 and aat_abs_f32(sr) <= 4.0.to_f32, "FDN impulse sample bounded")
+      e = (sl * sl + sr * sr).to_f64 * 0.5
+      be += e
+      dl = sl - prev_l
+      diff_e += (dl * dl).to_f64
+      prev_l = sl
+      fi += 1
+    end
+    bin_e[bi] = be
+    total_e += be
+    # Late window: 0.35 s (bin 168) .. 1.60 s (bin 768)
+    if bi >= 168 and bi < 768
+      late_e += be
+    end
+    bi += 1
+  end
+
+  t.assert(total_e > 0.0001, "FDN impulse produced nonzero energy")
+
+  # Schroeder backward integration to measure T30-extrapolated RT60.
+  edc: F64 = 0.0
+  t30_bin: Usize = num_bins
+  thr = total_e * 0.001 # -30 dB
+  idx = num_bins
+  while idx > 0
+    idx -= 1
+    edc += bin_e[idx]
+    if t30_bin == num_bins and edc >= thr
+      t30_bin = idx
+    end
+  end
+  # Since EDC crosses -30 dB at t30_bin * (100/48000) sec, extrapolate x2 for RT60.
+  t30_sec = (t30_bin.to_f64 * bin_frames.to_f64) / 48000.0
+  out_late_energy.* = late_e
+  out_t30_rt60.* = t30_sec * 2.0
+  out_hf_ratio.* = diff_e / total_e
+end
+
+def test_pure_math_accuracy() -> Void
+  t.assert(aat_abs_f64(aa.aa_sqrt_f64(2.0) - 1.4142135623730951) < 0.0000001, "sqrt(2) accurate")
+  t.assert(aat_abs_f64(aa.aa_sqrt_f64(0.0)) < 0.0000001, "sqrt(0) == 0")
+  t.assert(aat_abs_f64(aa.aa_sin_f64(0.0)) < 0.0000001, "sin(0) == 0")
+  t.assert(aat_abs_f64(aa.aa_cos_f64(0.0) - 1.0) < 0.0000001, "cos(0) == 1")
+  s = aa.aa_sin_f64(1.234)
+  c = aa.aa_cos_f64(1.234)
+  t.assert(aat_abs_f64(s * s + c * c - 1.0) < 0.000001, "sin^2 + cos^2 == 1")
+  t.assert(aat_abs_f64(aa.aa_exp_f64(aa.aa_ln_f64(7.25)) - 7.25) < 0.00001, "exp(ln(7.25)) accurate")
+  t.assert(aat_abs_f32(aa.aa_db_to_gain(0.0.to_f32) - 1.0.to_f32) < 0.0001.to_f32, "0 dB -> 1.0")
+  t.assert(aat_abs_f32(aa.aa_db_to_gain(-20.0.to_f32) - 0.1.to_f32) < 0.0005.to_f32, "-20 dB -> 0.1")
+  t.assert(aat_abs_f32(aa.aa_gain_to_db(0.5.to_f32) - (-6.0206.to_f32)) < 0.02.to_f32, "0.5 -> -6.02 dB")
+end
+
+def test_biquad_dc_unity_and_guards() -> Void
+  cutoffs: StaticArray[F32, 3] = StaticArray[F32, 3].zero()
+  cutoffs[0] = 400.0.to_f32
+  cutoffs[1] = 1200.0.to_f32
+  cutoffs[2] = 8000.0.to_f32
+
+  ci: Usize = 0
+  while ci < 3
+    coeffs = aa.aa_biquad_lpf_butterworth(cutoffs[ci], 48000.0.to_f32)
+    st = aa.AaBiquadStereo.zero()
+    buf: StaticArray[F32, 2] = StaticArray[F32, 2].zero()
+    i: U32 = 0
+    while i < 4800
+      buf[0] = 1.0.to_f32
+      buf[1] = -1.0.to_f32
+      aa.aa_biquad_process_stereo(&st, &coeffs, &buf[0], 1)
+      i += 1
+    end
+    t.assert(aat_abs_f32(buf[0] - 1.0.to_f32) < 0.001.to_f32, "biquad DC gain +1.0")
+    t.assert(aat_abs_f32(buf[1] + 1.0.to_f32) < 0.001.to_f32, "biquad DC gain -1.0")
+    ci += 1
+  end
+
+  # Verify cutoff/sr clamping and NaN guard.
+  nan_f32 = 0.0.to_f32 / 0.0.to_f32
+  inf_f32 = 1.0.to_f32 / 0.0.to_f32
+  c_lo = aa.aa_biquad_lpf_butterworth(-50.0.to_f32, 48000.0.to_f32)
+  c_hi = aa.aa_biquad_lpf_butterworth(99999.0.to_f32, 48000.0.to_f32)
+  c_nan = aa.aa_biquad_lpf_butterworth(nan_f32, nan_f32)
+  t.assert(aat_abs_f32(c_lo.cutoff_hz - 20.0.to_f32) < 0.01.to_f32, "cutoff clamped to 20 Hz min")
+  t.assert(aat_abs_f32(c_hi.cutoff_hz - 21600.0.to_f32) < 0.5.to_f32, "cutoff clamped to 0.45*sr max")
+  t.assert(aa.aa_is_finite_f32(c_nan.b0) and aa.aa_is_finite_f32(c_nan.a1), "NaN cutoff/sr yields finite coeffs")
+  t.assert(c_nan.sample_rate == 48000.0.to_f32, "NaN sr falls back to 48 kHz")
+
+  # Verify NaN/Inf input samples never poison biquad state.
+  st_bad = aa.AaBiquadStereo.zero()
+  bad_buf: StaticArray[F32, 8] = StaticArray[F32, 8].zero()
+  bad_buf[0] = nan_f32
+  bad_buf[1] = inf_f32
+  bad_buf[2] = -inf_f32
+  bad_buf[3] = 0.5.to_f32
+  bad_buf[4] = 0.25.to_f32
+  bad_buf[5] = 0.25.to_f32
+  aa.aa_biquad_process_stereo(&st_bad, &c_lo, &bad_buf[0], 4)
+  k: Usize = 0
+  while k < 8
+    t.assert(aa.aa_is_finite_f32(bad_buf[k]), "biquad sanitized NaN/Inf input")
+    k += 1
+  end
+end
+
+def test_biquad_underwater_400hz_attenuation() -> Void
+  drop_4k_db = aat_measure_lpf_sine_db(400.0.to_f32, 4000.0.to_f32, 48000.0.to_f32)
+  t.assert(drop_4k_db < -18.0.to_f32, "400 Hz LPF drops 4 kHz by > 18 dB")
+
+  pass_100_db = aat_measure_lpf_sine_db(400.0.to_f32, 100.0.to_f32, 48000.0.to_f32)
+  t.assert(pass_100_db > -1.5.to_f32 and pass_100_db < 0.5.to_f32, "400 Hz LPF passes 100 Hz near unity")
+
+  uw = aa.aa_preset_underwater()
+  t.assert(uw.lpf_hz >= 380.0.to_f32 and uw.lpf_hz <= 520.0.to_f32, "underwater cutoff within 380-520 Hz")
+  drop_uw_4k = aat_measure_lpf_sine_db(uw.lpf_hz, 4000.0.to_f32, 48000.0.to_f32)
+  t.assert(drop_uw_4k < -18.0.to_f32, "underwater preset LPF drops 4 kHz by > 18 dB")
+end
+
+def test_dsp_stability_48k_samples() -> Void
+  rev_opt = aat_alloc_fdn()
+  t.assert(rev_opt != nil, "allocated FDN for stability test")
+  if rev_opt == nil return end
+  rev: Ptr[aa.AaFdnReverb] = rev_opt
+  defer aat_free_fdn(rev)
+
+  nan_f32 = 0.0.to_f32 / 0.0.to_f32
+  inf_f32 = 1.0.to_f32 / 0.0.to_f32
+  blk: StaticArray[F32, 960] = StaticArray[F32, 960].zero()
+  rng: U32 = 0x13579BDF
+
+  zid: U32 = 0
+  while zid < aa.aa_zone_count()
+    preset = aa.aa_preset_by_id(zid)
+    bq_c = aa.aa_biquad_lpf_butterworth(preset.lpf_hz, 48000.0.to_f32)
+    bq_s = aa.AaBiquadStereo.zero()
+    aa.aa_fdn_init(rev, 48000.0.to_f32)
+    aa.aa_fdn_configure(rev, &preset)
+
+    # Process 100 blocks of 480 frames = 48,000 samples (1 second).
+    b: U32 = 0
+    while b < 100
+      i: Usize = 0
+      while i < 480
+        if b == 0 and i == 0
+          blk[0] = 1.0.to_f32
+          blk[1] = -1.0.to_f32
+        elsif b == 20 and i == 17
+          blk[i * 2] = nan_f32
+          blk[i * 2 + 1] = inf_f32
+        elsif b < 50
+          blk[i * 2] = aat_lcg_next(&rng) * 0.45.to_f32
+          blk[i * 2 + 1] = aat_lcg_next(&rng) * 0.45.to_f32
+        else
+          # Inject subnormals during quiet tail phase.
+          blk[i * 2] = 0.000000000001.to_f32
+          blk[i * 2 + 1] = -0.000000000001.to_f32
+        end
+        i += 1
+      end
+      aa.aa_biquad_process_stereo(&bq_s, &bq_c, &blk[0], 480)
+      aa.aa_fdn_process_stereo(rev, &blk[0], 480)
+
+      k: Usize = 0
+      while k < 960
+        s = blk[k]
+        t.assert(aa.aa_is_finite_f32(s), "48k stability output finite")
+        t.assert(aat_abs_f32(s) <= 8.0.to_f32, "48k stability output bounded")
+        k += 1
+      end
+      b += 1
+    end
+    zid += 1
+  end
+end
+
+def test_fdn_rt60_ordering_and_tone() -> Void
+  late_c: F64 = 0.0
+  rt60_c: F64 = 0.0
+  hf_c: F64 = 0.0
+  late_v: F64 = 0.0
+  rt60_v: F64 = 0.0
+  hf_v: F64 = 0.0
+  late_t: F64 = 0.0
+  rt60_t: F64 = 0.0
+  hf_t: F64 = 0.0
+  late_u: F64 = 0.0
+  rt60_u: F64 = 0.0
+  hf_u: F64 = 0.0
+
+  aat_measure_fdn_decay(aa.aa_preset_courtyard(), &late_c, &rt60_c, &hf_c)
+  aat_measure_fdn_decay(aa.aa_preset_viaduct(), &late_v, &rt60_v, &hf_v)
+  aat_measure_fdn_decay(aa.aa_preset_tunnel(), &late_t, &rt60_t, &hf_t)
+  aat_measure_fdn_decay(aa.aa_preset_underwater(), &late_u, &rt60_u, &hf_u)
+
+  t.assert(late_t > late_v and late_v > late_c, "FDN late tail energy: Tunnel > Viaduct > Courtyard")
+  t.assert(rt60_t > rt60_v and rt60_v > rt60_c, "FDN measured RT60: Tunnel > Viaduct > Courtyard")
+  t.assert(rt60_c > 0.1 and rt60_t < 4.5, "FDN measured RT60 in plausible range")
+  t.assert(hf_u < hf_v, "underwater tail darker than viaduct")
+end
+
+def test_zones_and_smooth_crossfade() -> Void
+  zones: StaticArray[aa.AaZoneBox, 4] = StaticArray[aa.AaZoneBox, 4].zero()
+  count = aa.aa_init_default_zones(&zones[0], 4)
+  t.assert_eq_u64(count.to_u64, 4, "default layout initializes 4 zone boxes")
+
+  t.assert_eq_u64(aa.aa_eval_zone_id(&zones[0], count, -26.0, 1.5, -38.0).to_u64, aa.aa_zone_tunnel().to_u64, "enclosed tunnel detected")
+  t.assert_eq_u64(aa.aa_eval_zone_id(&zones[0], count, 42.0, 2.0, -10.0).to_u64, aa.aa_zone_viaduct().to_u64, "viaduct arch detected")
+  t.assert_eq_u64(aa.aa_eval_zone_id(&zones[0], count, 0.0, -3.1, 0.0).to_u64, aa.aa_zone_underwater().to_u64, "submerged water below -2.78 detected")
+  t.assert_eq_u64(aa.aa_eval_zone_id(&zones[0], count, 42.0, -3.1, 0.0).to_u64, aa.aa_zone_underwater().to_u64, "underwater overrides viaduct")
+  t.assert_eq_u64(aa.aa_eval_zone_id(&zones[0], count, 0.0, -2.5, 0.0).to_u64, aa.aa_zone_courtyard().to_u64, "above water surface is courtyard")
+  t.assert_eq_u64(aa.aa_eval_zone_id(&zones[0], count, -10.0, 1.5, -20.0).to_u64, aa.aa_zone_courtyard().to_u64, "open courtyard detected")
+
+  # Smooth crossfade Courtyard -> Underwater across 101 steps.
+  a = aa.aa_preset_courtyard()
+  b = aa.aa_preset_underwater()
+  p0 = aa.aa_blend_zone_params(a, b, 0.0.to_f32)
+  p1 = aa.aa_blend_zone_params(a, b, 1.0.to_f32)
+  t.assert(aat_abs_f32(p0.lpf_hz - a.lpf_hz) < 0.5.to_f32, "blend t=0 matches A cutoff")
+  t.assert(aat_abs_f32(p1.lpf_hz - b.lpf_hz) < 0.5.to_f32, "blend t=1 matches B cutoff")
+
+  prev = p0
+  s: U32 = 1
+  while s <= 100
+    tf = s.to_f32 / 100.0.to_f32
+    cur = aa.aa_blend_zone_params(a, b, tf)
+    t.assert(cur.lpf_hz < prev.lpf_hz, "LPF decreases monotonically during crossfade")
+    t.assert(cur.reverb_wet > prev.reverb_wet, "wet mix increases monotonically during crossfade")
+    t.assert(cur.rt60_sec > prev.rt60_sec, "RT60 increases monotonically during crossfade")
+    t.assert(aat_abs_f32(cur.reverb_wet - prev.reverb_wet) < 0.02.to_f32, "no step jump in wet mix")
+    t.assert(aat_abs_f32(cur.lpf_hz - prev.lpf_hz) < 700.0.to_f32, "no step jump in log-interpolated LPF")
+    prev = cur
+    s += 1
+  end
+
+  # Verify dynamic FDN crossfade stays finite while delay_scale glides.
+  rev_opt = aat_alloc_fdn()
+  t.assert(rev_opt != nil, "allocated FDN for crossfade test")
+  if rev_opt == nil return end
+  rev: Ptr[aa.AaFdnReverb] = rev_opt
+  defer aat_free_fdn(rev)
+  aa.aa_fdn_init(rev, 48000.0.to_f32)
+  cur_p = aa.aa_preset_courtyard()
+  tgt_p = aa.aa_preset_tunnel()
+  blk: StaticArray[F32, 960] = StaticArray[F32, 960].zero()
+  blk[0] = 0.8.to_f32
+  blk[1] = 0.8.to_f32
+  f: U32 = 0
+  while f < 60
+    aa.aa_step_zone_blend(&cur_p, tgt_p, 0.01.to_f32, 0.12.to_f32)
+    aa.aa_fdn_configure(rev, &cur_p)
+    aa.aa_fdn_process_stereo(rev, &blk[0], 480)
+    k: Usize = 0
+    while k < 960
+      t.assert(aa.aa_is_finite_f32(blk[k]) and aat_abs_f32(blk[k]) <= 8.0.to_f32, "crossfading FDN finite & bounded")
+      k += 1
+    end
+    f += 1
+  end
+  t.assert(cur_p.rt60_sec > 2.2.to_f32, "exponential blend converged near tunnel RT60")
+end
+
+def test_occlusion_monotonicity_and_smoothing() -> Void
+  listener = aa.AaVec3d { x: 0.0, y: 1.6, z: 0.0 }
+  source = aa.AaVec3d { x: 12.0, y: 1.6, z: 0.0 }
+
+  # Zero walls (clear).
+  r0 = aa.aa_compute_occlusion(listener, source, nil, 0, nil, 0.016.to_f32, 0.0.to_f32)
+  t.assert(r0.occlusion_01 == 0.0.to_f32 and r0.gain_db == 0.0.to_f32, "clear LOS has zero occlusion")
+
+  # Material monotonicity for single identical 0.3 m barrier.
+  mats: StaticArray[U32, 7] = StaticArray[U32, 7].zero()
+  mats[0] = aa.aa_mat_air()
+  mats[1] = aa.aa_mat_glass()
+  mats[2] = aa.aa_mat_wood()
+  mats[3] = aa.aa_mat_brick()
+  mats[4] = aa.aa_mat_concrete()
+  mats[5] = aa.aa_mat_metal()
+  mats[6] = aa.aa_mat_water()
+
+  prev_res = r0
+  mi: Usize = 1
+  while mi < 7
+    box = aa.AaOccluderBox {
+      min_x: 5.0.to_f32, min_y: -2.0.to_f32, min_z: -5.0.to_f32,
+      max_x: 5.3.to_f32, max_y: 6.0.to_f32, max_z: 5.0.to_f32,
+      material_id: mats[mi], enabled: 1, pad0: 0, pad1: 0, pad2: 0
+    }
+    res = aa.aa_compute_occlusion(listener, source, &box, 1, nil, 0.016.to_f32, 0.0.to_f32)
+    t.assert(res.occlusion_01 > prev_res.occlusion_01, "occlusion increases with denser material")
+    t.assert(res.gain_db < prev_res.gain_db, "gain dB drops with denser material")
+    t.assert(res.lpf_hz < prev_res.lpf_hz, "LPF Hz drops with denser material")
+    t.assert(res.gain_linear > 0.0.to_f32 and res.gain_linear < prev_res.gain_linear, "linear gain decreases strictly")
+    prev_res = res
+    mi += 1
+  end
+
+  # Wall count monotonicity (0, 1, 2, 3 concrete walls).
+  walls: StaticArray[aa.AaOccluderBox, 3] = StaticArray[aa.AaOccluderBox, 3].zero()
+  walls[0] = aa.AaOccluderBox {
+    min_x: 3.0.to_f32, min_y: -2.0.to_f32, min_z: -5.0.to_f32,
+    max_x: 3.3.to_f32, max_y: 6.0.to_f32, max_z: 5.0.to_f32,
+    material_id: aa.aa_mat_concrete(), enabled: 1, pad0: 0, pad1: 0, pad2: 0
+  }
+  walls[1] = aa.AaOccluderBox {
+    min_x: 6.0.to_f32, min_y: -2.0.to_f32, min_z: -5.0.to_f32,
+    max_x: 6.3.to_f32, max_y: 6.0.to_f32, max_z: 5.0.to_f32,
+    material_id: aa.aa_mat_concrete(), enabled: 1, pad0: 0, pad1: 0, pad2: 0
+  }
+  walls[2] = aa.AaOccluderBox {
+    min_x: 9.0.to_f32, min_y: -2.0.to_f32, min_z: -5.0.to_f32,
+    max_x: 9.3.to_f32, max_y: 6.0.to_f32, max_z: 5.0.to_f32,
+    material_id: aa.aa_mat_concrete(), enabled: 1, pad0: 0, pad1: 0, pad2: 0
+  }
+
+  r1 = aa.aa_compute_occlusion(listener, source, &walls[0], 1, nil, 0.016.to_f32, 0.0.to_f32)
+  r2 = aa.aa_compute_occlusion(listener, source, &walls[0], 2, nil, 0.016.to_f32, 0.0.to_f32)
+  r3 = aa.aa_compute_occlusion(listener, source, &walls[0], 3, nil, 0.016.to_f32, 0.0.to_f32)
+  t.assert(r1.occlusion_01 > r0.occlusion_01 and r2.occlusion_01 > r1.occlusion_01 and r3.occlusion_01 > r2.occlusion_01, "occlusion monotonic by wall count")
+  t.assert(r1.gain_db < r0.gain_db and r2.gain_db < r1.gain_db and r3.gain_db < r2.gain_db, "gain dB monotonic by wall count")
+  t.assert(r1.lpf_hz < r0.lpf_hz and r2.lpf_hz < r1.lpf_hz and r3.lpf_hz < r2.lpf_hz, "LPF Hz monotonic by wall count")
+
+  # Disabled wall has zero occlusion.
+  off_wall = walls[0]
+  off_wall.enabled = 0
+  r_off = aa.aa_compute_occlusion(listener, source, &off_wall, 1, nil, 0.016.to_f32, 0.0.to_f32)
+  t.assert(r_off.occlusion_01 == 0.0.to_f32, "disabled occluder ignored")
+
+  # Temporal smoothing (no zipper step jump, smooth convergence).
+  sm = aa.AaOcclusionSmoother.zero()
+  s_clear = aa.aa_compute_occlusion(listener, source, nil, 0, &sm, 0.016.to_f32, 0.08.to_f32)
+  s_step1 = aa.aa_compute_occlusion(listener, source, &walls[0], 2, &sm, 0.016.to_f32, 0.08.to_f32)
+  t.assert(s_step1.occlusion_01 > s_clear.occlusion_01 and s_step1.occlusion_01 < r2.occlusion_01 * 0.5.to_f32, "smoother avoids step jump")
+  s_prev = s_step1
+  step: U32 = 0
+  while step < 40
+    s_cur = aa.aa_compute_occlusion(listener, source, &walls[0], 2, &sm, 0.016.to_f32, 0.08.to_f32)
+    t.assert(s_cur.occlusion_01 >= s_prev.occlusion_01, "smoothed occlusion rises monotonically")
+    t.assert(s_cur.gain_db <= s_prev.gain_db, "smoothed gain falls monotonically")
+    s_prev = s_cur
+    step += 1
+  end
+  t.assert(aat_abs_f32(s_prev.gain_db - r2.gain_db) < 0.25.to_f32, "smoother converged to target gain")
+
+  # Pre-traced multi-ray helper: partial edge hit < full hit.
+  rays_part: StaticArray[aa.AaRayHit, 5] = StaticArray[aa.AaRayHit, 5].zero()
+  rays_part[1] = aa.AaRayHit { material_id: aa.aa_mat_brick(), thickness_m: 0.4.to_f32, is_hit: 1, pad0: 0, pad1: 0, pad2: 0 }
+  rays_full: StaticArray[aa.AaRayHit, 5] = StaticArray[aa.AaRayHit, 5].zero()
+  ri: Usize = 0
+  while ri < 5
+    rays_full[ri] = aa.AaRayHit { material_id: aa.aa_mat_brick(), thickness_m: 0.4.to_f32, is_hit: 1, pad0: 0, pad1: 0, pad2: 0 }
+    ri += 1
+  end
+  rp = aa.aa_estimate_occlusion_from_rays(&rays_part[0], 5, 1, nil, 0.016.to_f32, 0.0.to_f32)
+  rf = aa.aa_estimate_occlusion_from_rays(&rays_full[0], 5, 1, nil, 0.016.to_f32, 0.0.to_f32)
+  t.assert(rp.occlusion_01 > 0.0.to_f32 and rp.occlusion_01 < rf.occlusion_01, "partial ray hit < full ray occlusion")
+  t.assert(rp.gain_db > rf.gain_db and rp.lpf_hz > rf.lpf_hz, "partial ray hit brighter and louder than full")
+end

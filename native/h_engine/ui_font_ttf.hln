@@ -1,0 +1,1444 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Pure-H @[nogc] SFNT/TTF outline parser, 4x4 supersampled scanline rasterizer,
+# shelf-packed 8-bit grayscale glyph atlas, and text measurement helper.
+# Zero heap allocations and zero external C dependencies.
+
+const uft_ok: I32 = 0
+const uft_err_null: I32 = -1
+const uft_err_truncated: I32 = -2
+const uft_err_bad_magic: I32 = -3
+const uft_err_missing_table: I32 = -4
+const uft_err_bad_format: I32 = -5
+const uft_err_overflow: I32 = -6
+const uft_err_no_space: I32 = -7
+const uft_err_compound: I32 = -8
+const uft_err_empty_glyph: I32 = -9
+
+const uft_max_points: Usize = 512
+const uft_max_contours: Usize = 64
+const uft_max_edges: Usize = 2048
+const uft_max_crossings: Usize = 128
+const uft_max_glyph_px: I32 = 256
+const uft_max_tables: U32 = 128
+const uft_oversample: I32 = 4
+
+@[nogc]
+def uft_status_ok() -> I32
+  uft_ok
+end
+
+@[nogc]
+def uft_status_compound() -> I32
+  uft_err_compound
+end
+
+@[nogc]
+def uft_status_no_space() -> I32
+  uft_err_no_space
+end
+
+@[nogc]
+def uft_status_empty() -> I32
+  uft_err_empty_glyph
+end
+
+@[repr(C)]
+struct UftFont
+  data: Ptr[U8]?
+  data_len: Usize
+  head_off: U32
+  head_len: U32
+  maxp_off: U32
+  maxp_len: U32
+  hhea_off: U32
+  hhea_len: U32
+  hmtx_off: U32
+  hmtx_len: U32
+  cmap_off: U32
+  cmap_len: U32
+  cmap_sub_off: U32
+  cmap_sub_len: U32
+  loca_off: U32
+  loca_len: U32
+  glyf_off: U32
+  glyf_len: U32
+  kern_off: U32
+  kern_len: U32
+  units_per_em: U16
+  index_to_loc_format: I16
+  num_glyphs: U16
+  num_h_metrics: U16
+  ascent: I16
+  descent: I16
+  line_gap: I16
+  bbox_x_min: I16
+  bbox_y_min: I16
+  bbox_x_max: I16
+  bbox_y_max: I16
+  valid: U8
+  has_kern: U8
+  pad: U16
+end
+
+@[repr(C)]
+struct UftGlyphMetrics
+  glyph_index: U16
+  is_compound: U8
+  is_empty: U8
+  advance_width: I16
+  left_side_bearing: I16
+  x_min: I16
+  y_min: I16
+  x_max: I16
+  y_max: I16
+end
+
+@[repr(C)]
+struct UftGlyphBitmap
+  width: I32
+  height: I32
+  x_off: I32
+  y_off: I32
+  advance_px: F32
+  is_fallback: U8
+  pad: StaticArray[U8, 3]
+end
+
+# Caller-supplied scratch workspace keeps stack frames small in freestanding builds.
+@[repr(C)]
+struct UftRasterScratch
+  pts_x: StaticArray[F32, 512]
+  pts_y: StaticArray[F32, 512]
+  pts_on: StaticArray[U8, 512]
+  contour_ends: StaticArray[U16, 64]
+  edge_x0: StaticArray[F32, 2048]
+  edge_y0: StaticArray[F32, 2048]
+  edge_x1: StaticArray[F32, 2048]
+  edge_y1: StaticArray[F32, 2048]
+  cross_x: StaticArray[F32, 128]
+  cross_dir: StaticArray[I8, 128]
+  row_cov: StaticArray[U8, 256]
+  edge_count: U32
+  point_count: U32
+  contour_count: U32
+end
+
+@[repr(C)]
+struct UftAtlasRect
+  x: I32
+  y: I32
+  w: I32
+  h: I32
+  x_off: I32
+  y_off: I32
+  advance_px: F32
+  codepoint: U32
+  glyph_index: U16
+  is_fallback: U8
+  valid: U8
+end
+
+@[repr(C)]
+struct UftAtlas
+  pixels: Ptr[U8]?
+  width: I32
+  height: I32
+  cursor_x: I32
+  cursor_y: I32
+  shelf_h: I32
+  padding: I32
+end
+
+@[nogc]
+priv def uft_range_ok(total: Usize, off: Usize, size: Usize) -> Bool
+  off <= total and size <= (total - off)
+end
+
+@[nogc]
+priv def uft_be_u16(p: Ptr[U8], off: Usize) -> U16
+  ((p[off].to_u32 << 8) | p[off + 1].to_u32).to_u16
+end
+
+@[nogc]
+priv def uft_be_i16(p: Ptr[U8], off: Usize) -> I16
+  v = ((p[off].to_u32 << 8) | p[off + 1].to_u32).to_i32
+  if v >= 32768
+    v = v - 65536
+  end
+  v.to_i16
+end
+
+@[nogc]
+priv def uft_be_u32(p: Ptr[U8], off: Usize) -> U32
+  (p[off].to_u32 << 24) | (p[off + 1].to_u32 << 16) | (p[off + 2].to_u32 << 8) | p[off + 3].to_u32
+end
+
+@[nogc]
+priv def uft_tag(a: U8, b: U8, c: U8, d: U8) -> U32
+  (a.to_u32 << 24) | (b.to_u32 << 16) | (c.to_u32 << 8) | d.to_u32
+end
+
+@[nogc]
+priv def uft_is_finite_f32(x: F32) -> Bool
+  x == x and (x - x) == 0.0.to_f32
+end
+
+@[nogc]
+priv def uft_abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+@[nogc]
+priv def uft_floor_i32(x: F32) -> I32
+  if !uft_is_finite_f32(x) return 0 end
+  if x < -1000000.0.to_f32 return -1000000 end
+  if x > 1000000.0.to_f32 return 1000000 end
+  i = x.to_i32
+  if i.to_f32 > x
+    return i - 1
+  end
+  i
+end
+
+@[nogc]
+priv def uft_ceil_i32(x: F32) -> I32
+  if !uft_is_finite_f32(x) return 0 end
+  if x < -1000000.0.to_f32 return -1000000 end
+  if x > 1000000.0.to_f32 return 1000000 end
+  i = x.to_i32
+  if i.to_f32 < x
+    return i + 1
+  end
+  i
+end
+
+@[nogc]
+priv def uft_zero_font(out: Ptr[UftFont]) -> Void
+  out.data = nil
+  out.data_len = 0
+  out.head_off = 0
+  out.head_len = 0
+  out.maxp_off = 0
+  out.maxp_len = 0
+  out.hhea_off = 0
+  out.hhea_len = 0
+  out.hmtx_off = 0
+  out.hmtx_len = 0
+  out.cmap_off = 0
+  out.cmap_len = 0
+  out.cmap_sub_off = 0
+  out.cmap_sub_len = 0
+  out.loca_off = 0
+  out.loca_len = 0
+  out.glyf_off = 0
+  out.glyf_len = 0
+  out.kern_off = 0
+  out.kern_len = 0
+  out.units_per_em = 0
+  out.index_to_loc_format = 0
+  out.num_glyphs = 0
+  out.num_h_metrics = 0
+  out.ascent = 0
+  out.descent = 0
+  out.line_gap = 0
+  out.bbox_x_min = 0
+  out.bbox_y_min = 0
+  out.bbox_x_max = 0
+  out.bbox_y_max = 0
+  out.valid = 0
+  out.has_kern = 0
+  out.pad = 0
+end
+
+# Select best cmap format 4 subtable:
+# priority 3 = Unicode BMP (platform 3, encoding 1), 2 = Unicode (platform 0),
+# 1 = symbol/legacy (platform 3, encoding 0), 0 = fallback format 4.
+@[nogc]
+priv def uft_select_cmap_fmt4(p: Ptr[U8], cmap_off: Usize, cmap_len: Usize, out_sub_off: Ptr[U32], out_sub_len: Ptr[U32]) -> Bool
+  if cmap_len < 4 return false end
+  num_enc = uft_be_u16(p, cmap_off + 2).to_usize
+  if !uft_range_ok(cmap_len, 4, num_enc * 8) return false end
+
+  best_prio: I32 = -1
+  best_off: U32 = 0
+  best_len: U32 = 0
+
+  i: Usize = 0
+  while i < num_enc
+    rec = cmap_off + 4 + i * 8
+    plat = uft_be_u16(p, rec)
+    enc = uft_be_u16(p, rec + 2)
+    rel = uft_be_u32(p, rec + 4).to_usize
+    if uft_range_ok(cmap_len, rel, 16)
+      sub_abs = cmap_off + rel
+      fmt = uft_be_u16(p, sub_abs)
+      sub_len = uft_be_u16(p, sub_abs + 2).to_usize
+      if fmt == 4 and sub_len >= 16 and uft_range_ok(cmap_len, rel, sub_len)
+        seg_count_x2 = uft_be_u16(p, sub_abs + 6).to_usize
+        if seg_count_x2 >= 2 and (seg_count_x2 & 1) == 0 and uft_range_ok(sub_len, 16, seg_count_x2 * 4)
+          prio: I32 = 0
+          if plat == 3 and enc == 1
+            prio = 3
+          elsif plat == 0
+            prio = 2
+          elsif plat == 3 and enc == 0
+            prio = 1
+          end
+          if prio > best_prio
+            best_prio = prio
+            best_off = sub_abs.to_u32
+            best_len = sub_len.to_u32
+          end
+        end
+      end
+    end
+    i += 1
+  end
+
+  if best_prio < 0 return false end
+  out_sub_off.* = best_off
+  out_sub_len.* = best_len
+  true
+end
+
+@[nogc]
+def uft_font_init(out_opt: Ptr[UftFont]?, data_opt: Ptr[U8]?, data_len: Usize) -> I32
+  if out_opt == nil or data_opt == nil return uft_err_null end
+  out: Ptr[UftFont] = out_opt
+  p: Ptr[U8] = data_opt
+  uft_zero_font(out)
+
+  if data_len < 12 return uft_err_truncated end
+  scaler = uft_be_u32(p, 0)
+  # Accept standard SFNT outline fonts (0x00010000 or 'true').
+  if scaler != 0x00010000 and scaler != 0x74727565
+    return uft_err_bad_magic
+  end
+
+  num_tables = uft_be_u16(p, 4).to_u32
+  if num_tables == 0 or num_tables > uft_max_tables
+    return uft_err_bad_format
+  end
+  if !uft_range_ok(data_len, 12, num_tables.to_usize * 16)
+    return uft_err_truncated
+  end
+
+  tag_head = uft_tag(104, 101, 97, 100) # "head"
+  tag_maxp = uft_tag(109, 97, 120, 112) # "maxp"
+  tag_hhea = uft_tag(104, 104, 101, 97) # "hhea"
+  tag_hmtx = uft_tag(104, 109, 116, 120) # "hmtx"
+  tag_cmap = uft_tag(99, 109, 97, 112) # "cmap"
+  tag_loca = uft_tag(108, 111, 99, 97) # "loca"
+  tag_glyf = uft_tag(103, 108, 121, 102) # "glyf"
+  tag_kern = uft_tag(107, 101, 114, 110) # "kern"
+
+  i: U32 = 0
+  while i < num_tables
+    rec = 12 + i.to_usize * 16
+    tag = uft_be_u32(p, rec)
+    off = uft_be_u32(p, rec + 8)
+    len = uft_be_u32(p, rec + 12)
+    if !uft_range_ok(data_len, off.to_usize, len.to_usize)
+      return uft_err_truncated
+    end
+    if tag == tag_head
+      out.head_off = off; out.head_len = len
+    elsif tag == tag_maxp
+      out.maxp_off = off; out.maxp_len = len
+    elsif tag == tag_hhea
+      out.hhea_off = off; out.hhea_len = len
+    elsif tag == tag_hmtx
+      out.hmtx_off = off; out.hmtx_len = len
+    elsif tag == tag_cmap
+      out.cmap_off = off; out.cmap_len = len
+    elsif tag == tag_loca
+      out.loca_off = off; out.loca_len = len
+    elsif tag == tag_glyf
+      out.glyf_off = off; out.glyf_len = len
+    elsif tag == tag_kern
+      out.kern_off = off; out.kern_len = len
+    end
+    i += 1
+  end
+
+  if out.head_len == 0 or out.maxp_len == 0 or out.hhea_len == 0 or out.hmtx_len == 0 or out.cmap_len == 0 or out.loca_len == 0 or out.glyf_len == 0
+    return uft_err_missing_table
+  end
+
+  if out.head_len < 54 return uft_err_truncated end
+  head_abs = out.head_off.to_usize
+  if uft_be_u32(p, head_abs + 12) != 0x5F0F3CF5
+    return uft_err_bad_magic
+  end
+  upem = uft_be_u16(p, head_abs + 18)
+  if upem < 16 or upem > 16384
+    return uft_err_bad_format
+  end
+  loc_fmt = uft_be_i16(p, head_abs + 50)
+  if loc_fmt != 0 and loc_fmt != 1
+    return uft_err_bad_format
+  end
+
+  if out.maxp_len < 6 return uft_err_truncated end
+  num_glyphs = uft_be_u16(p, out.maxp_off.to_usize + 4)
+  if num_glyphs == 0 return uft_err_bad_format end
+
+  if out.hhea_len < 36 return uft_err_truncated end
+  hhea_abs = out.hhea_off.to_usize
+  ascent = uft_be_i16(p, hhea_abs + 4)
+  descent = uft_be_i16(p, hhea_abs + 6)
+  line_gap = uft_be_i16(p, hhea_abs + 8)
+  num_h_metrics = uft_be_u16(p, hhea_abs + 34)
+  if num_h_metrics == 0 or num_h_metrics > num_glyphs
+    return uft_err_bad_format
+  end
+  if out.hmtx_len.to_usize < num_h_metrics.to_usize * 4
+    return uft_err_truncated
+  end
+
+  needed_loca: Usize = (num_glyphs.to_usize + 1) * 2
+  if loc_fmt == 1
+    needed_loca = (num_glyphs.to_usize + 1) * 4
+  end
+  if out.loca_len.to_usize < needed_loca
+    return uft_err_truncated
+  end
+
+  sub_off: U32 = 0
+  sub_len: U32 = 0
+  if !uft_select_cmap_fmt4(p, out.cmap_off.to_usize, out.cmap_len.to_usize, &sub_off, &sub_len)
+    return uft_err_bad_format
+  end
+
+  out.data = p
+  out.data_len = data_len
+  out.cmap_sub_off = sub_off
+  out.cmap_sub_len = sub_len
+  out.units_per_em = upem
+  out.index_to_loc_format = loc_fmt
+  out.num_glyphs = num_glyphs
+  out.num_h_metrics = num_h_metrics
+  out.ascent = ascent
+  out.descent = descent
+  out.line_gap = line_gap
+  out.bbox_x_min = uft_be_i16(p, head_abs + 36)
+  out.bbox_y_min = uft_be_i16(p, head_abs + 38)
+  out.bbox_x_max = uft_be_i16(p, head_abs + 40)
+  out.bbox_y_max = uft_be_i16(p, head_abs + 42)
+  if out.kern_len >= 4
+    out.has_kern = 1
+  end
+  out.valid = 1
+  uft_ok
+end
+
+@[nogc]
+def uft_find_glyph_index(font_opt: Ptr[UftFont]?, codepoint: U32) -> U16
+  if font_opt == nil return 0 end
+  font: Ptr[UftFont] = font_opt
+  if font.valid == 0 or codepoint > 0xFFFF return 0 end
+  p_opt = font.data
+  if p_opt == nil return 0 end
+  p: Ptr[U8] = p_opt
+
+  sub = font.cmap_sub_off.to_usize
+  sub_len = font.cmap_sub_len.to_usize
+  if sub_len < 16 or !uft_range_ok(font.data_len, sub, sub_len) return 0 end
+
+  seg_count_x2 = uft_be_u16(p, sub + 6).to_usize
+  seg_count = seg_count_x2 / 2
+  if seg_count == 0 or !uft_range_ok(sub_len, 16, seg_count_x2 * 4) return 0 end
+
+  end_off = sub + 14
+  start_off = end_off + seg_count_x2 + 2
+  delta_off = start_off + seg_count_x2
+  range_off = delta_off + seg_count_x2
+
+  cp = codepoint.to_u16
+
+  # Binary search endCode[] for the first segment with endCode >= cp.
+  lo: Usize = 0
+  hi: Usize = seg_count
+  while lo < hi
+    mid = lo + (hi - lo) / 2
+    ec = uft_be_u16(p, end_off + mid * 2)
+    if ec < cp
+      lo = mid + 1
+    else
+      hi = mid
+    end
+  end
+  if lo >= seg_count return 0 end
+
+  sc = uft_be_u16(p, start_off + lo * 2)
+  if cp < sc return 0 end
+
+  id_delta = uft_be_i16(p, delta_off + lo * 2).to_i32
+  id_range_pos = range_off + lo * 2
+  id_range_val = uft_be_u16(p, id_range_pos).to_usize
+
+  gid: U32 = 0
+  if id_range_val == 0
+    gid = ((cp.to_i32 + id_delta) & 0xFFFF).to_u32
+  else
+    rel_in_sub = (id_range_pos - sub) + id_range_val + (cp.to_usize - sc.to_usize) * 2
+    if !uft_range_ok(sub_len, rel_in_sub, 2) return 0 end
+    raw = uft_be_u16(p, sub + rel_in_sub).to_i32
+    if raw == 0 return 0 end
+    gid = ((raw + id_delta) & 0xFFFF).to_u32
+  end
+
+  if gid >= font.num_glyphs.to_u32 return 0 end
+  gid.to_u16
+end
+
+@[nogc]
+priv def uft_get_h_metrics(font: Ptr[UftFont], p: Ptr[U8], gid: U16, out_adv: Ptr[I16], out_lsb: Ptr[I16]) -> Void
+  hmtx = font.hmtx_off.to_usize
+  nhm = font.num_h_metrics.to_usize
+  g = gid.to_usize
+  if g < nhm
+    if uft_range_ok(font.hmtx_len.to_usize, g * 4, 4)
+      out_adv.* = uft_be_i16(p, hmtx + g * 4)
+      out_lsb.* = uft_be_i16(p, hmtx + g * 4 + 2)
+    else
+      out_adv.* = 0
+      out_lsb.* = 0
+    end
+  else
+    last = (nhm - 1) * 4
+    if uft_range_ok(font.hmtx_len.to_usize, last, 2)
+      out_adv.* = uft_be_i16(p, hmtx + last)
+    else
+      out_adv.* = 0
+    end
+    lsb_rel = nhm * 4 + (g - nhm) * 2
+    if uft_range_ok(font.hmtx_len.to_usize, lsb_rel, 2)
+      out_lsb.* = uft_be_i16(p, hmtx + lsb_rel)
+    else
+      out_lsb.* = 0
+    end
+  end
+end
+
+@[nogc]
+priv def uft_glyph_span(font: Ptr[UftFont], p: Ptr[U8], gid: U16, out_abs: Ptr[Usize], out_len: Ptr[Usize]) -> I32
+  if gid >= font.num_glyphs return uft_err_truncated end
+  loca = font.loca_off.to_usize
+  g = gid.to_usize
+  o0: Usize = 0
+  o1: Usize = 0
+  if font.index_to_loc_format == 0
+    if !uft_range_ok(font.loca_len.to_usize, g * 2, 4) return uft_err_truncated end
+    o0 = uft_be_u16(p, loca + g * 2).to_usize * 2
+    o1 = uft_be_u16(p, loca + (g + 1) * 2).to_usize * 2
+  else
+    if !uft_range_ok(font.loca_len.to_usize, g * 4, 8) return uft_err_truncated end
+    o0 = uft_be_u32(p, loca + g * 4).to_usize
+    o1 = uft_be_u32(p, loca + (g + 1) * 4).to_usize
+  end
+  if o1 < o0 return uft_err_truncated end
+  span_len = o1 - o0
+  if !uft_range_ok(font.glyf_len.to_usize, o0, span_len) return uft_err_truncated end
+  out_abs.* = font.glyf_off.to_usize + o0
+  out_len.* = span_len
+  uft_ok
+end
+
+@[nogc]
+def uft_get_glyph_metrics(font_opt: Ptr[UftFont]?, gid: U16, out_opt: Ptr[UftGlyphMetrics]?) -> I32
+  if font_opt == nil or out_opt == nil return uft_err_null end
+  font: Ptr[UftFont] = font_opt
+  out: Ptr[UftGlyphMetrics] = out_opt
+  if font.valid == 0 return uft_err_null end
+  p_opt = font.data
+  if p_opt == nil return uft_err_null end
+  p: Ptr[U8] = p_opt
+
+  out.glyph_index = gid
+  out.is_compound = 0
+  out.is_empty = 0
+  out.advance_width = 0
+  out.left_side_bearing = 0
+  out.x_min = 0
+  out.y_min = 0
+  out.x_max = 0
+  out.y_max = 0
+
+  if gid >= font.num_glyphs return uft_err_bad_format end
+  adv: I16 = 0
+  lsb: I16 = 0
+  uft_get_h_metrics(font, p, gid, &adv, &lsb)
+  out.advance_width = adv
+  out.left_side_bearing = lsb
+
+  g_abs: Usize = 0
+  g_len: Usize = 0
+  rc = uft_glyph_span(font, p, gid, &g_abs, &g_len)
+  if rc != uft_ok return rc end
+
+  if g_len == 0
+    out.is_empty = 1
+    return uft_ok
+  end
+  if g_len < 10 return uft_err_truncated end
+
+  nc = uft_be_i16(p, g_abs)
+  out.x_min = uft_be_i16(p, g_abs + 2)
+  out.y_min = uft_be_i16(p, g_abs + 4)
+  out.x_max = uft_be_i16(p, g_abs + 6)
+  out.y_max = uft_be_i16(p, g_abs + 8)
+  if nc < 0
+    out.is_compound = 1
+  elsif nc == 0
+    out.is_empty = 1
+  end
+  uft_ok
+end
+
+@[nogc]
+def uft_scale_for_em_height(font_opt: Ptr[UftFont]?, em_px: F32) -> F32
+  if font_opt == nil or !uft_is_finite_f32(em_px) or em_px <= 0.0.to_f32 return 0.0.to_f32 end
+  font: Ptr[UftFont] = font_opt
+  if font.valid == 0 or font.units_per_em == 0 return 0.0.to_f32 end
+  em_px / font.units_per_em.to_f32
+end
+
+@[nogc]
+def uft_scale_for_pixel_height(font_opt: Ptr[UftFont]?, pixel_height: F32) -> F32
+  if font_opt == nil or !uft_is_finite_f32(pixel_height) or pixel_height <= 0.0.to_f32 return 0.0.to_f32 end
+  font: Ptr[UftFont] = font_opt
+  if font.valid == 0 or font.units_per_em == 0 return 0.0.to_f32 end
+  span = font.ascent.to_i32 - font.descent.to_i32
+  if span <= 0
+    return pixel_height / font.units_per_em.to_f32
+  end
+  pixel_height / span.to_f32
+end
+
+@[nogc]
+def uft_font_line_height_px(font_opt: Ptr[UftFont]?, pixel_height: F32) -> F32
+  if font_opt == nil return 0.0.to_f32 end
+  font: Ptr[UftFont] = font_opt
+  sc = uft_scale_for_pixel_height(font, pixel_height)
+  if sc <= 0.0.to_f32 return 0.0.to_f32 end
+  (font.ascent.to_i32 - font.descent.to_i32 + font.line_gap.to_i32).to_f32 * sc
+end
+
+# Lookup kern table format 0 pair adjustment; returns 0 if kern table absent.
+@[nogc]
+def uft_get_kerning(font_opt: Ptr[UftFont]?, left_gid: U16, right_gid: U16) -> I16
+  if font_opt == nil return 0 end
+  font: Ptr[UftFont] = font_opt
+  if font.valid == 0 or font.has_kern == 0 return 0 end
+  p_opt = font.data
+  if p_opt == nil return 0 end
+  p: Ptr[U8] = p_opt
+
+  k_off = font.kern_off.to_usize
+  k_len = font.kern_len.to_usize
+  if k_len < 4 or !uft_range_ok(font.data_len, k_off, k_len) return 0 end
+  version = uft_be_u16(p, k_off)
+  if version != 0 return 0 end
+  n_tables = uft_be_u16(p, k_off + 2).to_usize
+  cur: Usize = 4
+  target = (left_gid.to_u32 << 16) | right_gid.to_u32
+
+  t_idx: Usize = 0
+  while t_idx < n_tables
+    if !uft_range_ok(k_len, cur, 6) return 0 end
+    sub_len = uft_be_u16(p, k_off + cur + 2).to_usize
+    coverage = uft_be_u16(p, k_off + cur + 4)
+    if sub_len < 6 or !uft_range_ok(k_len, cur, sub_len) return 0 end
+    # Format 0 horizontal kerning subtable: (coverage >> 8) == 0 and (coverage & 1) == 1.
+    if (coverage >> 8) == 0 and (coverage & 1) != 0 and sub_len >= 14
+      n_pairs = uft_be_u16(p, k_off + cur + 6).to_usize
+      if uft_range_ok(sub_len, 14, n_pairs * 6)
+        base = k_off + cur + 14
+        lo: Usize = 0
+        hi: Usize = n_pairs
+        while lo < hi
+          mid = lo + (hi - lo) / 2
+          pair_key = uft_be_u32(p, base + mid * 6)
+          if pair_key < target
+            lo = mid + 1
+          elsif pair_key > target
+            hi = mid
+          else
+            return uft_be_i16(p, base + mid * 6 + 4)
+          end
+        end
+      end
+    end
+    cur += sub_len
+    t_idx += 1
+  end
+  0
+end
+
+@[nogc]
+def uft_get_kerning_px(font_opt: Ptr[UftFont]?, left_cp: U32, right_cp: U32, pixel_height: F32) -> F32
+  sc = uft_scale_for_pixel_height(font_opt, pixel_height)
+  if sc <= 0.0.to_f32 return 0.0.to_f32 end
+  lg = uft_find_glyph_index(font_opt, left_cp)
+  rg = uft_find_glyph_index(font_opt, right_cp)
+  uft_get_kerning(font_opt, lg, rg).to_f32 * sc
+end
+
+# Decode one UTF-8 scalar value from utf8[idx..len]; advances idx safely.
+@[nogc]
+priv def uft_decode_utf8(p: Ptr[U8], len: Usize, idx_ptr: Ptr[Usize]) -> U32
+  i = idx_ptr.*
+  if i >= len return 0 end
+  b0 = p[i].to_u32
+  if b0 < 0x80
+    idx_ptr.* = i + 1
+    return b0
+  end
+  if (b0 & 0xE0) == 0xC0 and uft_range_ok(len, i, 2)
+    b1 = p[i + 1].to_u32
+    if (b1 & 0xC0) == 0x80
+      idx_ptr.* = i + 2
+      return ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+    end
+  elsif (b0 & 0xF0) == 0xE0 and uft_range_ok(len, i, 3)
+    b1 = p[i + 1].to_u32
+    b2 = p[i + 2].to_u32
+    if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80
+      idx_ptr.* = i + 3
+      return ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+    end
+  elsif (b0 & 0xF8) == 0xF0 and uft_range_ok(len, i, 4)
+    b1 = p[i + 1].to_u32
+    b2 = p[i + 2].to_u32
+    b3 = p[i + 3].to_u32
+    if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80 and (b3 & 0xC0) == 0x80
+      idx_ptr.* = i + 4
+      return ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+    end
+  end
+  idx_ptr.* = i + 1
+  0xFFFD
+end
+
+# Measure horizontal pixel width of a UTF-8 string (returns max line width on '\n').
+@[nogc]
+def uft_measure_text_px(font_opt: Ptr[UftFont]?, utf8_opt: Ptr[U8]?, utf8_len: Usize, pixel_height: F32) -> F32
+  if font_opt == nil or utf8_opt == nil or utf8_len == 0 return 0.0.to_f32 end
+  font: Ptr[UftFont] = font_opt
+  sc = uft_scale_for_pixel_height(font, pixel_height)
+  if sc <= 0.0.to_f32 or font.valid == 0 return 0.0.to_f32 end
+  fp_opt = font.data
+  if fp_opt == nil return 0.0.to_f32 end
+  s: Ptr[U8] = utf8_opt
+  fp: Ptr[U8] = fp_opt
+
+  max_w: F32 = 0.0
+  cur_w: F32 = 0.0
+  prev_gid: U16 = 0
+  has_prev: Bool = false
+  idx: Usize = 0
+
+  while idx < utf8_len
+    cp = uft_decode_utf8(s, utf8_len, &idx)
+    if cp == 10 # '\n'
+      if cur_w > max_w max_w = cur_w end
+      cur_w = 0.0
+      has_prev = false
+    elsif cp != 13 # skip '\r'
+      gid = uft_find_glyph_index(font, cp)
+      if has_prev
+        cur_w += uft_get_kerning(font, prev_gid, gid).to_f32 * sc
+      end
+      adv: I16 = 0
+      lsb: I16 = 0
+      uft_get_h_metrics(font, fp, gid, &adv, &lsb)
+      cur_w += adv.to_f32 * sc
+      prev_gid = gid
+      has_prev = true
+    end
+  end
+
+  if cur_w > max_w max_w = cur_w end
+  max_w
+end
+
+# Decode a simple (non-compound) glyf outline into scratch point/contour buffers.
+@[nogc]
+def uft_decode_simple_outline(font_opt: Ptr[UftFont]?, gid: U16, scratch_opt: Ptr[UftRasterScratch]?) -> I32
+  if font_opt == nil or scratch_opt == nil return uft_err_null end
+  font: Ptr[UftFont] = font_opt
+  sc: Ptr[UftRasterScratch] = scratch_opt
+  sc.point_count = 0
+  sc.contour_count = 0
+  sc.edge_count = 0
+
+  if font.valid == 0 return uft_err_null end
+  p_opt = font.data
+  if p_opt == nil return uft_err_null end
+  p: Ptr[U8] = p_opt
+
+  g_abs: Usize = 0
+  g_len: Usize = 0
+  rc = uft_glyph_span(font, p, gid, &g_abs, &g_len)
+  if rc != uft_ok return rc end
+  if g_len == 0 return uft_err_empty_glyph end
+  if g_len < 10 return uft_err_truncated end
+
+  nc_raw = uft_be_i16(p, g_abs)
+  if nc_raw < 0 return uft_err_compound end
+  if nc_raw == 0 return uft_err_empty_glyph end
+
+  nc = nc_raw.to_usize
+  if nc > uft_max_contours return uft_err_overflow end
+  if !uft_range_ok(g_len, 10, nc * 2 + 2) return uft_err_truncated end
+
+  prev_end: I32 = -1
+  ci: Usize = 0
+  while ci < nc
+    ce = uft_be_u16(p, g_abs + 10 + ci * 2)
+    if ce.to_i32 < prev_end return uft_err_bad_format end
+    sc.contour_ends[ci] = ce
+    prev_end = ce.to_i32
+    ci += 1
+  end
+
+  num_pts = (sc.contour_ends[nc - 1].to_usize) + 1
+  if num_pts > uft_max_points return uft_err_overflow end
+
+  ins_pos: Usize = 10 + nc * 2
+  ins_len = uft_be_u16(p, g_abs + ins_pos).to_usize
+  cur: Usize = ins_pos + 2
+  if !uft_range_ok(g_len, cur, ins_len) return uft_err_truncated end
+  cur += ins_len
+
+  # Decode flags (with repeat flag 0x08).
+  pi: Usize = 0
+  while pi < num_pts
+    if !uft_range_ok(g_len, cur, 1) return uft_err_truncated end
+    flg = p[g_abs + cur]
+    cur += 1
+    sc.pts_on[pi] = flg
+    pi += 1
+    if (flg & 0x08) != 0
+      if !uft_range_ok(g_len, cur, 1) return uft_err_truncated end
+      rep = p[g_abs + cur].to_usize
+      cur += 1
+      if rep > (num_pts - pi) return uft_err_bad_format end
+      r: Usize = 0
+      while r < rep
+        sc.pts_on[pi] = flg
+        pi += 1
+        r += 1
+      end
+    end
+  end
+
+  # Decode delta-encoded X coordinates (font units stored temporarily in pts_x).
+  cx: I32 = 0
+  pi = 0
+  while pi < num_pts
+    flg = sc.pts_on[pi]
+    if (flg & 0x02) != 0
+      if !uft_range_ok(g_len, cur, 1) return uft_err_truncated end
+      d = p[g_abs + cur].to_i32
+      cur += 1
+      if (flg & 0x10) != 0
+        cx += d
+      else
+        cx -= d
+      end
+    elsif (flg & 0x10) == 0
+      if !uft_range_ok(g_len, cur, 2) return uft_err_truncated end
+      cx += uft_be_i16(p, g_abs + cur).to_i32
+      cur += 2
+    end
+    sc.pts_x[pi] = cx.to_f32
+    pi += 1
+  end
+
+  # Decode delta-encoded Y coordinates (font units stored temporarily in pts_y).
+  cy: I32 = 0
+  pi = 0
+  while pi < num_pts
+    flg = sc.pts_on[pi]
+    if (flg & 0x04) != 0
+      if !uft_range_ok(g_len, cur, 1) return uft_err_truncated end
+      d = p[g_abs + cur].to_i32
+      cur += 1
+      if (flg & 0x20) != 0
+        cy += d
+      else
+        cy -= d
+      end
+    elsif (flg & 0x20) == 0
+      if !uft_range_ok(g_len, cur, 2) return uft_err_truncated end
+      cy += uft_be_i16(p, g_abs + cur).to_i32
+      cur += 2
+    end
+    sc.pts_y[pi] = cy.to_f32
+    sc.pts_on[pi] = flg & 1
+    pi += 1
+  end
+
+  sc.point_count = num_pts.to_u32
+  sc.contour_count = nc.to_u32
+  uft_ok
+end
+
+@[nogc]
+priv def uft_push_edge(sc: Ptr[UftRasterScratch], x0: F32, y0: F32, x1: F32, y1: F32) -> I32
+  if uft_abs_f32(y1 - y0) < 0.0001.to_f32 return uft_ok end
+  idx = sc.edge_count.to_usize
+  if idx >= uft_max_edges return uft_err_overflow end
+  sc.edge_x0[idx] = x0
+  sc.edge_y0[idx] = y0
+  sc.edge_x1[idx] = x1
+  sc.edge_y1[idx] = y1
+  sc.edge_count = (idx + 1).to_u32
+  uft_ok
+end
+
+# Flatten a quadratic Bezier (p0, ctrl, p2) into straight edges using fixed adaptive subdivision.
+@[nogc]
+priv def uft_flatten_quad(sc: Ptr[UftRasterScratch], x0: F32, y0: F32, cx: F32, cy: F32, x2: F32, y2: F32) -> I32
+  mx = 0.5.to_f32 * (x0 + x2)
+  my = 0.5.to_f32 * (y0 + y2)
+  dev = uft_abs_f32(cx - mx) + uft_abs_f32(cy - my)
+  if dev <= 0.15.to_f32
+    return uft_push_edge(sc, x0, y0, x2, y2)
+  end
+  steps: I32 = 4
+  if dev > 4.0.to_f32
+    steps = 12
+  elsif dev > 1.5.to_f32
+    steps = 8
+  end
+  px = x0
+  py = y0
+  inv_s = 1.0.to_f32 / steps.to_f32
+  k: I32 = 1
+  while k <= steps
+    t = k.to_f32 * inv_s
+    mt = 1.0.to_f32 - t
+    nx = mt * mt * x0 + 2.0.to_f32 * mt * t * cx + t * t * x2
+    ny = mt * mt * y0 + 2.0.to_f32 * mt * t * cy + t * t * y2
+    rc = uft_push_edge(sc, px, py, nx, ny)
+    if rc != uft_ok return rc end
+    px = nx
+    py = ny
+    k += 1
+  end
+  uft_ok
+end
+
+@[nogc]
+priv def uft_build_edges(sc: Ptr[UftRasterScratch], scale: F32, origin_x: F32, top_y: F32) -> I32
+  sc.edge_count = 0
+  nc = sc.contour_count.to_usize
+  start_idx: Usize = 0
+  ci: Usize = 0
+  while ci < nc
+    end_idx = sc.contour_ends[ci].to_usize
+    if end_idx >= start_idx and end_idx < sc.point_count.to_usize
+      count = end_idx - start_idx + 1
+      if count >= 2
+        # Transform contour coordinates into local glyph bitmap pixel space (Y down).
+        s_on = sc.pts_on[start_idx] != 0
+        e_on = sc.pts_on[end_idx] != 0
+
+        sx0 = sc.pts_x[start_idx] * scale - origin_x
+        sy0 = top_y - sc.pts_y[start_idx] * scale
+        ex0 = sc.pts_x[end_idx] * scale - origin_x
+        ey0 = top_y - sc.pts_y[end_idx] * scale
+
+        first_walk: Usize = start_idx
+        last_walk: Usize = end_idx
+        anchor_x = sx0
+        anchor_y = sy0
+
+        if s_on
+          anchor_x = sx0
+          anchor_y = sy0
+          first_walk = start_idx + 1
+        elsif e_on
+          anchor_x = ex0
+          anchor_y = ey0
+          first_walk = start_idx
+          last_walk = end_idx - 1
+        else
+          anchor_x = 0.5.to_f32 * (ex0 + sx0)
+          anchor_y = 0.5.to_f32 * (ey0 + sy0)
+          first_walk = start_idx
+        end
+
+        cur_x = anchor_x
+        cur_y = anchor_y
+        ctrl_x: F32 = 0.0
+        ctrl_y: F32 = 0.0
+        has_off = false
+
+        vi = first_walk
+        while vi <= last_walk
+          vx = sc.pts_x[vi] * scale - origin_x
+          vy = top_y - sc.pts_y[vi] * scale
+          if sc.pts_on[vi] != 0
+            if has_off
+              rc = uft_flatten_quad(sc, cur_x, cur_y, ctrl_x, ctrl_y, vx, vy)
+              if rc != uft_ok return rc end
+              has_off = false
+            else
+              rc = uft_push_edge(sc, cur_x, cur_y, vx, vy)
+              if rc != uft_ok return rc end
+            end
+            cur_x = vx
+            cur_y = vy
+          else
+            if has_off
+              mid_x = 0.5.to_f32 * (ctrl_x + vx)
+              mid_y = 0.5.to_f32 * (ctrl_y + vy)
+              rc = uft_flatten_quad(sc, cur_x, cur_y, ctrl_x, ctrl_y, mid_x, mid_y)
+              if rc != uft_ok return rc end
+              cur_x = mid_x
+              cur_y = mid_y
+            end
+            ctrl_x = vx
+            ctrl_y = vy
+            has_off = true
+          end
+          vi += 1
+        end
+
+        if has_off
+          rc = uft_flatten_quad(sc, cur_x, cur_y, ctrl_x, ctrl_y, anchor_x, anchor_y)
+          if rc != uft_ok return rc end
+        else
+          rc = uft_push_edge(sc, cur_x, cur_y, anchor_x, anchor_y)
+          if rc != uft_ok return rc end
+        end
+      end
+    end
+    start_idx = end_idx + 1
+    ci += 1
+  end
+  uft_ok
+end
+
+@[nogc]
+priv def uft_fill_fallback_box(dst: Ptr[U8], stride: I32, bw: I32, bh: I32) -> Void
+  y: I32 = 0
+  while y < bh
+    row = y.to_usize * stride.to_usize
+    x: I32 = 0
+    while x < bw
+      border = (x == 0 or y == 0 or x == (bw - 1) or y == (bh - 1))
+      if border
+        dst[row + x.to_usize] = 255
+      else
+        dst[row + x.to_usize] = 0
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+# 4x4 supersampled non-zero winding scanline rasterizer writing 8-bit coverage alpha.
+@[nogc]
+priv def uft_rasterize_edges(sc: Ptr[UftRasterScratch], dst: Ptr[U8], stride: I32, bw: I32, bh: I32) -> Void
+  ec = sc.edge_count.to_usize
+  sub_inv = 1.0.to_f32 / uft_oversample.to_f32
+  sub_max = bw * uft_oversample
+
+  py: I32 = 0
+  while py < bh
+    x: I32 = 0
+    while x < bw
+      sc.row_cov[x.to_usize] = 0
+      x += 1
+    end
+
+    sy: I32 = 0
+    while sy < uft_oversample
+      scan_y = py.to_f32 + (sy.to_f32 + 0.5.to_f32) * sub_inv
+      n_cross: Usize = 0
+
+      ei: Usize = 0
+      while ei < ec
+        y0 = sc.edge_y0[ei]
+        y1 = sc.edge_y1[ei]
+        dir: I8 = 0
+        lo_y = y0
+        hi_y = y1
+        if y1 > y0
+          dir = 1
+        else
+          dir = -1
+          lo_y = y1
+          hi_y = y0
+        end
+        if scan_y >= lo_y and scan_y < hi_y
+          t = (scan_y - y0) / (y1 - y0)
+          ix = sc.edge_x0[ei] + t * (sc.edge_x1[ei] - sc.edge_x0[ei])
+          if uft_is_finite_f32(ix) and n_cross < uft_max_crossings
+            # Insertion sort ascending by X so winding sweep stays linear.
+            j = n_cross
+            while j > 0 and sc.cross_x[j - 1] > ix
+              sc.cross_x[j] = sc.cross_x[j - 1]
+              sc.cross_dir[j] = sc.cross_dir[j - 1]
+              j -= 1
+            end
+            sc.cross_x[j] = ix
+            sc.cross_dir[j] = dir
+            n_cross += 1
+          end
+        end
+        ei += 1
+      end
+
+      if n_cross >= 2
+        winding: I32 = 0
+        k: Usize = 0
+        while k + 1 < n_cross
+          winding += sc.cross_dir[k].to_i32
+          if winding != 0
+            xa = sc.cross_x[k]
+            xb = sc.cross_x[k + 1]
+            if xb > xa
+              sx_start = uft_ceil_i32(xa * uft_oversample.to_f32 - 0.5.to_f32)
+              sx_end = uft_ceil_i32(xb * uft_oversample.to_f32 - 0.5.to_f32)
+              if sx_start < 0 sx_start = 0 end
+              if sx_end > sub_max sx_end = sub_max end
+              sx = sx_start
+              while sx < sx_end
+                px = sx / uft_oversample
+                sc.row_cov[px.to_usize] = sc.row_cov[px.to_usize] + 1
+                sx += 1
+              end
+            end
+          end
+          k += 1
+        end
+      end
+
+      sy += 1
+    end
+
+    row_off = py.to_usize * stride.to_usize
+    x = 0
+    while x < bw
+      cov = sc.row_cov[x.to_usize].to_i32
+      if cov > 16 cov = 16 end
+      dst[row_off + x.to_usize] = ((cov * 255 + 8) / 16).to_u8
+      x += 1
+    end
+
+    py += 1
+  end
+end
+
+@[nogc]
+priv def uft_compute_bmp_box(m: Ptr[UftGlyphMetrics], scale: F32, out_bmp: Ptr[UftGlyphBitmap]) -> Bool
+  x0 = uft_floor_i32(m.x_min.to_f32 * scale)
+  x1 = uft_ceil_i32(m.x_max.to_f32 * scale)
+  y0 = uft_floor_i32(m.y_min.to_f32 * scale)
+  y1 = uft_ceil_i32(m.y_max.to_f32 * scale)
+  bw = x1 - x0
+  bh = y1 - y0
+  if bw < 1 bw = 1 end
+  if bh < 1 bh = 1 end
+  if bw > uft_max_glyph_px or bh > uft_max_glyph_px
+    return false
+  end
+  out_bmp.width = bw
+  out_bmp.height = bh
+  out_bmp.x_off = x0
+  out_bmp.y_off = -y1
+  out_bmp.advance_px = m.advance_width.to_f32 * scale
+  out_bmp.is_fallback = 0
+  out_bmp.pad[0] = 0
+  out_bmp.pad[1] = 0
+  out_bmp.pad[2] = 0
+  true
+end
+
+# Rasterize glyph_index at pixel_height into out_buf (stride >= glyph width).
+# Compound glyphs render a hollow fallback bounding box with out_bmp.is_fallback = 1.
+@[nogc]
+def uft_rasterize_glyph(
+  font_opt: Ptr[UftFont]?,
+  scratch_opt: Ptr[UftRasterScratch]?,
+  gid: U16,
+  pixel_height: F32,
+  out_buf_opt: Ptr[U8]?,
+  out_buf_len: Usize,
+  out_stride: I32,
+  out_bmp_opt: Ptr[UftGlyphBitmap]?
+) -> I32
+  if font_opt == nil or scratch_opt == nil or out_bmp_opt == nil return uft_err_null end
+  font: Ptr[UftFont] = font_opt
+  sc: Ptr[UftRasterScratch] = scratch_opt
+  out_bmp: Ptr[UftGlyphBitmap] = out_bmp_opt
+
+  out_bmp.width = 0
+  out_bmp.height = 0
+  out_bmp.x_off = 0
+  out_bmp.y_off = 0
+  out_bmp.advance_px = 0.0
+  out_bmp.is_fallback = 0
+  out_bmp.pad[0] = 0
+  out_bmp.pad[1] = 0
+  out_bmp.pad[2] = 0
+
+  scale = uft_scale_for_pixel_height(font, pixel_height)
+  if scale <= 0.0.to_f32 return uft_err_bad_format end
+
+  m = UftGlyphMetrics {
+    glyph_index: 0, is_compound: 0, is_empty: 0,
+    advance_width: 0, left_side_bearing: 0,
+    x_min: 0, y_min: 0, x_max: 0, y_max: 0
+  }
+  rc = uft_get_glyph_metrics(font, gid, &m)
+  if rc != uft_ok return rc end
+
+  out_bmp.advance_px = m.advance_width.to_f32 * scale
+  if m.is_empty != 0
+    return uft_ok
+  end
+
+  if !uft_compute_bmp_box(&m, scale, out_bmp)
+    return uft_err_overflow
+  end
+  bw = out_bmp.width
+  bh = out_bmp.height
+
+  if out_buf_opt == nil return uft_err_null end
+  dst: Ptr[U8] = out_buf_opt
+  if out_stride < bw return uft_err_no_space end
+  needed: Usize = (bh - 1).to_usize * out_stride.to_usize + bw.to_usize
+  if needed > out_buf_len return uft_err_no_space end
+
+  if m.is_compound != 0
+    out_bmp.is_fallback = 1
+    uft_fill_fallback_box(dst, out_stride, bw, bh)
+    return uft_ok
+  end
+
+  rc = uft_decode_simple_outline(font, gid, sc)
+  if rc == uft_err_compound
+    out_bmp.is_fallback = 1
+    uft_fill_fallback_box(dst, out_stride, bw, bh)
+    return uft_ok
+  elsif rc == uft_err_empty_glyph
+    out_bmp.width = 0
+    out_bmp.height = 0
+    return uft_ok
+  elsif rc != uft_ok
+    return rc
+  end
+
+  origin_x = out_bmp.x_off.to_f32
+  top_y = (-out_bmp.y_off).to_f32
+  rc = uft_build_edges(sc, scale, origin_x, top_y)
+  if rc != uft_ok return rc end
+
+  uft_rasterize_edges(sc, dst, out_stride, bw, bh)
+  uft_ok
+end
+
+@[nogc]
+def uft_atlas_init(atlas_opt: Ptr[UftAtlas]?, pixels_opt: Ptr[U8]?, width: I32, height: I32, padding: I32) -> I32
+  if atlas_opt == nil or pixels_opt == nil return uft_err_null end
+  if width <= 0 or height <= 0 or padding < 0 return uft_err_bad_format end
+  atlas: Ptr[UftAtlas] = atlas_opt
+  px: Ptr[U8] = pixels_opt
+
+  atlas.pixels = px
+  atlas.width = width
+  atlas.height = height
+  atlas.cursor_x = padding
+  atlas.cursor_y = padding
+  atlas.shelf_h = 0
+  atlas.padding = padding
+
+  total = width.to_usize * height.to_usize
+  i: Usize = 0
+  while i < total
+    px[i] = 0
+    i += 1
+  end
+  uft_ok
+end
+
+@[nogc]
+priv def uft_atlas_reserve(atlas: Ptr[UftAtlas], gw: I32, gh: I32, out_x: Ptr[I32], out_y: Ptr[I32]) -> I32
+  pad = atlas.padding
+  if gw < 0 or gh < 0 return uft_err_bad_format end
+  if gw == 0 or gh == 0
+    out_x.* = 0
+    out_y.* = 0
+    return uft_ok
+  end
+  if gw + pad * 2 > atlas.width or gh + pad * 2 > atlas.height
+    return uft_err_no_space
+  end
+
+  cx = atlas.cursor_x
+  cy = atlas.cursor_y
+  sh = atlas.shelf_h
+
+  if cx + gw + pad > atlas.width
+    cx = pad
+    cy += sh + pad
+    sh = 0
+  end
+  if cy + gh + pad > atlas.height
+    return uft_err_no_space
+  end
+
+  out_x.* = cx
+  out_y.* = cy
+  atlas.cursor_x = cx + gw + pad
+  atlas.cursor_y = cy
+  if gh > sh
+    atlas.shelf_h = gh
+  else
+    atlas.shelf_h = sh
+  end
+  uft_ok
+end
+
+# Shelf-pack a raw 8-bit grayscale bitmap [gw x gh] into the atlas.
+@[nogc]
+def uft_atlas_pack(
+  atlas_opt: Ptr[UftAtlas]?,
+  src_opt: Ptr[U8]?,
+  src_stride: I32,
+  gw: I32,
+  gh: I32,
+  out_rect_opt: Ptr[UftAtlasRect]?
+) -> I32
+  if atlas_opt == nil or out_rect_opt == nil return uft_err_null end
+  atlas: Ptr[UftAtlas] = atlas_opt
+  out_r: Ptr[UftAtlasRect] = out_rect_opt
+  dst_opt = atlas.pixels
+  if dst_opt == nil return uft_err_null end
+  if gw > 0 and gh > 0 and src_stride < gw return uft_err_bad_format end
+  if gw > 0 and gh > 0 and src_opt == nil return uft_err_bad_format end
+
+  px: I32 = 0
+  py: I32 = 0
+  rc = uft_atlas_reserve(atlas, gw, gh, &px, &py)
+  if rc != uft_ok return rc end
+
+  if gw > 0 and gh > 0
+    if src_opt == nil return uft_err_bad_format end
+    dst: Ptr[U8] = dst_opt
+    src: Ptr[U8] = src_opt
+    aw = atlas.width.to_usize
+    y: I32 = 0
+    while y < gh
+      d_row = (py + y).to_usize * aw + px.to_usize
+      s_row = y.to_usize * src_stride.to_usize
+      x: I32 = 0
+      while x < gw
+        dst[d_row + x.to_usize] = src[s_row + x.to_usize]
+        x += 1
+      end
+      y += 1
+    end
+  end
+
+  out_r.x = px
+  out_r.y = py
+  out_r.w = gw
+  out_r.h = gh
+  out_r.x_off = 0
+  out_r.y_off = 0
+  out_r.advance_px = 0.0
+  out_r.codepoint = 0
+  out_r.glyph_index = 0
+  out_r.is_fallback = 0
+  out_r.valid = 1
+  uft_ok
+end
+
+# Measure, reserve a shelf slot, and rasterize a glyph directly into the atlas buffer.
+@[nogc]
+def uft_atlas_pack_glyph(
+  font_opt: Ptr[UftFont]?,
+  atlas_opt: Ptr[UftAtlas]?,
+  scratch_opt: Ptr[UftRasterScratch]?,
+  codepoint: U32,
+  pixel_height: F32,
+  out_rect_opt: Ptr[UftAtlasRect]?
+) -> I32
+  if font_opt == nil or atlas_opt == nil or scratch_opt == nil or out_rect_opt == nil
+    return uft_err_null
+  end
+  font: Ptr[UftFont] = font_opt
+  atlas: Ptr[UftAtlas] = atlas_opt
+  sc: Ptr[UftRasterScratch] = scratch_opt
+  out_r: Ptr[UftAtlasRect] = out_rect_opt
+
+  out_r.valid = 0
+  out_r.x = 0; out_r.y = 0; out_r.w = 0; out_r.h = 0
+  out_r.x_off = 0; out_r.y_off = 0; out_r.advance_px = 0.0
+  out_r.codepoint = codepoint; out_r.glyph_index = 0; out_r.is_fallback = 0
+
+  apx_opt = atlas.pixels
+  if apx_opt == nil return uft_err_null end
+  scale = uft_scale_for_pixel_height(font, pixel_height)
+  if scale <= 0.0.to_f32 return uft_err_bad_format end
+
+  gid = uft_find_glyph_index(font, codepoint)
+  m = UftGlyphMetrics {
+    glyph_index: 0, is_compound: 0, is_empty: 0,
+    advance_width: 0, left_side_bearing: 0,
+    x_min: 0, y_min: 0, x_max: 0, y_max: 0
+  }
+  rc = uft_get_glyph_metrics(font, gid, &m)
+  if rc != uft_ok return rc end
+
+  out_r.glyph_index = gid
+  out_r.advance_px = m.advance_width.to_f32 * scale
+  if m.is_empty != 0
+    out_r.valid = 1
+    return uft_ok
+  end
+
+  bmp = UftGlyphBitmap {
+    width: 0, height: 0, x_off: 0, y_off: 0,
+    advance_px: 0.0, is_fallback: 0, pad: [0, 0, 0]
+  }
+  if !uft_compute_bmp_box(&m, scale, &bmp)
+    return uft_err_overflow
+  end
+
+  px: I32 = 0
+  py: I32 = 0
+  rc = uft_atlas_reserve(atlas, bmp.width, bmp.height, &px, &py)
+  if rc != uft_ok return rc end
+
+  apx: Ptr[U8] = apx_opt
+  aw = atlas.width.to_usize
+  ah = atlas.height.to_usize
+  start_off = py.to_usize * aw + px.to_usize
+  avail = (aw * ah) - start_off
+
+  rc = uft_rasterize_glyph(font, sc, gid, pixel_height, &apx[start_off], avail, atlas.width, &bmp)
+  if rc != uft_ok return rc end
+
+  out_r.x = px
+  out_r.y = py
+  out_r.w = bmp.width
+  out_r.h = bmp.height
+  out_r.x_off = bmp.x_off
+  out_r.y_off = bmp.y_off
+  out_r.advance_px = bmp.advance_px
+  out_r.is_fallback = bmp.is_fallback
+  out_r.valid = 1
+  uft_ok
+end

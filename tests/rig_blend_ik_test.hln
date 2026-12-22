@@ -1,0 +1,615 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit and numerical precision tests for native/h_engine/rig_blend_ik.hln.
+
+import "std/test" as t
+import "math_3d" as m3
+import "rig_blend_ik" as rbi
+
+def v3(x: F32, y: F32, z: F32) -> m3.OsmiumVec3
+  m3.OsmiumVec3 { x: x, y: y, z: z }
+end
+
+def v3d(x: F64, y: F64, z: F64) -> m3.OsmiumVec3d
+  m3.OsmiumVec3d { x: x, y: y, z: z }
+end
+
+def q_id() -> m3.OsmiumQuat
+  m3.OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+end
+
+def q_axis(ax: F32, ay: F32, az: F32, rad: F32) -> m3.OsmiumQuat
+  axis = v3(ax, ay, az)
+  out = q_id()
+  m3.osmium_h_quat_from_axis_angle(&axis, rad, &out)
+  out
+end
+
+def trs(pos: m3.OsmiumVec3, rot: m3.OsmiumQuat, scale: m3.OsmiumVec3) -> rbi.RbiTrs
+  rbi.RbiTrs { pos: pos, rot: rot, scale: scale }
+end
+
+def dist_v3(a: m3.OsmiumVec3, b: m3.OsmiumVec3) -> F32
+  dx = a.x - b.x
+  dy = a.y - b.y
+  dz = a.z - b.z
+  m3.osm_sqrtf(dx * dx + dy * dy + dz * dz)
+end
+
+def dist_v3d(a: m3.OsmiumVec3d, b: m3.OsmiumVec3d) -> F64
+  dx = a.x - b.x
+  dy = a.y - b.y
+  dz = a.z - b.z
+  m3.osm_sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+def is_finite_v3(v: m3.OsmiumVec3) -> Bool
+  rbi.rbi_v3_is_finite(v)
+end
+
+def is_finite_q(q: m3.OsmiumQuat) -> Bool
+  rbi.rbi_quat_is_finite(q)
+end
+
+def build_4bone_arm(skel: Ptr[rbi.RbiSkeleton]) -> Void
+  rbi.rbi_skeleton_init(skel)
+  one = v3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  # 0: clavicle/root, 1: shoulder, 2: elbow, 3: wrist
+  _ = rbi.rbi_skeleton_add_bone(skel, -1, trs(v3(0.1.to_f32, 1.4.to_f32, 0.0.to_f32), q_id(), one), 0.2.to_f32, "clavicle")
+  _ = rbi.rbi_skeleton_add_bone(skel, 0, trs(v3(0.2.to_f32, 0.0.to_f32, 0.0.to_f32), q_id(), one), 0.32.to_f32, "shoulder")
+  _ = rbi.rbi_skeleton_add_bone(skel, 1, trs(v3(0.0.to_f32, 0.0.to_f32, -0.32.to_f32), q_id(), one), 0.28.to_f32, "elbow")
+  _ = rbi.rbi_skeleton_add_bone(skel, 2, trs(v3(0.0.to_f32, 0.0.to_f32, -0.28.to_f32), q_id(), one), 0.1.to_f32, "wrist")
+end
+
+def build_biped_mask_rig(skel: Ptr[rbi.RbiSkeleton]) -> Void
+  rbi.rbi_skeleton_init(skel)
+  one = v3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  # 0: pelvis, 1: leg_l, 2: leg_r, 3: spine, 4: arm_r, 5: hand_r, 6: arm_l
+  _ = rbi.rbi_skeleton_add_bone(skel, -1, trs(v3(0.0.to_f32, 0.9.to_f32, 0.0.to_f32), q_id(), one), 0.1.to_f32, "pelvis")
+  _ = rbi.rbi_skeleton_add_bone(skel, 0, trs(v3(-0.1.to_f32, -0.45.to_f32, 0.0.to_f32), q_id(), one), 0.45.to_f32, "leg_l")
+  _ = rbi.rbi_skeleton_add_bone(skel, 0, trs(v3(0.1.to_f32, -0.45.to_f32, 0.0.to_f32), q_id(), one), 0.45.to_f32, "leg_r")
+  _ = rbi.rbi_skeleton_add_bone(skel, 0, trs(v3(0.0.to_f32, 0.35.to_f32, 0.0.to_f32), q_id(), one), 0.35.to_f32, "spine")
+  _ = rbi.rbi_skeleton_add_bone(skel, 3, trs(v3(0.22.to_f32, 0.2.to_f32, 0.0.to_f32), q_id(), one), 0.3.to_f32, "arm_r")
+  _ = rbi.rbi_skeleton_add_bone(skel, 4, trs(v3(0.0.to_f32, 0.0.to_f32, -0.3.to_f32), q_id(), one), 0.12.to_f32, "hand_r")
+  _ = rbi.rbi_skeleton_add_bone(skel, 3, trs(v3(-0.22.to_f32, 0.2.to_f32, 0.0.to_f32), q_id(), one), 0.3.to_f32, "arm_l")
+end
+
+def test_fk_4bone_arm_chain_precision() -> Void
+  skel = rbi.RbiSkeleton.zero()
+  build_4bone_arm(&skel)
+  t.assert_eq_i64(rbi.rbi_validate_skeleton(&skel).to_i64, rbi.rbi_err_none.to_i64, "4-bone arm rig validates")
+
+  pose = rbi.RbiPose.zero()
+  t.assert_eq_i64(rbi.rbi_pose_set_rest(&skel, &pose).to_i64, rbi.rbi_err_none.to_i64, "rest pose initialized")
+
+  half_pi: F32 = 1.57079632679.to_f32
+  # Rotate clavicle +90 deg about Y: local -Z maps to -X, local +X maps to -Z.
+  pose.locals[0].rot = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, half_pi)
+  # Rotate shoulder +90 deg about X (in clavicle frame): local -Z maps to +Y.
+  pose.locals[1].rot = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, half_pi)
+  # Rotate elbow -90 deg about X (in shoulder frame): restores local -Z -> clavicle -Z -> world -X.
+  pose.locals[2].rot = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, -half_pi)
+
+  root_tx = m3.OsmiumTransform3D {
+    world_position: v3d(1000.0, 2.0, -500.0),
+    rotation: q_id(),
+    scale: v3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32),
+    pad0: 0.0.to_f32
+  }
+  world = rbi.RbiWorldPose.zero()
+  t.assert_eq_i64(rbi.rbi_eval_fk(&skel, &pose, &root_tx, &world).to_i64, rbi.rbi_err_none.to_i64, "fk succeeds")
+
+  # Expected model positions:
+  # clavicle: (0.1, 1.4, 0.0)
+  # shoulder: (0.1, 1.4, 0.0) + Ry(90)*(0.2, 0, 0) = (0.1, 1.4, -0.2)
+  # elbow:    shoulder + Ry(90)*Rx(90)*(0, 0, -0.32) = shoulder + Ry(90)*(0, +0.32, 0) = (0.1, 1.72, -0.2)
+  # wrist:    elbow + Ry(90)*(0, 0, -0.28) = elbow + (-0.28, 0, 0) = (-0.18, 1.72, -0.2)
+  t.assert(dist_v3(world.model_trs[0].pos, v3(0.1.to_f32, 1.4.to_f32, 0.0.to_f32)) < 0.00001.to_f32, "clavicle model pos")
+  t.assert(dist_v3(world.model_trs[1].pos, v3(0.1.to_f32, 1.4.to_f32, -0.2.to_f32)) < 0.00001.to_f32, "shoulder model pos")
+  t.assert(dist_v3(world.model_trs[2].pos, v3(0.1.to_f32, 1.72.to_f32, -0.2.to_f32)) < 0.00001.to_f32, "elbow model pos")
+  t.assert(dist_v3(world.model_trs[3].pos, v3(-0.18.to_f32, 1.72.to_f32, -0.2.to_f32)) < 0.00001.to_f32, "wrist model pos")
+
+  # Check world-space F64 offset matches model_trs + root_tx.
+  exp_wrist_w = v3d(1000.0 - 0.18, 2.0 + 1.72, -500.0 - 0.2)
+  t.assert(dist_v3d(world.world_tx[3].world_position, exp_wrist_w) < 0.0001, "wrist world pos matches F64 root offset")
+
+  # Check model_mats translation column matches model_trs.pos exactly.
+  m_w = world.model_mats[3]
+  mat_pos = v3(m_w.m[12], m_w.m[13], m_w.m[14])
+  t.assert(dist_v3(mat_pos, world.model_trs[3].pos) < 0.00001.to_f32, "model_mats translation matches model_trs")
+end
+
+def test_parent_cycle_and_topology_validation() -> Void
+  skel = rbi.RbiSkeleton.zero()
+  one = v3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  id_t = trs(v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), q_id(), one)
+
+  # Empty skeleton rejected.
+  rbi.rbi_skeleton_init(&skel)
+  t.assert_eq_i64(rbi.rbi_validate_skeleton(&skel).to_i64, rbi.rbi_err_bone_count.to_i64, "empty skeleton rejected")
+
+  # Self-parent rejected.
+  rbi.rbi_skeleton_init(&skel)
+  _ = rbi.rbi_skeleton_add_bone(&skel, 0, id_t, 0.1.to_f32, "self")
+  t.assert_eq_i64(rbi.rbi_validate_skeleton(&skel).to_i64, rbi.rbi_err_self_parent.to_i64, "self-parent rejected")
+
+  # 2-bone cycle rejected as rbi_err_cycle (not masked by topo-order check).
+  rbi.rbi_skeleton_init(&skel)
+  _ = rbi.rbi_skeleton_add_bone(&skel, 1, id_t, 0.1.to_f32, "a")
+  _ = rbi.rbi_skeleton_add_bone(&skel, 0, id_t, 0.1.to_f32, "b")
+  t.assert_eq_i64(rbi.rbi_validate_skeleton(&skel).to_i64, rbi.rbi_err_cycle.to_i64, "2-bone cycle rejected")
+
+  # 3-bone cycle with valid root rejected as rbi_err_cycle.
+  rbi.rbi_skeleton_init(&skel)
+  _ = rbi.rbi_skeleton_add_bone(&skel, -1, id_t, 0.1.to_f32, "root")
+  _ = rbi.rbi_skeleton_add_bone(&skel, 3, id_t, 0.1.to_f32, "x")
+  _ = rbi.rbi_skeleton_add_bone(&skel, 1, id_t, 0.1.to_f32, "y")
+  _ = rbi.rbi_skeleton_add_bone(&skel, 2, id_t, 0.1.to_f32, "z")
+  t.assert_eq_i64(rbi.rbi_validate_skeleton(&skel).to_i64, rbi.rbi_err_cycle.to_i64, "3-bone cycle rejected")
+
+  # Out-of-range parent rejected.
+  rbi.rbi_skeleton_init(&skel)
+  _ = rbi.rbi_skeleton_add_bone(&skel, -2, id_t, 0.1.to_f32, "neg")
+  t.assert_eq_i64(rbi.rbi_validate_skeleton(&skel).to_i64, rbi.rbi_err_parent_range.to_i64, "negative parent < -1 rejected")
+
+  rbi.rbi_skeleton_init(&skel)
+  _ = rbi.rbi_skeleton_add_bone(&skel, -1, id_t, 0.1.to_f32, "root")
+  _ = rbi.rbi_skeleton_add_bone(&skel, 5, id_t, 0.1.to_f32, "oob")
+  t.assert_eq_i64(rbi.rbi_validate_skeleton(&skel).to_i64, rbi.rbi_err_parent_range.to_i64, "oob parent rejected")
+
+  # Acyclic but non-topologically-sorted rig rejected with rbi_err_not_topo_sorted.
+  rbi.rbi_skeleton_init(&skel)
+  _ = rbi.rbi_skeleton_add_bone(&skel, 1, id_t, 0.1.to_f32, "child_first")
+  _ = rbi.rbi_skeleton_add_bone(&skel, -1, id_t, 0.1.to_f32, "parent_second")
+  t.assert_eq_i64(rbi.rbi_validate_skeleton(&skel).to_i64, rbi.rbi_err_not_topo_sorted.to_i64, "unsorted acyclic rig rejected")
+
+  # FK must refuse an unvalidated/invalid rig.
+  pose = rbi.RbiPose.zero()
+  pose.bone_count = 2
+  world = rbi.RbiWorldPose.zero()
+  t.assert_eq_i64(rbi.rbi_eval_fk(&skel, &pose, nil, &world).to_i64, rbi.rbi_err_invalid_rig.to_i64, "fk rejects invalid rig")
+end
+
+def test_shortest_arc_slerp_and_nlerp_antipodal() -> Void
+  # Two nearly-identical orientations stored in opposite quaternion hemispheres.
+  qa = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.2.to_f32)
+  qb_raw = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.4.to_f32)
+  qb_neg = m3.OsmiumQuat { x: -qb_raw.x, y: -qb_raw.y, z: -qb_raw.z, w: -qb_raw.w }
+  t.assert(rbi.rbi_quat_dot(qa, qb_neg) < 0.0.to_f32, "setup dot is negative hemisphere")
+
+  expected_mid = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.3.to_f32)
+  mid_slerp = rbi.rbi_quat_slerp_short(qa, qb_neg, 0.5.to_f32)
+  mid_nlerp = rbi.rbi_quat_nlerp_short(qa, qb_neg, 0.5.to_f32)
+
+  # Comparing rotated forward vector checks actual orientation with zero sign ambiguity.
+  fwd = v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+  exp_v = m3.osm_quat_rotate_vec3(expected_mid, fwd)
+  slerp_v = m3.osm_quat_rotate_vec3(mid_slerp, fwd)
+  nlerp_v = m3.osm_quat_rotate_vec3(mid_nlerp, fwd)
+  t.assert(dist_v3(slerp_v, exp_v) < 0.0001.to_f32, "shortest-arc slerp avoids 180-deg flip")
+  t.assert(dist_v3(nlerp_v, exp_v) < 0.0005.to_f32, "shortest-arc nlerp avoids 180-deg flip")
+
+  # Exact antipodal pair (qb == -qa) stays locked to qa across entire blend [0, 1].
+  exact_neg = m3.OsmiumQuat { x: -qa.x, y: -qa.y, z: -qa.z, w: -qa.w }
+  qa_v = m3.osm_quat_rotate_vec3(qa, fwd)
+  step_i = 0
+  while step_i <= 4
+    w = step_i.to_f32 * 0.25.to_f32
+    qs = rbi.rbi_quat_slerp_short(qa, exact_neg, w)
+    t.assert(dist_v3(m3.osm_quat_rotate_vec3(qs, fwd), qa_v) < 0.0001.to_f32, "exact antipodal slerp stays stationary")
+    step_i += 1
+  end
+
+  # Pose-level cross-fade matches quaternion SLERP across antipodal pose B.
+  pose_a = rbi.RbiPose.zero()
+  pose_b = rbi.RbiPose.zero()
+  out_p = rbi.RbiPose.zero()
+  pose_a.bone_count = 1
+  pose_b.bone_count = 1
+  pose_a.locals[0] = trs(v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), qa, v3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32))
+  pose_b.locals[0] = trs(v3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32), qb_neg, v3(2.0.to_f32, 2.0.to_f32, 2.0.to_f32))
+  t.assert_eq_i64(rbi.rbi_blend_poses(&pose_a, &pose_b, 0.5.to_f32, &out_p).to_i64, rbi.rbi_err_none.to_i64, "pose blend ok")
+  t.assert(dist_v3(out_p.locals[0].pos, v3(0.5.to_f32, 1.0.to_f32, 1.5.to_f32)) < 0.00001.to_f32, "blend pos midpoint")
+  t.assert(dist_v3(m3.osm_quat_rotate_vec3(out_p.locals[0].rot, fwd), exp_v) < 0.0001.to_f32, "pose blend shortest arc")
+end
+
+def test_masked_upper_body_isolation() -> Void
+  skel = rbi.RbiSkeleton.zero()
+  build_biped_mask_rig(&skel)
+  t.assert_eq_i64(rbi.rbi_validate_skeleton(&skel).to_i64, rbi.rbi_err_none.to_i64, "biped rig validates")
+
+  run_pose = rbi.RbiPose.zero()
+  reload_pose = rbi.RbiPose.zero()
+  blended = rbi.RbiPose.zero()
+  _ = rbi.rbi_pose_set_rest(&skel, &run_pose)
+  _ = rbi.rbi_pose_set_rest(&skel, &reload_pose)
+
+  # Running legs swing distinctly.
+  run_pose.locals[1].rot = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.6.to_f32)
+  run_pose.locals[2].rot = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, -0.6.to_f32)
+  # Reload clip has different leg pose (must stay ignored!) and raised arms.
+  reload_pose.locals[1].rot = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, -0.9.to_f32)
+  reload_pose.locals[2].rot = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.9.to_f32)
+  reload_pose.locals[3].rot = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.25.to_f32)
+  reload_pose.locals[4].rot = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.1.to_f32)
+  reload_pose.locals[5].pos = v3(0.05.to_f32, 0.02.to_f32, -0.3.to_f32)
+  reload_pose.locals[6].rot = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.85.to_f32)
+
+  mask = rbi.RbiMask.zero()
+  _ = rbi.rbi_mask_init(&mask, skel.bone_count, 0.0.to_f32)
+  # Mask spine (3) and descendants (4, 5, 6).
+  t.assert_eq_i64(rbi.rbi_mask_set_subtree(&skel, 3, 1.0.to_f32, &mask).to_i64, rbi.rbi_err_none.to_i64, "subtree mask set")
+  t.assert_eq_i64(rbi.rbi_apply_masked_upper_body(&run_pose, &reload_pose, &mask, 1.0.to_f32, &blended).to_i64, rbi.rbi_err_none.to_i64, "masked blend ok")
+
+  fwd = v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+  # Lower body (pelvis 0, leg_l 1, leg_r 2) remains strictly identical to run_pose.
+  t.assert(dist_v3(m3.osm_quat_rotate_vec3(blended.locals[1].rot, fwd), m3.osm_quat_rotate_vec3(run_pose.locals[1].rot, fwd)) < 0.000001.to_f32, "left leg isolated")
+  t.assert(dist_v3(m3.osm_quat_rotate_vec3(blended.locals[2].rot, fwd), m3.osm_quat_rotate_vec3(run_pose.locals[2].rot, fwd)) < 0.000001.to_f32, "right leg isolated")
+  # Upper body (spine 3, arm_r 4, hand_r 5, arm_l 6) matches reload_pose.
+  t.assert(dist_v3(m3.osm_quat_rotate_vec3(blended.locals[3].rot, fwd), m3.osm_quat_rotate_vec3(reload_pose.locals[3].rot, fwd)) < 0.00001.to_f32, "spine adopts reload")
+  t.assert(dist_v3(m3.osm_quat_rotate_vec3(blended.locals[4].rot, fwd), m3.osm_quat_rotate_vec3(reload_pose.locals[4].rot, fwd)) < 0.00001.to_f32, "right arm adopts reload")
+  t.assert(dist_v3(blended.locals[5].pos, reload_pose.locals[5].pos) < 0.00001.to_f32, "right hand pos adopts reload")
+  t.assert(dist_v3(m3.osm_quat_rotate_vec3(blended.locals[6].rot, fwd), m3.osm_quat_rotate_vec3(reload_pose.locals[6].rot, fwd)) < 0.00001.to_f32, "left arm adopts reload")
+end
+
+def test_additive_recoil_composition() -> Void
+  skel = rbi.RbiSkeleton.zero()
+  build_4bone_arm(&skel)
+  _ = rbi.rbi_validate_skeleton(&skel)
+
+  base = rbi.RbiPose.zero()
+  recoil_ref = rbi.RbiPose.zero()
+  _ = rbi.rbi_pose_set_rest(&skel, &base)
+  _ = rbi.rbi_pose_set_rest(&skel, &recoil_ref)
+
+  # Reference recoil kick: wrist shifts back +0.06m Z and pitches up +0.28 rad.
+  recoil_ref.locals[3].pos = v3(0.0.to_f32, 0.015.to_f32, -0.22.to_f32)
+  recoil_ref.locals[3].rot = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.28.to_f32)
+
+  layer = rbi.RbiAdditiveLayer.zero()
+  t.assert_eq_i64(rbi.rbi_additive_extract(&base, &recoil_ref, &layer).to_i64, rbi.rbi_err_none.to_i64, "extract additive delta")
+
+  # Apply on top of a distinct aimed base pose (pre-pitched +0.2 rad).
+  aimed = rbi.RbiPose.zero()
+  _ = rbi.rbi_pose_set_rest(&skel, &aimed)
+  aimed.locals[3].rot = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.2.to_f32)
+
+  out0 = rbi.RbiPose.zero()
+  out_half = rbi.RbiPose.zero()
+  out_full = rbi.RbiPose.zero()
+  _ = rbi.rbi_apply_additive_layer(&aimed, &layer, 0.0.to_f32, &out0)
+  _ = rbi.rbi_apply_additive_layer(&aimed, &layer, 0.5.to_f32, &out_half)
+  _ = rbi.rbi_apply_additive_layer(&aimed, &layer, 1.0.to_f32, &out_full)
+
+  fwd = v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+  t.assert(dist_v3(out0.locals[3].pos, aimed.locals[3].pos) < 0.000001.to_f32, "weight 0 additive is no-op")
+  exp_full_q = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.48.to_f32)
+  exp_half_q = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.34.to_f32)
+  t.assert(dist_v3(m3.osm_quat_rotate_vec3(out_full.locals[3].rot, fwd), m3.osm_quat_rotate_vec3(exp_full_q, fwd)) < 0.0001.to_f32, "full additive composes local recoil angle")
+  t.assert(dist_v3(m3.osm_quat_rotate_vec3(out_half.locals[3].rot, fwd), m3.osm_quat_rotate_vec3(exp_half_q, fwd)) < 0.0001.to_f32, "half additive yields midpoint recoil angle")
+  t.assert(abs_f32(out_full.locals[3].pos.z - (-0.22.to_f32)) < 0.00001.to_f32, "full additive shifts local z recoil")
+
+  # Round-trip recovery when applied to base at weight 1.0.
+  rec = base
+  _ = rbi.rbi_apply_additive_layer(&rec, &layer, 1.0.to_f32, &rec)
+  t.assert(dist_v3(rec.locals[3].pos, recoil_ref.locals[3].pos) < 0.00001.to_f32, "in-place additive round-trip pos")
+  t.assert(dist_v3(m3.osm_quat_rotate_vec3(rec.locals[3].rot, fwd), m3.osm_quat_rotate_vec3(recoil_ref.locals[3].rot, fwd)) < 0.00005.to_f32, "in-place additive round-trip rot")
+end
+
+def test_two_bone_ik_exact_reach_and_pole() -> Void
+  skel = rbi.RbiSkeleton.zero()
+  build_4bone_arm(&skel)
+  t.assert_eq_i64(rbi.rbi_validate_skeleton(&skel).to_i64, rbi.rbi_err_none.to_i64, "arm rig valid")
+
+  pose = rbi.RbiPose.zero()
+  _ = rbi.rbi_pose_set_rest(&skel, &pose)
+  # Non-zero clavicle rotation so parent-space transform round-trip is exercised.
+  pose.locals[0].rot = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.35.to_f32)
+
+  world_before = rbi.RbiWorldPose.zero()
+  _ = rbi.rbi_eval_fk(&skel, &pose, nil, &world_before)
+  shoulder_p = world_before.model_trs[1].pos
+
+  # Test target well inside reach sphere (l1=0.32, l2=0.28, max=0.60, min=0.04).
+  target = v3(shoulder_p.x + 0.12.to_f32, shoulder_p.y + 0.08.to_f32, shoulder_p.z - 0.38.to_f32)
+  pole_up = v3(shoulder_p.x, shoulder_p.y + 0.6.to_f32, shoulder_p.z - 0.18.to_f32)
+
+  t.assert_eq_i64(rbi.rbi_solve_two_bone_ik(&skel, 1, 2, 3, target, pole_up, 1.0.to_f32, &pose).to_i64, rbi.rbi_err_none.to_i64, "ik solve up ok")
+  world_after = rbi.RbiWorldPose.zero()
+  _ = rbi.rbi_eval_fk(&skel, &pose, nil, &world_after)
+  reach_err = dist_v3(world_after.model_trs[3].pos, target)
+  t.assert(reach_err < 0.0001.to_f32, "ik reach error < 1e-4m")
+
+  # Verify bone lengths are preserved strictly.
+  l1_after = dist_v3(world_after.model_trs[2].pos, world_after.model_trs[1].pos)
+  l2_after = dist_v3(world_after.model_trs[3].pos, world_after.model_trs[2].pos)
+  t.assert(abs_f32(l1_after - 0.32.to_f32) < 0.00001.to_f32, "upper arm length preserved")
+  t.assert(abs_f32(l2_after - 0.28.to_f32) < 0.00001.to_f32, "forearm length preserved")
+
+  # Verify elbow bends toward pole_up (positive projection onto pole perpendicular).
+  dir_at = m3.osm_vec3_normalize(rbi.rbi_v3_sub(target, shoulder_p), v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  elbow_rel = rbi.rbi_v3_sub(world_after.model_trs[2].pos, shoulder_p)
+  elbow_perp = rbi.rbi_v3_sub(elbow_rel, rbi.rbi_v3_scale(dir_at, m3.osm_vec3_dot(elbow_rel, dir_at)))
+  pole_rel = rbi.rbi_v3_sub(pole_up, shoulder_p)
+  pole_perp = rbi.rbi_v3_sub(pole_rel, rbi.rbi_v3_scale(dir_at, m3.osm_vec3_dot(pole_rel, dir_at)))
+  pole_align = m3.osm_vec3_dot(
+    m3.osm_vec3_normalize(elbow_perp, v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)),
+    m3.osm_vec3_normalize(pole_perp, v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  )
+  t.assert(pole_align > 0.999.to_f32, "elbow aligns directly toward up pole")
+
+  # Flip pole to -X side and confirm elbow tracks -X while wrist stays locked on target.
+  pole_side = v3(shoulder_p.x - 0.6.to_f32, shoulder_p.y, shoulder_p.z - 0.18.to_f32)
+  _ = rbi.rbi_solve_two_bone_ik(&skel, 1, 2, 3, target, pole_side, 1.0.to_f32, &pose)
+  _ = rbi.rbi_eval_fk(&skel, &pose, nil, &world_after)
+  t.assert(dist_v3(world_after.model_trs[3].pos, target) < 0.0001.to_f32, "ik reach error < 1e-4m after pole flip")
+  elbow_side_rel = rbi.rbi_v3_sub(world_after.model_trs[2].pos, shoulder_p)
+  elbow_side_perp = rbi.rbi_v3_sub(elbow_side_rel, rbi.rbi_v3_scale(dir_at, m3.osm_vec3_dot(elbow_side_rel, dir_at)))
+  pole_side_rel = rbi.rbi_v3_sub(pole_side, shoulder_p)
+  pole_side_perp = rbi.rbi_v3_sub(pole_side_rel, rbi.rbi_v3_scale(dir_at, m3.osm_vec3_dot(pole_side_rel, dir_at)))
+  side_align = m3.osm_vec3_dot(
+    m3.osm_vec3_normalize(elbow_side_perp, v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)),
+    m3.osm_vec3_normalize(pole_side_perp, v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  )
+  t.assert(side_align > 0.999.to_f32, "elbow aligns directly toward side pole")
+
+  # Collinear pole must remain finite and preserve previous elbow side without flipping.
+  collinear_pole = rbi.rbi_v3_add(shoulder_p, rbi.rbi_v3_scale(dir_at, 0.5.to_f32))
+  elbow_before_col = world_after.model_trs[2].pos
+  _ = rbi.rbi_solve_two_bone_ik(&skel, 1, 2, 3, target, collinear_pole, 1.0.to_f32, &pose)
+  _ = rbi.rbi_eval_fk(&skel, &pose, nil, &world_after)
+  t.assert(is_finite_v3(world_after.model_trs[3].pos), "collinear pole wrist finite")
+  t.assert(dist_v3(world_after.model_trs[3].pos, target) < 0.0001.to_f32, "collinear pole preserves exact reach")
+  t.assert(dist_v3(world_after.model_trs[2].pos, elbow_before_col) < 0.001.to_f32, "collinear pole avoids elbow flip")
+end
+
+def test_two_bone_ik_overextended_and_collapsed() -> Void
+  skel = rbi.RbiSkeleton.zero()
+  build_4bone_arm(&skel)
+  _ = rbi.rbi_validate_skeleton(&skel)
+
+  pose = rbi.RbiPose.zero()
+  _ = rbi.rbi_pose_set_rest(&skel, &pose)
+  world = rbi.RbiWorldPose.zero()
+  _ = rbi.rbi_eval_fk(&skel, &pose, nil, &world)
+  shoulder_p = world.model_trs[1].pos
+  pole = v3(shoulder_p.x, shoulder_p.y + 0.5.to_f32, shoulder_p.z - 0.1.to_f32)
+
+  # Over-extended target far beyond l1 + l2 = 0.60m.
+  far_target = v3(shoulder_p.x + 2.0.to_f32, shoulder_p.y + 1.5.to_f32, shoulder_p.z - 3.0.to_f32)
+  t.assert_eq_i64(rbi.rbi_solve_two_bone_ik(&skel, 1, 2, 3, far_target, pole, 1.0.to_f32, &pose).to_i64, rbi.rbi_err_none.to_i64, "overextended solve ok")
+  _ = rbi.rbi_eval_fk(&skel, &pose, nil, &world)
+  t.assert(is_finite_v3(world.model_trs[3].pos) and is_finite_q(pose.locals[1].rot) and is_finite_q(pose.locals[2].rot), "overextended finite, no NaN")
+  ext_dist = dist_v3(world.model_trs[3].pos, shoulder_p)
+  t.assert(abs_f32(ext_dist - 0.60.to_f32) < 0.0001.to_f32, "overextended clamps cleanly to l1 + l2")
+  dir_far = m3.osm_vec3_normalize(rbi.rbi_v3_sub(far_target, shoulder_p), v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  dir_got = m3.osm_vec3_normalize(rbi.rbi_v3_sub(world.model_trs[3].pos, shoulder_p), v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  t.assert(m3.osm_vec3_dot(dir_far, dir_got) > 0.9999.to_f32, "overextended points straight toward target")
+
+  # Collapsed zero-distance target on unequal-length arm (min_reach = 0.04m).
+  t.assert_eq_i64(rbi.rbi_solve_two_bone_ik(&skel, 1, 2, 3, shoulder_p, pole, 1.0.to_f32, &pose).to_i64, rbi.rbi_err_none.to_i64, "collapsed unequal solve ok")
+  _ = rbi.rbi_eval_fk(&skel, &pose, nil, &world)
+  t.assert(is_finite_v3(world.model_trs[3].pos) and is_finite_q(pose.locals[1].rot) and is_finite_q(pose.locals[2].rot), "collapsed unequal finite, no NaN")
+  col_dist = dist_v3(world.model_trs[3].pos, shoulder_p)
+  t.assert(abs_f32(col_dist - 0.04.to_f32) < 0.0001.to_f32, "collapsed unequal folds to |l1 - l2|")
+
+  # Collapsed zero-distance target on equal-length arm (l1 == l2 == 0.30m, min_reach == 0).
+  eq_skel = rbi.RbiSkeleton.zero()
+  one = v3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  rbi.rbi_skeleton_init(&eq_skel)
+  _ = rbi.rbi_skeleton_add_bone(&eq_skel, -1, trs(v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), q_id(), one), 0.3.to_f32, "sh")
+  _ = rbi.rbi_skeleton_add_bone(&eq_skel, 0, trs(v3(0.0.to_f32, 0.0.to_f32, -0.3.to_f32), q_id(), one), 0.3.to_f32, "el")
+  _ = rbi.rbi_skeleton_add_bone(&eq_skel, 1, trs(v3(0.0.to_f32, 0.0.to_f32, -0.3.to_f32), q_id(), one), 0.1.to_f32, "wr")
+  _ = rbi.rbi_validate_skeleton(&eq_skel)
+  eq_pose = rbi.RbiPose.zero()
+  _ = rbi.rbi_pose_set_rest(&eq_skel, &eq_pose)
+  eq_world = rbi.RbiWorldPose.zero()
+  zero_p = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  t.assert_eq_i64(rbi.rbi_solve_two_bone_ik(&eq_skel, 0, 1, 2, zero_p, v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 1.0.to_f32, &eq_pose).to_i64, rbi.rbi_err_none.to_i64, "collapsed equal solve ok")
+  _ = rbi.rbi_eval_fk(&eq_skel, &eq_pose, nil, &eq_world)
+  t.assert(is_finite_v3(eq_world.model_trs[2].pos) and is_finite_q(eq_pose.locals[0].rot) and is_finite_q(eq_pose.locals[1].rot), "collapsed equal finite, no NaN")
+  t.assert(dist_v3(eq_world.model_trs[2].pos, zero_p) < 0.0001.to_f32, "collapsed equal folds back to root")
+end
+
+def test_socket_extraction_drift_free() -> Void
+  skel = rbi.RbiSkeleton.zero()
+  build_4bone_arm(&skel)
+  _ = rbi.rbi_validate_skeleton(&skel)
+
+  one = v3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  muzzle_off = trs(v3(0.02.to_f32, 0.05.to_f32, -0.35.to_f32), q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.15.to_f32), one)
+  grip_off = trs(v3(-0.04.to_f32, -0.02.to_f32, -0.08.to_f32), q_id(), one)
+  t.assert(rbi.rbi_register_socket(&skel, "muzzle", 3, muzzle_off) >= 0, "muzzle socket registered")
+  t.assert(rbi.rbi_register_socket(&skel, "foregrip", 3, grip_off) >= 0, "foregrip socket registered")
+
+  # Missing socket returns not-found.
+  miss_tx = m3.OsmiumTransform3D.zero()
+  pose = rbi.RbiPose.zero()
+  _ = rbi.rbi_pose_set_rest(&skel, &pose)
+  pose.locals[0].rot = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.42.to_f32)
+  pose.locals[1].rot = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, -0.35.to_f32)
+  pose.locals[2].rot = q_axis(0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 0.25.to_f32)
+  pose.locals[3].rot = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, -0.18.to_f32)
+
+  root_tx = m3.OsmiumTransform3D {
+    world_position: v3d(250.5, 12.25, -400.75),
+    rotation: q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 1.1.to_f32),
+    scale: one,
+    pad0: 0.0.to_f32
+  }
+  world = rbi.RbiWorldPose.zero()
+  _ = rbi.rbi_eval_fk(&skel, &pose, &root_tx, &world)
+  t.assert_eq_i64(rbi.rbi_get_socket_world(&skel, &world, "nonexistent", &miss_tx, nil).to_i64, rbi.rbi_err_socket_not_found.to_i64, "missing socket rejected")
+
+  sock_tx = m3.OsmiumTransform3D.zero()
+  sock_model = rbi.RbiTrs.zero()
+  sock_mat = m3.OsmiumMat4.zero()
+  t.assert_eq_i64(rbi.rbi_get_socket_world(&skel, &world, "muzzle", &sock_tx, &sock_model).to_i64, rbi.rbi_err_none.to_i64, "muzzle extracted")
+  t.assert_eq_i64(rbi.rbi_get_socket_model_mat(&skel, &world, "muzzle", &sock_mat).to_i64, rbi.rbi_err_none.to_i64, "muzzle mat extracted")
+
+  # Compare matrix-extracted socket position against TRS-extracted socket position: drift < 1e-5m.
+  mat_pos = v3(sock_mat.m[12], sock_mat.m[13], sock_mat.m[14])
+  t.assert(dist_v3(mat_pos, sock_model.pos) < 0.00001.to_f32, "socket matrix vs TRS drift < 1e-5m")
+
+  # Verify world socket position matches root_tx * sock_model identically: drift < 1e-5m.
+  exp_w = rbi.rbi_world_tx_compose(root_tx, sock_model)
+  t.assert(dist_v3d(sock_tx.world_position, exp_w.world_position) < 0.00001, "socket world pos drift < 1e-5m")
+  fwd = v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+  t.assert(dist_v3(m3.osm_quat_rotate_vec3(sock_tx.rotation, fwd), m3.osm_quat_rotate_vec3(exp_w.rotation, fwd)) < 0.00001.to_f32, "socket world rot drift < 1e-5m")
+
+  # Verify IK socket alignment welds wrist rotation directly onto target foregrip orientation.
+  target_sock = trs(
+    v3(0.05.to_f32, 1.45.to_f32, -0.35.to_f32),
+    q_axis(0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 0.55.to_f32),
+    one
+  )
+  pole = v3(0.1.to_f32, 1.9.to_f32, -0.15.to_f32)
+  t.assert_eq_i64(rbi.rbi_solve_two_bone_ik_socket(&skel, 1, 2, 3, target_sock, pole, 1.0.to_f32, &pose).to_i64, rbi.rbi_err_none.to_i64, "ik socket solve ok")
+  _ = rbi.rbi_eval_fk(&skel, &pose, nil, &world)
+  t.assert(dist_v3(world.model_trs[3].pos, target_sock.pos) < 0.0001.to_f32, "ik socket wrist pos matches")
+  t.assert(dist_v3(m3.osm_quat_rotate_vec3(world.model_trs[3].rot, v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)), m3.osm_quat_rotate_vec3(target_sock.rot, v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))) < 0.0001.to_f32, "ik socket wrist rot matches")
+end
+
+def test_ik_opposite_sweep_partial_weight_and_guards() -> Void
+  skel = rbi.RbiSkeleton.zero()
+  build_4bone_arm(&skel)
+  _ = rbi.rbi_validate_skeleton(&skel)
+
+  pose = rbi.RbiPose.zero()
+  _ = rbi.rbi_pose_set_rest(&skel, &pose)
+  world = rbi.RbiWorldPose.zero()
+  _ = rbi.rbi_eval_fk(&skel, &pose, nil, &world)
+  shoulder_p = world.model_trs[1].pos
+  pole = v3(shoulder_p.x, shoulder_p.y + 0.5.to_f32, shoulder_p.z)
+
+  # Exact 180-deg opposite target behind shoulder (+Z instead of -Z).
+  back_target = v3(shoulder_p.x, shoulder_p.y, shoulder_p.z + 0.42.to_f32)
+  t.assert_eq_i64(rbi.rbi_solve_two_bone_ik(&skel, 1, 2, 3, back_target, pole, 1.0.to_f32, &pose).to_i64, rbi.rbi_err_none.to_i64, "180-deg opposite target ok")
+  _ = rbi.rbi_eval_fk(&skel, &pose, nil, &world)
+  t.assert(is_finite_v3(world.model_trs[3].pos), "180-deg wrist finite")
+  t.assert(dist_v3(world.model_trs[3].pos, back_target) < 0.0001.to_f32, "180-deg reach error < 1e-4m")
+
+  # Sweep across straight-arm boundary (0.58m -> 0.60m -> 0.65m -> 0.55m).
+  dists: StaticArray[F32, 4] = [0.58.to_f32, 0.60.to_f32, 0.65.to_f32, 0.55.to_f32]
+  si: Usize = 0
+  while si < 4
+    d = dists[si]
+    expected_d = d
+    if expected_d > 0.60.to_f32 expected_d = 0.60.to_f32 end
+    tgt = v3(shoulder_p.x, shoulder_p.y, shoulder_p.z - d)
+    t.assert_eq_i64(rbi.rbi_solve_two_bone_ik(&skel, 1, 2, 3, tgt, pole, 1.0.to_f32, &pose).to_i64, rbi.rbi_err_none.to_i64, "sweep ik ok")
+    _ = rbi.rbi_eval_fk(&skel, &pose, nil, &world)
+    t.assert(is_finite_v3(world.model_trs[2].pos) and is_finite_v3(world.model_trs[3].pos), "sweep finite")
+    t.assert(abs_f32(dist_v3(world.model_trs[3].pos, shoulder_p) - expected_d) < 0.0001.to_f32, "sweep reach exact or clamped")
+    si += 1
+  end
+
+  # Weight 0.0 leaves pose untouched; invalid chain / NaN target are rejected.
+  _ = rbi.rbi_pose_set_rest(&skel, &pose)
+  rot_before = pose.locals[1].rot
+  t.assert_eq_i64(rbi.rbi_solve_two_bone_ik(&skel, 1, 2, 3, back_target, pole, 0.0.to_f32, &pose).to_i64, rbi.rbi_err_none.to_i64, "zero weight ok")
+  t.assert(abs_f32(pose.locals[1].rot.w - rot_before.w) < 0.000001.to_f32, "zero weight no-op")
+  t.assert_eq_i64(rbi.rbi_solve_two_bone_ik(&skel, 0, 2, 3, back_target, pole, 1.0.to_f32, &pose).to_i64, rbi.rbi_err_invalid_chain.to_i64, "non-contiguous chain rejected")
+  t.assert_eq_i64(rbi.rbi_solve_two_bone_ik(&skel, 1, 1, 3, back_target, pole, 1.0.to_f32, &pose).to_i64, rbi.rbi_err_invalid_chain.to_i64, "duplicate bone chain rejected")
+  zero_f: F32 = 0.0.to_f32
+  nan_f = zero_f / zero_f
+  t.assert_eq_i64(rbi.rbi_solve_two_bone_ik(&skel, 1, 2, 3, v3(nan_f, 0.0.to_f32, 0.0.to_f32), pole, 1.0.to_f32, &pose).to_i64, rbi.rbi_err_non_finite.to_i64, "NaN target rejected")
+
+  # Partial weight moves strictly closer than rest without overshooting target.
+  near_tgt = v3(shoulder_p.x + 0.2.to_f32, shoulder_p.y + 0.1.to_f32, shoulder_p.z - 0.32.to_f32)
+  _ = rbi.rbi_eval_fk(&skel, &pose, nil, &world)
+  d_rest = dist_v3(world.model_trs[3].pos, near_tgt)
+  _ = rbi.rbi_solve_two_bone_ik(&skel, 1, 2, 3, near_tgt, pole, 0.5.to_f32, &pose)
+  _ = rbi.rbi_eval_fk(&skel, &pose, nil, &world)
+  d_half = dist_v3(world.model_trs[3].pos, near_tgt)
+  t.assert(d_half > 0.01.to_f32 and d_half < d_rest, "partial weight interpolates smoothly toward target")
+end
+
+def test_crossfade_and_masked_additive_layer() -> Void
+  cf = rbi.RbiCrossFade.zero()
+  rbi.rbi_crossfade_start(&cf, 0.2.to_f32)
+  t.assert(cf.active != 0, "crossfade active")
+  t.assert(abs_f32(rbi.rbi_crossfade_step(&cf, 0.05.to_f32) - 0.25.to_f32) < 0.0001.to_f32, "crossfade quarter")
+  t.assert(abs_f32(rbi.rbi_crossfade_step(&cf, 0.05.to_f32) - 0.50.to_f32) < 0.0001.to_f32, "crossfade half")
+  t.assert(abs_f32(rbi.rbi_crossfade_step(&cf, 0.20.to_f32) - 1.00.to_f32) < 0.0001.to_f32, "crossfade completes at 1.0")
+  t.assert(cf.active == 0, "crossfade deactivates on completion")
+  rbi.rbi_crossfade_start(&cf, 0.0.to_f32)
+  t.assert(cf.active == 0 and abs_f32(rbi.rbi_crossfade_step(&cf, 0.016.to_f32) - 1.0.to_f32) < 0.0001.to_f32, "zero-duration crossfade snaps")
+
+  skel = rbi.RbiSkeleton.zero()
+  build_biped_mask_rig(&skel)
+  _ = rbi.rbi_validate_skeleton(&skel)
+  base = rbi.RbiPose.zero()
+  kick = rbi.RbiPose.zero()
+  _ = rbi.rbi_pose_set_rest(&skel, &base)
+  _ = rbi.rbi_pose_set_rest(&skel, &kick)
+  kick.locals[1].rot = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.7.to_f32)
+  kick.locals[4].rot = q_axis(1.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.35.to_f32)
+
+  layer = rbi.RbiAdditiveLayer.zero()
+  _ = rbi.rbi_additive_extract(&base, &kick, &layer)
+  mask = rbi.RbiMask.zero()
+  _ = rbi.rbi_mask_init(&mask, skel.bone_count, 0.0.to_f32)
+  _ = rbi.rbi_mask_set_subtree(&skel, 3, 1.0.to_f32, &mask)
+
+  out_p = base
+  t.assert_eq_i64(rbi.rbi_apply_additive_layer_masked(&out_p, &layer, &mask, 1.0.to_f32, &out_p).to_i64, rbi.rbi_err_none.to_i64, "masked additive ok")
+  fwd = v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+  t.assert(dist_v3(m3.osm_quat_rotate_vec3(out_p.locals[1].rot, fwd), m3.osm_quat_rotate_vec3(base.locals[1].rot, fwd)) < 0.000001.to_f32, "masked additive leaves leg untouched")
+  t.assert(dist_v3(m3.osm_quat_rotate_vec3(out_p.locals[4].rot, fwd), m3.osm_quat_rotate_vec3(kick.locals[4].rot, fwd)) < 0.00005.to_f32, "masked additive applies recoil to arm")
+end
+
+def test_limits_socket_overwrite_and_osm_interop() -> Void
+  skel = rbi.RbiSkeleton.zero()
+  one = v3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  id_t = trs(v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), q_id(), one)
+  rbi.rbi_skeleton_init(&skel)
+  i: U32 = 0
+  while i < 64
+    parent: I32 = -1
+    if i > 0 parent = (i - 1).to_i32 end
+    t.assert(rbi.rbi_skeleton_add_bone(&skel, parent, id_t, 0.05.to_f32, "b") >= 0, "bone within 64-bone limit")
+    i += 1
+  end
+  t.assert_eq_i64(rbi.rbi_skeleton_add_bone(&skel, 63, id_t, 0.05.to_f32, "overflow").to_i64, rbi.rbi_err_bone_count.to_i64, "65th bone rejected")
+  t.assert_eq_i64(rbi.rbi_validate_skeleton(&skel).to_i64, rbi.rbi_err_none.to_i64, "64-bone chain validates")
+
+  # Register 16 sockets, verify 17th fails, overwrite slot 0 in place, reject overlong name.
+  s_idx: U32 = 0
+  while s_idx < 16
+    nm = StaticArray[U8, 4].zero()
+    nm[0] = 115
+    nm[1] = (65 + (s_idx / 10)).to_u8
+    nm[2] = (48 + (s_idx % 10)).to_u8
+    nm[3] = 0
+    t.assert(rbi.rbi_register_socket(&skel, &nm[0], s_idx, id_t) >= 0, "socket within 16-slot limit")
+    s_idx += 1
+  end
+  t.assert_eq_i64(rbi.rbi_register_socket(&skel, "extra", 0, id_t).to_i64, rbi.rbi_err_socket_full.to_i64, "17th socket rejected")
+  nm0 = StaticArray[U8, 4].zero()
+  nm0[0] = 115; nm0[1] = 65; nm0[2] = 48; nm0[3] = 0
+  t.assert_eq_i64(rbi.rbi_register_socket(&skel, &nm0[0], 5, id_t).to_i64, 0, "existing socket overwritten in place")
+  t.assert_eq_i64(rbi.rbi_register_socket(&skel, "socket_name_that_exceeds_32_bytes_limit", 0, id_t).to_i64, rbi.rbi_err_socket_invalid.to_i64, "overlong socket name rejected")
+
+  # Verify OsmiumBoneDesc import + inverse bind skin matrix identity at rest pose.
+  descs = StaticArray[m3.OsmiumBoneDesc, 2].zero()
+  descs[0] = m3.OsmiumBoneDesc { parent_index: -1, rest_pos: v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), rest_rot: q_id(), rest_scale: one, length: 0.5.to_f32 }
+  descs[1] = m3.OsmiumBoneDesc { parent_index: 0, rest_pos: v3(0.0.to_f32, 0.5.to_f32, 0.0.to_f32), rest_rot: q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.4.to_f32), rest_scale: one, length: 0.4.to_f32 }
+  osm_skel = rbi.RbiSkeleton.zero()
+  t.assert_eq_i64(rbi.rbi_skeleton_from_osm_descs(&osm_skel, &descs[0], 2).to_i64, rbi.rbi_err_none.to_i64, "osm descs imported and validated")
+  osm_pose = rbi.RbiPose.zero()
+  _ = rbi.rbi_pose_set_rest(&osm_skel, &osm_pose)
+  osm_world = rbi.RbiWorldPose.zero()
+  _ = rbi.rbi_eval_fk(&osm_skel, &osm_pose, nil, &osm_world)
+  _ = m3.osm_mat4_invert_affine(&osm_world.model_mats[0], &osm_skel.inv_bind[0])
+  _ = m3.osm_mat4_invert_affine(&osm_world.model_mats[1], &osm_skel.inv_bind[1])
+  skins = StaticArray[m3.OsmiumMat4, 2].zero()
+  t.assert_eq_i64(rbi.rbi_eval_skin_mats(&osm_skel, &osm_world, &skins[0], 2).to_i64, rbi.rbi_err_none.to_i64, "skin mats computed")
+  t.assert(abs_f32(skins[1].m[0] - 1.0.to_f32) < 0.0001.to_f32 and abs_f32(skins[1].m[5] - 1.0.to_f32) < 0.0001.to_f32 and abs_f32(skins[1].m[10] - 1.0.to_f32) < 0.0001.to_f32, "rest skin mat diag is identity")
+  t.assert(abs_f32(skins[1].m[12]) < 0.0001.to_f32 and abs_f32(skins[1].m[13]) < 0.0001.to_f32 and abs_f32(skins[1].m[14]) < 0.0001.to_f32, "rest skin mat trans is zero")
+end

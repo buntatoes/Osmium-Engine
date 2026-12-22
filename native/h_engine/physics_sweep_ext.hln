@@ -1,0 +1,1574 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Pure-H @[nogc] 32-bit collision/raycast layer bitmasks,
+# local collider offset pose composition, exact closest-point-on-triangle and
+# capsule-vs-triangle depenetration, flat iterative AABB BVH builder, zero-tunneling
+# swept capsule-vs-mesh queries, and multi-substep swept character slide with
+# 2-plane corner pinch crease resolution.
+
+import "math_3d"
+
+# ---------------------------------------------------------------------------
+# 32-Bit Collision & Raycast Layer Bitmasks
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def pse_layer_world_solid() -> U32
+  1.to_u32 << 0
+end
+
+@[nogc]
+def pse_layer_bound_invisible() -> U32
+  1.to_u32 << 1
+end
+
+@[nogc]
+def pse_layer_water() -> U32
+  1.to_u32 << 2
+end
+
+@[nogc]
+def pse_layer_prop_dynamic() -> U32
+  1.to_u32 << 3
+end
+
+@[nogc]
+def pse_layer_player() -> U32
+  1.to_u32 << 4
+end
+
+@[nogc]
+def pse_layer_viewmodel() -> U32
+  1.to_u32 << 5
+end
+
+@[nogc]
+def pse_layer_trigger() -> U32
+  1.to_u32 << 6
+end
+
+@[nogc]
+def pse_layer_all() -> U32
+  0xFFFFFFFF.to_u32
+end
+
+@[nogc]
+def pse_mask_player_move() -> U32
+  pse_layer_world_solid() | pse_layer_bound_invisible() | pse_layer_prop_dynamic()
+end
+
+@[nogc]
+def pse_mask_grapple_latch() -> U32
+  pse_layer_world_solid() | pse_layer_prop_dynamic()
+end
+
+@[nogc]
+def pse_mask_weapon_hit() -> U32
+  pse_layer_world_solid() | pse_layer_prop_dynamic() | pse_layer_player()
+end
+
+@[nogc]
+def pse_mask_audio_occ() -> U32
+  pse_layer_world_solid() | pse_layer_prop_dynamic()
+end
+
+# Exact symmetric two-way layer/mask match: both sides must permit the other.
+@[nogc]
+def pse_layers_match(a_layer: U32, a_mask: U32, b_layer: U32, b_mask: U32) -> Bool
+  ((a_layer & b_mask) != 0) and ((b_layer & a_mask) != 0)
+end
+
+# One-way query helper for raycasts/sweeps filtering target body layers.
+@[nogc]
+def pse_query_matches_layer(query_mask: U32, body_layer: U32) -> Bool
+  (query_mask & body_layer) != 0
+end
+
+# Backwards-compatibility helper for legacy descriptors storing 0 to mean "all".
+@[nogc]
+def pse_normalize_legacy_mask(mask: U32) -> U32
+  if mask == 0
+    return pse_layer_all()
+  end
+  mask
+end
+
+@[repr(C)]
+struct PseLayerFilter
+  layer: U32
+  mask: U32
+end
+
+@[nogc]
+def pse_filter_default() -> PseLayerFilter
+  PseLayerFilter { layer: pse_layer_world_solid(), mask: pse_layer_all() }
+end
+
+@[nogc]
+def pse_filter_world_bound() -> PseLayerFilter
+  PseLayerFilter {
+    layer: pse_layer_bound_invisible(),
+    mask: pse_layer_player() | pse_layer_prop_dynamic()
+  }
+end
+
+@[nogc]
+def pse_filter_player() -> PseLayerFilter
+  PseLayerFilter { layer: pse_layer_player(), mask: pse_mask_player_move() }
+end
+
+# ---------------------------------------------------------------------------
+# Internal @[nogc] Vector / Quaternion Helpers (zero external deps)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def pse_is_finite_f32(v: F32) -> Bool
+  v == v and (v - v) == 0.0.to_f32
+end
+
+@[nogc]
+def pse_is_finite_f64(v: F64) -> Bool
+  v == v and (v - v) == 0.0
+end
+
+@[nogc]
+def pse_v3(x: F32, y: F32, z: F32) -> OsmiumVec3
+  OsmiumVec3 { x: x, y: y, z: z }
+end
+
+@[nogc]
+def pse_v3_add(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+def pse_v3_sub(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+def pse_v3_scale(a: OsmiumVec3, s: F32) -> OsmiumVec3
+  OsmiumVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+def pse_v3_neg(a: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: -a.x, y: -a.y, z: -a.z }
+end
+
+@[nogc]
+def pse_v3_len2(a: OsmiumVec3) -> F32
+  osm_vec3_dot(a, a)
+end
+
+@[nogc]
+def pse_v3_finite(a: OsmiumVec3) -> Bool
+  pse_is_finite_f32(a.x) and pse_is_finite_f32(a.y) and pse_is_finite_f32(a.z)
+end
+
+@[nogc]
+def pse_v3d_add_f32(a: OsmiumVec3d, b: OsmiumVec3) -> OsmiumVec3d
+  OsmiumVec3d {
+    x: a.x + b.x.to_f64,
+    y: a.y + b.y.to_f64,
+    z: a.z + b.z.to_f64
+  }
+end
+
+@[nogc]
+def pse_v3_sanitize(v: OsmiumVec3, fallback: OsmiumVec3) -> OsmiumVec3
+  if pse_v3_finite(v)
+    return v
+  end
+  fallback
+end
+
+@[nogc]
+def pse_q_conj(q: OsmiumQuat) -> OsmiumQuat
+  OsmiumQuat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+end
+
+@[nogc]
+def pse_q_inv_rot(q: OsmiumQuat, v: OsmiumVec3) -> OsmiumVec3
+  osm_quat_rotate_vec3(pse_q_conj(q), v)
+end
+
+@[nogc]
+def pse_f32_min3(a: F32, b: F32, c: F32) -> F32
+  osm_f32_min(a, osm_f32_min(b, c))
+end
+
+@[nogc]
+def pse_f32_max3(a: F32, b: F32, c: F32) -> F32
+  osm_f32_max(a, osm_f32_max(b, c))
+end
+
+# ---------------------------------------------------------------------------
+# Local Collider Offset Composition
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct PseWorldPose
+  pos: OsmiumVec3d
+  rot: OsmiumQuat
+end
+
+# Composes an entity transform (position, rotation, scale) with a collider-local
+# offset and local rotation so meshes do not need to be recentered around boxes.
+@[nogc]
+def pse_collider_world_pose(
+  tx_pos: OsmiumVec3d,
+  tx_rot: OsmiumQuat,
+  tx_scale: OsmiumVec3,
+  local_offset: OsmiumVec3,
+  local_rot: OsmiumQuat
+) -> PseWorldPose
+  bp = tx_pos
+  if !pse_is_finite_f64(bp.x) bp.x = 0.0 end
+  if !pse_is_finite_f64(bp.y) bp.y = 0.0 end
+  if !pse_is_finite_f64(bp.z) bp.z = 0.0 end
+
+  q_tx_in = tx_rot
+  if !pse_is_finite_f32(q_tx_in.x) or !pse_is_finite_f32(q_tx_in.y) or !pse_is_finite_f32(q_tx_in.z) or !pse_is_finite_f32(q_tx_in.w)
+    q_tx_in = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  end
+  q_loc_in = local_rot
+  if !pse_is_finite_f32(q_loc_in.x) or !pse_is_finite_f32(q_loc_in.y) or !pse_is_finite_f32(q_loc_in.z) or !pse_is_finite_f32(q_loc_in.w)
+    q_loc_in = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  end
+
+  q_tx = osm_quat_normalize(q_tx_in)
+  q_loc = osm_quat_normalize(q_loc_in)
+  s = pse_v3_sanitize(tx_scale, pse_v3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32))
+  off = pse_v3_sanitize(local_offset, OsmiumVec3.zero())
+
+  scaled_off = pse_v3(off.x * s.x, off.y * s.y, off.z * s.z)
+  world_off = osm_quat_rotate_vec3(q_tx, scaled_off)
+  world_pos = pse_v3d_add_f32(bp, world_off)
+  world_rot = osm_quat_normalize(osm_quat_mul(q_tx, q_loc))
+  PseWorldPose { pos: world_pos, rot: world_rot }
+end
+
+@[nogc]
+def pse_collider_world_to_local(pose: PseWorldPose, world_pt: OsmiumVec3d) -> OsmiumVec3
+  pse_q_inv_rot(pose.rot, osm_vec3d_diff_f32(world_pt, pose.pos))
+end
+
+# ---------------------------------------------------------------------------
+# Triangle & Flat AABB BVH Types (layout-compatible with OsmP3dTri / OsmP3dMeshBvhNode)
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct PseTri
+  p0: OsmiumVec3
+  p1: OsmiumVec3
+  p2: OsmiumVec3
+  normal: OsmiumVec3
+  bmin: OsmiumVec3
+  bmax: OsmiumVec3
+end
+
+@[repr(C)]
+struct PseBvhNode
+  bmin: OsmiumVec3
+  bmax: OsmiumVec3
+  left_or_first: U32
+  tri_count: U32
+end
+
+@[repr(C)]
+struct PseTriContact
+  hit: U8
+  is_degenerate: U8
+  is_coplanar: U8
+  is_walkable: U8
+  point: OsmiumVec3
+  normal: OsmiumVec3
+  seg_point: OsmiumVec3
+  penetration: F32
+  tri_index: U32
+end
+
+@[repr(C)]
+struct PseSweepHit
+  hit: U8
+  is_walkable: U8
+  hit_initial_overlap: U8
+  pad0: U8
+  fraction: F32
+  penetration: F32
+  hit_point: OsmiumVec3
+  hit_normal: OsmiumVec3
+  hit_point_d: OsmiumVec3d
+  tri_index: U32
+  body_id: U32
+  entity: U64
+end
+
+@[repr(C)]
+struct PseSlideResult
+  end_center: OsmiumVec3d
+  moved: OsmiumVec3
+  ground_normal: OsmiumVec3
+  wall_normal: OsmiumVec3
+  last_hit_normal: OsmiumVec3
+  hit_count: U32
+  substeps_used: U32
+  hit_ground: U8
+  hit_wall: U8
+  hit_ceiling: U8
+  pinched_corner: U8
+end
+
+static_assert(sizeof[PseTri]() == 72, "PseTri must match 72-byte OsmP3dTri layout")
+static_assert(sizeof[PseBvhNode]() == 32, "PseBvhNode must match 32-byte OsmP3dMeshBvhNode layout")
+
+# Constructs a PseTri with precomputed unit normal and AABB bounds.
+@[nogc]
+def pse_tri_make(p0: OsmiumVec3, p1: OsmiumVec3, p2: OsmiumVec3) -> PseTri
+  e1 = pse_v3_sub(p1, p0)
+  e2 = pse_v3_sub(p2, p0)
+  c = osm_vec3_cross(e1, e2)
+  n = osm_vec3_normalize(c, OsmiumVec3.zero())
+  bmin = pse_v3(
+    pse_f32_min3(p0.x, p1.x, p2.x),
+    pse_f32_min3(p0.y, p1.y, p2.y),
+    pse_f32_min3(p0.z, p1.z, p2.z)
+  )
+  bmax = pse_v3(
+    pse_f32_max3(p0.x, p1.x, p2.x),
+    pse_f32_max3(p0.y, p1.y, p2.y),
+    pse_f32_max3(p0.z, p1.z, p2.z)
+  )
+  PseTri { p0: p0, p1: p1, p2: p2, normal: n, bmin: bmin, bmax: bmax }
+end
+
+# Returns true when the triangle has finite vertices and non-degenerate area.
+@[nogc]
+def pse_tri_area_info(
+  a: OsmiumVec3, b: OsmiumVec3, c: OsmiumVec3, out_unit_n: Ptr[OsmiumVec3]
+) -> Bool
+  if !pse_v3_finite(a) or !pse_v3_finite(b) or !pse_v3_finite(c)
+    out_unit_n.* = OsmiumVec3.zero()
+    return false
+  end
+  ab = pse_v3_sub(b, a)
+  ac = pse_v3_sub(c, a)
+  bc = pse_v3_sub(c, b)
+  ab2 = pse_v3_len2(ab)
+  ac2 = pse_v3_len2(ac)
+  bc2 = pse_v3_len2(bc)
+  max_e2 = pse_f32_max3(ab2, ac2, bc2)
+  if !pse_is_finite_f32(max_e2) or max_e2 <= 0.000000000001.to_f32
+    out_unit_n.* = OsmiumVec3.zero()
+    return false
+  end
+  cross_n = osm_vec3_cross(ab, ac)
+  area2 = pse_v3_len2(cross_n)
+  # Scale-invariant collinearity/zero-area guard: |e1 x e2|^2 <= 1e-12 * max_e^4
+  thresh = 0.000000000001.to_f32 * max_e2 * max_e2
+  if !pse_is_finite_f32(area2) or area2 <= thresh
+    out_unit_n.* = OsmiumVec3.zero()
+    return false
+  end
+  inv_len = 1.0.to_f32 / osm_sqrtf(area2)
+  out_unit_n.* = pse_v3_scale(cross_n, inv_len)
+  true
+end
+
+# ---------------------------------------------------------------------------
+# Closest Point Primitives & Capsule-vs-Triangle Depenetration
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def pse_closest_point_seg(p: OsmiumVec3, a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  ab = pse_v3_sub(b, a)
+  ab2 = pse_v3_len2(ab)
+  if !pse_is_finite_f32(ab2) or ab2 <= 0.000000000001.to_f32
+    return a
+  end
+  t = osm_f32_clamp(osm_vec3_dot(pse_v3_sub(p, a), ab) / ab2, 0.0.to_f32, 1.0.to_f32)
+  pse_v3_add(a, pse_v3_scale(ab, t))
+end
+
+# Exact Voronoi-region closest point on triangle (a, b, c) with degenerate guards.
+@[nogc]
+def pse_closest_point_tri(p: OsmiumVec3, a: OsmiumVec3, b: OsmiumVec3, c: OsmiumVec3) -> OsmiumVec3
+  if !pse_v3_finite(p) or !pse_v3_finite(a) or !pse_v3_finite(b) or !pse_v3_finite(c)
+    return a
+  end
+
+  ab = pse_v3_sub(b, a)
+  ac = pse_v3_sub(c, a)
+  bc = pse_v3_sub(c, b)
+  ab2 = pse_v3_len2(ab)
+  ac2 = pse_v3_len2(ac)
+  bc2 = pse_v3_len2(bc)
+  max_e2 = pse_f32_max3(ab2, ac2, bc2)
+  if !pse_is_finite_f32(max_e2) or max_e2 <= 0.000000000001.to_f32
+    return a
+  end
+
+  # Collinear / zero-area triangle: return closest point across the 3 edges
+  n_chk = osm_vec3_cross(ab, ac)
+  area2 = pse_v3_len2(n_chk)
+  if !pse_is_finite_f32(area2) or area2 <= 0.000000000001.to_f32 * max_e2 * max_e2
+    q0 = pse_closest_point_seg(p, a, b)
+    q1 = pse_closest_point_seg(p, b, c)
+    q2 = pse_closest_point_seg(p, c, a)
+    d0 = pse_v3_len2(pse_v3_sub(p, q0))
+    d1 = pse_v3_len2(pse_v3_sub(p, q1))
+    d2 = pse_v3_len2(pse_v3_sub(p, q2))
+    best = q0
+    bd = d0
+    if d1 < bd
+      best = q1
+      bd = d1
+    end
+    if d2 < bd
+      best = q2
+    end
+    return best
+  end
+
+  ap = pse_v3_sub(p, a)
+  d1 = osm_vec3_dot(ab, ap)
+  d2 = osm_vec3_dot(ac, ap)
+  if d1 <= 0.0.to_f32 and d2 <= 0.0.to_f32
+    return a
+  end
+
+  bp = pse_v3_sub(p, b)
+  d3 = osm_vec3_dot(ab, bp)
+  d4 = osm_vec3_dot(ac, bp)
+  if d3 >= 0.0.to_f32 and d4 <= d3
+    return b
+  end
+
+  vc = d1 * d4 - d3 * d2
+  if vc <= 0.0.to_f32 and d1 >= 0.0.to_f32 and d3 <= 0.0.to_f32
+    den = d1 - d3
+    if den > 0.000000000001.to_f32
+      v = d1 / den
+      return pse_v3_add(a, pse_v3_scale(ab, v))
+    end
+    return a
+  end
+
+  cp = pse_v3_sub(p, c)
+  d5 = osm_vec3_dot(ab, cp)
+  d6 = osm_vec3_dot(ac, cp)
+  if d6 >= 0.0.to_f32 and d5 <= d6
+    return c
+  end
+
+  vb = d5 * d2 - d1 * d6
+  if vb <= 0.0.to_f32 and d2 >= 0.0.to_f32 and d6 <= 0.0.to_f32
+    den = d2 - d6
+    if den > 0.000000000001.to_f32
+      w = d2 / den
+      return pse_v3_add(a, pse_v3_scale(ac, w))
+    end
+    return a
+  end
+
+  va = d3 * d6 - d5 * d4
+  if va <= 0.0.to_f32 and (d4 - d3) >= 0.0.to_f32 and (d5 - d6) >= 0.0.to_f32
+    den = (d4 - d3) + (d5 - d6)
+    if den > 0.000000000001.to_f32
+      w = (d4 - d3) / den
+      return pse_v3_add(b, pse_v3_scale(bc, w))
+    end
+    return b
+  end
+
+  denom = va + vb + vc
+  if !pse_is_finite_f32(denom) or denom <= 0.000000000001.to_f32
+    return a
+  end
+  inv_d = 1.0.to_f32 / denom
+  v = vb * inv_d
+  w = vc * inv_d
+  pse_v3_add(a, pse_v3_add(pse_v3_scale(ab, v), pse_v3_scale(ac, w)))
+end
+
+# Exact closest points between segments [p1, q1] and [p2, q2]; returns squared distance.
+@[nogc]
+def pse_closest_pts_seg_seg(
+  p1: OsmiumVec3, q1: OsmiumVec3,
+  p2: OsmiumVec3, q2: OsmiumVec3,
+  out_c1: Ptr[OsmiumVec3],
+  out_c2: Ptr[OsmiumVec3]
+) -> F32
+  eps: F32 = 0.000000001.to_f32
+  d1 = pse_v3_sub(q1, p1)
+  d2 = pse_v3_sub(q2, p2)
+  r = pse_v3_sub(p1, p2)
+  a = osm_vec3_dot(d1, d1)
+  e = osm_vec3_dot(d2, d2)
+  f = osm_vec3_dot(d2, r)
+
+  s: F32 = 0.0.to_f32
+  t: F32 = 0.0.to_f32
+  if a <= eps and e <= eps
+    out_c1.* = p1
+    out_c2.* = p2
+    return pse_v3_len2(r)
+  end
+  if a <= eps
+    s = 0.0.to_f32
+    t = osm_f32_clamp(f / e, 0.0.to_f32, 1.0.to_f32)
+  else
+    c = osm_vec3_dot(d1, r)
+    if e <= eps
+      t = 0.0.to_f32
+      s = osm_f32_clamp(-c / a, 0.0.to_f32, 1.0.to_f32)
+    else
+      b = osm_vec3_dot(d1, d2)
+      denom = a * e - b * b
+      if denom > 0.00000001.to_f32 * a * e
+        s = osm_f32_clamp((b * f - c * e) / denom, 0.0.to_f32, 1.0.to_f32)
+      else
+        s = 0.0.to_f32
+      end
+      t = (b * s + f) / e
+      if t < 0.0.to_f32
+        t = 0.0.to_f32
+        s = osm_f32_clamp(-c / a, 0.0.to_f32, 1.0.to_f32)
+      elsif t > 1.0.to_f32
+        t = 1.0.to_f32
+        s = osm_f32_clamp((b - c) / a, 0.0.to_f32, 1.0.to_f32)
+      end
+    end
+  end
+  c1 = pse_v3_add(p1, pse_v3_scale(d1, s))
+  c2 = pse_v3_add(p2, pse_v3_scale(d2, t))
+  out_c1.* = c1
+  out_c2.* = c2
+  pse_v3_len2(pse_v3_sub(c1, c2))
+end
+
+# Two-sided segment-vs-triangle piercing test (t in [0, 1]).
+@[nogc]
+def pse_segment_intersect_tri(
+  p0: OsmiumVec3, p1: OsmiumVec3,
+  a: OsmiumVec3, b: OsmiumVec3, c: OsmiumVec3,
+  out_pt: Ptr[OsmiumVec3]
+) -> Bool
+  d = pse_v3_sub(p1, p0)
+  d2 = pse_v3_len2(d)
+  if !pse_is_finite_f32(d2) or d2 <= 0.000000000001.to_f32
+    return false
+  end
+  e1 = pse_v3_sub(b, a)
+  e2 = pse_v3_sub(c, a)
+  e12 = pse_v3_len2(e1)
+  e22 = pse_v3_len2(e2)
+  scale2 = e12 * e22 * d2
+  if !pse_is_finite_f32(scale2) or scale2 <= 0.0.to_f32
+    return false
+  end
+  h = osm_vec3_cross(d, e2)
+  det = osm_vec3_dot(e1, h)
+  det_eps = 0.0000001.to_f32 * osm_sqrtf(scale2)
+  if osm_fabsf(det) <= det_eps
+    return false
+  end
+  inv_det = 1.0.to_f32 / det
+  s = pse_v3_sub(p0, a)
+  u = inv_det * osm_vec3_dot(s, h)
+  if u < -0.00001.to_f32 or u > 1.00001.to_f32
+    return false
+  end
+  q = osm_vec3_cross(s, e1)
+  v = inv_det * osm_vec3_dot(d, q)
+  if v < -0.00001.to_f32 or (u + v) > 1.00001.to_f32
+    return false
+  end
+  t = inv_det * osm_vec3_dot(e2, q)
+  if t < 0.0.to_f32 or t > 1.0.to_f32
+    return false
+  end
+  out_pt.* = pse_v3_add(p0, pse_v3_scale(d, t))
+  true
+end
+
+# Exact minimum-distance pair between capsule axis segment [seg_a, seg_b] and triangle (a, b, c).
+@[nogc]
+def pse_closest_pts_seg_tri(
+  seg_a: OsmiumVec3, seg_b: OsmiumVec3,
+  a: OsmiumVec3, b: OsmiumVec3, c: OsmiumVec3,
+  out_seg_pt: Ptr[OsmiumVec3],
+  out_tri_pt: Ptr[OsmiumVec3],
+  out_pierced: Ptr[U8]
+) -> F32
+  hit_pt = OsmiumVec3.zero()
+  if pse_segment_intersect_tri(seg_a, seg_b, a, b, c, &hit_pt)
+    out_seg_pt.* = hit_pt
+    out_tri_pt.* = hit_pt
+    out_pierced.* = 1
+    return 0.0.to_f32
+  end
+  out_pierced.* = 0
+
+  # Candidate 1 & 2: segment endpoints vs triangle
+  tp0 = pse_closest_point_tri(seg_a, a, b, c)
+  best_d2 = pse_v3_len2(pse_v3_sub(seg_a, tp0))
+  best_sp = seg_a
+  best_tp = tp0
+
+  tp1 = pse_closest_point_tri(seg_b, a, b, c)
+  d2_1 = pse_v3_len2(pse_v3_sub(seg_b, tp1))
+  if d2_1 < best_d2
+    best_d2 = d2_1
+    best_sp = seg_b
+    best_tp = tp1
+  end
+
+  # Candidates 3..5: segment vs each triangle edge
+  cs = OsmiumVec3.zero()
+  ct = OsmiumVec3.zero()
+  de0 = pse_closest_pts_seg_seg(seg_a, seg_b, a, b, &cs, &ct)
+  if de0 < best_d2
+    best_d2 = de0
+    best_sp = cs
+    best_tp = ct
+  end
+  de1 = pse_closest_pts_seg_seg(seg_a, seg_b, b, c, &cs, &ct)
+  if de1 < best_d2
+    best_d2 = de1
+    best_sp = cs
+    best_tp = ct
+  end
+  de2 = pse_closest_pts_seg_seg(seg_a, seg_b, c, a, &cs, &ct)
+  if de2 < best_d2
+    best_d2 = de2
+    best_sp = cs
+    best_tp = ct
+  end
+
+  out_seg_pt.* = best_sp
+  out_tri_pt.* = best_tp
+  best_d2
+end
+
+# Capsule-vs-triangle overlap and exact depenetration contact with degenerate and coplanar guards.
+@[nogc]
+def pse_capsule_vs_tri(
+  cap_a: OsmiumVec3,
+  cap_b: OsmiumVec3,
+  radius: F32,
+  tri: Ptr[PseTri],
+  min_walkable_ny: F32,
+  out_contact: Ptr[PseTriContact]
+) -> Bool
+  out_contact.* = PseTriContact.zero()
+  if !pse_is_finite_f32(radius) or radius <= 0.0.to_f32
+    return false
+  end
+  if !pse_v3_finite(cap_a) or !pse_v3_finite(cap_b)
+    return false
+  end
+
+  tri_n = OsmiumVec3.zero()
+  if !pse_tri_area_info(tri.p0, tri.p1, tri.p2, &tri_n)
+    out_contact.is_degenerate = 1
+    return false
+  end
+
+  sp = OsmiumVec3.zero()
+  tp = OsmiumVec3.zero()
+  pierced: U8 = 0
+  d2 = pse_closest_pts_seg_tri(cap_a, cap_b, tri.p0, tri.p1, tri.p2, &sp, &tp, &pierced)
+  r2 = radius * radius
+  if pierced == 0 and d2 >= r2
+    return false
+  end
+
+  mid = pse_v3_scale(pse_v3_add(cap_a, cap_b), 0.5.to_f32)
+  da = osm_vec3_dot(pse_v3_sub(cap_a, tri.p0), tri_n)
+  db = osm_vec3_dot(pse_v3_sub(cap_b, tri.p0), tri_n)
+  mid_d = 0.5.to_f32 * (da + db)
+
+  n = tri_n
+  pen: F32 = 0.0.to_f32
+  is_coplanar: U8 = 0
+
+  if pierced != 0
+    if osm_fabsf(mid_d) <= 0.00001.to_f32
+      is_coplanar = 1
+      n = tri_n
+      pen = radius + osm_f32_max(osm_fabsf(da), osm_fabsf(db))
+    elsif mid_d > 0.0.to_f32
+      n = tri_n
+      pen = radius - osm_f32_min(da, db)
+    else
+      n = pse_v3_neg(tri_n)
+      pen = radius + osm_f32_max(da, db)
+    end
+  elsif d2 <= 0.0000000001.to_f32
+    is_coplanar = 1
+    if mid_d < 0.0.to_f32
+      n = pse_v3_neg(tri_n)
+    else
+      n = tri_n
+    end
+    pen = radius
+  else
+    dist = osm_sqrtf(d2)
+    diff = pse_v3_sub(sp, tp)
+    n = pse_v3_scale(diff, 1.0.to_f32 / dist)
+    pen = radius - dist
+    if osm_fabsf(osm_vec3_dot(diff, tri_n)) <= 0.00001.to_f32
+      is_coplanar = 1
+    end
+  end
+
+  if !pse_v3_finite(n) or pse_v3_len2(n) < 0.000001.to_f32
+    return false
+  end
+  n = osm_vec3_normalize(n, tri_n)
+  if !pse_is_finite_f32(pen) or pen <= 0.0.to_f32
+    return false
+  end
+
+  out_contact.hit = 1
+  out_contact.is_coplanar = is_coplanar
+  if n.y >= min_walkable_ny
+    out_contact.is_walkable = 1
+  end
+  out_contact.point = tp
+  out_contact.normal = n
+  out_contact.seg_point = sp
+  out_contact.penetration = pen
+  true
+end
+
+# ---------------------------------------------------------------------------
+# Zero-Allocation Iterative Flat AABB BVH Builder
+# ---------------------------------------------------------------------------
+
+struct PseBvhBuildTask
+  node_idx: U32
+  first: U32
+  count: U32
+  depth: U32
+end
+
+@[nogc]
+def pse_tri_centroid_axis(tp: Ptr[PseTri], axis: U32) -> F32
+  if axis == 0
+    return (tp.p0.x + tp.p1.x + tp.p2.x) * (1.0.to_f32 / 3.0.to_f32)
+  elsif axis == 1
+    return (tp.p0.y + tp.p1.y + tp.p2.y) * (1.0.to_f32 / 3.0.to_f32)
+  end
+  (tp.p0.z + tp.p1.z + tp.p2.z) * (1.0.to_f32 / 3.0.to_f32)
+end
+
+# Builds a flat iterative AABB BVH in caller-provided `nodes` buffer (zero heap allocs).
+# Reorders `tris` in place. Returns total node count written (0 on invalid input).
+@[nogc]
+def pse_bvh_build(
+  tris: Ptr[PseTri]?,
+  tri_count: U32,
+  nodes: Ptr[PseBvhNode]?,
+  node_cap: U32
+) -> U32
+  if tris == nil or nodes == nil or tri_count == 0 or node_cap == 0
+    return 0
+  end
+  ts: Ptr[PseTri] = tris
+  ns: Ptr[PseBvhNode] = nodes
+
+  stack = StaticArray[PseBvhBuildTask, 64].zero()
+  stack[0] = PseBvhBuildTask { node_idx: 0, first: 0, count: tri_count, depth: 0 }
+  sp: Usize = 1
+  used: U32 = 1
+
+  while sp > 0
+    sp -= 1
+    task = stack[sp]
+    nd = &ns[task.node_idx.to_usize]
+
+    bmin = pse_v3(1000000000.0.to_f32, 1000000000.0.to_f32, 1000000000.0.to_f32)
+    bmax = pse_v3(-1000000000.0.to_f32, -1000000000.0.to_f32, -1000000000.0.to_f32)
+    cmin = pse_v3(1000000000.0.to_f32, 1000000000.0.to_f32, 1000000000.0.to_f32)
+    cmax = pse_v3(-1000000000.0.to_f32, -1000000000.0.to_f32, -1000000000.0.to_f32)
+    has_bounds = false
+
+    i: U32 = 0
+    while i < task.count
+      tp = &ts[(task.first + i).to_usize]
+      if pse_v3_finite(tp.bmin) and pse_v3_finite(tp.bmax)
+        if !has_bounds
+          bmin = tp.bmin
+          bmax = tp.bmax
+          has_bounds = true
+        else
+          bmin.x = osm_f32_min(bmin.x, tp.bmin.x)
+          bmin.y = osm_f32_min(bmin.y, tp.bmin.y)
+          bmin.z = osm_f32_min(bmin.z, tp.bmin.z)
+          bmax.x = osm_f32_max(bmax.x, tp.bmax.x)
+          bmax.y = osm_f32_max(bmax.y, tp.bmax.y)
+          bmax.z = osm_f32_max(bmax.z, tp.bmax.z)
+        end
+        cx = pse_tri_centroid_axis(tp, 0)
+        cy = pse_tri_centroid_axis(tp, 1)
+        cz = pse_tri_centroid_axis(tp, 2)
+        cmin.x = osm_f32_min(cmin.x, cx)
+        cmin.y = osm_f32_min(cmin.y, cy)
+        cmin.z = osm_f32_min(cmin.z, cz)
+        cmax.x = osm_f32_max(cmax.x, cx)
+        cmax.y = osm_f32_max(cmax.y, cy)
+        cmax.z = osm_f32_max(cmax.z, cz)
+      end
+      i += 1
+    end
+    if !has_bounds
+      bmin = OsmiumVec3.zero()
+      bmax = OsmiumVec3.zero()
+    end
+    nd.bmin = bmin
+    nd.bmax = bmax
+
+    if task.count <= 4 or task.depth >= 28 or (used + 2) > node_cap or (sp + 2) > 64
+      nd.left_or_first = task.first
+      nd.tri_count = task.count
+      next
+    end
+
+    ex = cmax.x - cmin.x
+    ey = cmax.y - cmin.y
+    ez = cmax.z - cmin.z
+    axis: U32 = 0
+    if ey > ex and ey >= ez
+      axis = 1
+    elsif ez > ex and ez > ey
+      axis = 2
+    end
+    split_val: F32 = (cmin.x + cmax.x) * 0.5.to_f32
+    if axis == 1
+      split_val = (cmin.y + cmax.y) * 0.5.to_f32
+    elsif axis == 2
+      split_val = (cmin.z + cmax.z) * 0.5.to_f32
+    end
+
+    lo = task.first
+    hi = task.first + task.count
+    while lo < hi
+      if pse_tri_centroid_axis(&ts[lo.to_usize], axis) < split_val
+        lo += 1
+      else
+        hi -= 1
+        tmp = ts[lo.to_usize]
+        ts[lo.to_usize] = ts[hi.to_usize]
+        ts[hi.to_usize] = tmp
+      end
+    end
+
+    left_cnt = lo - task.first
+    if left_cnt == 0 or left_cnt == task.count
+      left_cnt = task.count / 2
+    end
+    mid = task.first + left_cnt
+    left_idx = used
+    used += 2
+    nd.left_or_first = left_idx
+    nd.tri_count = 0
+
+    stack[sp] = PseBvhBuildTask {
+      node_idx: left_idx + 1,
+      first: mid,
+      count: task.count - left_cnt,
+      depth: task.depth + 1
+    }
+    stack[sp + 1] = PseBvhBuildTask {
+      node_idx: left_idx,
+      first: task.first,
+      count: left_cnt,
+      depth: task.depth + 1
+    }
+    sp += 2
+  end
+  used
+end
+
+# ---------------------------------------------------------------------------
+# Swept Capsule-vs-Triangle & BVH Capsule Sweep Queries
+# ---------------------------------------------------------------------------
+
+# Minkowski-expanded moving-AABB slab test: returns true if capsule center moving
+# `origin + t * delta` (`t in [0, max_t]`) overlaps node `[nmin, nmax]`.
+@[nogc]
+def pse_swept_cap_hits_aabb(
+  origin: OsmiumVec3,
+  delta: OsmiumVec3,
+  cap_min_off: OsmiumVec3,
+  cap_max_off: OsmiumVec3,
+  nmin: OsmiumVec3,
+  nmax: OsmiumVec3,
+  max_t: F32
+) -> Bool
+  emin_x = nmin.x - cap_max_off.x
+  emax_x = nmax.x - cap_min_off.x
+  emin_y = nmin.y - cap_max_off.y
+  emax_y = nmax.y - cap_min_off.y
+  emin_z = nmin.z - cap_max_off.z
+  emax_z = nmax.z - cap_min_off.z
+
+  tmin: F32 = 0.0.to_f32
+  tmax: F32 = max_t
+
+  # X slab
+  if osm_fabsf(delta.x) <= 0.0000001.to_f32
+    if origin.x < emin_x or origin.x > emax_x return false end
+  else
+    inv = 1.0.to_f32 / delta.x
+    t1 = (emin_x - origin.x) * inv
+    t2 = (emax_x - origin.x) * inv
+    if t1 > t2
+      tmp = t1; t1 = t2; t2 = tmp
+    end
+    if t1 > tmin tmin = t1 end
+    if t2 < tmax tmax = t2 end
+    if tmin > tmax return false end
+  end
+
+  # Y slab
+  if osm_fabsf(delta.y) <= 0.0000001.to_f32
+    if origin.y < emin_y or origin.y > emax_y return false end
+  else
+    inv = 1.0.to_f32 / delta.y
+    t1 = (emin_y - origin.y) * inv
+    t2 = (emax_y - origin.y) * inv
+    if t1 > t2
+      tmp = t1; t1 = t2; t2 = tmp
+    end
+    if t1 > tmin tmin = t1 end
+    if t2 < tmax tmax = t2 end
+    if tmin > tmax return false end
+  end
+
+  # Z slab
+  if osm_fabsf(delta.z) <= 0.0000001.to_f32
+    if origin.z < emin_z or origin.z > emax_z return false end
+  else
+    inv = 1.0.to_f32 / delta.z
+    t1 = (emin_z - origin.z) * inv
+    t2 = (emax_z - origin.z) * inv
+    if t1 > t2
+      tmp = t1; t1 = t2; t2 = tmp
+    end
+    if t1 > tmin tmin = t1 end
+    if t2 < tmax tmax = t2 end
+    if tmin > tmax return false end
+  end
+
+  true
+end
+
+# Exact continuous swept capsule vs single triangle via plane-slab bounds + convex
+# conservative advancement. Immune to tunneling even for zero-thickness panels.
+@[nogc]
+def pse_sweep_capsule_single_tri(
+  cap_a: OsmiumVec3,
+  cap_b: OsmiumVec3,
+  radius: F32,
+  delta: OsmiumVec3,
+  tri: Ptr[PseTri],
+  tri_index: U32,
+  max_t: F32,
+  min_walkable_ny: F32,
+  out_hit: Ptr[PseSweepHit]
+) -> Bool
+  tri_n = OsmiumVec3.zero()
+  if !pse_tri_area_info(tri.p0, tri.p1, tri.p2, &tri_n)
+    return false
+  end
+
+  delta_len2 = pse_v3_len2(delta)
+  delta_len = osm_sqrtf(delta_len2)
+
+  # Step 1: initial overlap at t = 0
+  c0 = PseTriContact.zero()
+  if pse_capsule_vs_tri(cap_a, cap_b, radius, tri, min_walkable_ny, &c0)
+    if delta_len <= 0.00001.to_f32 or osm_vec3_dot(delta, c0.normal) < -0.0001.to_f32
+      h = PseSweepHit.zero()
+      h.hit = 1
+      h.is_walkable = c0.is_walkable
+      h.hit_initial_overlap = 1
+      h.fraction = 0.0.to_f32
+      h.penetration = c0.penetration
+      h.hit_point = c0.point
+      h.hit_normal = c0.normal
+      h.hit_point_d = OsmiumVec3d { x: c0.point.x.to_f64, y: c0.point.y.to_f64, z: c0.point.z.to_f64 }
+      h.tri_index = tri_index
+      out_hit.* = h
+      return true
+    end
+    # Moving strictly away or parallel on already-overlapping triangle
+    return false
+  end
+
+  if delta_len <= 0.00001.to_f32 or max_t <= 0.0.to_f32
+    return false
+  end
+
+  # Step 2: narrow [t_enter, t_exit] to the capsule plane-slab crossing interval
+  da = osm_vec3_dot(pse_v3_sub(cap_a, tri.p0), tri_n)
+  db = osm_vec3_dot(pse_v3_sub(cap_b, tri.p0), tri_n)
+  c_lo = osm_f32_min(da, db) - radius
+  c_hi = osm_f32_max(da, db) + radius
+  vn = osm_vec3_dot(delta, tri_n)
+
+  t_enter: F32 = 0.0.to_f32
+  t_exit: F32 = max_t
+  if osm_fabsf(vn) <= 0.000001.to_f32
+    if c_hi < -0.0005.to_f32 or c_lo > 0.0005.to_f32
+      return false
+    end
+  elsif vn > 0.0.to_f32
+    t_enter = (-c_hi) / vn
+    t_exit = (-c_lo) / vn
+  else
+    t_enter = (-c_lo) / vn
+    t_exit = (-c_hi) / vn
+  end
+
+  if t_enter > max_t or t_exit < 0.0.to_f32
+    return false
+  end
+  if t_enter < 0.0.to_f32 t_enter = 0.0.to_f32 end
+  if t_exit > max_t t_exit = max_t end
+  if t_enter > t_exit + 0.000001.to_f32
+    return false
+  end
+
+  # Step 3: convex conservative advancement within [t_enter, t_exit]
+  t = osm_f32_max(0.0.to_f32, t_enter - 0.000001.to_f32)
+  tol: F32 = 0.0005.to_f32
+  iter: U32 = 0
+  while iter < 24
+    if t > t_exit + 0.000001.to_f32
+      return false
+    end
+    off = pse_v3_scale(delta, t)
+    sa = pse_v3_add(cap_a, off)
+    sb = pse_v3_add(cap_b, off)
+    sp = OsmiumVec3.zero()
+    tp = OsmiumVec3.zero()
+    pierced: U8 = 0
+    d2 = pse_closest_pts_seg_tri(sa, sb, tri.p0, tri.p1, tri.p2, &sp, &tp, &pierced)
+
+    if pierced != 0 or d2 <= (radius + tol) * (radius + tol)
+      n = tri_n
+      pen: F32 = 0.0.to_f32
+      if pierced == 0 and d2 > 0.0000000001.to_f32
+        dist = osm_sqrtf(d2)
+        n = osm_vec3_normalize(pse_v3_sub(sp, tp), tri_n)
+        pen = osm_f32_max(0.0.to_f32, radius - dist)
+      else
+        mid_d = 0.5.to_f32 * (osm_vec3_dot(pse_v3_sub(sa, tri.p0), tri_n) + osm_vec3_dot(pse_v3_sub(sb, tri.p0), tri_n))
+        if mid_d < 0.0.to_f32
+          n = pse_v3_neg(tri_n)
+        end
+        pen = radius
+      end
+      if osm_vec3_dot(delta, n) >= -0.0001.to_f32
+        return false
+      end
+      h = PseSweepHit.zero()
+      h.hit = 1
+      if n.y >= min_walkable_ny
+        h.is_walkable = 1
+      end
+      h.fraction = osm_f32_clamp(t, 0.0.to_f32, max_t)
+      h.penetration = pen
+      h.hit_point = tp
+      h.hit_normal = n
+      h.hit_point_d = OsmiumVec3d { x: tp.x.to_f64, y: tp.y.to_f64, z: tp.z.to_f64 }
+      h.tri_index = tri_index
+      out_hit.* = h
+      return true
+    end
+
+    dist = osm_sqrtf(d2)
+    sep_n = pse_v3_scale(pse_v3_sub(sp, tp), 1.0.to_f32 / dist)
+    close_spd = -osm_vec3_dot(delta, sep_n)
+    if close_spd <= 0.000001.to_f32
+      # Distance function is convex: non-negative derivative guarantees no future hit.
+      return false
+    end
+    step_t = (dist - radius) / close_spd
+    if step_t < 0.0000005.to_f32
+      step_t = 0.0000005.to_f32
+    end
+    t = t + step_t
+    iter += 1
+  end
+  false
+end
+
+# Sweeps a capsule `(cap_a, cap_b, radius)` along `delta` against `tris` using iterative
+# BVH traversal when `bvh_nodes` is provided, or AABB-pruned linear scan otherwise.
+@[nogc]
+def pse_sweep_capsule_tris(
+  cap_a: OsmiumVec3,
+  cap_b: OsmiumVec3,
+  radius: F32,
+  delta: OsmiumVec3,
+  tris: Ptr[PseTri]?,
+  tri_count: U32,
+  bvh_nodes: Ptr[PseBvhNode]?,
+  bvh_node_count: U32,
+  min_walkable_ny: F32,
+  out_hit: Ptr[PseSweepHit]
+) -> Bool
+  out_hit.* = PseSweepHit.zero()
+  if tris == nil or tri_count == 0 or !pse_is_finite_f32(radius) or radius <= 0.0.to_f32
+    return false
+  end
+  if !pse_v3_finite(cap_a) or !pse_v3_finite(cap_b) or !pse_v3_finite(delta)
+    return false
+  end
+  ts: Ptr[PseTri] = tris
+
+  origin = pse_v3_scale(pse_v3_add(cap_a, cap_b), 0.5.to_f32)
+  a_off = pse_v3_sub(cap_a, origin)
+  b_off = pse_v3_sub(cap_b, origin)
+  cap_min_off = pse_v3(
+    osm_f32_min(a_off.x, b_off.x) - radius,
+    osm_f32_min(a_off.y, b_off.y) - radius,
+    osm_f32_min(a_off.z, b_off.z) - radius
+  )
+  cap_max_off = pse_v3(
+    osm_f32_max(a_off.x, b_off.x) + radius,
+    osm_f32_max(a_off.y, b_off.y) + radius,
+    osm_f32_max(a_off.z, b_off.z) + radius
+  )
+
+  best_t: F32 = 1.0.to_f32
+  best_pen: F32 = -1.0.to_f32
+  found = false
+  best = PseSweepHit.zero()
+  cand = PseSweepHit.zero()
+
+  if bvh_nodes != nil and bvh_node_count > 0
+    ns: Ptr[PseBvhNode] = bvh_nodes
+    stack = StaticArray[U32, 64].zero()
+    stack[0] = 0
+    sp: Usize = 1
+    while sp > 0
+      sp -= 1
+      ni = stack[sp]
+      if ni >= bvh_node_count next end
+      nd = &ns[ni.to_usize]
+      if !pse_swept_cap_hits_aabb(origin, delta, cap_min_off, cap_max_off, nd.bmin, nd.bmax, best_t)
+        next
+      end
+      if nd.tri_count > 0
+        ti = nd.left_or_first
+        tend = ti + nd.tri_count
+        if tend > tri_count tend = tri_count end
+        while ti < tend
+          tp = &ts[ti.to_usize]
+          if pse_swept_cap_hits_aabb(origin, delta, cap_min_off, cap_max_off, tp.bmin, tp.bmax, best_t)
+            if pse_sweep_capsule_single_tri(cap_a, cap_b, radius, delta, tp, ti, best_t, min_walkable_ny, &cand)
+              if !found or cand.fraction < best_t - 0.000001.to_f32 or (osm_fabsf(cand.fraction - best_t) <= 0.000001.to_f32 and cand.penetration > best_pen)
+                found = true
+                best = cand
+                best_t = cand.fraction
+                best_pen = cand.penetration
+              end
+            end
+          end
+          ti += 1
+        end
+      else
+        if sp + 2 <= 64
+          stack[sp] = nd.left_or_first
+          stack[sp + 1] = nd.left_or_first + 1
+          sp += 2
+        end
+      end
+    end
+  else
+    ti: U32 = 0
+    while ti < tri_count
+      tp = &ts[ti.to_usize]
+      if pse_swept_cap_hits_aabb(origin, delta, cap_min_off, cap_max_off, tp.bmin, tp.bmax, best_t)
+        if pse_sweep_capsule_single_tri(cap_a, cap_b, radius, delta, tp, ti, best_t, min_walkable_ny, &cand)
+          if !found or cand.fraction < best_t - 0.000001.to_f32 or (osm_fabsf(cand.fraction - best_t) <= 0.000001.to_f32 and cand.penetration > best_pen)
+            found = true
+            best = cand
+            best_t = cand.fraction
+            best_pen = cand.penetration
+          end
+        end
+      end
+      ti += 1
+    end
+  end
+
+  if found
+    out_hit.* = best
+  end
+  found
+end
+
+# World-space wrapper transforming a capsule sweep into a static mesh body's local frame
+# and returning exact world-space hit_point, hit_normal, and slope walkability.
+@[nogc]
+def pse_sweep_capsule_mesh(
+  cap_a: OsmiumVec3d,
+  cap_b: OsmiumVec3d,
+  radius: F32,
+  delta: OsmiumVec3,
+  mesh_pos: OsmiumVec3d,
+  mesh_rot: OsmiumQuat,
+  tris: Ptr[PseTri]?,
+  tri_count: U32,
+  bvh_nodes: Ptr[PseBvhNode]?,
+  bvh_node_count: U32,
+  min_walkable_ny: F32,
+  out_hit: Ptr[PseSweepHit]
+) -> Bool
+  q = osm_quat_normalize(mesh_rot)
+  la = pse_q_inv_rot(q, osm_vec3d_diff_f32(cap_a, mesh_pos))
+  lb = pse_q_inv_rot(q, osm_vec3d_diff_f32(cap_b, mesh_pos))
+  ld = pse_q_inv_rot(q, delta)
+  if !pse_sweep_capsule_tris(la, lb, radius, ld, tris, tri_count, bvh_nodes, bvh_node_count, -2.0.to_f32, out_hit)
+    return false
+  end
+  wn = osm_vec3_normalize(osm_quat_rotate_vec3(q, out_hit.hit_normal), pse_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  wp_off = osm_quat_rotate_vec3(q, out_hit.hit_point)
+  wp = pse_v3d_add_f32(mesh_pos, wp_off)
+  out_hit.hit_normal = wn
+  out_hit.hit_point_d = wp
+  out_hit.hit_point = pse_v3(wp.x.to_f32, wp.y.to_f32, wp.z.to_f32)
+  if wn.y >= min_walkable_ny
+    out_hit.is_walkable = 1
+  else
+    out_hit.is_walkable = 0
+  end
+  true
+end
+
+# ---------------------------------------------------------------------------
+# Multi-Substep Swept Character Move with 2-Plane Corner Pinch Crease Resolution
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def pse_depenetrate_capsule_tris(
+  io_center: Ptr[OsmiumVec3],
+  radius: F32,
+  half_cyl: F32,
+  tris: Ptr[PseTri]?,
+  tri_count: U32,
+  bvh_nodes: Ptr[PseBvhNode]?,
+  bvh_node_count: U32,
+  min_walkable_ny: F32,
+  max_iters: U32
+) -> U32
+  if tris == nil or tri_count == 0
+    return 0
+  end
+  ts: Ptr[PseTri] = tris
+  fixes: U32 = 0
+  it: U32 = 0
+  while it < max_iters
+    center = io_center.*
+    ca = pse_v3(center.x, center.y - half_cyl, center.z)
+    cb = pse_v3(center.x, center.y + half_cyl, center.z)
+    bmin = pse_v3(center.x - radius, center.y - half_cyl - radius, center.z - radius)
+    bmax = pse_v3(center.x + radius, center.y + half_cyl + radius, center.z + radius)
+    zero_d = OsmiumVec3.zero()
+    min_off = pse_v3(-radius, -half_cyl - radius, -radius)
+    max_off = pse_v3(radius, half_cyl + radius, radius)
+
+    best_pen: F32 = 0.0.to_f32
+    best_n = OsmiumVec3.zero()
+    found = false
+    c = PseTriContact.zero()
+
+    if bvh_nodes != nil and bvh_node_count > 0
+      ns: Ptr[PseBvhNode] = bvh_nodes
+      stack = StaticArray[U32, 64].zero()
+      stack[0] = 0
+      sp: Usize = 1
+      while sp > 0
+        sp -= 1
+        ni = stack[sp]
+        if ni >= bvh_node_count next end
+        nd = &ns[ni.to_usize]
+        if nd.bmax.x < bmin.x or nd.bmin.x > bmax.x or nd.bmax.y < bmin.y or nd.bmin.y > bmax.y or nd.bmax.z < bmin.z or nd.bmin.z > bmax.z
+          next
+        end
+        if nd.tri_count > 0
+          ti = nd.left_or_first
+          tend = ti + nd.tri_count
+          if tend > tri_count tend = tri_count end
+          while ti < tend
+            tp = &ts[ti.to_usize]
+            if tp.bmax.x >= bmin.x and tp.bmin.x <= bmax.x and tp.bmax.y >= bmin.y and tp.bmin.y <= bmax.y and tp.bmax.z >= bmin.z and tp.bmin.z <= bmax.z
+              if pse_capsule_vs_tri(ca, cb, radius, tp, min_walkable_ny, &c)
+                if c.penetration > best_pen
+                  best_pen = c.penetration
+                  best_n = c.normal
+                  found = true
+                end
+              end
+            end
+            ti += 1
+          end
+        else
+          if sp + 2 <= 64
+            stack[sp] = nd.left_or_first
+            stack[sp + 1] = nd.left_or_first + 1
+            sp += 2
+          end
+        end
+      end
+    else
+      ti: U32 = 0
+      while ti < tri_count
+        tp = &ts[ti.to_usize]
+        if pse_swept_cap_hits_aabb(center, zero_d, min_off, max_off, tp.bmin, tp.bmax, 1.0.to_f32)
+          if pse_capsule_vs_tri(ca, cb, radius, tp, min_walkable_ny, &c)
+            if c.penetration > best_pen
+              best_pen = c.penetration
+              best_n = c.normal
+              found = true
+            end
+          end
+        end
+        ti += 1
+      end
+    end
+
+    if !found or best_pen <= 0.0005.to_f32
+      break
+    end
+    push = osm_f32_min(best_pen, radius)
+    io_center.* = pse_v3_add(center, pse_v3_scale(best_n, push))
+    fixes += 1
+    it += 1
+  end
+  fixes
+end
+
+@[nogc]
+def pse_clip_vec_against_planes(
+  in_vec: OsmiumVec3,
+  orig_dir: OsmiumVec3,
+  planes: Ptr[OsmiumVec3],
+  plane_cnt: U32,
+  out_pinched: Ptr[U8]
+) -> OsmiumVec3
+  if plane_cnt == 0
+    return in_vec
+  end
+
+  if plane_cnt == 1
+    n0 = planes[0]
+    dn = osm_vec3_dot(in_vec, n0)
+    if dn < 0.0.to_f32
+      return pse_v3_sub(in_vec, pse_v3_scale(n0, dn))
+    end
+    return in_vec
+  end
+
+  if plane_cnt == 2
+    n0 = planes[0]
+    n1 = planes[1]
+    res = in_vec
+    dn1 = osm_vec3_dot(res, n1)
+    if dn1 < 0.0.to_f32
+      res = pse_v3_sub(res, pse_v3_scale(n1, dn1))
+    end
+    if osm_vec3_dot(res, n0) < -0.0001.to_f32
+      out_pinched.* = 1
+      crease = osm_vec3_cross(n0, n1)
+      c2 = pse_v3_len2(crease)
+      if c2 > 0.0001.to_f32
+        cdir = pse_v3_scale(crease, 1.0.to_f32 / osm_sqrtf(c2))
+        proj = osm_vec3_dot(in_vec, cdir)
+        res = pse_v3_scale(cdir, proj)
+        if osm_vec3_dot(res, orig_dir) <= 0.0.to_f32
+          return OsmiumVec3.zero()
+        end
+        return res
+      end
+      return OsmiumVec3.zero()
+    end
+    return res
+  end
+
+  # 3+ planes: try single newest plane projection, then every 2-plane crease, else lock stop.
+  out_pinched.* = 1
+  newest = planes[(plane_cnt - 1).to_usize]
+  dn_new = osm_vec3_dot(in_vec, newest)
+  cand = in_vec
+  if dn_new < 0.0.to_f32
+    cand = pse_v3_sub(in_vec, pse_v3_scale(newest, dn_new))
+  end
+  all_ok = true
+  k: U32 = 0
+  while k < plane_cnt
+    if osm_vec3_dot(cand, planes[k.to_usize]) < -0.0001.to_f32
+      all_ok = false
+      break
+    end
+    k += 1
+  end
+  if all_ok and osm_vec3_dot(cand, orig_dir) > 0.0.to_f32
+    return cand
+  end
+
+  best = OsmiumVec3.zero()
+  best_prog: F32 = 0.0.to_f32
+  i: U32 = 0
+  while i < plane_cnt
+    j = i + 1
+    while j < plane_cnt
+      cr = osm_vec3_cross(planes[i.to_usize], planes[j.to_usize])
+      c2 = pse_v3_len2(cr)
+      if c2 > 0.0001.to_f32
+        cdir = pse_v3_scale(cr, 1.0.to_f32 / osm_sqrtf(c2))
+        cv = pse_v3_scale(cdir, osm_vec3_dot(in_vec, cdir))
+        prog = osm_vec3_dot(cv, orig_dir)
+        if prog > best_prog
+          valid = true
+          m: U32 = 0
+          while m < plane_cnt
+            if osm_vec3_dot(cv, planes[m.to_usize]) < -0.0002.to_f32
+              valid = false
+              break
+            end
+            m += 1
+          end
+          if valid
+            best_prog = prog
+            best = cv
+          end
+        end
+      end
+      j += 1
+    end
+    i += 1
+  end
+  best
+end
+
+# Multi-substep swept capsule collide-and-slide against a static triangle mesh (local/world frame).
+# Uses plane deduplication, bounded skin backoff, and 2-plane corner pinch crease resolution.
+@[nogc]
+def pse_move_capsule_slide(
+  start_center: OsmiumVec3,
+  radius: F32,
+  half_cyl: F32,
+  delta: OsmiumVec3,
+  tris: Ptr[PseTri]?,
+  tri_count: U32,
+  bvh_nodes: Ptr[PseBvhNode]?,
+  bvh_node_count: U32,
+  min_walkable_ny: F32,
+  skin_width: F32,
+  max_substeps: U32,
+  out_res: Ptr[PseSlideResult]
+) -> Void
+  res = PseSlideResult.zero()
+  res.end_center = OsmiumVec3d { x: start_center.x.to_f64, y: start_center.y.to_f64, z: start_center.z.to_f64 }
+  if !pse_v3_finite(start_center) or !pse_v3_finite(delta) or !pse_is_finite_f32(radius) or radius <= 0.0.to_f32
+    out_res.* = res
+    return
+  end
+
+  hc = osm_f32_max(0.0.to_f32, half_cyl)
+  skin = osm_f32_clamp(skin_width, 0.001.to_f32, 0.05.to_f32)
+  steps = max_substeps
+  if steps < 1 steps = 1 end
+  if steps > 12 steps = 12 end
+
+  cur = start_center
+  pse_depenetrate_capsule_tris(&cur, radius, hc, tris, tri_count, bvh_nodes, bvh_node_count, min_walkable_ny, 3)
+
+  rem = delta
+  planes = StaticArray[OsmiumVec3, 4].zero()
+  plane_cnt: U32 = 0
+  hit = PseSweepHit.zero()
+  pinched: U8 = 0
+
+  step: U32 = 0
+  while step < steps
+    rem_len2 = pse_v3_len2(rem)
+    if rem_len2 <= 0.00000001.to_f32
+      break
+    end
+    rem_len = osm_sqrtf(rem_len2)
+    ca = pse_v3(cur.x, cur.y - hc, cur.z)
+    cb = pse_v3(cur.x, cur.y + hc, cur.z)
+    res.substeps_used = step + 1
+
+    if !pse_sweep_capsule_tris(ca, cb, radius, rem, tris, tri_count, bvh_nodes, bvh_node_count, min_walkable_ny, &hit)
+      cur = pse_v3_add(cur, rem)
+      rem = OsmiumVec3.zero()
+      break
+    end
+
+    rem_dir = pse_v3_scale(rem, 1.0.to_f32 / rem_len)
+    denom = osm_f32_max(-osm_vec3_dot(rem_dir, hit.hit_normal), 0.25.to_f32)
+    back_frac = skin / osm_f32_max(rem_len * denom, 0.0001.to_f32)
+    safe_frac = osm_f32_clamp(hit.fraction - back_frac, 0.0.to_f32, 1.0.to_f32)
+
+    cur = pse_v3_add(cur, pse_v3_scale(rem, safe_frac))
+    if hit.fraction <= 0.000001.to_f32 and hit.penetration > 0.0005.to_f32
+      cur = pse_v3_add(cur, pse_v3_scale(hit.hit_normal, osm_f32_min(hit.penetration + skin * 0.25.to_f32, radius)))
+    end
+
+    res.hit_count = res.hit_count + 1
+    res.last_hit_normal = hit.hit_normal
+    if hit.is_walkable != 0
+      res.hit_ground = 1
+      res.ground_normal = hit.hit_normal
+    elsif hit.hit_normal.y < -0.45.to_f32
+      res.hit_ceiling = 1
+    else
+      res.hit_wall = 1
+      res.wall_normal = hit.hit_normal
+    end
+
+    rem = pse_v3_scale(rem, 1.0.to_f32 - safe_frac)
+
+    # Deduplicate near-coplanar normals before adding to active clip plane set
+    dup = false
+    pi: U32 = 0
+    while pi < plane_cnt
+      if osm_vec3_dot(planes[pi.to_usize], hit.hit_normal) > 0.998.to_f32
+        dup = true
+        break
+      end
+      pi += 1
+    end
+    if !dup
+      if plane_cnt < 4
+        planes[plane_cnt.to_usize] = hit.hit_normal
+        plane_cnt += 1
+      else
+        planes[3] = hit.hit_normal
+      end
+    end
+
+    rem = pse_clip_vec_against_planes(rem, delta, &planes[0], plane_cnt, &pinched)
+    if osm_vec3_dot(rem, delta) <= 0.0.to_f32
+      rem = OsmiumVec3.zero()
+      break
+    end
+    step += 1
+  end
+
+  res.pinched_corner = pinched
+  res.end_center = OsmiumVec3d { x: cur.x.to_f64, y: cur.y.to_f64, z: cur.z.to_f64 }
+  res.moved = pse_v3_sub(cur, start_center)
+  out_res.* = res
+end

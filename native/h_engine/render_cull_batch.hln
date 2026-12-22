@@ -1,0 +1,1251 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Pure-H @[nogc] zero-heap frustum culling (Vulkan [0, 1] depth),
+# 4-cascade CSM texel-snapped static shadow cache, sort-key packing, and
+# contiguous instancing batch coalescer.
+
+import "math_3d"
+
+extern "C" def rcb_floor(x: F64) -> F64 = "floor"
+extern "C" def rcb_ceilf(x: F32) -> F32 = "ceilf"
+
+# ── Constants & Accessors ──────────────────────────────────────────────────────
+# Gribb-Hartmann plane slots for Vulkan clip space (-w <= x, y <= w; 0 <= z <= w).
+# Note: Osmium's Vulkan projection applies Y-flip (m[5] < 0), so plane 2 and plane 3
+# bound the vertical clip range symmetrically around zero.
+const rcb_plane_left_id: Usize = 0
+const rcb_plane_right_id: Usize = 1
+const rcb_plane_bottom_id: Usize = 2
+const rcb_plane_top_id: Usize = 3
+const rcb_plane_near_id: Usize = 4
+const rcb_plane_far_id: Usize = 5
+
+const rcb_cull_out: U8 = 0
+const rcb_cull_hit: U8 = 1
+const rcb_cull_in: U8 = 2
+
+const rcb_cascade_cnt: Usize = 4
+
+const rcb_dirty_none_bit: U32 = 0
+const rcb_dirty_init_bit: U32 = 1
+const rcb_dirty_sun_bit: U32 = 2
+const rcb_dirty_snap_bit: U32 = 4
+const rcb_dirty_static_bit: U32 = 8
+const rcb_dirty_mover_bit: U32 = 16
+const rcb_dirty_cadence_bit: U32 = 32
+const rcb_dirty_res_bit: U32 = 64
+
+const rcb_pass_opaque_id: U8 = 0
+const rcb_pass_mask_id: U8 = 1
+const rcb_pass_transparent_id: U8 = 2
+const rcb_pass_overlay_id: U8 = 3
+
+const rcb_flag_cast_shadows: U8 = 1
+const rcb_flag_double_sided: U8 = 2
+const rcb_flag_skinned: U8 = 4
+const rcb_flag_no_instance: U8 = 8
+
+const rcb_default_cull_eps: F32 = 0.0001.to_f32
+const rcb_default_sun_eps: F32 = 0.002.to_f32
+const rcb_insertion_threshold: U32 = 32
+const rcb_pi_rad: F32 = 3.14159265359.to_f32
+
+@[nogc] def rcb_plane_left() -> Usize
+  rcb_plane_left_id
+end
+
+@[nogc] def rcb_plane_right() -> Usize
+  rcb_plane_right_id
+end
+
+@[nogc] def rcb_plane_bottom() -> Usize
+  rcb_plane_bottom_id
+end
+
+@[nogc] def rcb_plane_top() -> Usize
+  rcb_plane_top_id
+end
+
+@[nogc] def rcb_plane_near() -> Usize
+  rcb_plane_near_id
+end
+
+@[nogc] def rcb_plane_far() -> Usize
+  rcb_plane_far_id
+end
+
+@[nogc] def rcb_cull_outside() -> U8
+  rcb_cull_out
+end
+
+@[nogc] def rcb_cull_intersect() -> U8
+  rcb_cull_hit
+end
+
+@[nogc] def rcb_cull_inside() -> U8
+  rcb_cull_in
+end
+
+@[nogc] def rcb_cascade_count() -> U32
+  4
+end
+
+@[nogc] def rcb_dirty_none() -> U32
+  rcb_dirty_none_bit
+end
+
+@[nogc] def rcb_dirty_init() -> U32
+  rcb_dirty_init_bit
+end
+
+@[nogc] def rcb_dirty_sun_shift() -> U32
+  rcb_dirty_sun_bit
+end
+
+@[nogc] def rcb_dirty_camera_snap() -> U32
+  rcb_dirty_snap_bit
+end
+
+@[nogc] def rcb_dirty_static_geo() -> U32
+  rcb_dirty_static_bit
+end
+
+@[nogc] def rcb_dirty_dynamic_mover() -> U32
+  rcb_dirty_mover_bit
+end
+
+@[nogc] def rcb_dirty_cadence() -> U32
+  rcb_dirty_cadence_bit
+end
+
+@[nogc] def rcb_dirty_resolution() -> U32
+  rcb_dirty_res_bit
+end
+
+@[nogc] def rcb_pass_opaque() -> U8
+  rcb_pass_opaque_id
+end
+
+@[nogc] def rcb_pass_mask() -> U8
+  rcb_pass_mask_id
+end
+
+@[nogc] def rcb_pass_transparent() -> U8
+  rcb_pass_transparent_id
+end
+
+@[nogc] def rcb_pass_overlay() -> U8
+  rcb_pass_overlay_id
+end
+
+@[nogc] def rcb_draw_flag_cast_shadows() -> U8
+  rcb_flag_cast_shadows
+end
+
+@[nogc] def rcb_draw_flag_double_sided() -> U8
+  rcb_flag_double_sided
+end
+
+@[nogc] def rcb_draw_flag_skinned() -> U8
+  rcb_flag_skinned
+end
+
+@[nogc] def rcb_draw_flag_no_instance() -> U8
+  rcb_flag_no_instance
+end
+
+# ── Data Structures ────────────────────────────────────────────────────────────
+# Unit-normal plane equation: nx*x + ny*y + nz*z + d >= 0 is inside the half-space.
+@[repr(C)]
+struct RcbPlane
+  nx: F32
+  ny: F32
+  nz: F32
+  d: F32
+end
+static_assert(sizeof[RcbPlane]() == 16, "RcbPlane must be 16 bytes")
+
+@[repr(C)]
+struct RcbFrustum
+  planes: StaticArray[RcbPlane, 6]
+end
+static_assert(sizeof[RcbFrustum]() == 96, "RcbFrustum must be 96 bytes")
+
+@[repr(C)]
+struct RcbAabb
+  min_pt: OsmiumVec3
+  max_pt: OsmiumVec3
+end
+static_assert(sizeof[RcbAabb]() == 24, "RcbAabb must be 24 bytes")
+
+@[repr(C)]
+struct RcbAabbD
+  min_pt: OsmiumVec3d
+  max_pt: OsmiumVec3d
+end
+static_assert(sizeof[RcbAabbD]() == 48, "RcbAabbD must be 48 bytes")
+
+@[repr(C)]
+struct RcbCascadeState
+  vp: OsmiumMat4
+  frustum: RcbFrustum
+  snap_center_world: OsmiumVec3d
+  snap_texel_u: I64
+  snap_texel_v: I64
+  texel_world: F64
+  last_update_frame: U64
+  hit_count: U64
+  miss_count: U64
+  last_sun_dir: OsmiumVec3
+  radius: F32
+  last_split_near: F32
+  last_split_far: F32
+  cadence_frames: U32
+  dirty_reason: U32
+  dirty_static: U8
+  needs_render: U8
+  static_valid: U8
+  pad0: U8
+  pad1: U32
+end
+
+@[repr(C)]
+struct RcbShadowCache
+  cascades: StaticArray[RcbCascadeState, 4]
+  sun_dir_eps: F32
+  shadow_map_size: U32
+  initialized: U8
+  pad0: StaticArray[U8, 7]
+end
+
+# Sortable draw item for zero-heap draw-list sorting and batch coalescing.
+@[repr(C)]
+struct RcbDrawItem
+  sort_key: U64
+  mat_key: U64
+  mesh_id: U32
+  obj_idx: U32
+  pipeline_id: U16
+  pass_bucket: U8
+  flags: U8
+end
+static_assert(sizeof[RcbDrawItem]() == 32, "RcbDrawItem must be 32 bytes")
+
+# Coalesced contiguous instanced draw batch referencing packed instance order.
+@[repr(C)]
+struct RcbInstanceBatch
+  mat_key: U64
+  mesh_id: U32
+  first_instance: U32
+  instance_count: U32
+  pipeline_id: U16
+  pass_bucket: U8
+  flags: U8
+end
+static_assert(sizeof[RcbInstanceBatch]() == 24, "RcbInstanceBatch must be 24 bytes")
+
+# ── Internal Helpers ───────────────────────────────────────────────────────────
+@[nogc]
+def rcb_v3_add(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+def rcb_v3_sub(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+def rcb_v3_scale(a: OsmiumVec3, s: F32) -> OsmiumVec3
+  OsmiumVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+def rcb_normalize_plane(a: F32, b: F32, c: F32, d: F32) -> RcbPlane
+  len_sq = a * a + b * b + c * c
+  if len_sq <= 0.0000000000000001.to_f32
+    return RcbPlane { nx: 0.0.to_f32, ny: 0.0.to_f32, nz: 0.0.to_f32, d: 1.0.to_f32 }
+  end
+  inv = 1.0.to_f32 / osm_sqrtf(len_sq)
+  RcbPlane { nx: a * inv, ny: b * inv, nz: c * inv, d: d * inv }
+end
+
+@[nogc]
+def rcb_build_light_vp_rel(
+  rel_center: OsmiumVec3,
+  sun_dir: OsmiumVec3,
+  l_up_hint: OsmiumVec3,
+  radius: F32,
+  out_vp: Ptr[OsmiumMat4]
+) -> Void
+  back_pull = 240.0.to_f32 + radius
+  rc = rel_center
+  uh = l_up_hint
+  light_eye = rcb_v3_add(rc, rcb_v3_scale(sun_dir, back_pull))
+  lv = OsmiumMat4.zero()
+  lp = OsmiumMat4.zero()
+  osmium_h_mat4_look_at(&light_eye, &rc, &uh, &lv)
+  osmium_h_mat4_ortho_vk(-radius, radius, -radius, radius, 1.0.to_f32, back_pull + radius * 1.5.to_f32, &lp)
+  osm_mat4_mul(&lp, &lv, out_vp)
+end
+
+@[nogc]
+def rcb_light_up_hint(sun_dir: OsmiumVec3) -> OsmiumVec3
+  hint = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  if osm_fabsf(osm_vec3_dot(sun_dir, hint)) > 0.96.to_f32
+    hint = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 1.0.to_f32 }
+  end
+  hint
+end
+
+@[nogc]
+def rcb_sun_dir_changed(a: OsmiumVec3, b: OsmiumVec3, eps: F32) -> Bool
+  dx = a.x - b.x
+  dy = a.y - b.y
+  dz = a.z - b.z
+  (dx * dx + dy * dy + dz * dz) > (eps * eps)
+end
+
+@[nogc]
+def rcb_aabb_valid(bmin: OsmiumVec3, bmax: OsmiumVec3) -> Bool
+  bmin.x <= bmax.x and bmin.y <= bmax.y and bmin.z <= bmax.z
+end
+
+# ── 1. Gribb-Hartmann Frustum Extraction (Vulkan [0, 1] Depth) ─────────────────
+# Extracts 6 normalized inward-facing planes from a column-major view-projection matrix
+# (m[col * 4 + row]) matching Osmium's osmium_h_mat4_perspective_vk / ortho_vk:
+#   -w <= x <= w,  -w <= y <= w,  0 <= z <= w.
+@[nogc]
+def rcb_extract_frustum_vk(vp: Ptr[OsmiumMat4]?, out_frustum: Ptr[RcbFrustum]?) -> Void
+  if vp == nil or out_frustum == nil return end
+  m: Ptr[OsmiumMat4] = vp
+  f: Ptr[RcbFrustum] = out_frustum
+
+  r0x = m.m[0]; r0y = m.m[4]; r0z = m.m[8];  r0w = m.m[12]
+  r1x = m.m[1]; r1y = m.m[5]; r1z = m.m[9];  r1w = m.m[13]
+  r2x = m.m[2]; r2y = m.m[6]; r2z = m.m[10]; r2w = m.m[14]
+  r3x = m.m[3]; r3y = m.m[7]; r3z = m.m[11]; r3w = m.m[15]
+
+  f.planes[rcb_plane_left_id]   = rcb_normalize_plane(r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w)
+  f.planes[rcb_plane_right_id]  = rcb_normalize_plane(r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w)
+  f.planes[rcb_plane_bottom_id] = rcb_normalize_plane(r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w)
+  f.planes[rcb_plane_top_id]    = rcb_normalize_plane(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w)
+  f.planes[rcb_plane_near_id]   = rcb_normalize_plane(r2x,       r2y,       r2z,       r2w)
+  f.planes[rcb_plane_far_id]    = rcb_normalize_plane(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w)
+end
+
+# ── 2. Conservative Frustum Culling Tests ──────────────────────────────────────
+# Returns rcb_cull_outside (0), rcb_cull_intersect (1), or rcb_cull_inside (2).
+@[nogc]
+def rcb_test_sphere_ex(
+  frustum: Ptr[RcbFrustum]?,
+  center: OsmiumVec3,
+  radius: F32,
+  eps: F32
+) -> U8
+  if frustum == nil return rcb_cull_hit end
+  f: Ptr[RcbFrustum] = frustum
+  r = radius
+  if r < 0.0.to_f32 r = 0.0.to_f32 end
+  all_in = true
+  i: Usize = 0
+  while i < 6
+    p = f.planes[i]
+    dist = p.nx * center.x + p.ny * center.y + p.nz * center.z + p.d
+    if dist < -(r + eps)
+      return rcb_cull_out
+    end
+    if dist < (r + eps)
+      all_in = false
+    end
+    i += 1
+  end
+  if all_in return rcb_cull_in end
+  rcb_cull_hit
+end
+
+@[nogc]
+def rcb_test_sphere(frustum: Ptr[RcbFrustum]?, center: OsmiumVec3, radius: F32) -> U8
+  rcb_test_sphere_ex(frustum, center, radius, rcb_default_cull_eps)
+end
+
+# Positive-vertex / negative-vertex AABB test (zero false negatives).
+@[nogc]
+def rcb_test_aabb_ex(
+  frustum: Ptr[RcbFrustum]?,
+  bmin: OsmiumVec3,
+  bmax: OsmiumVec3,
+  eps: F32
+) -> U8
+  if frustum == nil return rcb_cull_hit end
+  if !rcb_aabb_valid(bmin, bmax) return rcb_cull_hit end
+  f: Ptr[RcbFrustum] = frustum
+  all_in = true
+  i: Usize = 0
+  while i < 6
+    p = f.planes[i]
+    px = bmin.x; nxv = bmax.x
+    if p.nx >= 0.0.to_f32
+      px = bmax.x; nxv = bmin.x
+    end
+    py = bmin.y; nyv = bmax.y
+    if p.ny >= 0.0.to_f32
+      py = bmax.y; nyv = bmin.y
+    end
+    pz = bmin.z; nzv = bmax.z
+    if p.nz >= 0.0.to_f32
+      pz = bmax.z; nzv = bmin.z
+    end
+    p_dist = p.nx * px + p.ny * py + p.nz * pz + p.d
+    if p_dist < -eps
+      return rcb_cull_out
+    end
+    n_dist = p.nx * nxv + p.ny * nyv + p.nz * nzv + p.d
+    if n_dist < eps
+      all_in = false
+    end
+    i += 1
+  end
+  if all_in return rcb_cull_in end
+  rcb_cull_hit
+end
+
+@[nogc]
+def rcb_test_aabb(frustum: Ptr[RcbFrustum]?, bmin: OsmiumVec3, bmax: OsmiumVec3) -> U8
+  rcb_test_aabb_ex(frustum, bmin, bmax, rcb_default_cull_eps)
+end
+
+# Exact 3-axis projection test for a local AABB under a TRS transform (pos, rot, scale).
+# Tighter than a world-aligned AABB for rotated boxes while guaranteeing zero false negatives.
+@[nogc]
+def rcb_test_obb_world_ex(
+  frustum: Ptr[RcbFrustum]?,
+  pos: OsmiumVec3,
+  rot: OsmiumQuat,
+  scale: OsmiumVec3,
+  local_min: OsmiumVec3,
+  local_max: OsmiumVec3,
+  eps: F32
+) -> U8
+  if frustum == nil return rcb_cull_hit end
+  if !rcb_aabb_valid(local_min, local_max) return rcb_cull_hit end
+  f: Ptr[RcbFrustum] = frustum
+
+  q = osm_quat_normalize(rot)
+  xx = q.x * q.x; yy = q.y * q.y; zz = q.z * q.z
+  xy = q.x * q.y; xz = q.x * q.z; yz = q.y * q.z
+  wx = q.w * q.x; wy = q.w * q.y; wz = q.w * q.z
+
+  ux = OsmiumVec3 { x: 1.0.to_f32 - 2.0.to_f32 * (yy + zz), y: 2.0.to_f32 * (xy + wz), z: 2.0.to_f32 * (xz - wy) }
+  uy = OsmiumVec3 { x: 2.0.to_f32 * (xy - wz), y: 1.0.to_f32 - 2.0.to_f32 * (xx + zz), z: 2.0.to_f32 * (yz + wx) }
+  uz = OsmiumVec3 { x: 2.0.to_f32 * (xz + wy), y: 2.0.to_f32 * (yz - wx), z: 1.0.to_f32 - 2.0.to_f32 * (xx + yy) }
+
+  lcx = (local_min.x + local_max.x) * 0.5.to_f32 * scale.x
+  lcy = (local_min.y + local_max.y) * 0.5.to_f32 * scale.y
+  lcz = (local_min.z + local_max.z) * 0.5.to_f32 * scale.z
+  center = OsmiumVec3 {
+    x: pos.x + ux.x * lcx + uy.x * lcy + uz.x * lcz,
+    y: pos.y + ux.y * lcx + uy.y * lcy + uz.y * lcz,
+    z: pos.z + ux.z * lcx + uy.z * lcy + uz.z * lcz
+  }
+
+  hx = (local_max.x - local_min.x) * 0.5.to_f32 * osm_fabsf(scale.x)
+  hy = (local_max.y - local_min.y) * 0.5.to_f32 * osm_fabsf(scale.y)
+  hz = (local_max.z - local_min.z) * 0.5.to_f32 * osm_fabsf(scale.z)
+
+  ex = rcb_v3_scale(ux, hx)
+  ey = rcb_v3_scale(uy, hy)
+  ez = rcb_v3_scale(uz, hz)
+
+  all_in = true
+  i: Usize = 0
+  while i < 6
+    p = f.planes[i]
+    s = p.nx * center.x + p.ny * center.y + p.nz * center.z + p.d
+    r = osm_fabsf(p.nx * ex.x + p.ny * ex.y + p.nz * ex.z) + osm_fabsf(p.nx * ey.x + p.ny * ey.y + p.nz * ey.z) + osm_fabsf(p.nx * ez.x + p.ny * ez.y + p.nz * ez.z)
+    if s + r < -eps
+      return rcb_cull_out
+    end
+    if s - r < eps
+      all_in = false
+    end
+    i += 1
+  end
+  if all_in return rcb_cull_in end
+  rcb_cull_hit
+end
+
+@[nogc]
+def rcb_test_obb_world(
+  frustum: Ptr[RcbFrustum]?,
+  pos: OsmiumVec3,
+  rot: OsmiumQuat,
+  scale: OsmiumVec3,
+  local_min: OsmiumVec3,
+  local_max: OsmiumVec3
+) -> U8
+  rcb_test_obb_world_ex(frustum, pos, rot, scale, local_min, local_max, rcb_default_cull_eps)
+end
+
+# Exact 3-axis projection test for a local AABB transformed by an affine column-major mat4.
+@[nogc]
+def rcb_test_obb_mat4_ex(
+  frustum: Ptr[RcbFrustum]?,
+  model: Ptr[OsmiumMat4]?,
+  local_min: OsmiumVec3,
+  local_max: OsmiumVec3,
+  eps: F32
+) -> U8
+  if frustum == nil or model == nil return rcb_cull_hit end
+  if !rcb_aabb_valid(local_min, local_max) return rcb_cull_hit end
+  f: Ptr[RcbFrustum] = frustum
+  m: Ptr[OsmiumMat4] = model
+
+  lcx = (local_min.x + local_max.x) * 0.5.to_f32
+  lcy = (local_min.y + local_max.y) * 0.5.to_f32
+  lcz = (local_min.z + local_max.z) * 0.5.to_f32
+  lhx = (local_max.x - local_min.x) * 0.5.to_f32
+  lhy = (local_max.y - local_min.y) * 0.5.to_f32
+  lhz = (local_max.z - local_min.z) * 0.5.to_f32
+
+  center = OsmiumVec3 {
+    x: m.m[0] * lcx + m.m[4] * lcy + m.m[8] * lcz + m.m[12],
+    y: m.m[1] * lcx + m.m[5] * lcy + m.m[9] * lcz + m.m[13],
+    z: m.m[2] * lcx + m.m[6] * lcy + m.m[10] * lcz + m.m[14]
+  }
+  ex = OsmiumVec3 { x: m.m[0] * lhx, y: m.m[1] * lhx, z: m.m[2] * lhx }
+  ey = OsmiumVec3 { x: m.m[4] * lhy, y: m.m[5] * lhy, z: m.m[6] * lhy }
+  ez = OsmiumVec3 { x: m.m[8] * lhz, y: m.m[9] * lhz, z: m.m[10] * lhz }
+
+  all_in = true
+  i: Usize = 0
+  while i < 6
+    p = f.planes[i]
+    s = p.nx * center.x + p.ny * center.y + p.nz * center.z + p.d
+    r = osm_fabsf(p.nx * ex.x + p.ny * ex.y + p.nz * ex.z) + osm_fabsf(p.nx * ey.x + p.ny * ey.y + p.nz * ey.z) + osm_fabsf(p.nx * ez.x + p.ny * ez.y + p.nz * ez.z)
+    if s + r < -eps
+      return rcb_cull_out
+    end
+    if s - r < eps
+      all_in = false
+    end
+    i += 1
+  end
+  if all_in return rcb_cull_in end
+  rcb_cull_hit
+end
+
+@[nogc]
+def rcb_test_obb_mat4(
+  frustum: Ptr[RcbFrustum]?,
+  model: Ptr[OsmiumMat4]?,
+  local_min: OsmiumVec3,
+  local_max: OsmiumVec3
+) -> U8
+  rcb_test_obb_mat4_ex(frustum, model, local_min, local_max, rcb_default_cull_eps)
+end
+
+# Conservative axis-aligned bounding box of a transformed local AABB.
+@[nogc]
+def rcb_local_aabb_to_world_aabb(
+  pos: OsmiumVec3,
+  rot: OsmiumQuat,
+  scale: OsmiumVec3,
+  local_min: OsmiumVec3,
+  local_max: OsmiumVec3
+) -> RcbAabb
+  q = osm_quat_normalize(rot)
+  xx = q.x * q.x; yy = q.y * q.y; zz = q.z * q.z
+  xy = q.x * q.y; xz = q.x * q.z; yz = q.y * q.z
+  wx = q.w * q.x; wy = q.w * q.y; wz = q.w * q.z
+
+  c0x = 1.0.to_f32 - 2.0.to_f32 * (yy + zz); c0y = 2.0.to_f32 * (xy + wz); c0z = 2.0.to_f32 * (xz - wy)
+  c1x = 2.0.to_f32 * (xy - wz); c1y = 1.0.to_f32 - 2.0.to_f32 * (xx + zz); c1z = 2.0.to_f32 * (yz + wx)
+  c2x = 2.0.to_f32 * (xz + wy); c2y = 2.0.to_f32 * (yz - wx); c2z = 1.0.to_f32 - 2.0.to_f32 * (xx + yy)
+
+  lcx = (local_min.x + local_max.x) * 0.5.to_f32 * scale.x
+  lcy = (local_min.y + local_max.y) * 0.5.to_f32 * scale.y
+  lcz = (local_min.z + local_max.z) * 0.5.to_f32 * scale.z
+  cx = pos.x + c0x * lcx + c1x * lcy + c2x * lcz
+  cy = pos.y + c0y * lcx + c1y * lcy + c2y * lcz
+  cz = pos.z + c0z * lcx + c1z * lcy + c2z * lcz
+
+  hx = (local_max.x - local_min.x) * 0.5.to_f32 * osm_fabsf(scale.x)
+  hy = (local_max.y - local_min.y) * 0.5.to_f32 * osm_fabsf(scale.y)
+  hz = (local_max.z - local_min.z) * 0.5.to_f32 * osm_fabsf(scale.z)
+
+  ex = osm_fabsf(c0x) * hx + osm_fabsf(c1x) * hy + osm_fabsf(c2x) * hz
+  ey = osm_fabsf(c0y) * hx + osm_fabsf(c1y) * hy + osm_fabsf(c2y) * hz
+  ez = osm_fabsf(c0z) * hx + osm_fabsf(c1z) * hy + osm_fabsf(c2z) * hz
+
+  RcbAabb {
+    min_pt: OsmiumVec3 { x: cx - ex, y: cy - ey, z: cz - ez },
+    max_pt: OsmiumVec3 { x: cx + ex, y: cy + ey, z: cz + ez }
+  }
+end
+
+# ── 3. 4-Cascade Texel-Snapped CSM Static Shadow Cache ─────────────────────────
+@[nogc]
+def rcb_shadow_cache_init(cache_opt: Ptr[RcbShadowCache]?, shadow_map_size: U32) -> Void
+  if cache_opt == nil return end
+  cache: Ptr[RcbShadowCache] = cache_opt
+  sms = shadow_map_size
+  if sms == 0 sms = 2048 end
+  cache.sun_dir_eps = rcb_default_sun_eps
+  cache.shadow_map_size = sms
+  cache.initialized = 1
+  cache.pad0 = StaticArray[U8, 7].zero()
+
+  default_cadences: StaticArray[U32, 4] = [1, 2, 4, 8]
+  c: Usize = 0
+  while c < rcb_cascade_cnt
+    cs = &cache.cascades[c]
+    cs.vp = OsmiumMat4.zero()
+    osm_mat4_identity(&cs.vp)
+    cs.frustum = RcbFrustum.zero()
+    cs.snap_center_world = OsmiumVec3d.zero()
+    cs.snap_texel_u = 0
+    cs.snap_texel_v = 0
+    cs.texel_world = 0.0
+    cs.last_update_frame = 0
+    cs.hit_count = 0
+    cs.miss_count = 0
+    cs.last_sun_dir = OsmiumVec3.zero()
+    cs.radius = 0.0.to_f32
+    cs.last_split_near = 0.0.to_f32
+    cs.last_split_far = 0.0.to_f32
+    cs.cadence_frames = default_cadences[c]
+    cs.dirty_reason = rcb_dirty_init_bit
+    cs.dirty_static = 1
+    cs.needs_render = 1
+    cs.static_valid = 0
+    cs.pad0 = 0
+    cs.pad1 = 0
+    c += 1
+  end
+end
+
+@[nogc]
+def rcb_shadow_cache_set_cadence(cache_opt: Ptr[RcbShadowCache]?, cascade_idx: U32, cadence_frames: U32) -> Void
+  if cache_opt == nil or cascade_idx >= 4 return end
+  cache: Ptr[RcbShadowCache] = cache_opt
+  cad = cadence_frames
+  if cad == 0 cad = 1 end
+  cache.cascades[cascade_idx.to_usize].cadence_frames = cad
+end
+
+@[nogc]
+def rcb_shadow_cache_set_sun_epsilon(cache_opt: Ptr[RcbShadowCache]?, sun_dir_eps: F32) -> Void
+  if cache_opt == nil return end
+  cache: Ptr[RcbShadowCache] = cache_opt
+  if sun_dir_eps >= 0.0.to_f32
+    cache.sun_dir_eps = sun_dir_eps
+  end
+end
+
+@[nogc]
+def rcb_shadow_cache_invalidate_all(cache_opt: Ptr[RcbShadowCache]?, reason: U32) -> Void
+  if cache_opt == nil return end
+  cache: Ptr[RcbShadowCache] = cache_opt
+  c: Usize = 0
+  while c < rcb_cascade_cnt
+    cs = &cache.cascades[c]
+    cs.dirty_reason = cs.dirty_reason | reason
+    cs.dirty_static = 1
+    cs.needs_render = 1
+    cs.static_valid = 0
+    c += 1
+  end
+end
+
+@[nogc]
+def rcb_shadow_cache_invalidate_static(cache_opt: Ptr[RcbShadowCache]?, cascade_idx: U32) -> Void
+  if cache_opt == nil or cascade_idx >= 4 return end
+  cache: Ptr[RcbShadowCache] = cache_opt
+  cs = &cache.cascades[cascade_idx.to_usize]
+  cs.dirty_reason = cs.dirty_reason | rcb_dirty_static_bit
+  cs.dirty_static = 1
+  cs.needs_render = 1
+  cs.static_valid = 0
+end
+
+# Evaluates all 4 texel-snapped cascades for the current frame.
+# Matches Osmium's osmium_h_render_build_cascades split/radius/texel-snap convention.
+# Keeps cached world-space texel anchor on clean hits and shifts only camera-relative
+# VP translation so zero shadow swimming occurs under small sub-texel camera motion.
+@[nogc]
+def rcb_shadow_cache_update(
+  cache_opt: Ptr[RcbShadowCache]?,
+  cam_opt: Ptr[OsmiumCamera3D]?,
+  sun_dir_opt: Ptr[OsmiumVec3]?,
+  aspect: F32,
+  shadow_map_size: U32,
+  cascade_dist_opt: Ptr[F32]?,
+  frame_idx: U64,
+  out_vp_opt: Ptr[OsmiumMat4]?
+) -> U32
+  if cache_opt == nil or cam_opt == nil or sun_dir_opt == nil or cascade_dist_opt == nil
+    return 0
+  end
+  cache: Ptr[RcbShadowCache] = cache_opt
+  if cache.initialized == 0
+    rcb_shadow_cache_init(cache, shadow_map_size)
+  end
+  cam: Ptr[OsmiumCamera3D] = cam_opt
+  cd: Ptr[F32] = cascade_dist_opt
+  sun_dir = osm_vec3_normalize(sun_dir_opt.*, OsmiumVec3 { x: 0.45.to_f32, y: 0.82.to_f32, z: 0.35.to_f32 })
+
+  sms = shadow_map_size
+  if sms == 0 sms = 2048 end
+  res_changed = (sms != cache.shadow_map_size)
+  if res_changed cache.shadow_map_size = sms end
+  sms_f64 = sms.to_f64
+
+  fwd = osm_camera3d_forward(cam.yaw_rad, cam.pitch_rad)
+  right = osm_vec3_normalize(
+    OsmiumVec3 { x: osm_cosf(cam.yaw_rad), y: 0.0.to_f32, z: osm_sinf(cam.yaw_rad) },
+    OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  )
+  up = osm_vec3_cross(right, fwd)
+  fov = osm_f32_clamp(cam.fov_y_deg, 15.0.to_f32, 120.0.to_f32) * (rcb_pi_rad / 180.0.to_f32)
+  tan_half_y = osm_tanf(fov * 0.5.to_f32)
+  tan_half_x = tan_half_y * osm_f32_max(aspect, 0.25.to_f32)
+
+  splits = StaticArray[F32, 5].zero()
+  splits[0] = osm_f32_max(cam.near_z, 0.05.to_f32)
+  si: Usize = 0
+  while si < 4
+    splits[si + 1] = cd[si]
+    si += 1
+  end
+
+  l_up_hint = rcb_light_up_hint(sun_dir)
+  zero_v = OsmiumVec3.zero()
+  neg_sun = rcb_v3_scale(sun_dir, -1.0.to_f32)
+  light_basis = OsmiumMat4.zero()
+  osmium_h_mat4_look_at(&zero_v, &neg_sun, &l_up_hint, &light_basis)
+  l_right = OsmiumVec3 { x: light_basis.m[0], y: light_basis.m[4], z: light_basis.m[8] }
+  l_up = OsmiumVec3 { x: light_basis.m[1], y: light_basis.m[5], z: light_basis.m[9] }
+
+  dirty_mask: U32 = 0
+  c: Usize = 0
+  while c < rcb_cascade_cnt
+    cs = &cache.cascades[c]
+    zn = splits[0]
+    if c > 0 zn = splits[c] * 0.86.to_f32 end
+    zf = splits[c + 1]
+
+    corners = StaticArray[OsmiumVec3, 8].zero()
+    k: Usize = 0
+    s: I32 = 0
+    while s < 2
+      z = zn
+      if s == 1 z = zf end
+      hy = z * tan_half_y
+      hx = z * tan_half_x
+      fc = rcb_v3_scale(fwd, z)
+      corners[k] = rcb_v3_add(fc, rcb_v3_add(rcb_v3_scale(right, -hx), rcb_v3_scale(up, -hy))); k += 1
+      corners[k] = rcb_v3_add(fc, rcb_v3_add(rcb_v3_scale(right,  hx), rcb_v3_scale(up, -hy))); k += 1
+      corners[k] = rcb_v3_add(fc, rcb_v3_add(rcb_v3_scale(right,  hx), rcb_v3_scale(up,  hy))); k += 1
+      corners[k] = rcb_v3_add(fc, rcb_v3_add(rcb_v3_scale(right, -hx), rcb_v3_scale(up,  hy))); k += 1
+      s += 1
+    end
+
+    center = OsmiumVec3.zero()
+    i: Usize = 0
+    while i < 8
+      center = rcb_v3_add(center, corners[i])
+      i += 1
+    end
+    center = rcb_v3_scale(center, 0.125.to_f32)
+
+    radius: F32 = 0.0.to_f32
+    i = 0
+    while i < 8
+      d = rcb_v3_sub(corners[i], center)
+      len = osm_sqrtf(osm_vec3_dot(d, d))
+      if len > radius radius = len end
+      i += 1
+    end
+    radius = rcb_ceilf(radius * 4.0.to_f32) * 0.25.to_f32
+
+    # Anchor texel-snap basis to last rendered sun direction while within sun_dir_eps
+    # so sub-epsilon sun drift cannot rotate the snap grid and cause spurious misses.
+    sun_shifted = cs.static_valid != 0 and rcb_sun_dir_changed(sun_dir, cs.last_sun_dir, cache.sun_dir_eps)
+    eval_sun = sun_dir
+    eval_up_hint = l_up_hint
+    eval_right = l_right
+    eval_up = l_up
+    if cs.static_valid != 0 and !sun_shifted
+      eval_sun = cs.last_sun_dir
+      eval_up_hint = rcb_light_up_hint(eval_sun)
+      eval_neg_sun = rcb_v3_scale(eval_sun, -1.0.to_f32)
+      eval_basis = OsmiumMat4.zero()
+      osmium_h_mat4_look_at(&zero_v, &eval_neg_sun, &eval_up_hint, &eval_basis)
+      eval_right = OsmiumVec3 { x: eval_basis.m[0], y: eval_basis.m[4], z: eval_basis.m[8] }
+      eval_up = OsmiumVec3 { x: eval_basis.m[1], y: eval_basis.m[5], z: eval_basis.m[9] }
+    end
+
+    texel_world = (radius * 2.0.to_f32).to_f64 / sms_f64
+    wx = cam.position.x + center.x.to_f64
+    wy = cam.position.y + center.y.to_f64
+    wz = cam.position.z + center.z.to_f64
+    proj_u = wx * eval_right.x.to_f64 + wy * eval_right.y.to_f64 + wz * eval_right.z.to_f64
+    proj_v = wx * eval_up.x.to_f64 + wy * eval_up.y.to_f64 + wz * eval_up.z.to_f64
+    grid_u_f = rcb_floor(proj_u / texel_world)
+    grid_v_f = rcb_floor(proj_v / texel_world)
+    grid_u = grid_u_f.to_i64
+    grid_v = grid_v_f.to_i64
+    snap_u = grid_u_f * texel_world
+    snap_v = grid_v_f * texel_world
+    du = (snap_u - proj_u).to_f32
+    dv = (snap_v - proj_v).to_f32
+    snapped_rel = rcb_v3_add(center, rcb_v3_add(rcb_v3_scale(eval_right, du), rcb_v3_scale(eval_up, dv)))
+    snapped_world = OsmiumVec3d {
+      x: cam.position.x + snapped_rel.x.to_f64,
+      y: cam.position.y + snapped_rel.y.to_f64,
+      z: cam.position.z + snapped_rel.z.to_f64
+    }
+
+    reason: U32 = 0
+    if cs.static_valid == 0
+      reason = reason | rcb_dirty_init_bit
+    end
+    if res_changed
+      reason = reason | rcb_dirty_res_bit
+    end
+    if cs.dirty_static != 0
+      reason = reason | rcb_dirty_static_bit
+    end
+    if sun_shifted
+      reason = reason | rcb_dirty_sun_bit
+    end
+    if cs.static_valid != 0
+      split_diff = osm_fabsf(zn - cs.last_split_near) > 0.01.to_f32 or osm_fabsf(zf - cs.last_split_far) > 0.01.to_f32
+      rad_diff = osm_fabsf(radius - cs.radius) > 0.01.to_f32
+      depth_dx = snapped_world.x - cs.snap_center_world.x
+      depth_dy = snapped_world.y - cs.snap_center_world.y
+      depth_dz = snapped_world.z - cs.snap_center_world.z
+      depth_shift = depth_dx * eval_sun.x.to_f64 + depth_dy * eval_sun.y.to_f64 + depth_dz * eval_sun.z.to_f64
+      if depth_shift < 0.0 depth_shift = -depth_shift end
+      depth_drift = depth_shift > (radius.to_f64 * 0.5)
+      if grid_u != cs.snap_texel_u or grid_v != cs.snap_texel_v or rad_diff or split_diff or depth_drift
+        reason = reason | rcb_dirty_snap_bit
+      end
+    end
+
+    if (cs.dirty_reason & rcb_dirty_mover_bit) != 0
+      reason = reason | rcb_dirty_mover_bit
+    end
+
+    cad = cs.cadence_frames
+    if cad == 0 cad = 1 end
+    cad_due = (cad <= 1) or (cs.static_valid == 0) or (frame_idx < cs.last_update_frame) or ((frame_idx - cs.last_update_frame) >= cad.to_u64)
+    if cad_due
+      reason = reason | rcb_dirty_cadence_bit
+    end
+
+    if reason != 0
+      cs.snap_center_world = snapped_world
+      cs.snap_texel_u = grid_u
+      cs.snap_texel_v = grid_v
+      cs.texel_world = texel_world
+      cs.radius = radius
+      cs.last_sun_dir = eval_sun
+      cs.last_split_near = zn
+      cs.last_split_far = zf
+      if (reason & (rcb_dirty_init_bit | rcb_dirty_sun_bit | rcb_dirty_snap_bit | rcb_dirty_res_bit)) != 0
+        cs.dirty_static = 1
+      end
+      cs.dirty_reason = reason
+      cs.needs_render = 1
+      cs.miss_count += 1
+      dirty_mask = dirty_mask | ((1).to_u32 << c.to_u32)
+      rcb_build_light_vp_rel(snapped_rel, eval_sun, eval_up_hint, radius, &cs.vp)
+    else
+      # Cache hit: keep the exact cached world texel anchor and shift only relative to cam.position.
+      cs.dirty_reason = rcb_dirty_none_bit
+      cs.needs_render = 0
+      cs.hit_count += 1
+      cached_rel = osm_vec3d_diff_f32(cs.snap_center_world, cam.position)
+      cached_up = rcb_light_up_hint(cs.last_sun_dir)
+      rcb_build_light_vp_rel(cached_rel, cs.last_sun_dir, cached_up, cs.radius, &cs.vp)
+    end
+
+    rcb_extract_frustum_vk(&cs.vp, &cs.frustum)
+    if out_vp_opt != nil
+      ovp: Ptr[OsmiumMat4] = out_vp_opt
+      ovp[c] = cs.vp
+    end
+    c += 1
+  end
+  dirty_mask
+end
+
+# Marks cascades whose light frustum overlaps a dynamic mover's camera-relative AABB.
+# Returns a 4-bit mask of cascades invalidated by this mover.
+@[nogc]
+def rcb_shadow_cache_notify_mover_rel(
+  cache_opt: Ptr[RcbShadowCache]?,
+  rel_min: OsmiumVec3,
+  rel_max: OsmiumVec3
+) -> U32
+  if cache_opt == nil return 0 end
+  cache: Ptr[RcbShadowCache] = cache_opt
+  mask: U32 = 0
+  c: Usize = 0
+  while c < rcb_cascade_cnt
+    cs = &cache.cascades[c]
+    if rcb_test_aabb(&cs.frustum, rel_min, rel_max) != rcb_cull_out
+      if cs.needs_render == 0
+        if cs.hit_count > 0 cs.hit_count -= 1 end
+        cs.miss_count += 1
+      end
+      cs.dirty_reason = cs.dirty_reason | rcb_dirty_mover_bit
+      cs.needs_render = 1
+      mask = mask | ((1).to_u32 << c.to_u32)
+    end
+    c += 1
+  end
+  mask
+end
+
+@[nogc]
+def rcb_shadow_cache_notify_mover_world(
+  cache_opt: Ptr[RcbShadowCache]?,
+  cam_pos: OsmiumVec3d,
+  world_min: OsmiumVec3d,
+  world_max: OsmiumVec3d
+) -> U32
+  rel_min = osm_vec3d_diff_f32(world_min, cam_pos)
+  rel_max = osm_vec3d_diff_f32(world_max, cam_pos)
+  rcb_shadow_cache_notify_mover_rel(cache_opt, rel_min, rel_max)
+end
+
+@[nogc]
+def rcb_shadow_cache_should_render(cache_opt: Ptr[RcbShadowCache]?, cascade_idx: U32) -> Bool
+  if cache_opt == nil or cascade_idx >= 4 return true end
+  cache: Ptr[RcbShadowCache] = cache_opt
+  cache.cascades[cascade_idx.to_usize].needs_render != 0
+end
+
+@[nogc]
+def rcb_shadow_cache_dirty_reason(cache_opt: Ptr[RcbShadowCache]?, cascade_idx: U32) -> U32
+  if cache_opt == nil or cascade_idx >= 4 return rcb_dirty_init_bit end
+  cache: Ptr[RcbShadowCache] = cache_opt
+  cache.cascades[cascade_idx.to_usize].dirty_reason
+end
+
+@[nogc]
+def rcb_shadow_cache_mark_rendered(cache_opt: Ptr[RcbShadowCache]?, cascade_idx: U32, frame_idx: U64) -> Void
+  if cache_opt == nil or cascade_idx >= 4 return end
+  cache: Ptr[RcbShadowCache] = cache_opt
+  cs = &cache.cascades[cascade_idx.to_usize]
+  cs.dirty_reason = rcb_dirty_none_bit
+  cs.dirty_static = 0
+  cs.needs_render = 0
+  cs.static_valid = 1
+  cs.last_update_frame = frame_idx
+end
+
+# ── 4. Sort-Key Packing, Fixed-Buffer Sorting & Instancing Batch Coalescer ─────
+# Deterministic 64-bit FNV-1a-style mixer for PBR texture tuples.
+@[nogc]
+def rcb_hash_material_key(albedo_tex: U32, normal_tex: U32, mr_tex: U32, emissive_tex: U32) -> U64
+  h: U64 = 14695981039346656037
+  h = (h ^ albedo_tex.to_u64) * 1099511628211
+  h = (h ^ normal_tex.to_u64) * 1099511628211
+  h = (h ^ mr_tex.to_u64) * 1099511628211
+  h = (h ^ emissive_tex.to_u64) * 1099511628211
+  if h == 0 h = 1 end
+  h
+end
+
+@[nogc]
+def rcb_fold_key16(key64: U64) -> U32
+  x = key64 ^ (key64 >> 32)
+  x = x ^ (x >> 16)
+  (x & 0xFFFF).to_u32
+end
+
+# Opaque / alpha-mask sort key minimizing pipeline, material, and mesh state changes:
+#   bits 62..63: pass_bucket (2b)
+#   bits 60..61: pipeline_id (2b)
+#   bits 44..59: mat_key16   (16b)
+#   bits 28..43: mesh_id     (16b)
+#   bits  0..27: depth_key   (28b, front-to-back tiebreak)
+@[nogc]
+def rcb_make_sort_key(
+  pass_bucket: U8,
+  pipeline_id: U16,
+  mat_key: U64,
+  mesh_id: U32,
+  depth_key: U32
+) -> U64
+  pb = (pass_bucket.to_u64 & 0x3) << 62
+  pl = (pipeline_id.to_u64 & 0x3) << 60
+  mk = (rcb_fold_key16(mat_key).to_u64 & 0xFFFF) << 44
+  ms = (mesh_id.to_u64 & 0xFFFF) << 28
+  dp = depth_key.to_u64 & 0x0FFFFFFF
+  pb | pl | mk | ms | dp
+end
+
+# Transparent sort key ordering strictly back-to-front within the pass bucket:
+#   bits 62..63: pass_bucket (2b)
+#   bits 34..61: inverted depth_key (28b, farther draws first)
+#   bits 32..33: pipeline_id (2b)
+#   bits 16..31: mat_key16   (16b)
+#   bits  0..15: mesh_id     (16b)
+@[nogc]
+def rcb_make_sort_key_transparent(
+  pass_bucket: U8,
+  pipeline_id: U16,
+  mat_key: U64,
+  mesh_id: U32,
+  depth_key: U32
+) -> U64
+  pb = (pass_bucket.to_u64 & 0x3) << 62
+  inv_dp = (0x0FFFFFFF - (depth_key & 0x0FFFFFFF)).to_u64 << 34
+  pl = (pipeline_id.to_u64 & 0x3) << 32
+  mk = (rcb_fold_key16(mat_key).to_u64 & 0xFFFF) << 16
+  ms = mesh_id.to_u64 & 0xFFFF
+  pb | inv_dp | pl | mk | ms
+end
+
+# Shadow-pass sort key grouping casters purely by alpha-mask flag and mesh_id.
+@[nogc]
+def rcb_make_shadow_sort_key(is_alpha_mask: U8, mat_key: U64, mesh_id: U32) -> U64
+  am: U64 = 0
+  if is_alpha_mask != 0 am = 1 end
+  mk: U64 = 0
+  if is_alpha_mask != 0 mk = rcb_fold_key16(mat_key).to_u64 end
+  (am << 63) | (mk << 44) | ((mesh_id.to_u64 & 0xFFFF) << 28) | (mesh_id.to_u64 & 0x0FFFFFFF)
+end
+
+# Quantizes a non-negative camera distance in meters into a monotonic 28-bit sort bucket.
+@[nogc]
+def rcb_quantize_depth(dist_m: F32, max_dist_m: F32) -> U32
+  if max_dist_m <= 0.001.to_f32 or dist_m <= 0.0.to_f32 return 0 end
+  norm = osm_f32_clamp(dist_m / max_dist_m, 0.0.to_f32, 1.0.to_f32)
+  (norm * 268435455.0.to_f32).to_u32 & 0x0FFFFFFF
+end
+
+# Stable in-place insertion sort over fixed draw-list array (zero extra memory).
+@[nogc]
+def rcb_sort_draw_items_insertion(items_opt: Ptr[RcbDrawItem]?, count: U32) -> Void
+  if items_opt == nil or count <= 1 return end
+  items: Ptr[RcbDrawItem] = items_opt
+  i: U32 = 1
+  while i < count
+    key_item = items[i.to_usize]
+    key_val = key_item.sort_key
+    j = i
+    while j > 0 and items[(j - 1).to_usize].sort_key > key_val
+      items[j.to_usize] = items[(j - 1).to_usize]
+      j -= 1
+    end
+    items[j.to_usize] = key_item
+    i += 1
+  end
+end
+
+# Stable 8-bit LSD radix sort over 64-bit sort_key using caller-supplied scratch buffer.
+# Stack histogram is 1 KiB (safe for freestanding < 4 KiB stack probes); skips uniform byte passes.
+# Falls back to insertion sort when count <= 32 or scratch_opt == nil.
+@[nogc]
+def rcb_sort_draw_items_radix(
+  items_opt: Ptr[RcbDrawItem]?,
+  scratch_opt: Ptr[RcbDrawItem]?,
+  count: U32
+) -> Void
+  if items_opt == nil or count <= 1 return end
+  if scratch_opt == nil or count <= rcb_insertion_threshold
+    rcb_sort_draw_items_insertion(items_opt, count)
+    return
+  end
+
+  src: Ptr[RcbDrawItem] = items_opt
+  dst: Ptr[RcbDrawItem] = scratch_opt
+  swapped = false
+
+  shift: U32 = 0
+  while shift < 64
+    counts = StaticArray[U32, 256].zero()
+    first_b = ((src[0].sort_key >> shift) & 0xFF).to_usize
+    all_same = true
+
+    i: U32 = 0
+    while i < count
+      b = ((src[i.to_usize].sort_key >> shift) & 0xFF).to_usize
+      counts[b] += 1
+      if b != first_b all_same = false end
+      i += 1
+    end
+
+    if !all_same
+      sum: U32 = 0
+      bi: Usize = 0
+      while bi < 256
+        c = counts[bi]
+        counts[bi] = sum
+        sum += c
+        bi += 1
+      end
+
+      k: U32 = 0
+      while k < count
+        it = src[k.to_usize]
+        b = ((it.sort_key >> shift) & 0xFF).to_usize
+        pos = counts[b]
+        counts[b] = pos + 1
+        dst[pos.to_usize] = it
+        k += 1
+      end
+
+      tmp = src
+      src = dst
+      dst = tmp
+      swapped = !swapped
+    end
+    shift += 8
+  end
+
+  if swapped
+    orig: Ptr[RcbDrawItem] = items_opt
+    w: U32 = 0
+    while w < count
+      orig[w.to_usize] = src[w.to_usize]
+      w += 1
+    end
+  end
+end
+
+@[nogc]
+def rcb_items_batch_compatible(a: RcbDrawItem, b: RcbDrawItem) -> Bool
+  if (a.flags & rcb_flag_no_instance) != 0 or (b.flags & rcb_flag_no_instance) != 0
+    return false
+  end
+  if a.pass_bucket != b.pass_bucket return false end
+  if a.pipeline_id != b.pipeline_id return false end
+  if a.mat_key != b.mat_key return false end
+  if a.mesh_id != b.mesh_id return false end
+  if (a.flags & rcb_flag_double_sided) != (b.flags & rcb_flag_double_sided) return false end
+  true
+end
+
+# Coalesces contiguous compatible sorted draw items into hardware-instancing batches.
+# When out_obj_order_opt != nil, writes sorted obj_idx values so first_instance..+instance_count
+# directly index the packed SSBO instance array. Returns the batch count written.
+@[nogc]
+def rcb_build_instance_batches(
+  items_opt: Ptr[RcbDrawItem]?,
+  count: U32,
+  out_batches_opt: Ptr[RcbInstanceBatch]?,
+  max_batches: U32,
+  out_obj_order_opt: Ptr[U32]?
+) -> U32
+  if items_opt == nil or out_batches_opt == nil or count == 0 or max_batches == 0
+    return 0
+  end
+  items: Ptr[RcbDrawItem] = items_opt
+  batches: Ptr[RcbInstanceBatch] = out_batches_opt
+
+  if out_obj_order_opt != nil
+    ord: Ptr[U32] = out_obj_order_opt
+    oi: U32 = 0
+    while oi < count
+      ord[oi.to_usize] = items[oi.to_usize].obj_idx
+      oi += 1
+    end
+  end
+
+  batch_cnt: U32 = 0
+  i: U32 = 0
+  while i < count and batch_cnt < max_batches
+    first = i
+    head = items[i.to_usize]
+    merged_flags = head.flags
+    run_cnt: U32 = 1
+    while (i + run_cnt) < count
+      nxt = items[(i + run_cnt).to_usize]
+      if !rcb_items_batch_compatible(head, nxt)
+        break
+      end
+      merged_flags = merged_flags | (nxt.flags & rcb_flag_cast_shadows)
+      run_cnt += 1
+    end
+    batches[batch_cnt.to_usize] = RcbInstanceBatch {
+      mat_key: head.mat_key,
+      mesh_id: head.mesh_id,
+      first_instance: first,
+      instance_count: run_cnt,
+      pipeline_id: head.pipeline_id,
+      pass_bucket: head.pass_bucket,
+      flags: merged_flags
+    }
+    batch_cnt += 1
+    i += run_cnt
+  end
+  batch_cnt
+end
+
+# Coalesces contiguous shadow-pass casters sharing mesh_id (and alpha-mask material).
+# Caller filters out cast_shadows == 0 items before sorting with rcb_make_shadow_sort_key.
+@[nogc]
+def rcb_build_shadow_batches(
+  items_opt: Ptr[RcbDrawItem]?,
+  count: U32,
+  out_batches_opt: Ptr[RcbInstanceBatch]?,
+  max_batches: U32,
+  out_obj_order_opt: Ptr[U32]?
+) -> U32
+  if items_opt == nil or out_batches_opt == nil or count == 0 or max_batches == 0
+    return 0
+  end
+  items: Ptr[RcbDrawItem] = items_opt
+  batches: Ptr[RcbInstanceBatch] = out_batches_opt
+
+  if out_obj_order_opt != nil
+    ord: Ptr[U32] = out_obj_order_opt
+    oi: U32 = 0
+    while oi < count
+      ord[oi.to_usize] = items[oi.to_usize].obj_idx
+      oi += 1
+    end
+  end
+
+  batch_cnt: U32 = 0
+  i: U32 = 0
+  while i < count and batch_cnt < max_batches
+    first = i
+    head = items[i.to_usize]
+    head_mask = (head.pass_bucket == rcb_pass_mask_id)
+    run_cnt: U32 = 1
+    while (i + run_cnt) < count
+      nxt = items[(i + run_cnt).to_usize]
+      if (head.flags & rcb_flag_no_instance) != 0 or (nxt.flags & rcb_flag_no_instance) != 0
+        break
+      end
+      nxt_mask = (nxt.pass_bucket == rcb_pass_mask_id)
+      if head_mask != nxt_mask or head.mesh_id != nxt.mesh_id
+        break
+      end
+      if head_mask and head.mat_key != nxt.mat_key
+        break
+      end
+      run_cnt += 1
+    end
+    batches[batch_cnt.to_usize] = RcbInstanceBatch {
+      mat_key: head.mat_key,
+      mesh_id: head.mesh_id,
+      first_instance: first,
+      instance_count: run_cnt,
+      pipeline_id: head.pipeline_id,
+      pass_bucket: head.pass_bucket,
+      flags: head.flags
+    }
+    batch_cnt += 1
+    i += run_cnt
+  end
+  batch_cnt
+end

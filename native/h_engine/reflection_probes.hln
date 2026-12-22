@@ -1,0 +1,745 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Box-projected local reflection probe registry, parallax ray-box projection,
+# priority-aware multi-probe blending, amortized Time-of-Day face baking
+# scheduler, and std140-packed GPU UBO export. Fully @[nogc] with zero heap
+# allocations and no external runtime dependencies.
+
+const rp_max_probes_val: U32 = 16
+const rp_face_count_val: U32 = 6
+const rp_all_faces_mask_val: U8 = 63
+const rp_tod_period_hours: F32 = 24.0
+const rp_tod_threshold_val: F32 = 0.08
+const rp_tod_eps: F32 = 0.000005
+const rp_unbaked_tod_sentinel: F32 = -1000.0
+const rp_axis_eps: F32 = 0.000001
+const rp_dir_eps_sq: F32 = 0.000000000001
+const rp_hit_eps: F32 = 0.00001
+const rp_miss_bound: F32 = 100000000000000.0
+const rp_inf_slab: F32 = 1000000000000000.0
+const rp_weight_eps: F32 = 0.00001
+const rp_dist_falloff_k: F32 = 0.01
+
+@[repr(C)]
+struct ProbeVec3
+  x: F32
+  y: F32
+  z: F32
+end
+
+# Per-probe CPU state (56 bytes).
+# dirty_faces bits 0..5 correspond to cube faces +X, -X, +Y, -Y, +Z, -Z.
+@[repr(C)]
+struct ReflectionProbe
+  capture_pos: ProbeVec3
+  box_min: ProbeVec3
+  box_max: ProbeVec3
+  blend_dist: F32
+  priority: I32
+  importance: F32
+  tod_last_baked: F32
+  dirty_faces: U8
+  active: U8
+  initialized: U8
+  pad0: U8
+end
+
+# Fixed-capacity registry holding up to 16 local reflection probes.
+@[repr(C)]
+struct ProbeRegistry
+  count: U32
+  last_scheduled_probe: U32
+  probes: StaticArray[ReflectionProbe, 16]
+end
+
+# Result of selecting up to two overlapping probes for a shading point.
+# Guaranteed: w0 >= 0, w1 >= 0, sky_w >= 0, w0 + w1 <= 1, w0 + w1 + sky_w == 1.
+@[repr(C)]
+struct ProbeBlendResult
+  idx0: I32
+  idx1: I32
+  w0: F32
+  w1: F32
+  sky_w: F32
+  count: U32
+end
+
+# Result of the amortized per-frame face bake scheduler (at most one face/frame).
+@[repr(C)]
+struct ProbeBakeJob
+  probe_idx: I32
+  face_idx: I32
+  has_work: U8
+  completed_probe: U8
+  remaining_faces: U8
+  pad0: U8
+end
+
+# std140 GPU entry matching ProbeGpuEntry in probe_env.glsl byte-for-byte (64 bytes).
+#   pos_blend:    xyz = capture_pos, w = blend_dist
+#   box_min_prio: xyz = box_min,     w = priority as float
+#   box_max_imp:  xyz = box_max,     w = importance
+#   meta:         x = cube_layer_idx, y = ready (1.0 when active & baked),
+#                 z = max_mip_lod,    w = tod_last_baked
+@[repr(C)]
+struct ProbeGpuEntry
+  pos_blend: StaticArray[F32, 4]
+  box_min_prio: StaticArray[F32, 4]
+  box_max_imp: StaticArray[F32, 4]
+  meta: StaticArray[F32, 4]
+end
+
+# std140 GPU UBO block matching ProbeBlockUBO in probe_env.glsl byte-for-byte (1040 bytes).
+#   header: x = probe_count, y = max_mip_lod, z = intensity, w = sky_fallback_enabled
+@[repr(C)]
+struct ProbeBlockGpuUbo
+  header: StaticArray[F32, 4]
+  probes: StaticArray[ProbeGpuEntry, 16]
+end
+
+static_assert(sizeof[ProbeVec3]() == 12, "ProbeVec3 must be 12 bytes")
+static_assert(sizeof[ReflectionProbe]() == 56, "ReflectionProbe must be 56 bytes")
+static_assert(sizeof[ProbeBlendResult]() == 24, "ProbeBlendResult must be 24 bytes")
+static_assert(sizeof[ProbeBakeJob]() == 12, "ProbeBakeJob must be 12 bytes")
+static_assert(sizeof[ProbeGpuEntry]() == 64, "ProbeGpuEntry must be 64 bytes")
+static_assert(sizeof[ProbeBlockGpuUbo]() == 1040, "ProbeBlockGpuUbo must be 1040 bytes")
+
+@[nogc]
+def rp_max_probes() -> U32
+  rp_max_probes_val
+end
+
+@[nogc]
+def rp_face_count() -> U32
+  rp_face_count_val
+end
+
+@[nogc]
+def rp_all_faces_mask() -> U8
+  rp_all_faces_mask_val
+end
+
+@[nogc]
+def rp_tod_refresh_threshold_hours() -> F32
+  rp_tod_threshold_val
+end
+
+@[nogc]
+def rp_gpu_ubo_bytes() -> U64
+  1040
+end
+
+@[nogc]
+def rp_vec3(x: F32, y: F32, z: F32) -> ProbeVec3
+  ProbeVec3 { x: x, y: y, z: z }
+end
+
+@[nogc]
+def rp_absf(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+@[nogc]
+def rp_minf(a: F32, b: F32) -> F32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+def rp_maxf(a: F32, b: F32) -> F32
+  if a > b return a end
+  b
+end
+
+@[nogc]
+def rp_clampf(x: F32, lo: F32, hi: F32) -> F32
+  if x < lo return lo end
+  if x > hi return hi end
+  x
+end
+
+@[nogc]
+def rp_is_finite(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+@[nogc]
+def rp_vec3_is_finite(v: ProbeVec3) -> Bool
+  rp_is_finite(v.x) and rp_is_finite(v.y) and rp_is_finite(v.z)
+end
+
+@[nogc]
+def rp_sqrtf(x: F32) -> F32
+  if !(x > 0.0.to_f32) or !rp_is_finite(x)
+    return 0.0.to_f32
+  end
+  # Normalize very small inputs so the IEEE-754 initial guess stays well-conditioned.
+  sx = x
+  scale = 1.0.to_f32
+  if sx < 0.000000000001.to_f32
+    sx = sx * 16777216.0.to_f32
+    scale = 0.000244140625.to_f32
+  elsif sx > 1000000000000.0.to_f32
+    sx = sx * 0.000000059604644775390625.to_f32
+    scale = 4096.0.to_f32
+  end
+  bits = bitcast[U32](sx)
+  guess_bits: U32 = 0x1FBD1DF5 + (bits >> 1)
+  y = bitcast[F32](guess_bits)
+  y = 0.5.to_f32 * (y + sx / y)
+  y = 0.5.to_f32 * (y + sx / y)
+  y = 0.5.to_f32 * (y + sx / y)
+  y = 0.5.to_f32 * (y + sx / y)
+  y * scale
+end
+
+@[nogc]
+def rp_dot(a: ProbeVec3, b: ProbeVec3) -> F32
+  a.x * b.x + a.y * b.y + a.z * b.z
+end
+
+@[nogc]
+def rp_sub(a: ProbeVec3, b: ProbeVec3) -> ProbeVec3
+  ProbeVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+def rp_safe_norm(v: ProbeVec3, fallback: ProbeVec3) -> ProbeVec3
+  if !rp_vec3_is_finite(v)
+    return fallback
+  end
+  l2 = rp_dot(v, v)
+  if !(l2 > rp_dir_eps_sq) or !rp_is_finite(l2)
+    return fallback
+  end
+  inv = 1.0.to_f32 / rp_sqrtf(l2)
+  res = ProbeVec3 { x: v.x * inv, y: v.y * inv, z: v.z * inv }
+  if !rp_vec3_is_finite(res)
+    return fallback
+  end
+  res
+end
+
+@[nogc]
+def rp_wrap_tod_hours(tod: F32) -> F32
+  if !rp_is_finite(tod)
+    return 0.0.to_f32
+  end
+  # Reduce into [0, 24) without libc fmodf.
+  cycles = (tod / rp_tod_period_hours).to_i64
+  w = tod - cycles.to_f32 * rp_tod_period_hours
+  while w < 0.0.to_f32
+    w = w + rp_tod_period_hours
+  end
+  while w >= rp_tod_period_hours
+    w = w - rp_tod_period_hours
+  end
+  w
+end
+
+@[nogc]
+def rp_tod_delta_hours(a: F32, b: F32) -> F32
+  if !rp_is_finite(a) or !rp_is_finite(b)
+    return rp_tod_period_hours
+  end
+  wa = rp_wrap_tod_hours(a)
+  wb = rp_wrap_tod_hours(b)
+  d = rp_absf(wa - wb)
+  rp_minf(d, rp_tod_period_hours - d)
+end
+
+@[nogc]
+def rp_count_dirty_bits(mask: U8) -> U8
+  cnt: U8 = 0
+  fi: U32 = 0
+  while fi < rp_face_count_val
+    bit: U8 = (1.to_u32 << fi).to_u8
+    if (mask & bit) != 0
+      cnt = cnt + 1
+    end
+    fi = fi + 1
+  end
+  cnt
+end
+
+@[nogc]
+def rp_registry_init(reg: Ptr[ProbeRegistry]) -> Void
+  reg.count = 0
+  reg.last_scheduled_probe = 0
+  i: Usize = 0
+  while i < 16
+    reg.probes[i] = ReflectionProbe {
+      capture_pos: ProbeVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 },
+      box_min: ProbeVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 },
+      box_max: ProbeVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 },
+      blend_dist: 0.0.to_f32,
+      priority: 0,
+      importance: 1.0.to_f32,
+      tod_last_baked: rp_unbaked_tod_sentinel,
+      dirty_faces: 0,
+      active: 0,
+      initialized: 0,
+      pad0: 0
+    }
+    i = i + 1
+  end
+end
+
+@[nogc]
+def rp_registry_count(reg: Ptr[ProbeRegistry]) -> U32
+  reg.count
+end
+
+@[nogc]
+def rp_register_probe(
+  reg: Ptr[ProbeRegistry],
+  capture_pos: ProbeVec3,
+  box_min: ProbeVec3,
+  box_max: ProbeVec3,
+  blend_dist: F32,
+  priority: I32,
+  importance: F32
+) -> I32
+  if reg.count >= rp_max_probes_val
+    return -1
+  end
+  if !rp_vec3_is_finite(capture_pos) or !rp_vec3_is_finite(box_min) or !rp_vec3_is_finite(box_max)
+    return -1
+  end
+  if !rp_is_finite(blend_dist) or !rp_is_finite(importance)
+    return -1
+  end
+  lo = ProbeVec3 {
+    x: rp_minf(box_min.x, box_max.x),
+    y: rp_minf(box_min.y, box_max.y),
+    z: rp_minf(box_min.z, box_max.z)
+  }
+  hi = ProbeVec3 {
+    x: rp_maxf(box_min.x, box_max.x),
+    y: rp_maxf(box_min.y, box_max.y),
+    z: rp_maxf(box_min.z, box_max.z)
+  }
+  idx = reg.count.to_usize
+  reg.probes[idx] = ReflectionProbe {
+    capture_pos: capture_pos,
+    box_min: lo,
+    box_max: hi,
+    blend_dist: rp_maxf(blend_dist, 0.0.to_f32),
+    priority: priority,
+    importance: rp_maxf(importance, 0.0.to_f32),
+    tod_last_baked: rp_unbaked_tod_sentinel,
+    dirty_faces: rp_all_faces_mask_val,
+    active: 1,
+    initialized: 0,
+    pad0: 0
+  }
+  reg.count = reg.count + 1
+  idx.to_i32
+end
+
+@[nogc]
+def rp_set_probe_active(reg: Ptr[ProbeRegistry], idx: U32, active: Bool) -> Bool
+  if idx >= reg.count
+    return false
+  end
+  i = idx.to_usize
+  if active
+    reg.probes[i].active = 1
+  else
+    reg.probes[i].active = 0
+  end
+  true
+end
+
+@[nogc]
+def rp_mark_probe_dirty(reg: Ptr[ProbeRegistry], idx: U32) -> Void
+  if idx >= reg.count return end
+  reg.probes[idx.to_usize].dirty_faces = rp_all_faces_mask_val
+end
+
+@[nogc]
+def rp_mark_all_dirty(reg: Ptr[ProbeRegistry]) -> Void
+  i: Usize = 0
+  cnt = reg.count.to_usize
+  while i < cnt
+    if reg.probes[i].active != 0
+      reg.probes[i].dirty_faces = rp_all_faces_mask_val
+    end
+    i = i + 1
+  end
+end
+
+# Parallax-corrected box projection using exact ray-AABB slab intersection.
+# Matches probe_box_project() in probe_env.glsl.
+# Handles origins inside or slightly outside [box_min, box_max], axis-parallel
+# zero-component rays, degenerate boxes, and non-finite inputs without NaN/Inf
+# or inverted directions.
+@[nogc]
+def rp_box_project_dir(
+  world_pos: ProbeVec3,
+  refl_dir: ProbeVec3,
+  probe_pos: ProbeVec3,
+  box_min: ProbeVec3,
+  box_max: ProbeVec3
+) -> ProbeVec3
+  up_fb = ProbeVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  r = rp_safe_norm(refl_dir, up_fb)
+  if !rp_vec3_is_finite(world_pos) or !rp_vec3_is_finite(probe_pos) or !rp_vec3_is_finite(box_min) or !rp_vec3_is_finite(box_max)
+    return r
+  end
+  lo = ProbeVec3 {
+    x: rp_minf(box_min.x, box_max.x),
+    y: rp_minf(box_min.y, box_max.y),
+    z: rp_minf(box_min.z, box_max.z)
+  }
+  hi = ProbeVec3 {
+    x: rp_maxf(box_min.x, box_max.x),
+    y: rp_maxf(box_min.y, box_max.y),
+    z: rp_maxf(box_min.z, box_max.z)
+  }
+
+  t_enter = -rp_inf_slab
+  t_exit = rp_inf_slab
+  missed = false
+
+  # X slab
+  if rp_absf(r.x) > rp_axis_eps
+    inv_x = 1.0.to_f32 / r.x
+    tx0 = (lo.x - world_pos.x) * inv_x
+    tx1 = (hi.x - world_pos.x) * inv_x
+    t_enter = rp_maxf(t_enter, rp_minf(tx0, tx1))
+    t_exit = rp_minf(t_exit, rp_maxf(tx0, tx1))
+  elsif world_pos.x < lo.x or world_pos.x > hi.x
+    missed = true
+  end
+
+  # Y slab
+  if rp_absf(r.y) > rp_axis_eps
+    inv_y = 1.0.to_f32 / r.y
+    ty0 = (lo.y - world_pos.y) * inv_y
+    ty1 = (hi.y - world_pos.y) * inv_y
+    t_enter = rp_maxf(t_enter, rp_minf(ty0, ty1))
+    t_exit = rp_minf(t_exit, rp_maxf(ty0, ty1))
+  elsif world_pos.y < lo.y or world_pos.y > hi.y
+    missed = true
+  end
+
+  # Z slab
+  if rp_absf(r.z) > rp_axis_eps
+    inv_z = 1.0.to_f32 / r.z
+    tz0 = (lo.z - world_pos.z) * inv_z
+    tz1 = (hi.z - world_pos.z) * inv_z
+    t_enter = rp_maxf(t_enter, rp_minf(tz0, tz1))
+    t_exit = rp_minf(t_exit, rp_maxf(tz0, tz1))
+  elsif world_pos.z < lo.z or world_pos.z > hi.z
+    missed = true
+  end
+
+  # Reject missed rays, rays pointing away from the box, or exits at the origin.
+  if missed or !(t_exit > rp_hit_eps) or t_exit < t_enter or t_exit >= rp_miss_bound or !rp_is_finite(t_exit)
+    return r
+  end
+
+  hit = ProbeVec3 {
+    x: world_pos.x + r.x * t_exit,
+    y: world_pos.y + r.y * t_exit,
+    z: world_pos.z + r.z * t_exit
+  }
+  out_vec = rp_sub(hit, probe_pos)
+  rp_safe_norm(out_vec, r)
+end
+
+# Smooth cubic Hermite falloff inside a probe bounding box.
+# Returns 0.0 outside or on the box boundary, 1.0 at distance >= blend_dist inside.
+# Matches probe_blend_weight() in probe_env.glsl.
+@[nogc]
+def rp_probe_blend_weight(
+  world_pos: ProbeVec3,
+  box_min: ProbeVec3,
+  box_max: ProbeVec3,
+  blend_dist: F32
+) -> F32
+  if !rp_vec3_is_finite(world_pos) or !rp_vec3_is_finite(box_min) or !rp_vec3_is_finite(box_max) or !rp_is_finite(blend_dist)
+    return 0.0.to_f32
+  end
+  lo = ProbeVec3 {
+    x: rp_minf(box_min.x, box_max.x),
+    y: rp_minf(box_min.y, box_max.y),
+    z: rp_minf(box_min.z, box_max.z)
+  }
+  hi = ProbeVec3 {
+    x: rp_maxf(box_min.x, box_max.x),
+    y: rp_maxf(box_min.y, box_max.y),
+    z: rp_maxf(box_min.z, box_max.z)
+  }
+  dx = rp_minf(world_pos.x - lo.x, hi.x - world_pos.x)
+  dy = rp_minf(world_pos.y - lo.y, hi.y - world_pos.y)
+  dz = rp_minf(world_pos.z - lo.z, hi.z - world_pos.z)
+  d_in = rp_minf(dx, rp_minf(dy, dz))
+  if !(d_in > 0.0.to_f32)
+    return 0.0.to_f32
+  end
+  if !(blend_dist > rp_weight_eps)
+    return 1.0.to_f32
+  end
+  t = rp_clampf(d_in / blend_dist, 0.0.to_f32, 1.0.to_f32)
+  t * t * (3.0.to_f32 - 2.0.to_f32 * t)
+end
+
+@[nogc]
+priv def rp_candidate_beats(
+  prio: I32,
+  rw: F32,
+  imp: F32,
+  best_idx: I32,
+  best_prio: I32,
+  best_rw: F32,
+  best_imp: F32
+) -> Bool
+  if best_idx < 0 return true end
+  if prio != best_prio return prio > best_prio end
+  if rp_absf(rw - best_rw) > rp_weight_eps return rw > best_rw end
+  imp > best_imp
+end
+
+# Selects up to two overlapping active probes sorted by (priority, blend_weight, importance).
+# Enforces exact partition of unity: w0 + w1 <= 1.0 and sky_w = 1.0 - w0 - w1.
+# When prio0 > prio1, the higher-priority probe overrides smoothly by w0 = rw0,
+# w1 = (1.0 - rw0) * rw1. Matches probe_select_top2() in probe_env.glsl.
+@[nogc]
+def rp_select_blend_probes(reg: Ptr[ProbeRegistry], world_pos: ProbeVec3) -> ProbeBlendResult
+  idx0: I32 = -1
+  idx1: I32 = -1
+  prio0: I32 = -2147483647
+  prio1: I32 = -2147483647
+  rw0: F32 = 0.0
+  rw1: F32 = 0.0
+  imp0: F32 = 0.0
+  imp1: F32 = 0.0
+
+  i: U32 = 0
+  cnt = reg.count
+  if cnt > rp_max_probes_val cnt = rp_max_probes_val end
+  while i < cnt
+    iu = i.to_usize
+    if reg.probes[iu].active != 0
+      rw = rp_probe_blend_weight(world_pos, reg.probes[iu].box_min, reg.probes[iu].box_max, reg.probes[iu].blend_dist)
+      if rw > rp_weight_eps
+        pr = reg.probes[iu].priority
+        im = reg.probes[iu].importance
+        if rp_candidate_beats(pr, rw, im, idx0, prio0, rw0, imp0)
+          idx1 = idx0
+          prio1 = prio0
+          rw1 = rw0
+          imp1 = imp0
+          idx0 = i.to_i32
+          prio0 = pr
+          rw0 = rw
+          imp0 = im
+        elsif rp_candidate_beats(pr, rw, im, idx1, prio1, rw1, imp1)
+          idx1 = i.to_i32
+          prio1 = pr
+          rw1 = rw
+          imp1 = im
+        end
+      end
+    end
+    i = i + 1
+  end
+
+  if idx0 < 0
+    return ProbeBlendResult {
+      idx0: -1, idx1: -1,
+      w0: 0.0.to_f32, w1: 0.0.to_f32, sky_w: 1.0.to_f32, count: 0
+    }
+  end
+
+  if idx1 < 0
+    w0 = rp_clampf(rw0, 0.0.to_f32, 1.0.to_f32)
+    return ProbeBlendResult {
+      idx0: idx0, idx1: -1,
+      w0: w0, w1: 0.0.to_f32, sky_w: rp_maxf(0.0.to_f32, 1.0.to_f32 - w0), count: 1
+    }
+  end
+
+  w0: F32 = 0.0
+  w1: F32 = 0.0
+  if prio0 > prio1
+    # Higher-priority interior/portal probe smoothly overrides the enclosing probe.
+    w0 = rp_clampf(rw0, 0.0.to_f32, 1.0.to_f32)
+    w1 = rp_clampf((1.0.to_f32 - w0) * rw1, 0.0.to_f32, 1.0.to_f32 - w0)
+  else
+    # Equal-priority overlap: normalize shares inside combined coverage <= 1.0.
+    raw_sum = rw0 + rw1
+    cov = rp_clampf(raw_sum, 0.0.to_f32, 1.0.to_f32)
+    if raw_sum > rp_weight_eps
+      w0 = cov * (rw0 / raw_sum)
+      w1 = rp_clampf(cov - w0, 0.0.to_f32, 1.0.to_f32 - w0)
+    end
+  end
+
+  sky_w = rp_maxf(0.0.to_f32, 1.0.to_f32 - w0 - w1)
+  ProbeBlendResult { idx0: idx0, idx1: idx1, w0: w0, w1: w1, sky_w: sky_w, count: 2 }
+end
+
+# Amortized Time-of-Day refresh scheduler.
+# Marks active probes dirty when uninitialized, on force_cut, or when wrapped
+# |tod_hours - tod_last_baked| >= 0.08h (while idle so in-progress 6-face bakes
+# never reset and starve upper faces).
+# Returns at most 1 (probe_idx, face_idx) pair per call, choosing the active
+# dirty probe with the highest distance-attenuated importance score.
+@[nogc]
+def rp_schedule_face_bake(
+  reg: Ptr[ProbeRegistry],
+  tod_hours: F32,
+  cam_pos: ProbeVec3,
+  force_cut: Bool
+) -> ProbeBakeJob
+  tod_now = rp_wrap_tod_hours(tod_hours)
+  cam_ok = rp_vec3_is_finite(cam_pos)
+  cnt = reg.count
+  if cnt > rp_max_probes_val cnt = rp_max_probes_val end
+
+  # Pass 1: flag dirty probes on force_cut, or when idle and uninitialized / ToD drift >= 0.08h.
+  i: U32 = 0
+  while i < cnt
+    iu = i.to_usize
+    if reg.probes[iu].active != 0
+      if force_cut
+        reg.probes[iu].dirty_faces = rp_all_faces_mask_val
+      elsif reg.probes[iu].dirty_faces == 0
+        if reg.probes[iu].initialized == 0
+          reg.probes[iu].dirty_faces = rp_all_faces_mask_val
+        else
+          delta = rp_tod_delta_hours(tod_now, reg.probes[iu].tod_last_baked)
+          if delta + rp_tod_eps >= rp_tod_threshold_val
+            reg.probes[iu].dirty_faces = rp_all_faces_mask_val
+          end
+        end
+      end
+    end
+    i = i + 1
+  end
+
+  # Pass 2: select highest-score dirty active probe (closest / highest importance).
+  best_idx: I32 = -1
+  best_score: F32 = -1.0
+  best_prio: I32 = -2147483647
+  i = 0
+  while i < cnt
+    iu = i.to_usize
+    if reg.probes[iu].active != 0 and reg.probes[iu].dirty_faces != 0
+      imp = rp_maxf(reg.probes[iu].importance, 0.01.to_f32)
+      dist_sq: F32 = 0.0
+      if cam_ok
+        d = rp_sub(reg.probes[iu].capture_pos, cam_pos)
+        dist_sq = rp_dot(d, d)
+        if !rp_is_finite(dist_sq) or dist_sq < 0.0.to_f32
+          dist_sq = 0.0.to_f32
+        end
+      end
+      score = imp / (1.0.to_f32 + dist_sq * rp_dist_falloff_k)
+      pr = reg.probes[iu].priority
+      if best_idx < 0 or score > best_score + rp_weight_eps or (rp_absf(score - best_score) <= rp_weight_eps and pr > best_prio)
+        best_idx = i.to_i32
+        best_score = score
+        best_prio = pr
+      end
+    end
+    i = i + 1
+  end
+
+  if best_idx < 0
+    return ProbeBakeJob {
+      probe_idx: -1, face_idx: -1,
+      has_work: 0, completed_probe: 0, remaining_faces: 0, pad0: 0
+    }
+  end
+
+  bi = best_idx.to_usize
+  mask = reg.probes[bi].dirty_faces
+  chosen_face: I32 = 0
+  fi: U32 = 0
+  while fi < rp_face_count_val
+    bit: U8 = (1.to_u32 << fi).to_u8
+    if (mask & bit) != 0
+      chosen_face = fi.to_i32
+      mask = mask & (~bit)
+      break
+    end
+    fi = fi + 1
+  end
+
+  reg.probes[bi].dirty_faces = mask
+  reg.last_scheduled_probe = best_idx.to_u32
+  completed: U8 = 0
+  if mask == 0
+    reg.probes[bi].initialized = 1
+    reg.probes[bi].tod_last_baked = tod_now
+    completed = 1
+  end
+
+  ProbeBakeJob {
+    probe_idx: best_idx,
+    face_idx: chosen_face,
+    has_work: 1,
+    completed_probe: completed,
+    remaining_faces: rp_count_dirty_bits(mask),
+    pad0: 0
+  }
+end
+
+# Packs the CPU registry into the 1040-byte std140 ProbeBlockGpuUbo layout.
+# Layer index equals slot index (0..15). Entries are marked ready (meta.y == 1.0)
+# only when active and all 6 faces have completed at least one bake.
+@[nogc]
+def rp_pack_gpu_ubo(
+  reg: Ptr[ProbeRegistry],
+  max_mip_lod: F32,
+  intensity: F32,
+  sky_fallback: Bool,
+  out_ubo: Ptr[ProbeBlockGpuUbo]
+) -> U32
+  cnt = reg.count
+  if cnt > rp_max_probes_val cnt = rp_max_probes_val end
+  mip = rp_maxf(0.0.to_f32, max_mip_lod)
+  if !rp_is_finite(mip) mip = 0.0.to_f32 end
+  inten = rp_maxf(0.0.to_f32, intensity)
+  if !rp_is_finite(inten) inten = 1.0.to_f32 end
+  fb_flag = 0.0.to_f32
+  if sky_fallback fb_flag = 1.0.to_f32 end
+
+  out_ubo.header[0] = cnt.to_f32
+  out_ubo.header[1] = mip
+  out_ubo.header[2] = inten
+  out_ubo.header[3] = fb_flag
+
+  active_packed: U32 = 0
+  i: Usize = 0
+  while i < 16
+    if i < cnt.to_usize
+      p = reg.probes[i]
+      ready = 0.0.to_f32
+      if p.active != 0 and p.initialized != 0
+        ready = 1.0.to_f32
+        active_packed = active_packed + 1
+      end
+      out_ubo.probes[i] = ProbeGpuEntry {
+        pos_blend: [p.capture_pos.x, p.capture_pos.y, p.capture_pos.z, p.blend_dist],
+        box_min_prio: [p.box_min.x, p.box_min.y, p.box_min.z, p.priority.to_f32],
+        box_max_imp: [p.box_max.x, p.box_max.y, p.box_max.z, p.importance],
+        meta: [i.to_f32, ready, mip, p.tod_last_baked]
+      }
+    else
+      out_ubo.probes[i] = ProbeGpuEntry {
+        pos_blend: [0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32],
+        box_min_prio: [0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32],
+        box_max_imp: [0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32],
+        meta: [i.to_f32, 0.0.to_f32, mip, rp_unbaked_tod_sentinel]
+      }
+    end
+    i = i + 1
+  end
+  active_packed
+end

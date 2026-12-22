@@ -1,0 +1,416 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Deterministic test suite for physics_sweep_ext.hln covering
+# collision layer bitmasks, local collider offset composition, exact closest-point
+# and capsule-vs-triangle tests, BVH construction, anti-tunneling high-speed sweeps,
+# and multi-substep swept slide with 2-plane corner pinch crease resolution.
+
+import "std/test" as t
+import "math_3d" as m3
+import "physics_sweep_ext" as pse
+
+@[nogc]
+def pt_f32(x: F32, y: F32, z: F32) -> m3.OsmiumVec3
+  m3.OsmiumVec3 { x: x, y: y, z: z }
+end
+
+@[nogc]
+def pt_f64(x: F64, y: F64, z: F64) -> m3.OsmiumVec3d
+  m3.OsmiumVec3d { x: x, y: y, z: z }
+end
+
+@[nogc]
+def approx_f32(a: F32, b: F32, eps: F32) -> Bool
+  m3.osm_fabsf(a - b) <= eps
+end
+
+@[nogc]
+def approx_f64(a: F64, b: F64, eps: F64) -> Bool
+  d = a - b
+  if d < 0.0 d = -d end
+  d <= eps
+end
+
+@[nogc]
+def v3_finite(v: m3.OsmiumVec3) -> Bool
+  v.x == v.x and v.y == v.y and v.z == v.z and (v.x - v.x) == 0.0.to_f32 and (v.y - v.y) == 0.0.to_f32 and (v.z - v.z) == 0.0.to_f32
+end
+
+@[nogc]
+def q_from_y_deg(deg: F32) -> m3.OsmiumQuat
+  half = deg * 0.5.to_f32 * 0.017453292519943295.to_f32
+  m3.OsmiumQuat { x: 0.0.to_f32, y: m3.osm_sinf(half), z: 0.0.to_f32, w: m3.osm_cosf(half) }
+end
+
+@[nogc]
+def q_from_x_deg(deg: F32) -> m3.OsmiumQuat
+  half = deg * 0.5.to_f32 * 0.017453292519943295.to_f32
+  m3.OsmiumQuat { x: m3.osm_sinf(half), y: 0.0.to_f32, z: 0.0.to_f32, w: m3.osm_cosf(half) }
+end
+
+@[nogc]
+def push_quad(
+  tris: Ptr[pse.PseTri], idx: Ptr[U32],
+  a: m3.OsmiumVec3, b: m3.OsmiumVec3, c: m3.OsmiumVec3, d: m3.OsmiumVec3
+) -> Void
+  i = idx.*
+  tris[i.to_usize] = pse.pse_tri_make(a, b, c)
+  tris[(i + 1).to_usize] = pse.pse_tri_make(a, c, d)
+  idx.* = i + 2
+end
+
+# Appends a closed 12-triangle axis-aligned box mesh covering [lo, hi].
+@[nogc]
+def push_box_mesh(
+  tris: Ptr[pse.PseTri], idx: Ptr[U32], lo: m3.OsmiumVec3, hi: m3.OsmiumVec3
+) -> Void
+  p000 = pt_f32(lo.x, lo.y, lo.z)
+  p100 = pt_f32(hi.x, lo.y, lo.z)
+  p110 = pt_f32(hi.x, hi.y, lo.z)
+  p010 = pt_f32(lo.x, hi.y, lo.z)
+  p001 = pt_f32(lo.x, lo.y, hi.z)
+  p101 = pt_f32(hi.x, lo.y, hi.z)
+  p111 = pt_f32(hi.x, hi.y, hi.z)
+  p011 = pt_f32(lo.x, hi.y, hi.z)
+  # -X, +X, -Y, +Y, -Z, +Z
+  push_quad(tris, idx, p001, p000, p010, p011)
+  push_quad(tris, idx, p100, p101, p111, p110)
+  push_quad(tris, idx, p001, p101, p100, p000)
+  push_quad(tris, idx, p010, p110, p111, p011)
+  push_quad(tris, idx, p100, p000, p010, p110)
+  push_quad(tris, idx, p001, p101, p111, p011)
+end
+
+def test_layer_bitmasks_and_isolation() -> Void
+  w_solid = pse.pse_layer_world_solid()
+  w_bound = pse.pse_layer_bound_invisible()
+  w_water = pse.pse_layer_water()
+  w_prop = pse.pse_layer_prop_dynamic()
+  w_player = pse.pse_layer_player()
+  w_vm = pse.pse_layer_viewmodel()
+  w_trig = pse.pse_layer_trigger()
+
+  # All 7 named layers occupy distinct single bits
+  all_bits = w_solid | w_bound | w_water | w_prop | w_player | w_vm | w_trig
+  t.assert(all_bits == 0x7F.to_u32, "seven distinct layer bits 0..6")
+  t.assert((w_bound & w_solid) == 0, "invisible bound distinct from solid world")
+  t.assert((w_vm & w_player) == 0, "viewmodel distinct from player")
+
+  # Invisible world boundary blocks player_move and dynamic props, ignored by grapple/weapon/audio
+  bound = pse.pse_filter_world_bound()
+  player_move = pse.pse_filter_player()
+  t.assert(pse.pse_layers_match(player_move.layer, player_move.mask, bound.layer, bound.mask), "world bound blocks player move")
+  t.assert(pse.pse_layers_match(w_prop, pse.pse_layer_all(), bound.layer, bound.mask), "world bound blocks dynamic prop")
+
+  t.assert(!pse.pse_layers_match(w_player, pse.pse_mask_grapple_latch(), bound.layer, bound.mask), "grapple latch ignores world bound")
+  t.assert(!pse.pse_layers_match(w_player, pse.pse_mask_weapon_hit(), bound.layer, bound.mask), "weapon hit ignores world bound")
+  t.assert(!pse.pse_layers_match(w_player, pse.pse_mask_audio_occ(), bound.layer, bound.mask), "audio occlusion ignores world bound")
+  t.assert(!pse.pse_query_matches_layer(pse.pse_mask_grapple_latch(), bound.layer), "one-way grapple query ignores world bound")
+  t.assert(!pse.pse_query_matches_layer(pse.pse_mask_weapon_hit(), bound.layer), "one-way weapon query ignores world bound")
+  t.assert(pse.pse_query_matches_layer(pse.pse_mask_player_move(), bound.layer), "one-way player move query hits world bound")
+
+  # Solid world geometry matches all four standard masks
+  solid = pse.pse_filter_default()
+  t.assert(pse.pse_layers_match(w_player, pse.pse_mask_player_move(), solid.layer, solid.mask), "solid blocks player move")
+  t.assert(pse.pse_layers_match(w_player, pse.pse_mask_grapple_latch(), solid.layer, solid.mask), "solid accepts grapple latch")
+  t.assert(pse.pse_layers_match(w_player, pse.pse_mask_weapon_hit(), solid.layer, solid.mask), "solid accepts weapon hit")
+  t.assert(pse.pse_layers_match(w_player, pse.pse_mask_audio_occ(), solid.layer, solid.mask), "solid occludes audio")
+
+  # Viewmodel, water, and trigger are excluded from grapple/weapon/player_move masks
+  t.assert(!pse.pse_query_matches_layer(pse.pse_mask_weapon_hit(), w_vm), "weapon hit ignores viewmodel")
+  t.assert(!pse.pse_query_matches_layer(pse.pse_mask_weapon_hit(), w_water), "weapon hit ignores water")
+  t.assert(!pse.pse_query_matches_layer(pse.pse_mask_grapple_latch(), w_trig), "grapple latch ignores trigger")
+  t.assert(!pse.pse_query_matches_layer(pse.pse_mask_player_move(), w_trig), "player move ignores trigger")
+  t.assert(!pse.pse_query_matches_layer(pse.pse_mask_audio_occ(), w_water), "audio occlusion ignores water")
+
+  # Strict symmetry & zero mask/layer safety
+  t.assert(!pse.pse_layers_match(0, pse.pse_layer_all(), solid.layer, solid.mask), "zero layer never matches")
+  t.assert(!pse.pse_layers_match(solid.layer, 0, solid.layer, solid.mask), "zero mask never matches")
+  t.assert(!pse.pse_layers_match(w_player, pse.pse_layer_all(), bound.layer, w_prop), "one-way rejection blocks symmetric match")
+  t.assert(pse.pse_normalize_legacy_mask(0) == 0xFFFFFFFF.to_u32, "legacy zero mask expands to all bits")
+  t.assert(pse.pse_normalize_legacy_mask(w_solid) == w_solid, "nonzero legacy mask preserved")
+end
+
+def test_local_collider_offset_composition() -> Void
+  # 90-degree yaw rotation maps local +X -> world -Z, local +Z -> world +X
+  tx_pos = pt_f64(10000.0, 250.0, -4000.0)
+  tx_rot = q_from_y_deg(90.0.to_f32)
+  tx_scale = pt_f32(2.0.to_f32, 3.0.to_f32, 4.0.to_f32)
+  loc_off = pt_f32(1.5.to_f32, 0.5.to_f32, -0.25.to_f32)
+  loc_rot = q_from_x_deg(90.0.to_f32)
+
+  pose = pse.pse_collider_world_pose(tx_pos, tx_rot, tx_scale, loc_off, loc_rot)
+  # Scaled offset = (3.0, 1.5, -1.0); rotated +90 deg around Y => (-1.0, 1.5, -3.0)
+  t.assert(approx_f64(pose.pos.x, 9999.0, 0.001), "offset rotated X with large double origin")
+  t.assert(approx_f64(pose.pos.y, 251.5, 0.001), "offset scaled Y with large double origin")
+  t.assert(approx_f64(pose.pos.z, -4003.0, 0.001), "offset rotated Z with large double origin")
+
+  # Verify composed rotation transforms local +Z -> local -Y (pitch +90X) -> world -Y
+  v_up = m3.osm_quat_rotate_vec3(pose.rot, pt_f32(0.0.to_f32, 0.0.to_f32, 1.0.to_f32))
+  t.assert(approx_f32(v_up.x, 0.0.to_f32, 0.001.to_f32), "composed rot +Z->x")
+  t.assert(approx_f32(v_up.y, -1.0.to_f32, 0.001.to_f32), "composed rot +Z->-Y")
+  t.assert(approx_f32(v_up.z, 0.0.to_f32, 0.001.to_f32), "composed rot +Z->z")
+
+  # Verify local +Y -> local +Z (pitch +90X) -> world +X (yaw +90Y)
+  v_y = m3.osm_quat_rotate_vec3(pose.rot, pt_f32(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  t.assert(approx_f32(v_y.x, 1.0.to_f32, 0.001.to_f32), "composed rot +Y->+X")
+  t.assert(approx_f32(v_y.y, 0.0.to_f32, 0.001.to_f32), "composed rot +Y->y")
+  t.assert(approx_f32(v_y.z, 0.0.to_f32, 0.001.to_f32), "composed rot +Y->z")
+
+  # Round-trip inverse point check
+  loc_back = pse.pse_collider_world_to_local(pose, pt_f64(10000.0, 251.5, -4003.0))
+  t.assert(approx_f32(loc_back.x, 0.0.to_f32, 0.002.to_f32), "inverse local X")
+  t.assert(approx_f32(loc_back.y, 1.0.to_f32, 0.002.to_f32), "inverse local Y")
+  t.assert(approx_f32(loc_back.z, 0.0.to_f32, 0.002.to_f32), "inverse local Z")
+
+  # Zero-initialized quaternion safely normalizes to identity
+  z_q = m3.OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 0.0.to_f32 }
+  pose_id = pse.pse_collider_world_pose(pt_f64(1.0, 2.0, 3.0), z_q, pt_f32(1.0.to_f32, 1.0.to_f32, 1.0.to_f32), pt_f32(0.5.to_f32, 0.0.to_f32, 0.0.to_f32), z_q)
+  t.assert(approx_f64(pose_id.pos.x, 1.5, 0.0001), "zero quat safe offset X")
+  t.assert(approx_f32(pose_id.rot.w, 1.0.to_f32, 0.0001.to_f32), "zero quat normalizes to identity w=1")
+
+  # NaN inputs are sanitized cleanly
+  nan_f32 = 0.0.to_f32 / 0.0.to_f32
+  nan_pose = pse.pse_collider_world_pose(pt_f64(4.0, 5.0, 6.0), z_q, pt_f32(nan_f32, 1.0.to_f32, 1.0.to_f32), pt_f32(nan_f32, 1.0.to_f32, 0.0.to_f32), z_q)
+  t.assert(approx_f64(nan_pose.pos.x, 4.0, 0.0001) and approx_f64(nan_pose.pos.y, 5.0, 0.0001), "NaN offset/scale sanitized")
+end
+
+def test_closest_point_and_capsule_vs_tri() -> Void
+  min_ny = m3.osm_cosf(48.0.to_f32 * 0.017453292519943295.to_f32)
+  r = 0.35.to_f32
+
+  # Closest point Voronoi regions on flat floor triangle
+  ta = pt_f32(-2.0.to_f32, 0.0.to_f32, -2.0.to_f32)
+  tb = pt_f32(2.0.to_f32, 0.0.to_f32, -2.0.to_f32)
+  tc = pt_f32(0.0.to_f32, 0.0.to_f32, 2.0.to_f32)
+
+  cp_face = pse.pse_closest_point_tri(pt_f32(0.0.to_f32, 1.5.to_f32, 0.0.to_f32), ta, tb, tc)
+  t.assert(approx_f32(cp_face.x, 0.0.to_f32, 0.0001.to_f32) and approx_f32(cp_face.y, 0.0.to_f32, 0.0001.to_f32) and approx_f32(cp_face.z, 0.0.to_f32, 0.0001.to_f32), "closest point face interior")
+
+  cp_va = pse.pse_closest_point_tri(pt_f32(-5.0.to_f32, 0.0.to_f32, -5.0.to_f32), ta, tb, tc)
+  t.assert(approx_f32(cp_va.x, -2.0.to_f32, 0.0001.to_f32) and approx_f32(cp_va.z, -2.0.to_f32, 0.0001.to_f32), "closest point vertex A")
+
+  cp_ab = pse.pse_closest_point_tri(pt_f32(0.5.to_f32, 0.0.to_f32, -4.0.to_f32), ta, tb, tc)
+  t.assert(approx_f32(cp_ab.x, 0.5.to_f32, 0.0001.to_f32) and approx_f32(cp_ab.z, -2.0.to_f32, 0.0001.to_f32), "closest point edge AB")
+
+  # 1. Flat floor
+  tri_floor = pse.pse_tri_make(pt_f32(-4.0.to_f32, 0.0.to_f32, 4.0.to_f32), pt_f32(4.0.to_f32, 0.0.to_f32, 4.0.to_f32), pt_f32(0.0.to_f32, 0.0.to_f32, -4.0.to_f32))
+  c = pse.PseTriContact.zero()
+  ok = pse.pse_capsule_vs_tri(pt_f32(0.0.to_f32, 0.25.to_f32, 0.0.to_f32), pt_f32(0.0.to_f32, 1.35.to_f32, 0.0.to_f32), r, &tri_floor, min_ny, &c)
+  t.assert(ok and c.hit == 1, "flat floor contact hit")
+  t.assert(c.is_walkable == 1, "flat floor walkable")
+  t.assert(approx_f32(c.normal.y, 1.0.to_f32, 0.001.to_f32), "flat floor normal +Y")
+  t.assert(approx_f32(c.penetration, 0.10.to_f32, 0.001.to_f32), "flat floor penetration 0.10m")
+
+  # 2. Walkable 26.565 deg ramp (rise=1, run=2 => ny = 2/sqrt(5) = 0.894427)
+  tri_ramp = pse.pse_tri_make(pt_f32(-3.0.to_f32, 0.0.to_f32, 2.0.to_f32), pt_f32(3.0.to_f32, 0.0.to_f32, 2.0.to_f32), pt_f32(0.0.to_f32, 2.0.to_f32, -2.0.to_f32))
+  ok = pse.pse_capsule_vs_tri(pt_f32(0.0.to_f32, 1.20.to_f32, 0.0.to_f32), pt_f32(0.0.to_f32, 2.30.to_f32, 0.0.to_f32), r, &tri_ramp, min_ny, &c)
+  t.assert(ok and c.hit == 1, "26.565 deg ramp hit")
+  t.assert(c.is_walkable == 1, "26.565 deg ramp walkable")
+  t.assert(approx_f32(c.normal.y, 0.894427.to_f32, 0.002.to_f32), "26.565 deg ramp normal.y")
+  t.assert(approx_f32(c.normal.z, 0.447214.to_f32, 0.002.to_f32), "26.565 deg ramp normal.z")
+  expected_pen = r - (0.20.to_f32 * 0.894427.to_f32)
+  t.assert(approx_f32(c.penetration, expected_pen, 0.002.to_f32), "26.565 deg ramp exact penetration")
+
+  # 3. Vertical wall
+  tri_wall = pse.pse_tri_make(pt_f32(1.0.to_f32, -1.0.to_f32, -3.0.to_f32), pt_f32(1.0.to_f32, -1.0.to_f32, 3.0.to_f32), pt_f32(1.0.to_f32, 4.0.to_f32, 0.0.to_f32))
+  ok = pse.pse_capsule_vs_tri(pt_f32(0.80.to_f32, 0.5.to_f32, 0.0.to_f32), pt_f32(0.80.to_f32, 1.5.to_f32, 0.0.to_f32), r, &tri_wall, min_ny, &c)
+  t.assert(ok and c.hit == 1, "vertical wall hit")
+  t.assert(c.is_walkable == 0, "vertical wall non-walkable")
+  t.assert(approx_f32(c.normal.x, -1.0.to_f32, 0.001.to_f32), "vertical wall normal points toward capsule (-X)")
+  t.assert(approx_f32(c.penetration, 0.15.to_f32, 0.001.to_f32), "vertical wall penetration 0.15m")
+
+  # 4. Underside ceiling (capsule top sphere overlaps flat plane from below)
+  tri_ceil = pse.pse_tri_make(pt_f32(-4.0.to_f32, 2.0.to_f32, 4.0.to_f32), pt_f32(4.0.to_f32, 2.0.to_f32, 4.0.to_f32), pt_f32(0.0.to_f32, 2.0.to_f32, -4.0.to_f32))
+  ok = pse.pse_capsule_vs_tri(pt_f32(0.0.to_f32, 0.65.to_f32, 0.0.to_f32), pt_f32(0.0.to_f32, 1.78.to_f32, 0.0.to_f32), r, &tri_ceil, min_ny, &c)
+  t.assert(ok and c.hit == 1, "underside ceiling hit")
+  t.assert(c.is_walkable == 0, "underside ceiling non-walkable")
+  t.assert(approx_f32(c.normal.y, -1.0.to_f32, 0.001.to_f32), "underside ceiling normal points down (-Y)")
+  t.assert(approx_f32(c.penetration, 0.13.to_f32, 0.001.to_f32), "underside ceiling penetration 0.13m")
+
+  # 5. Coplanar capsule axis resting directly inside triangle plane
+  ok = pse.pse_capsule_vs_tri(pt_f32(-0.5.to_f32, 0.0.to_f32, 0.0.to_f32), pt_f32(0.5.to_f32, 0.0.to_f32, 0.0.to_f32), r, &tri_floor, min_ny, &c)
+  t.assert(ok and c.hit == 1 and c.is_coplanar == 1, "coplanar capsule axis flagged")
+  t.assert(v3_finite(c.normal) and approx_f32(c.penetration, r, 0.001.to_f32), "coplanar contact finite with pen=radius")
+
+  # 6. Degenerate zero-area & collinear & NaN triangles safely rejected
+  tri_zero = pse.pse_tri_make(pt_f32(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), pt_f32(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), pt_f32(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  ok = pse.pse_capsule_vs_tri(pt_f32(0.0.to_f32, 0.1.to_f32, 0.0.to_f32), pt_f32(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), r, &tri_zero, min_ny, &c)
+  t.assert(!ok and c.is_degenerate == 1, "zero-area triangle rejected")
+
+  tri_col = pse.pse_tri_make(pt_f32(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), pt_f32(2.0.to_f32, 0.0.to_f32, 0.0.to_f32), pt_f32(4.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  ok = pse.pse_capsule_vs_tri(pt_f32(1.0.to_f32, 0.1.to_f32, 0.0.to_f32), pt_f32(1.0.to_f32, 1.0.to_f32, 0.0.to_f32), r, &tri_col, min_ny, &c)
+  t.assert(!ok and c.is_degenerate == 1, "collinear triangle rejected")
+
+  cp_col = pse.pse_closest_point_tri(pt_f32(1.0.to_f32, 0.5.to_f32, 0.0.to_f32), tri_col.p0, tri_col.p1, tri_col.p2)
+  t.assert(v3_finite(cp_col) and approx_f32(cp_col.x, 1.0.to_f32, 0.001.to_f32) and approx_f32(cp_col.y, 0.0.to_f32, 0.001.to_f32), "closest point on collinear tri falls back to edges")
+
+  nan_f = 0.0.to_f32 / 0.0.to_f32
+  tri_nan = pse.pse_tri_make(pt_f32(nan_f, 0.0.to_f32, 0.0.to_f32), pt_f32(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), pt_f32(0.0.to_f32, 0.0.to_f32, 1.0.to_f32))
+  ok = pse.pse_capsule_vs_tri(pt_f32(0.0.to_f32, 0.1.to_f32, 0.0.to_f32), pt_f32(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), r, &tri_nan, min_ny, &c)
+  t.assert(!ok and c.is_degenerate == 1, "NaN triangle rejected")
+end
+
+def test_high_speed_anti_tunneling_thin_walls() -> Void
+  min_ny = m3.osm_cosf(48.0.to_f32 * 0.017453292519943295.to_f32)
+  r = 0.35.to_f32
+  hc = 0.55.to_f32
+
+  # Thin 0.15m closed wall spanning x=[2.00, 2.15], y=[0, 4], z=[-5, 5]
+  tris = StaticArray[pse.PseTri, 12].zero()
+  tc: U32 = 0
+  push_box_mesh(&tris[0], &tc, pt_f32(2.00.to_f32, 0.0.to_f32, -5.0.to_f32), pt_f32(2.15.to_f32, 4.0.to_f32, 5.0.to_f32))
+  nodes = StaticArray[pse.PseBvhNode, 32].zero()
+  nc = pse.pse_bvh_build(&tris[0], tc, &nodes[0], 32)
+  t.assert(nc >= 1, "thin wall BVH built")
+
+  # 24 m/s * dt=0.05s => delta.x = +1.20m (8x wall thickness) starting at x=1.50
+  # Expected contact fraction: (2.00 - 0.35 - 1.50) / 1.20 = 0.15 / 1.20 = 0.125
+  ca = pt_f32(1.50.to_f32, 0.5.to_f32, 0.0.to_f32)
+  cb = pt_f32(1.50.to_f32, 1.6.to_f32, 0.0.to_f32)
+  delta = pt_f32(1.20.to_f32, 0.0.to_f32, 0.0.to_f32)
+
+  hit_bvh = pse.PseSweepHit.zero()
+  hit_lin = pse.PseSweepHit.zero()
+  ok_bvh = pse.pse_sweep_capsule_tris(ca, cb, r, delta, &tris[0], tc, &nodes[0], nc, min_ny, &hit_bvh)
+  ok_lin = pse.pse_sweep_capsule_tris(ca, cb, r, delta, &tris[0], tc, nil, 0, min_ny, &hit_lin)
+  t.assert(ok_bvh and ok_lin, "24 m/s sweep hits 0.15m wall (BVH & linear)")
+  t.assert(approx_f32(hit_bvh.fraction, 0.125.to_f32, 0.002.to_f32), "24 m/s sweep exact hit fraction 0.125")
+  t.assert(approx_f32(hit_bvh.fraction, hit_lin.fraction, 0.0005.to_f32), "BVH and linear fallback agree")
+  t.assert(approx_f32(hit_bvh.hit_normal.x, -1.0.to_f32, 0.001.to_f32), "wall hit normal -X")
+  t.assert(approx_f32(hit_bvh.hit_point.x, 2.00.to_f32, 0.002.to_f32), "wall hit point at front face x=2.00")
+  t.assert(hit_bvh.is_walkable == 0, "thin wall not walkable")
+
+  # Multi-substep swept move at 24 m/s (dt=0.05 => 1.20m) stops strictly before wall
+  sres = pse.PseSlideResult.zero()
+  pse.pse_move_capsule_slide(pt_f32(1.50.to_f32, 1.05.to_f32, 0.0.to_f32), r, hc, delta, &tris[0], tc, &nodes[0], nc, min_ny, 0.004.to_f32, 6, &sres)
+  t.assert(sres.hit_wall == 1 and sres.hit_count >= 1, "high-speed slide registers wall hit")
+  t.assert(sres.end_center.x < 1.651, "capsule never tunnels through 0.15m wall")
+  t.assert(sres.end_center.x > 1.640, "capsule stops right at wall skin clearance")
+
+  # Extreme single-frame 24 m/s * 0.1s = 2.40m against zero-thickness 0.00m single panel
+  panel = StaticArray[pse.PseTri, 2].zero()
+  pc: U32 = 0
+  push_quad(&panel[0], &pc, pt_f32(3.0.to_f32, -1.0.to_f32, -4.0.to_f32), pt_f32(3.0.to_f32, -1.0.to_f32, 4.0.to_f32), pt_f32(3.0.to_f32, 4.0.to_f32, 4.0.to_f32), pt_f32(3.0.to_f32, 4.0.to_f32, -4.0.to_f32))
+  ok_p = pse.pse_sweep_capsule_tris(pt_f32(1.50.to_f32, 0.5.to_f32, 0.0.to_f32), pt_f32(1.50.to_f32, 1.6.to_f32, 0.0.to_f32), r, pt_f32(2.40.to_f32, 0.0.to_f32, 0.0.to_f32), &panel[0], pc, nil, 0, min_ny, &hit_lin)
+  # Expected: (3.00 - 0.35 - 1.50) / 2.40 = 1.15 / 2.40 = 0.479167
+  t.assert(ok_p and approx_f32(hit_lin.fraction, 0.479167.to_f32, 0.002.to_f32), "zero-thickness panel stops 2.4m sweep")
+  t.assert(approx_f32(hit_lin.hit_normal.x, -1.0.to_f32, 0.001.to_f32), "zero-thickness panel normal -X")
+
+  # Thin 0.28m panel approached from opposite (-X) side via world-space rotated mesh wrapper
+  mpos = pt_f64(100.0, 10.0, -50.0)
+  mrot = q_from_y_deg(90.0.to_f32)
+  panel28 = StaticArray[pse.PseTri, 12].zero()
+  p28c: U32 = 0
+  push_box_mesh(&panel28[0], &p28c, pt_f32(-0.14.to_f32, -2.0.to_f32, -3.0.to_f32), pt_f32(0.14.to_f32, 2.0.to_f32, 3.0.to_f32))
+  # Local +X rotated +90 deg around Y maps to world -Z, so panel spans world z=[-50.14, -49.86]
+  wca = pt_f64(100.0, 9.5, -51.0)
+  wcb = pt_f64(100.0, 10.5, -51.0)
+  wdelta = pt_f32(0.0.to_f32, 0.0.to_f32, 2.0.to_f32)
+  whit = pse.PseSweepHit.zero()
+  ok_w = pse.pse_sweep_capsule_mesh(wca, wcb, r, wdelta, mpos, mrot, &panel28[0], p28c, nil, 0, min_ny, &whit)
+  t.assert(ok_w, "rotated world-space 0.28m panel hit")
+  t.assert(approx_f32(whit.hit_normal.z, -1.0.to_f32, 0.002.to_f32), "rotated panel world normal -Z")
+  t.assert(approx_f64(whit.hit_point_d.z, -50.14, 0.003), "rotated panel world hit z=-50.14")
+end
+
+def test_ramp_walk_and_corner_pinch_slide() -> Void
+  min_ny = m3.osm_cosf(48.0.to_f32 * 0.017453292519943295.to_f32)
+  r = 0.35.to_f32
+  hc = 0.55.to_f32
+
+  # 1. Ramp slide along walkable 26.565 deg bank (ny = 0.894427 >= 0.669131)
+  ramp = StaticArray[pse.PseTri, 2].zero()
+  rc: U32 = 0
+  push_quad(&ramp[0], &rc, pt_f32(-4.0.to_f32, 0.0.to_f32, 2.0.to_f32), pt_f32(4.0.to_f32, 0.0.to_f32, 2.0.to_f32), pt_f32(4.0.to_f32, 2.0.to_f32, -2.0.to_f32), pt_f32(-4.0.to_f32, 2.0.to_f32, -2.0.to_f32))
+  rres = pse.PseSlideResult.zero()
+  # Drop slightly into ramp while pushing forward (-Z) => slides smoothly up slope
+  pse.pse_move_capsule_slide(pt_f32(0.0.to_f32, 1.95.to_f32, 0.0.to_f32), r, hc, pt_f32(0.0.to_f32, -0.30.to_f32, -0.60.to_f32), &ramp[0], rc, nil, 0, min_ny, 0.004.to_f32, 6, &rres)
+  t.assert(rres.hit_ground == 1, "26.565 deg ramp flagged as walkable ground")
+  t.assert(approx_f32(rres.ground_normal.y, 0.894427.to_f32, 0.002.to_f32), "ramp slide ground_normal.y")
+  t.assert(rres.end_center.z < -0.25, "capsule slides forward up ramp")
+
+  # 2. 90-degree vertical 2-wall corner: stops cleanly inside corner with zero penetration
+  corner = StaticArray[pse.PseTri, 4].zero()
+  cc: U32 = 0
+  push_quad(&corner[0], &cc, pt_f32(1.0.to_f32, -2.0.to_f32, -3.0.to_f32), pt_f32(1.0.to_f32, -2.0.to_f32, 3.0.to_f32), pt_f32(1.0.to_f32, 4.0.to_f32, 3.0.to_f32), pt_f32(1.0.to_f32, 4.0.to_f32, -3.0.to_f32))
+  push_quad(&corner[0], &cc, pt_f32(-3.0.to_f32, -2.0.to_f32, 1.0.to_f32), pt_f32(3.0.to_f32, -2.0.to_f32, 1.0.to_f32), pt_f32(3.0.to_f32, 4.0.to_f32, 1.0.to_f32), pt_f32(-3.0.to_f32, 4.0.to_f32, 1.0.to_f32))
+  cnodes = StaticArray[pse.PseBvhNode, 16].zero()
+  cnc = pse.pse_bvh_build(&corner[0], cc, &cnodes[0], 16)
+
+  cres = pse.PseSlideResult.zero()
+  pse.pse_move_capsule_slide(pt_f32(0.20.to_f32, 1.0.to_f32, 0.20.to_f32), r, hc, pt_f32(0.80.to_f32, -0.40.to_f32, 0.80.to_f32), &corner[0], cc, &cnodes[0], cnc, min_ny, 0.004.to_f32, 8, &cres)
+  t.assert(cres.hit_wall == 1 and cres.hit_count >= 2, "corner hits both walls")
+  t.assert(cres.end_center.x <= 1.0 - r.to_f64 + 0.001, "corner X stays outside wall A")
+  t.assert(cres.end_center.z <= 1.0 - r.to_f64 + 0.001, "corner Z stays outside wall B")
+  t.assert(cres.end_center.y < 0.70, "corner vertical component slides cleanly down crease")
+
+  # 3. Acute 60-degree wedge corner triggers 2-plane pinch crease stop without tunneling or kickback
+  # Wall L: x = 0..2 angled toward +X at (-0.866, 0, -0.5); Wall R mirrored at (0.866, 0, -0.5)
+  wedge = StaticArray[pse.PseTri, 4].zero()
+  wc: U32 = 0
+  # Left plane passes through (0,0,1) with outward normal toward origin: (+0.866, 0, -0.5)
+  push_quad(&wedge[0], &wc, pt_f32(0.0.to_f32, -2.0.to_f32, 1.0.to_f32), pt_f32(-1.0.to_f32, -2.0.to_f32, -0.73205.to_f32), pt_f32(-1.0.to_f32, 4.0.to_f32, -0.73205.to_f32), pt_f32(0.0.to_f32, 4.0.to_f32, 1.0.to_f32))
+  # Right plane passes through (0,0,1) with outward normal toward origin: (-0.866, 0, -0.5)
+  push_quad(&wedge[0], &wc, pt_f32(0.0.to_f32, -2.0.to_f32, 1.0.to_f32), pt_f32(1.0.to_f32, -2.0.to_f32, -0.73205.to_f32), pt_f32(1.0.to_f32, 4.0.to_f32, -0.73205.to_f32), pt_f32(0.0.to_f32, 4.0.to_f32, 1.0.to_f32))
+
+  wres = pse.PseSlideResult.zero()
+  pse.pse_move_capsule_slide(pt_f32(0.05.to_f32, 1.0.to_f32, -0.40.to_f32), r, hc, pt_f32(0.0.to_f32, -0.25.to_f32, 1.50.to_f32), &wedge[0], wc, nil, 0, min_ny, 0.004.to_f32, 8, &wres)
+  t.assert(wres.pinched_corner == 1, "acute 60 deg wedge activates 2-plane pinch crease")
+  t.assert(wres.end_center.z < 1.0 - r.to_f64, "capsule never penetrates acute wedge apex")
+  t.assert(wres.end_center.z >= -0.405, "acute wedge does not kick capsule backward")
+  t.assert(wres.end_center.y < 0.90, "acute wedge still slides vertically along seam")
+end
+
+def test_multilevel_bvh_steep_ceiling_and_escape() -> Void
+  min_ny = m3.osm_cosf(48.0.to_f32 * 0.017453292519943295.to_f32)
+  r = 0.35.to_f32
+  hc = 0.55.to_f32
+
+  # Build a 32-triangle scene (4 boxes = 48 tris -> multi-level BVH) with:
+  # floor deck, steep 60-deg wall quad, thin 0.15m panel, underside ceiling slab, and distant box.
+  tris = StaticArray[pse.PseTri, 52].zero()
+  tc: U32 = 0
+  # Box 0: floor deck y=[-0.5, 0.0]
+  push_box_mesh(&tris[0], &tc, pt_f32(-6.0.to_f32, -0.5.to_f32, -6.0.to_f32), pt_f32(6.0.to_f32, 0.0.to_f32, 6.0.to_f32))
+  # Box 1: underside ceiling slab y=[2.20, 2.50]
+  push_box_mesh(&tris[0], &tc, pt_f32(-3.0.to_f32, 2.20.to_f32, -3.0.to_f32), pt_f32(3.0.to_f32, 2.50.to_f32, 3.0.to_f32))
+  # Box 2: thin 0.15m divider wall x=[4.00, 4.15]
+  push_box_mesh(&tris[0], &tc, pt_f32(4.00.to_f32, 0.0.to_f32, -3.0.to_f32), pt_f32(4.15.to_f32, 3.0.to_f32, 3.0.to_f32))
+  # Box 3: distant anchor block
+  push_box_mesh(&tris[0], &tc, pt_f32(20.0.to_f32, 0.0.to_f32, 20.0.to_f32), pt_f32(22.0.to_f32, 2.0.to_f32, 22.0.to_f32))
+  # Steep 60-deg non-walkable slope quad (normal.y = 0.5 < cos(48 deg) = 0.669131)
+  push_quad(&tris[0], &tc, pt_f32(-6.0.to_f32, 0.0.to_f32, -4.0.to_f32), pt_f32(-2.0.to_f32, 0.0.to_f32, -4.0.to_f32), pt_f32(-2.0.to_f32, 1.73205.to_f32, -5.0.to_f32), pt_f32(-6.0.to_f32, 1.73205.to_f32, -5.0.to_f32))
+  # Add a 2-tri walkable 26.565-deg bank quad
+  push_quad(&tris[0], &tc, pt_f32(0.0.to_f32, 0.0.to_f32, -2.0.to_f32), pt_f32(3.0.to_f32, 0.0.to_f32, -2.0.to_f32), pt_f32(3.0.to_f32, 1.0.to_f32, -4.0.to_f32), pt_f32(0.0.to_f32, 1.0.to_f32, -4.0.to_f32))
+  t.assert(tc == 52, "built 52-triangle composite test mesh")
+
+  nodes = StaticArray[pse.PseBvhNode, 128].zero()
+  nc = pse.pse_bvh_build(&tris[0], tc, &nodes[0], 128)
+  t.assert(nc > 5, "multi-level BVH contains multiple internal nodes")
+
+  # Upward jump hits underside ceiling at y=2.20
+  cres = pse.PseSlideResult.zero()
+  pse.pse_move_capsule_slide(pt_f32(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), r, hc, pt_f32(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), &tris[0], tc, &nodes[0], nc, min_ny, 0.004.to_f32, 6, &cres)
+  t.assert(cres.hit_ceiling == 1, "upward jump hits underside ceiling slab")
+  t.assert(cres.end_center.y + (hc + r).to_f64 <= 2.201, "head stops strictly below ceiling y=2.20")
+
+  # Steep 60-deg slope hit is classified non-walkable in both BVH and linear scans
+  hb = pse.PseSweepHit.zero()
+  hl = pse.PseSweepHit.zero()
+  ok_b = pse.pse_sweep_capsule_tris(pt_f32(-4.0.to_f32, 0.55.to_f32, -3.5.to_f32), pt_f32(-4.0.to_f32, 1.65.to_f32, -3.5.to_f32), r, pt_f32(0.0.to_f32, 0.0.to_f32, -2.0.to_f32), &tris[0], tc, &nodes[0], nc, min_ny, &hb)
+  ok_l = pse.pse_sweep_capsule_tris(pt_f32(-4.0.to_f32, 0.55.to_f32, -3.5.to_f32), pt_f32(-4.0.to_f32, 1.65.to_f32, -3.5.to_f32), r, pt_f32(0.0.to_f32, 0.0.to_f32, -2.0.to_f32), &tris[0], tc, nil, 0, min_ny, &hl)
+  t.assert(ok_b and ok_l, "steep 60-deg wall hit in BVH & linear")
+  t.assert(hb.is_walkable == 0 and hl.is_walkable == 0, "steep 60-deg wall non-walkable")
+  t.assert(approx_f32(hb.fraction, hl.fraction, 0.0005.to_f32), "multi-level BVH matches linear sweep fraction")
+  t.assert(approx_f32(hb.hit_normal.y, 0.5.to_f32, 0.01.to_f32), "steep 60-deg wall normal.y ~= 0.5")
+
+  # Initial overlap with zero delta reports fraction=0, moving strictly away escapes cleanly
+  wall_only = StaticArray[pse.PseTri, 2].zero()
+  woc: U32 = 0
+  push_quad(&wall_only[0], &woc, pt_f32(0.0.to_f32, -2.0.to_f32, -2.0.to_f32), pt_f32(0.0.to_f32, -2.0.to_f32, 2.0.to_f32), pt_f32(0.0.to_f32, 2.0.to_f32, 2.0.to_f32), pt_f32(0.0.to_f32, 2.0.to_f32, -2.0.to_f32))
+  ov_hit = pse.PseSweepHit.zero()
+  t.assert(pse.pse_sweep_capsule_tris(pt_f32(-0.20.to_f32, 0.0.to_f32, 0.0.to_f32), pt_f32(-0.20.to_f32, 1.0.to_f32, 0.0.to_f32), r, pt_f32(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), &wall_only[0], woc, nil, 0, min_ny, &ov_hit), "zero-delta overlap detected")
+  t.assert(ov_hit.hit_initial_overlap == 1 and ov_hit.fraction == 0.0.to_f32, "initial overlap reports fraction 0")
+  t.assert(!pse.pse_sweep_capsule_tris(pt_f32(-0.20.to_f32, 0.0.to_f32, 0.0.to_f32), pt_f32(-0.20.to_f32, 1.0.to_f32, 0.0.to_f32), r, pt_f32(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32), &wall_only[0], woc, nil, 0, min_ny, &ov_hit), "separating sweep escapes initial overlap")
+end

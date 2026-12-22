@@ -1,0 +1,1446 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Hierarchical skeletal rigs, pose cross-fade blending, masked
+# upper-body layers, additive local-space recoil/sway, analytical 2-bone IK with
+# pole vector stability, and named world-space socket extraction in @[nogc] H.
+# Zero heap allocations; ready for standalone --freestanding compilation.
+
+import "math_3d"
+
+const rbi_max_bones: U32 = 64
+const rbi_max_sockets: U32 = 16
+const rbi_socket_name_cap: U32 = 32
+const rbi_bone_name_cap: U32 = 32
+
+const rbi_err_none: I32 = 0
+const rbi_err_null: I32 = -1
+const rbi_err_bone_count: I32 = -2
+const rbi_err_parent_range: I32 = -3
+const rbi_err_self_parent: I32 = -4
+const rbi_err_cycle: I32 = -5
+const rbi_err_not_topo_sorted: I32 = -6
+const rbi_err_invalid_rig: I32 = -7
+const rbi_err_mismatch: I32 = -8
+const rbi_err_non_finite: I32 = -9
+const rbi_err_invalid_chain: I32 = -10
+const rbi_err_degenerate_bone: I32 = -11
+const rbi_err_socket_invalid: I32 = -12
+const rbi_err_socket_full: I32 = -13
+const rbi_err_socket_not_found: I32 = -14
+
+# Matches the 40-byte OsmiumPoseBone layout in skeletal_anim.hln (pos, rot, scale).
+@[repr(C)]
+struct RbiTrs
+  pos: OsmiumVec3
+  rot: OsmiumQuat
+  scale: OsmiumVec3
+end
+
+@[repr(C)]
+struct RbiBone
+  parent_index: I32
+  length: F32
+  rest_local: RbiTrs
+  name: StaticArray[U8, 32]
+  name_len: U8
+  pad: StaticArray[U8, 3]
+end
+
+@[repr(C)]
+struct RbiSocket
+  name: StaticArray[U8, 32]
+  name_len: U8
+  pad0: StaticArray[U8, 3]
+  bone_index: I32
+  local_offset: RbiTrs
+  active: U8
+  pad1: StaticArray[U8, 3]
+end
+
+@[repr(C)]
+struct RbiSkeleton
+  bone_count: U32
+  socket_count: U32
+  valid: U8
+  pad0: StaticArray[U8, 3]
+  last_error: I32
+  bones: StaticArray[RbiBone, 64]
+  inv_bind: StaticArray[OsmiumMat4, 64]
+  sockets: StaticArray[RbiSocket, 16]
+end
+
+@[repr(C)]
+struct RbiPose
+  bone_count: U32
+  pad0: U32
+  locals: StaticArray[RbiTrs, 64]
+end
+
+@[repr(C)]
+struct RbiWorldPose
+  bone_count: U32
+  pad0: U32
+  model_trs: StaticArray[RbiTrs, 64]
+  model_mats: StaticArray[OsmiumMat4, 64]
+  world_tx: StaticArray[OsmiumTransform3D, 64]
+end
+
+@[repr(C)]
+struct RbiMask
+  bone_count: U32
+  pad0: U32
+  weights: StaticArray[F32, 64]
+end
+
+@[repr(C)]
+struct RbiAdditiveLayer
+  bone_count: U32
+  pad0: U32
+  deltas: StaticArray[RbiTrs, 64]
+end
+
+@[repr(C)]
+struct RbiCrossFade
+  elapsed: F32
+  duration: F32
+  active: U8
+  pad0: StaticArray[U8, 3]
+end
+
+static_assert(sizeof[RbiTrs]() == 40, "RbiTrs must match 40-byte OsmiumPoseBone layout")
+
+# ---------------------------------------------------------------------------
+# Internal math and string helpers (zero libc / zero heap)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def rbi_f32_abs(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+@[nogc]
+def rbi_f32_is_finite(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+@[nogc]
+def rbi_v3_is_finite(v: OsmiumVec3) -> Bool
+  rbi_f32_is_finite(v.x) and rbi_f32_is_finite(v.y) and rbi_f32_is_finite(v.z)
+end
+
+@[nogc]
+def rbi_quat_is_finite(q: OsmiumQuat) -> Bool
+  rbi_f32_is_finite(q.x) and rbi_f32_is_finite(q.y) and rbi_f32_is_finite(q.z) and rbi_f32_is_finite(q.w)
+end
+
+@[nogc]
+def rbi_v3_add(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+def rbi_v3_sub(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+def rbi_v3_mul(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+end
+
+@[nogc]
+def rbi_v3_scale(a: OsmiumVec3, s: F32) -> OsmiumVec3
+  OsmiumVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+def rbi_v3_lerp(a: OsmiumVec3, b: OsmiumVec3, t: F32) -> OsmiumVec3
+  OsmiumVec3 {
+    x: a.x + (b.x - a.x) * t,
+    y: a.y + (b.y - a.y) * t,
+    z: a.z + (b.z - a.z) * t
+  }
+end
+
+@[nogc]
+def rbi_v3_len_sq(v: OsmiumVec3) -> F32
+  v.x * v.x + v.y * v.y + v.z * v.z
+end
+
+@[nogc]
+def rbi_v3_len(v: OsmiumVec3) -> F32
+  osm_sqrtf(rbi_v3_len_sq(v))
+end
+
+@[nogc]
+def rbi_quat_identity() -> OsmiumQuat
+  OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+end
+
+@[nogc]
+def rbi_quat_conj(q: OsmiumQuat) -> OsmiumQuat
+  OsmiumQuat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+end
+
+@[nogc]
+def rbi_quat_dot(a: OsmiumQuat, b: OsmiumQuat) -> F32
+  a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+end
+
+@[nogc]
+def rbi_quat_normalize_safe(q: OsmiumQuat) -> OsmiumQuat
+  if !rbi_quat_is_finite(q)
+    return rbi_quat_identity()
+  end
+  len_sq = rbi_quat_dot(q, q)
+  if !rbi_f32_is_finite(len_sq) or len_sq < 0.000000000001.to_f32
+    return rbi_quat_identity()
+  end
+  inv = 1.0.to_f32 / osm_sqrtf(len_sq)
+  OsmiumQuat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+end
+
+# Shortest-arc quaternion SLERP: flips hemisphere when dot < 0 to prevent 180-deg flips.
+@[nogc]
+def rbi_quat_slerp_short(a_in: OsmiumQuat, b_in: OsmiumQuat, t_in: F32) -> OsmiumQuat
+  a = rbi_quat_normalize_safe(a_in)
+  b = rbi_quat_normalize_safe(b_in)
+  t = osm_f32_clamp(t_in, 0.0.to_f32, 1.0.to_f32)
+  if !rbi_f32_is_finite(t) return a end
+  dot = rbi_quat_dot(a, b)
+  if dot < 0.0.to_f32
+    b = OsmiumQuat { x: -b.x, y: -b.y, z: -b.z, w: -b.w }
+    dot = -dot
+  end
+  if dot > 0.9995.to_f32
+    return rbi_quat_normalize_safe(OsmiumQuat {
+      x: a.x + (b.x - a.x) * t,
+      y: a.y + (b.y - a.y) * t,
+      z: a.z + (b.z - a.z) * t,
+      w: a.w + (b.w - a.w) * t
+    })
+  end
+  clamped_dot = osm_f32_clamp(dot, -1.0.to_f32, 1.0.to_f32)
+  theta0 = osm_acosf(clamped_dot)
+  sin_t0 = osm_sinf(theta0)
+  if rbi_f32_abs(sin_t0) < 0.000001.to_f32
+    return a
+  end
+  theta = theta0 * t
+  sin_t = osm_sinf(theta)
+  s0 = osm_cosf(theta) - clamped_dot * (sin_t / sin_t0)
+  s1 = sin_t / sin_t0
+  rbi_quat_normalize_safe(OsmiumQuat {
+    x: a.x * s0 + b.x * s1,
+    y: a.y * s0 + b.y * s1,
+    z: a.z * s0 + b.z * s1,
+    w: a.w * s0 + b.w * s1
+  })
+end
+
+# Shortest-arc quaternion NLERP: fast approximation for high bone-count blends.
+@[nogc]
+def rbi_quat_nlerp_short(a_in: OsmiumQuat, b_in: OsmiumQuat, t_in: F32) -> OsmiumQuat
+  a = rbi_quat_normalize_safe(a_in)
+  b = rbi_quat_normalize_safe(b_in)
+  t = osm_f32_clamp(t_in, 0.0.to_f32, 1.0.to_f32)
+  if !rbi_f32_is_finite(t) return a end
+  dot = rbi_quat_dot(a, b)
+  if dot < 0.0.to_f32
+    b = OsmiumQuat { x: -b.x, y: -b.y, z: -b.z, w: -b.w }
+  end
+  rbi_quat_normalize_safe(OsmiumQuat {
+    x: a.x + (b.x - a.x) * t,
+    y: a.y + (b.y - a.y) * t,
+    z: a.z + (b.z - a.z) * t,
+    w: a.w + (b.w - a.w) * t
+  })
+end
+
+# Shortest-arc rotation taking unit vector u_in onto unit vector v_in.
+@[nogc]
+def rbi_quat_from_to(u_in: OsmiumVec3, v_in: OsmiumVec3) -> OsmiumQuat
+  u_len = rbi_v3_len(u_in)
+  v_len = rbi_v3_len(v_in)
+  if u_len < 0.000001.to_f32 or v_len < 0.000001.to_f32
+    return rbi_quat_identity()
+  end
+  u = rbi_v3_scale(u_in, 1.0.to_f32 / u_len)
+  v = rbi_v3_scale(v_in, 1.0.to_f32 / v_len)
+  d = osm_vec3_dot(u, v)
+  if d > 0.999999.to_f32
+    return rbi_quat_identity()
+  end
+  if d < -0.999999.to_f32
+    axis = osm_vec3_cross(OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }, u)
+    if rbi_v3_len_sq(axis) < 0.000001.to_f32
+      axis = osm_vec3_cross(OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 1.0.to_f32 }, u)
+    end
+    axis_len = rbi_v3_len(axis)
+    if axis_len < 0.000001.to_f32
+      return rbi_quat_identity()
+    end
+    inv_a = 1.0.to_f32 / axis_len
+    return OsmiumQuat { x: axis.x * inv_a, y: axis.y * inv_a, z: axis.z * inv_a, w: 0.0.to_f32 }
+  end
+  c = osm_vec3_cross(u, v)
+  rbi_quat_normalize_safe(OsmiumQuat { x: c.x, y: c.y, z: c.z, w: 1.0.to_f32 + d })
+end
+
+@[nogc]
+def rbi_any_perp(dir: OsmiumVec3) -> OsmiumVec3
+  ref_axis = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  if rbi_f32_abs(dir.y) > 0.9.to_f32
+    ref_axis = OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  end
+  osm_vec3_normalize(osm_vec3_cross(dir, ref_axis), OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 1.0.to_f32 })
+end
+
+@[nogc]
+def rbi_trs_identity() -> RbiTrs
+  RbiTrs {
+    pos: OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 },
+    rot: rbi_quat_identity(),
+    scale: OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+  }
+end
+
+@[nogc]
+def rbi_trs_compose(parent: RbiTrs, local_t: RbiTrs) -> RbiTrs
+  scaled_p = rbi_v3_mul(local_t.pos, parent.scale)
+  rot_p = osm_quat_rotate_vec3(parent.rot, scaled_p)
+  RbiTrs {
+    pos: rbi_v3_add(parent.pos, rot_p),
+    rot: rbi_quat_normalize_safe(osm_quat_mul(parent.rot, local_t.rot)),
+    scale: rbi_v3_mul(parent.scale, local_t.scale)
+  }
+end
+
+@[nogc]
+def rbi_world_tx_compose(parent: OsmiumTransform3D, local_t: RbiTrs) -> OsmiumTransform3D
+  scaled_p = rbi_v3_mul(local_t.pos, parent.scale)
+  rot_p = osm_quat_rotate_vec3(parent.rotation, scaled_p)
+  OsmiumTransform3D {
+    world_position: OsmiumVec3d {
+      x: parent.world_position.x + rot_p.x.to_f64,
+      y: parent.world_position.y + rot_p.y.to_f64,
+      z: parent.world_position.z + rot_p.z.to_f64
+    },
+    rotation: rbi_quat_normalize_safe(osm_quat_mul(parent.rotation, local_t.rot)),
+    scale: rbi_v3_mul(parent.scale, local_t.scale),
+    pad0: 0.0.to_f32
+  }
+end
+
+@[nogc]
+def rbi_identity_world_tx() -> OsmiumTransform3D
+  OsmiumTransform3D {
+    world_position: OsmiumVec3d { x: 0.0, y: 0.0, z: 0.0 },
+    rotation: rbi_quat_identity(),
+    scale: OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 },
+    pad0: 0.0.to_f32
+  }
+end
+
+@[nogc]
+def rbi_safe_scale(s: OsmiumVec3) -> OsmiumVec3
+  if rbi_f32_abs(s.x) < 0.000001.to_f32 and rbi_f32_abs(s.y) < 0.000001.to_f32 and rbi_f32_abs(s.z) < 0.000001.to_f32
+    return OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+  end
+  s
+end
+
+@[nogc]
+def rbi_cstr_len(s: Ptr[U8], max_len: U32) -> U32
+  i: U32 = 0
+  while i < max_len
+    if s[i.to_usize] == 0
+      return i
+    end
+    i += 1
+  end
+  max_len
+end
+
+@[nogc]
+def rbi_name_eq(stored: Ptr[U8], stored_len: U8, query: Ptr[U8], query_len: U32) -> Bool
+  if stored_len.to_u32 != query_len return false end
+  i: U32 = 0
+  while i < query_len
+    if stored[i.to_usize] != query[i.to_usize] return false end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def rbi_copy_name(dst: Ptr[U8], dst_cap: U32, src: Ptr[U8], src_len: U32) -> U8
+  n = src_len
+  if n >= dst_cap n = dst_cap - 1 end
+  i: U32 = 0
+  while i < n
+    dst[i.to_usize] = src[i.to_usize]
+    i += 1
+  end
+  dst[n.to_usize] = 0
+  n.to_u8
+end
+
+# ---------------------------------------------------------------------------
+# Skeleton construction, topological validation & cycle guard
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_rbi_skeleton_init")]
+def rbi_skeleton_init(skel_opt: Ptr[RbiSkeleton]?) -> Void
+  if skel_opt == nil return end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  skel.bone_count = 0
+  skel.socket_count = 0
+  skel.valid = 0
+  skel.last_error = rbi_err_bone_count
+  i: U32 = 0
+  while i < rbi_max_bones
+    iu = i.to_usize
+    skel.bones[iu] = RbiBone.zero()
+    skel.bones[iu].parent_index = -1
+    skel.bones[iu].rest_local = rbi_trs_identity()
+    osm_mat4_identity(&skel.inv_bind[iu])
+    i += 1
+  end
+  si: U32 = 0
+  while si < rbi_max_sockets
+    skel.sockets[si.to_usize] = RbiSocket.zero()
+    skel.sockets[si.to_usize].bone_index = -1
+    skel.sockets[si.to_usize].local_offset = rbi_trs_identity()
+    si += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_rbi_skeleton_add_bone")]
+def rbi_skeleton_add_bone(
+  skel_opt: Ptr[RbiSkeleton]?,
+  parent_index: I32,
+  rest_local: RbiTrs,
+  length: F32,
+  name_opt: Ptr[U8]?
+) -> I32
+  if skel_opt == nil return rbi_err_null end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  if skel.bone_count >= rbi_max_bones return rbi_err_bone_count end
+  idx = skel.bone_count
+  iu = idx.to_usize
+  b = RbiBone.zero()
+  b.parent_index = parent_index
+  b.length = length
+  b.rest_local = RbiTrs {
+    pos: rest_local.pos,
+    rot: rbi_quat_normalize_safe(rest_local.rot),
+    scale: rbi_safe_scale(rest_local.scale)
+  }
+  if name_opt != nil
+    nm: Ptr[U8] = name_opt
+    nlen = rbi_cstr_len(nm, rbi_bone_name_cap - 1)
+    b.name_len = rbi_copy_name(&b.name[0], rbi_bone_name_cap, nm, nlen)
+  end
+  skel.bones[iu] = b
+  osm_mat4_identity(&skel.inv_bind[iu])
+  skel.bone_count = idx + 1
+  skel.valid = 0
+  idx.to_i32
+end
+
+# Loads OsmiumBoneDesc records (from skeletal_anim.hln / .omesh) into an RbiSkeleton.
+@[nogc]
+@[export("osmium_h_rbi_skeleton_from_osm_descs")]
+def rbi_skeleton_from_osm_descs(
+  skel_opt: Ptr[RbiSkeleton]?,
+  descs_opt: Ptr[OsmiumBoneDesc]?,
+  count: U32
+) -> I32
+  if skel_opt == nil or descs_opt == nil return rbi_err_null end
+  if count == 0 or count > rbi_max_bones return rbi_err_bone_count end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  descs: Ptr[OsmiumBoneDesc] = descs_opt
+  rbi_skeleton_init(skel)
+  i: U32 = 0
+  while i < count
+    d = descs[i.to_usize]
+    rest = RbiTrs {
+      pos: d.rest_pos,
+      rot: rbi_quat_normalize_safe(d.rest_rot),
+      scale: rbi_safe_scale(d.rest_scale)
+    }
+    res = rbi_skeleton_add_bone(skel, d.parent_index, rest, d.length, nil)
+    if res < 0 return res end
+    i += 1
+  end
+  rbi_validate_skeleton(skel)
+end
+
+# Validates bone count, parent bounds, self-parenting, cycles, and topological ordering
+# (parent_index < bone_index for single-pass FK compatibility with skeletal_anim.hln).
+@[nogc]
+@[export("osmium_h_rbi_validate_skeleton")]
+def rbi_validate_skeleton(skel_opt: Ptr[RbiSkeleton]?) -> I32
+  if skel_opt == nil return rbi_err_null end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  skel.valid = 0
+
+  bc = skel.bone_count
+  if bc == 0 or bc > rbi_max_bones
+    skel.last_error = rbi_err_bone_count
+    return rbi_err_bone_count
+  end
+
+  # Pass 1: range, self-parent, and finite rest transform checks.
+  i: U32 = 0
+  while i < bc
+    b = &skel.bones[i.to_usize]
+    if b.parent_index < -1 or b.parent_index >= bc.to_i32
+      skel.last_error = rbi_err_parent_range
+      return rbi_err_parent_range
+    end
+    if b.parent_index == i.to_i32
+      skel.last_error = rbi_err_self_parent
+      return rbi_err_self_parent
+    end
+    if !rbi_v3_is_finite(b.rest_local.pos) or !rbi_quat_is_finite(b.rest_local.rot) or !rbi_v3_is_finite(b.rest_local.scale)
+      skel.last_error = rbi_err_non_finite
+      return rbi_err_non_finite
+    end
+    i += 1
+  end
+
+  # Pass 2: explicit cycle detection (checked before ordering so cycles always report rbi_err_cycle).
+  # state: 0 = unvisited, 1 = on current ancestor walk, 2 = verified acyclic.
+  state = StaticArray[U8, 64].zero()
+  i = 0
+  while i < bc
+    if state[i.to_usize] == 0
+      cur = i.to_i32
+      steps: U32 = 0
+      while cur >= 0
+        cu = cur.to_usize
+        st = state[cu]
+        if st == 2
+          break
+        end
+        if st == 1 or steps > bc
+          skel.last_error = rbi_err_cycle
+          return rbi_err_cycle
+        end
+        state[cu] = 1
+        cur = skel.bones[cu].parent_index
+        steps += 1
+      end
+      # Mark walked chain as verified acyclic.
+      cur = i.to_i32
+      steps = 0
+      while cur >= 0 and steps <= bc
+        cu = cur.to_usize
+        if state[cu] != 1 break end
+        state[cu] = 2
+        cur = skel.bones[cu].parent_index
+        steps += 1
+      end
+    end
+    i += 1
+  end
+
+  # Pass 3: strict topological order (parent_index < bone_index) for single-pass FK.
+  i = 0
+  while i < bc
+    p = skel.bones[i.to_usize].parent_index
+    if p >= 0 and p >= i.to_i32
+      skel.last_error = rbi_err_not_topo_sorted
+      return rbi_err_not_topo_sorted
+    end
+    i += 1
+  end
+
+  skel.valid = 1
+  skel.last_error = rbi_err_none
+  rbi_err_none
+end
+
+@[nogc]
+@[export("osmium_h_rbi_pose_set_rest")]
+def rbi_pose_set_rest(skel_opt: Ptr[RbiSkeleton]?, out_pose_opt: Ptr[RbiPose]?) -> I32
+  if skel_opt == nil or out_pose_opt == nil return rbi_err_null end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  out_pose: Ptr[RbiPose] = out_pose_opt
+  bc = skel.bone_count
+  if bc == 0 or bc > rbi_max_bones return rbi_err_bone_count end
+  out_pose.bone_count = bc
+  out_pose.pad0 = 0
+  i: U32 = 0
+  while i < bc
+    iu = i.to_usize
+    out_pose.locals[iu] = skel.bones[iu].rest_local
+    i += 1
+  end
+  rbi_err_none
+end
+
+@[nogc]
+@[export("osmium_h_rbi_mask_init")]
+def rbi_mask_init(mask_opt: Ptr[RbiMask]?, bone_count: U32, fill_weight: F32) -> I32
+  if mask_opt == nil return rbi_err_null end
+  if bone_count == 0 or bone_count > rbi_max_bones return rbi_err_bone_count end
+  mask: Ptr[RbiMask] = mask_opt
+  w = osm_f32_clamp(fill_weight, 0.0.to_f32, 1.0.to_f32)
+  if !rbi_f32_is_finite(w) w = 0.0.to_f32 end
+  mask.bone_count = bone_count
+  mask.pad0 = 0
+  i: U32 = 0
+  while i < rbi_max_bones
+    if i < bone_count
+      mask.weights[i.to_usize] = w
+    else
+      mask.weights[i.to_usize] = 0.0.to_f32
+    end
+    i += 1
+  end
+  rbi_err_none
+end
+
+# Assigns mask weight to root_bone and every descendant in a validated topologically sorted rig.
+@[nogc]
+@[export("osmium_h_rbi_mask_set_subtree")]
+def rbi_mask_set_subtree(
+  skel_opt: Ptr[RbiSkeleton]?,
+  root_bone: U32,
+  weight: F32,
+  mask_opt: Ptr[RbiMask]?
+) -> I32
+  if skel_opt == nil or mask_opt == nil return rbi_err_null end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  mask: Ptr[RbiMask] = mask_opt
+  if skel.valid == 0 return rbi_err_invalid_rig end
+  if root_bone >= skel.bone_count return rbi_err_parent_range end
+  if mask.bone_count != skel.bone_count return rbi_err_mismatch end
+  w = osm_f32_clamp(weight, 0.0.to_f32, 1.0.to_f32)
+  if !rbi_f32_is_finite(w) return rbi_err_non_finite end
+
+  in_sub = StaticArray[U8, 64].zero()
+  in_sub[root_bone.to_usize] = 1
+  mask.weights[root_bone.to_usize] = w
+
+  i = root_bone + 1
+  while i < skel.bone_count
+    p = skel.bones[i.to_usize].parent_index
+    if p >= 0 and p.to_u32 < i and in_sub[p.to_usize] != 0
+      in_sub[i.to_usize] = 1
+      mask.weights[i.to_usize] = w
+    end
+    i += 1
+  end
+  rbi_err_none
+end
+
+@[nogc]
+@[export("osmium_h_rbi_additive_init_identity")]
+def rbi_additive_init_identity(layer_opt: Ptr[RbiAdditiveLayer]?, bone_count: U32) -> I32
+  if layer_opt == nil return rbi_err_null end
+  if bone_count == 0 or bone_count > rbi_max_bones return rbi_err_bone_count end
+  layer: Ptr[RbiAdditiveLayer] = layer_opt
+  layer.bone_count = bone_count
+  layer.pad0 = 0
+  id = rbi_trs_identity()
+  i: U32 = 0
+  while i < bone_count
+    layer.deltas[i.to_usize] = id
+    i += 1
+  end
+  rbi_err_none
+end
+
+# Extracts local-space additive delta: target = base (+) delta.
+@[nogc]
+@[export("osmium_h_rbi_additive_extract")]
+def rbi_additive_extract(
+  base_opt: Ptr[RbiPose]?,
+  target_opt: Ptr[RbiPose]?,
+  out_layer_opt: Ptr[RbiAdditiveLayer]?
+) -> I32
+  if base_opt == nil or target_opt == nil or out_layer_opt == nil return rbi_err_null end
+  base: Ptr[RbiPose] = base_opt
+  target: Ptr[RbiPose] = target_opt
+  out_layer: Ptr[RbiAdditiveLayer] = out_layer_opt
+  bc = base.bone_count
+  if bc == 0 or bc > rbi_max_bones return rbi_err_bone_count end
+  if target.bone_count != bc return rbi_err_mismatch end
+
+  out_layer.bone_count = bc
+  out_layer.pad0 = 0
+  i: U32 = 0
+  while i < bc
+    iu = i.to_usize
+    b = base.locals[iu]
+    tg = target.locals[iu]
+    b_rot = rbi_quat_normalize_safe(b.rot)
+    t_rot = rbi_quat_normalize_safe(tg.rot)
+    sx: F32 = 1.0.to_f32
+    sy: F32 = 1.0.to_f32
+    sz: F32 = 1.0.to_f32
+    if rbi_f32_abs(b.scale.x) > 0.000001.to_f32 sx = tg.scale.x / b.scale.x end
+    if rbi_f32_abs(b.scale.y) > 0.000001.to_f32 sy = tg.scale.y / b.scale.y end
+    if rbi_f32_abs(b.scale.z) > 0.000001.to_f32 sz = tg.scale.z / b.scale.z end
+    out_layer.deltas[iu] = RbiTrs {
+      pos: rbi_v3_sub(tg.pos, b.pos),
+      rot: rbi_quat_normalize_safe(osm_quat_mul(rbi_quat_conj(b_rot), t_rot)),
+      scale: OsmiumVec3 { x: sx, y: sy, z: sz }
+    }
+    i += 1
+  end
+  rbi_err_none
+end
+
+# ---------------------------------------------------------------------------
+# Forward kinematics & skin palette helper
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_rbi_eval_fk")]
+def rbi_eval_fk(
+  skel_opt: Ptr[RbiSkeleton]?,
+  pose_opt: Ptr[RbiPose]?,
+  root_tx_opt: Ptr[OsmiumTransform3D]?,
+  out_world_opt: Ptr[RbiWorldPose]?
+) -> I32
+  if skel_opt == nil or pose_opt == nil or out_world_opt == nil return rbi_err_null end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  pose: Ptr[RbiPose] = pose_opt
+  out_world: Ptr[RbiWorldPose] = out_world_opt
+
+  if skel.valid == 0 return rbi_err_invalid_rig end
+  bc = skel.bone_count
+  if bc == 0 or bc > rbi_max_bones return rbi_err_bone_count end
+  if pose.bone_count != bc return rbi_err_mismatch end
+
+  root_tx = rbi_identity_world_tx()
+  if root_tx_opt != nil
+    rtp: Ptr[OsmiumTransform3D] = root_tx_opt
+    root_tx = rtp.*
+    root_tx.rotation = rbi_quat_normalize_safe(root_tx.rotation)
+    root_tx.scale = rbi_safe_scale(root_tx.scale)
+  end
+
+  out_world.bone_count = bc
+  out_world.pad0 = 0
+
+  local_m = OsmiumMat4.zero()
+  i: U32 = 0
+  while i < bc
+    iu = i.to_usize
+    raw_loc = pose.locals[iu]
+    loc = RbiTrs {
+      pos: raw_loc.pos,
+      rot: rbi_quat_normalize_safe(raw_loc.rot),
+      scale: rbi_safe_scale(raw_loc.scale)
+    }
+    osm_mat4_trs(loc.pos, loc.rot, loc.scale, &local_m)
+    p = skel.bones[iu].parent_index
+    if p >= 0 and p.to_u32 < i
+      pu = p.to_usize
+      out_world.model_trs[iu] = rbi_trs_compose(out_world.model_trs[pu], loc)
+      osm_mat4_mul(&out_world.model_mats[pu], &local_m, &out_world.model_mats[iu])
+      out_world.world_tx[iu] = rbi_world_tx_compose(out_world.world_tx[pu], loc)
+    else
+      out_world.model_trs[iu] = loc
+      out_world.model_mats[iu] = local_m
+      out_world.world_tx[iu] = rbi_world_tx_compose(root_tx, loc)
+    end
+    i += 1
+  end
+  rbi_err_none
+end
+
+@[nogc]
+@[export("osmium_h_rbi_eval_skin_mats")]
+def rbi_eval_skin_mats(
+  skel_opt: Ptr[RbiSkeleton]?,
+  world_opt: Ptr[RbiWorldPose]?,
+  out_skin_opt: Ptr[OsmiumMat4]?,
+  max_bones: U32
+) -> I32
+  if skel_opt == nil or world_opt == nil or out_skin_opt == nil return rbi_err_null end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  world: Ptr[RbiWorldPose] = world_opt
+  out_skin: Ptr[OsmiumMat4] = out_skin_opt
+  if skel.valid == 0 return rbi_err_invalid_rig end
+  if world.bone_count != skel.bone_count return rbi_err_mismatch end
+  if max_bones < skel.bone_count return rbi_err_bone_count end
+
+  i: U32 = 0
+  while i < skel.bone_count
+    iu = i.to_usize
+    osm_mat4_mul(&world.model_mats[iu], &skel.inv_bind[iu], &out_skin[iu])
+    i += 1
+  end
+  rbi_err_none
+end
+
+# Computes model-space TRS for a single bone by walking ancestors (no large stack buffer).
+@[nogc]
+def rbi_eval_bone_model_trs(skel: Ptr[RbiSkeleton], pose: Ptr[RbiPose], bone_index: U32, out_trs: Ptr[RbiTrs]) -> I32
+  if bone_index >= skel.bone_count return rbi_err_invalid_chain end
+  chain = StaticArray[U8, 64].zero()
+  depth: U32 = 0
+  cur = bone_index.to_i32
+  while cur >= 0
+    if depth >= rbi_max_bones return rbi_err_cycle end
+    chain[depth.to_usize] = cur.to_u8
+    depth += 1
+    cur = skel.bones[cur.to_usize].parent_index
+  end
+  acc = rbi_trs_identity()
+  step: U32 = depth
+  while step > 0
+    step -= 1
+    bi = chain[step.to_usize].to_usize
+    raw = pose.locals[bi]
+    loc = RbiTrs {
+      pos: raw.pos,
+      rot: rbi_quat_normalize_safe(raw.rot),
+      scale: rbi_safe_scale(raw.scale)
+    }
+    acc = rbi_trs_compose(acc, loc)
+  end
+  out_trs.* = acc
+  rbi_err_none
+end
+
+# ---------------------------------------------------------------------------
+# Clip cross-fade blending, masked upper-body blending, and additive layers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_rbi_crossfade_start")]
+def rbi_crossfade_start(cf_opt: Ptr[RbiCrossFade]?, duration_sec: F32) -> Void
+  if cf_opt == nil return end
+  cf: Ptr[RbiCrossFade] = cf_opt
+  cf.elapsed = 0.0.to_f32
+  if duration_sec > 0.00001.to_f32 and rbi_f32_is_finite(duration_sec)
+    cf.duration = duration_sec
+    cf.active = 1
+  else
+    cf.duration = 0.0.to_f32
+    cf.active = 0
+  end
+end
+
+@[nogc]
+@[export("osmium_h_rbi_crossfade_step")]
+def rbi_crossfade_step(cf_opt: Ptr[RbiCrossFade]?, dt: F32) -> F32
+  if cf_opt == nil return 1.0.to_f32 end
+  cf: Ptr[RbiCrossFade] = cf_opt
+  if cf.active == 0 or cf.duration <= 0.00001.to_f32
+    cf.active = 0
+    return 1.0.to_f32
+  end
+  if dt > 0.0.to_f32 and rbi_f32_is_finite(dt)
+    cf.elapsed = cf.elapsed + dt
+  end
+  w = osm_f32_clamp(cf.elapsed / cf.duration, 0.0.to_f32, 1.0.to_f32)
+  if w >= 1.0.to_f32
+    cf.active = 0
+    return 1.0.to_f32
+  end
+  w
+end
+
+@[nogc]
+@[export("osmium_h_rbi_blend_poses")]
+def rbi_blend_poses(
+  pose_a_opt: Ptr[RbiPose]?,
+  pose_b_opt: Ptr[RbiPose]?,
+  weight_in: F32,
+  out_pose_opt: Ptr[RbiPose]?
+) -> I32
+  if pose_a_opt == nil or pose_b_opt == nil or out_pose_opt == nil return rbi_err_null end
+  pose_a: Ptr[RbiPose] = pose_a_opt
+  pose_b: Ptr[RbiPose] = pose_b_opt
+  out_pose: Ptr[RbiPose] = out_pose_opt
+  bc = pose_a.bone_count
+  if bc == 0 or bc > rbi_max_bones return rbi_err_bone_count end
+  if pose_b.bone_count != bc return rbi_err_mismatch end
+  if !rbi_f32_is_finite(weight_in) return rbi_err_non_finite end
+
+  w = osm_f32_clamp(weight_in, 0.0.to_f32, 1.0.to_f32)
+  out_pose.bone_count = bc
+  out_pose.pad0 = 0
+
+  i: U32 = 0
+  while i < bc
+    iu = i.to_usize
+    a = pose_a.locals[iu]
+    b = pose_b.locals[iu]
+    if w <= 0.0.to_f32
+      out_pose.locals[iu] = a
+    elsif w >= 1.0.to_f32
+      out_pose.locals[iu] = b
+    else
+      out_pose.locals[iu] = RbiTrs {
+        pos: rbi_v3_lerp(a.pos, b.pos, w),
+        rot: rbi_quat_slerp_short(a.rot, b.rot, w),
+        scale: rbi_v3_lerp(a.scale, b.scale, w)
+      }
+    end
+    i += 1
+  end
+  rbi_err_none
+end
+
+@[nogc]
+@[export("osmium_h_rbi_blend_poses_nlerp")]
+def rbi_blend_poses_nlerp(
+  pose_a_opt: Ptr[RbiPose]?,
+  pose_b_opt: Ptr[RbiPose]?,
+  weight_in: F32,
+  out_pose_opt: Ptr[RbiPose]?
+) -> I32
+  if pose_a_opt == nil or pose_b_opt == nil or out_pose_opt == nil return rbi_err_null end
+  pose_a: Ptr[RbiPose] = pose_a_opt
+  pose_b: Ptr[RbiPose] = pose_b_opt
+  out_pose: Ptr[RbiPose] = out_pose_opt
+  bc = pose_a.bone_count
+  if bc == 0 or bc > rbi_max_bones return rbi_err_bone_count end
+  if pose_b.bone_count != bc return rbi_err_mismatch end
+  if !rbi_f32_is_finite(weight_in) return rbi_err_non_finite end
+
+  w = osm_f32_clamp(weight_in, 0.0.to_f32, 1.0.to_f32)
+  out_pose.bone_count = bc
+  out_pose.pad0 = 0
+
+  i: U32 = 0
+  while i < bc
+    iu = i.to_usize
+    a = pose_a.locals[iu]
+    b = pose_b.locals[iu]
+    if w <= 0.0.to_f32
+      out_pose.locals[iu] = a
+    elsif w >= 1.0.to_f32
+      out_pose.locals[iu] = b
+    else
+      out_pose.locals[iu] = RbiTrs {
+        pos: rbi_v3_lerp(a.pos, b.pos, w),
+        rot: rbi_quat_nlerp_short(a.rot, b.rot, w),
+        scale: rbi_v3_lerp(a.scale, b.scale, w)
+      }
+    end
+    i += 1
+  end
+  rbi_err_none
+end
+
+# Per-bone masked blend so lower-body locomotion stays isolated while upper-body clips blend.
+@[nogc]
+@[export("osmium_h_rbi_apply_masked_upper_body")]
+def rbi_apply_masked_upper_body(
+  base_opt: Ptr[RbiPose]?,
+  upper_opt: Ptr[RbiPose]?,
+  mask_opt: Ptr[RbiMask]?,
+  global_weight_in: F32,
+  out_pose_opt: Ptr[RbiPose]?
+) -> I32
+  if base_opt == nil or upper_opt == nil or mask_opt == nil or out_pose_opt == nil
+    return rbi_err_null
+  end
+  base: Ptr[RbiPose] = base_opt
+  upper: Ptr[RbiPose] = upper_opt
+  mask: Ptr[RbiMask] = mask_opt
+  out_pose: Ptr[RbiPose] = out_pose_opt
+  bc = base.bone_count
+  if bc == 0 or bc > rbi_max_bones return rbi_err_bone_count end
+  if upper.bone_count != bc or mask.bone_count != bc return rbi_err_mismatch end
+  if !rbi_f32_is_finite(global_weight_in) return rbi_err_non_finite end
+
+  gw = osm_f32_clamp(global_weight_in, 0.0.to_f32, 1.0.to_f32)
+  out_pose.bone_count = bc
+  out_pose.pad0 = 0
+
+  i: U32 = 0
+  while i < bc
+    iu = i.to_usize
+    mw = mask.weights[iu]
+    if !rbi_f32_is_finite(mw) mw = 0.0.to_f32 end
+    w = osm_f32_clamp(mw, 0.0.to_f32, 1.0.to_f32) * gw
+    a = base.locals[iu]
+    b = upper.locals[iu]
+    if w <= 0.0.to_f32
+      out_pose.locals[iu] = a
+    elsif w >= 1.0.to_f32
+      out_pose.locals[iu] = b
+    else
+      out_pose.locals[iu] = RbiTrs {
+        pos: rbi_v3_lerp(a.pos, b.pos, w),
+        rot: rbi_quat_slerp_short(a.rot, b.rot, w),
+        scale: rbi_v3_lerp(a.scale, b.scale, w)
+      }
+    end
+    i += 1
+  end
+  rbi_err_none
+end
+
+# Applies an additive recoil/sway delta in local bone space (safe in-place when pose == out_pose).
+@[nogc]
+@[export("osmium_h_rbi_apply_additive_layer")]
+def rbi_apply_additive_layer(
+  pose_opt: Ptr[RbiPose]?,
+  layer_opt: Ptr[RbiAdditiveLayer]?,
+  weight_in: F32,
+  out_pose_opt: Ptr[RbiPose]?
+) -> I32
+  if pose_opt == nil or layer_opt == nil or out_pose_opt == nil return rbi_err_null end
+  pose: Ptr[RbiPose] = pose_opt
+  layer: Ptr[RbiAdditiveLayer] = layer_opt
+  out_pose: Ptr[RbiPose] = out_pose_opt
+  bc = pose.bone_count
+  if bc == 0 or bc > rbi_max_bones return rbi_err_bone_count end
+  if layer.bone_count != bc return rbi_err_mismatch end
+  if !rbi_f32_is_finite(weight_in) return rbi_err_non_finite end
+
+  w = osm_f32_clamp(weight_in, 0.0.to_f32, 1.0.to_f32)
+  out_pose.bone_count = bc
+  out_pose.pad0 = 0
+  id_q = rbi_quat_identity()
+
+  i: U32 = 0
+  while i < bc
+    iu = i.to_usize
+    src = pose.locals[iu]
+    if w <= 0.0.to_f32
+      out_pose.locals[iu] = src
+    else
+      d = layer.deltas[iu]
+      w_rot = rbi_quat_slerp_short(id_q, d.rot, w)
+      out_pose.locals[iu] = RbiTrs {
+        pos: rbi_v3_add(src.pos, rbi_v3_scale(d.pos, w)),
+        rot: rbi_quat_normalize_safe(osm_quat_mul(rbi_quat_normalize_safe(src.rot), w_rot)),
+        scale: OsmiumVec3 {
+          x: src.scale.x * (1.0.to_f32 + (d.scale.x - 1.0.to_f32) * w),
+          y: src.scale.y * (1.0.to_f32 + (d.scale.y - 1.0.to_f32) * w),
+          z: src.scale.z * (1.0.to_f32 + (d.scale.z - 1.0.to_f32) * w)
+        }
+      }
+    end
+    i += 1
+  end
+  rbi_err_none
+end
+
+@[nogc]
+@[export("osmium_h_rbi_apply_additive_layer_masked")]
+def rbi_apply_additive_layer_masked(
+  pose_opt: Ptr[RbiPose]?,
+  layer_opt: Ptr[RbiAdditiveLayer]?,
+  mask_opt: Ptr[RbiMask]?,
+  global_weight_in: F32,
+  out_pose_opt: Ptr[RbiPose]?
+) -> I32
+  if pose_opt == nil or layer_opt == nil or mask_opt == nil or out_pose_opt == nil
+    return rbi_err_null
+  end
+  pose: Ptr[RbiPose] = pose_opt
+  layer: Ptr[RbiAdditiveLayer] = layer_opt
+  mask: Ptr[RbiMask] = mask_opt
+  out_pose: Ptr[RbiPose] = out_pose_opt
+  bc = pose.bone_count
+  if bc == 0 or bc > rbi_max_bones return rbi_err_bone_count end
+  if layer.bone_count != bc or mask.bone_count != bc return rbi_err_mismatch end
+  if !rbi_f32_is_finite(global_weight_in) return rbi_err_non_finite end
+
+  gw = osm_f32_clamp(global_weight_in, 0.0.to_f32, 1.0.to_f32)
+  out_pose.bone_count = bc
+  out_pose.pad0 = 0
+  id_q = rbi_quat_identity()
+
+  i: U32 = 0
+  while i < bc
+    iu = i.to_usize
+    src = pose.locals[iu]
+    mw = mask.weights[iu]
+    if !rbi_f32_is_finite(mw) mw = 0.0.to_f32 end
+    w = osm_f32_clamp(mw, 0.0.to_f32, 1.0.to_f32) * gw
+    if w <= 0.0.to_f32
+      out_pose.locals[iu] = src
+    else
+      d = layer.deltas[iu]
+      w_rot = rbi_quat_slerp_short(id_q, d.rot, w)
+      out_pose.locals[iu] = RbiTrs {
+        pos: rbi_v3_add(src.pos, rbi_v3_scale(d.pos, w)),
+        rot: rbi_quat_normalize_safe(osm_quat_mul(rbi_quat_normalize_safe(src.rot), w_rot)),
+        scale: OsmiumVec3 {
+          x: src.scale.x * (1.0.to_f32 + (d.scale.x - 1.0.to_f32) * w),
+          y: src.scale.y * (1.0.to_f32 + (d.scale.y - 1.0.to_f32) * w),
+          z: src.scale.z * (1.0.to_f32 + (d.scale.z - 1.0.to_f32) * w)
+        }
+      }
+    end
+    i += 1
+  end
+  rbi_err_none
+end
+
+# ---------------------------------------------------------------------------
+# Analytical 2-bone IK solver with pole vector & elbow-flip stability
+# ---------------------------------------------------------------------------
+
+# Solves root_bone -> mid_bone -> end_bone in model space so end_bone reaches target_model
+# with mid_bone oriented toward pole_model. Assumes uniform bone scales along the limb chain.
+@[nogc]
+@[export("osmium_h_rbi_solve_two_bone_ik")]
+def rbi_solve_two_bone_ik(
+  skel_opt: Ptr[RbiSkeleton]?,
+  root_bone: U32,
+  mid_bone: U32,
+  end_bone: U32,
+  target_model: OsmiumVec3,
+  pole_model: OsmiumVec3,
+  weight_in: F32,
+  pose_opt: Ptr[RbiPose]?
+) -> I32
+  if skel_opt == nil or pose_opt == nil return rbi_err_null end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  pose: Ptr[RbiPose] = pose_opt
+  if skel.valid == 0 return rbi_err_invalid_rig end
+  bc = skel.bone_count
+  if pose.bone_count != bc return rbi_err_mismatch end
+  if root_bone >= bc or mid_bone >= bc or end_bone >= bc return rbi_err_invalid_chain end
+  if root_bone == mid_bone or mid_bone == end_bone or root_bone == end_bone return rbi_err_invalid_chain end
+  if skel.bones[mid_bone.to_usize].parent_index != root_bone.to_i32 return rbi_err_invalid_chain end
+  if skel.bones[end_bone.to_usize].parent_index != mid_bone.to_i32 return rbi_err_invalid_chain end
+  if !rbi_v3_is_finite(target_model) or !rbi_v3_is_finite(pole_model) or !rbi_f32_is_finite(weight_in)
+    return rbi_err_non_finite
+  end
+
+  w = osm_f32_clamp(weight_in, 0.0.to_f32, 1.0.to_f32)
+  if w <= 0.0.to_f32 return rbi_err_none end
+
+  ru = root_bone.to_usize
+  mu = mid_bone.to_usize
+  eu = end_bone.to_usize
+
+  m_parent = rbi_trs_identity()
+  p_root = skel.bones[ru].parent_index
+  if p_root >= 0
+    pr_err = rbi_eval_bone_model_trs(skel, pose, p_root.to_u32, &m_parent)
+    if pr_err != rbi_err_none return pr_err end
+  end
+
+  loc_a = RbiTrs {
+    pos: pose.locals[ru].pos,
+    rot: rbi_quat_normalize_safe(pose.locals[ru].rot),
+    scale: rbi_safe_scale(pose.locals[ru].scale)
+  }
+  loc_b = RbiTrs {
+    pos: pose.locals[mu].pos,
+    rot: rbi_quat_normalize_safe(pose.locals[mu].rot),
+    scale: rbi_safe_scale(pose.locals[mu].scale)
+  }
+  loc_c = RbiTrs {
+    pos: pose.locals[eu].pos,
+    rot: rbi_quat_normalize_safe(pose.locals[eu].rot),
+    scale: rbi_safe_scale(pose.locals[eu].scale)
+  }
+
+  m_a = rbi_trs_compose(m_parent, loc_a)
+  m_b = rbi_trs_compose(m_a, loc_b)
+  m_c = rbi_trs_compose(m_b, loc_c)
+
+  ab_cur = rbi_v3_sub(m_b.pos, m_a.pos)
+  bc_cur = rbi_v3_sub(m_c.pos, m_b.pos)
+  l1 = rbi_v3_len(ab_cur)
+  l2 = rbi_v3_len(bc_cur)
+  eps_len: F32 = 0.00001.to_f32
+  if !rbi_f32_is_finite(l1) or !rbi_f32_is_finite(l2) or l1 < eps_len or l2 < eps_len
+    return rbi_err_degenerate_bone
+  end
+
+  to_target = rbi_v3_sub(target_model, m_a.pos)
+  raw_dist = rbi_v3_len(to_target)
+  min_reach = rbi_f32_abs(l1 - l2)
+  max_reach = l1 + l2
+  eff_dist = osm_f32_clamp(raw_dist, min_reach, max_reach)
+
+  dir_at = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -1.0.to_f32 }
+  if raw_dist > eps_len
+    dir_at = rbi_v3_scale(to_target, 1.0.to_f32 / raw_dist)
+  else
+    ac_cur = rbi_v3_sub(m_c.pos, m_a.pos)
+    ac_len = rbi_v3_len(ac_cur)
+    if ac_len > eps_len
+      dir_at = rbi_v3_scale(ac_cur, 1.0.to_f32 / ac_len)
+    else
+      dir_at = osm_vec3_normalize(rbi_v3_scale(ab_cur, 1.0.to_f32 / l1), dir_at)
+    end
+  end
+
+  # Law of cosines with exact [0, 1] / [-1, 1] clamps and collapsed/straight-arm guards.
+  cos_alpha: F32 = 1.0.to_f32
+  sin_alpha: F32 = 0.0.to_f32
+  if eff_dist <= eps_len
+    # Equal-length limb folded onto its root (eff_dist -> 0, limit of cos_alpha -> 0).
+    cos_alpha = 0.0.to_f32
+    sin_alpha = 1.0.to_f32
+  else
+    num = l1 * l1 + eff_dist * eff_dist - l2 * l2
+    den = 2.0.to_f32 * l1 * eff_dist
+    cos_alpha = osm_f32_clamp(num / den, -1.0.to_f32, 1.0.to_f32)
+    sin_sq = osm_f32_clamp(1.0.to_f32 - cos_alpha * cos_alpha, 0.0.to_f32, 1.0.to_f32)
+    sin_alpha = osm_sqrtf(sin_sq)
+  end
+
+  # Bend-plane axis derived from pole vector; falls back to existing elbow side when collinear.
+  to_pole = rbi_v3_sub(pole_model, m_a.pos)
+  pole_proj = osm_vec3_dot(to_pole, dir_at)
+  pole_perp = rbi_v3_sub(to_pole, rbi_v3_scale(dir_at, pole_proj))
+  pole_perp_len = rbi_v3_len(pole_perp)
+  bend_dir = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  if pole_perp_len > 0.0001.to_f32
+    bend_dir = rbi_v3_scale(pole_perp, 1.0.to_f32 / pole_perp_len)
+  else
+    ab_proj = osm_vec3_dot(ab_cur, dir_at)
+    ab_perp = rbi_v3_sub(ab_cur, rbi_v3_scale(dir_at, ab_proj))
+    ab_perp_len = rbi_v3_len(ab_perp)
+    if ab_perp_len > 0.0001.to_f32
+      bend_dir = rbi_v3_scale(ab_perp, 1.0.to_f32 / ab_perp_len)
+    else
+      bend_dir = rbi_any_perp(dir_at)
+    end
+  end
+
+  target_clamped = rbi_v3_add(m_a.pos, rbi_v3_scale(dir_at, eff_dist))
+  desired_elbow = rbi_v3_add(
+    rbi_v3_add(m_a.pos, rbi_v3_scale(dir_at, l1 * cos_alpha)),
+    rbi_v3_scale(bend_dir, l1 * sin_alpha)
+  )
+
+  # Aim root bone toward desired_elbow in model space.
+  desired_ab = rbi_v3_sub(desired_elbow, m_a.pos)
+  dq_a = rbi_quat_from_to(ab_cur, desired_ab)
+  m_a_rot_new = rbi_quat_normalize_safe(osm_quat_mul(dq_a, m_a.rot))
+  loc_a_rot_new = rbi_quat_normalize_safe(osm_quat_mul(rbi_quat_conj(m_parent.rot), m_a_rot_new))
+
+  # Re-evaluate mid and end positions under the updated root rotation, then aim mid bone at target.
+  m_a_new = RbiTrs { pos: m_a.pos, rot: m_a_rot_new, scale: m_a.scale }
+  m_b_after = rbi_trs_compose(m_a_new, loc_b)
+  m_c_after = rbi_trs_compose(m_b_after, loc_c)
+
+  bc_after = rbi_v3_sub(m_c_after.pos, m_b_after.pos)
+  desired_bc = rbi_v3_sub(target_clamped, m_b_after.pos)
+  dq_b = rbi_quat_from_to(bc_after, desired_bc)
+  m_b_rot_new = rbi_quat_normalize_safe(osm_quat_mul(dq_b, m_b_after.rot))
+  loc_b_rot_new = rbi_quat_normalize_safe(osm_quat_mul(rbi_quat_conj(m_a_rot_new), m_b_rot_new))
+
+  if w >= 1.0.to_f32
+    pose.locals[ru].rot = loc_a_rot_new
+    pose.locals[mu].rot = loc_b_rot_new
+  else
+    pose.locals[ru].rot = rbi_quat_slerp_short(loc_a.rot, loc_a_rot_new, w)
+    pose.locals[mu].rot = rbi_quat_slerp_short(loc_b.rot, loc_b_rot_new, w)
+  end
+  rbi_err_none
+end
+
+# Solves 2-bone IK to target.pos and aligns end_bone model rotation to target.rot (for hand-plants
+# and two-hand weapon foregrip sockets).
+@[nogc]
+@[export("osmium_h_rbi_solve_two_bone_ik_socket")]
+def rbi_solve_two_bone_ik_socket(
+  skel_opt: Ptr[RbiSkeleton]?,
+  root_bone: U32,
+  mid_bone: U32,
+  end_bone: U32,
+  target_socket_model: RbiTrs,
+  pole_model: OsmiumVec3,
+  weight_in: F32,
+  pose_opt: Ptr[RbiPose]?
+) -> I32
+  err = rbi_solve_two_bone_ik(skel_opt, root_bone, mid_bone, end_bone, target_socket_model.pos, pole_model, weight_in, pose_opt)
+  if err != rbi_err_none return err end
+  if !rbi_quat_is_finite(target_socket_model.rot) return rbi_err_non_finite end
+  w = osm_f32_clamp(weight_in, 0.0.to_f32, 1.0.to_f32)
+  if w <= 0.0.to_f32 return rbi_err_none end
+
+  if skel_opt == nil or pose_opt == nil return rbi_err_null end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  pose: Ptr[RbiPose] = pose_opt
+  m_mid = rbi_trs_identity()
+  m_err = rbi_eval_bone_model_trs(skel, pose, mid_bone, &m_mid)
+  if m_err != rbi_err_none return m_err end
+  des_end_rot = rbi_quat_normalize_safe(target_socket_model.rot)
+  loc_end_new = rbi_quat_normalize_safe(osm_quat_mul(rbi_quat_conj(m_mid.rot), des_end_rot))
+  eu = end_bone.to_usize
+  if w >= 1.0.to_f32
+    pose.locals[eu].rot = loc_end_new
+  else
+    pose.locals[eu].rot = rbi_quat_slerp_short(pose.locals[eu].rot, loc_end_new, w)
+  end
+  rbi_err_none
+end
+
+# ---------------------------------------------------------------------------
+# Named socket registration & drift-free world/model extraction
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_rbi_register_socket_n")]
+def rbi_register_socket_n(
+  skel_opt: Ptr[RbiSkeleton]?,
+  name_opt: Ptr[U8]?,
+  name_len: U32,
+  bone_index: U32,
+  local_offset: RbiTrs
+) -> I32
+  if skel_opt == nil or name_opt == nil return rbi_err_null end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  if name_len == 0 or name_len >= rbi_socket_name_cap return rbi_err_socket_invalid end
+  if bone_index >= skel.bone_count return rbi_err_socket_invalid end
+  if !rbi_v3_is_finite(local_offset.pos) or !rbi_quat_is_finite(local_offset.rot) or !rbi_v3_is_finite(local_offset.scale)
+    return rbi_err_non_finite
+  end
+  nm: Ptr[U8] = name_opt
+  clean_off = RbiTrs {
+    pos: local_offset.pos,
+    rot: rbi_quat_normalize_safe(local_offset.rot),
+    scale: rbi_safe_scale(local_offset.scale)
+  }
+
+  # Update in place if socket name already exists.
+  i: U32 = 0
+  while i < skel.socket_count
+    si = i.to_usize
+    if skel.sockets[si].active != 0 and rbi_name_eq(&skel.sockets[si].name[0], skel.sockets[si].name_len, nm, name_len)
+      skel.sockets[si].bone_index = bone_index.to_i32
+      skel.sockets[si].local_offset = clean_off
+      return i.to_i32
+    end
+    i += 1
+  end
+
+  if skel.socket_count >= rbi_max_sockets return rbi_err_socket_full end
+  slot = skel.socket_count
+  su = slot.to_usize
+  s = RbiSocket.zero()
+  s.name_len = rbi_copy_name(&s.name[0], rbi_socket_name_cap, nm, name_len)
+  s.bone_index = bone_index.to_i32
+  s.local_offset = clean_off
+  s.active = 1
+  skel.sockets[su] = s
+  skel.socket_count = slot + 1
+  slot.to_i32
+end
+
+@[nogc]
+@[export("osmium_h_rbi_register_socket")]
+def rbi_register_socket(
+  skel_opt: Ptr[RbiSkeleton]?,
+  name_opt: Ptr[U8]?,
+  bone_index: U32,
+  local_offset: RbiTrs
+) -> I32
+  if name_opt == nil return rbi_err_null end
+  nm: Ptr[U8] = name_opt
+  nlen = rbi_cstr_len(nm, rbi_socket_name_cap)
+  rbi_register_socket_n(skel_opt, name_opt, nlen, bone_index, local_offset)
+end
+
+@[nogc]
+@[export("osmium_h_rbi_find_socket_n")]
+def rbi_find_socket_n(skel_opt: Ptr[RbiSkeleton]?, name_opt: Ptr[U8]?, name_len: U32) -> I32
+  if skel_opt == nil or name_opt == nil or name_len == 0 or name_len >= rbi_socket_name_cap
+    return rbi_err_socket_not_found
+  end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  nm: Ptr[U8] = name_opt
+  i: U32 = 0
+  while i < skel.socket_count
+    su = i.to_usize
+    if skel.sockets[su].active != 0 and rbi_name_eq(&skel.sockets[su].name[0], skel.sockets[su].name_len, nm, name_len)
+      return i.to_i32
+    end
+    i += 1
+  end
+  rbi_err_socket_not_found
+end
+
+@[nogc]
+@[export("osmium_h_rbi_get_socket_world_n")]
+def rbi_get_socket_world_n(
+  skel_opt: Ptr[RbiSkeleton]?,
+  world_opt: Ptr[RbiWorldPose]?,
+  name_opt: Ptr[U8]?,
+  name_len: U32,
+  out_world_tx_opt: Ptr[OsmiumTransform3D]?,
+  out_model_trs_opt: Ptr[RbiTrs]?
+) -> I32
+  if skel_opt == nil or world_opt == nil or name_opt == nil return rbi_err_null end
+  if out_world_tx_opt == nil and out_model_trs_opt == nil return rbi_err_null end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  world: Ptr[RbiWorldPose] = world_opt
+  if world.bone_count != skel.bone_count return rbi_err_mismatch end
+
+  sidx = rbi_find_socket_n(skel, name_opt, name_len)
+  if sidx < 0 return sidx end
+  sock = &skel.sockets[sidx.to_usize]
+  if sock.bone_index < 0 or sock.bone_index.to_u32 >= world.bone_count return rbi_err_socket_invalid end
+  bu = sock.bone_index.to_usize
+
+  if out_world_tx_opt != nil
+    ow: Ptr[OsmiumTransform3D] = out_world_tx_opt
+    ow.* = rbi_world_tx_compose(world.world_tx[bu], sock.local_offset)
+  end
+  if out_model_trs_opt != nil
+    om: Ptr[RbiTrs] = out_model_trs_opt
+    om.* = rbi_trs_compose(world.model_trs[bu], sock.local_offset)
+  end
+  rbi_err_none
+end
+
+@[nogc]
+@[export("osmium_h_rbi_get_socket_world")]
+def rbi_get_socket_world(
+  skel_opt: Ptr[RbiSkeleton]?,
+  world_opt: Ptr[RbiWorldPose]?,
+  name_opt: Ptr[U8]?,
+  out_world_tx_opt: Ptr[OsmiumTransform3D]?,
+  out_model_trs_opt: Ptr[RbiTrs]?
+) -> I32
+  if name_opt == nil return rbi_err_null end
+  nm: Ptr[U8] = name_opt
+  nlen = rbi_cstr_len(nm, rbi_socket_name_cap)
+  rbi_get_socket_world_n(skel_opt, world_opt, name_opt, nlen, out_world_tx_opt, out_model_trs_opt)
+end
+
+@[nogc]
+@[export("osmium_h_rbi_get_socket_model_mat")]
+def rbi_get_socket_model_mat(
+  skel_opt: Ptr[RbiSkeleton]?,
+  world_opt: Ptr[RbiWorldPose]?,
+  name_opt: Ptr[U8]?,
+  out_mat_opt: Ptr[OsmiumMat4]?
+) -> I32
+  if skel_opt == nil or world_opt == nil or name_opt == nil or out_mat_opt == nil return rbi_err_null end
+  skel: Ptr[RbiSkeleton] = skel_opt
+  world: Ptr[RbiWorldPose] = world_opt
+  if world.bone_count != skel.bone_count return rbi_err_mismatch end
+  nm: Ptr[U8] = name_opt
+  nlen = rbi_cstr_len(nm, rbi_socket_name_cap)
+  sidx = rbi_find_socket_n(skel, name_opt, nlen)
+  if sidx < 0 return sidx end
+  sock = &skel.sockets[sidx.to_usize]
+  if sock.bone_index < 0 or sock.bone_index.to_u32 >= world.bone_count return rbi_err_socket_invalid end
+  bu = sock.bone_index.to_usize
+
+  off_m = OsmiumMat4.zero()
+  osm_mat4_trs(sock.local_offset.pos, sock.local_offset.rot, sock.local_offset.scale, &off_m)
+  out_mat: Ptr[OsmiumMat4] = out_mat_opt
+  osm_mat4_mul(&world.model_mats[bu], &off_m, out_mat)
+  rbi_err_none
+end

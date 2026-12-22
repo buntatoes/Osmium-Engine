@@ -1,0 +1,297 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Pure @[nogc] H camera roll basis, orthonormal view matrix builder,
+# independent viewmodel projection, viewport depth-range configuration,
+# smooth roll integration, and single-pass clip-guard pullback helpers.
+#
+# Coordinate & rotation conventions (matches math_3d.hln):
+# - Right-handed world space, +Y up, camera looks down local -Z.
+# - +yaw_rad rotates look direction right in XZ: forward = (sin y * cos p, sin p, -cos y * cos p).
+# - +pitch_rad pitches nose up toward +Y.
+# - +roll_rad banks the camera RIGHT (clockwise looking along forward),
+#   equivalent to right-handed intrinsic roll_z = -roll_rad around local +Z.
+# - Quaternion order: q_cam = qy(-yaw_rad) * qx(pitch_rad) * qz(-roll_rad).
+# - Vulkan clip space: Y-flipped (m[5] = -1 / tan(fov_y / 2)), depth in [0, 1].
+
+import "math_3d"
+
+extern "C" def cam_ext_expf(x: F32) -> F32 = "expf"
+
+# Orthonormal right-handed camera basis vectors (forward points down view ray).
+@[repr(C)]
+struct CamExtBasis
+  right: OsmiumVec3
+  up: OsmiumVec3
+  forward: OsmiumVec3
+end
+static_assert(sizeof[CamExtBasis]() == 36, "CamExtBasis must be 36 bytes")
+
+# Layout-compatible with VkViewport (24 bytes) without importing Vulkan loader headers.
+@[repr(C)]
+struct CamExtViewportDepthConfig
+  x: F32
+  y: F32
+  width: F32
+  height: F32
+  min_depth: F32
+  max_depth: F32
+end
+static_assert(sizeof[CamExtViewportDepthConfig]() == 24, "CamExtViewportDepthConfig must be 24 bytes")
+
+@[nogc]
+def cam_ext_pi() -> F32
+  3.14159265359.to_f32
+end
+
+@[nogc]
+def cam_ext_default_vm_fov_deg() -> F32
+  60.0.to_f32
+end
+
+@[nogc]
+def cam_ext_default_vm_near_z() -> F32
+  0.03.to_f32
+end
+
+@[nogc]
+def cam_ext_default_vm_far_z() -> F32
+  8.0.to_f32
+end
+
+@[nogc]
+def cam_ext_default_vm_depth_max() -> F32
+  0.08.to_f32
+end
+
+@[nogc]
+priv def cam_ext_is_finite_f32(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+@[nogc]
+priv def cam_ext_sanitize_f32(x: F32, fallback: F32) -> F32
+  if !cam_ext_is_finite_f32(x)
+    return fallback
+  end
+  x
+end
+
+# Builds camera orientation quaternion qy(-yaw) * qx(pitch) * qz(-roll).
+# Rotating (1,0,0), (0,1,0), (0,0,-1) yields camera right, up, and forward.
+@[nogc]
+def cam_ext_quat_from_ypr(yaw_rad: F32, pitch_rad: F32, roll_rad: F32) -> OsmiumQuat
+  y = cam_ext_sanitize_f32(yaw_rad, 0.0.to_f32)
+  p = cam_ext_sanitize_f32(pitch_rad, 0.0.to_f32)
+  r = cam_ext_sanitize_f32(roll_rad, 0.0.to_f32)
+
+  hx = p * 0.5.to_f32
+  hy = -y * 0.5.to_f32
+  hz = -r * 0.5.to_f32
+
+  qx = OsmiumQuat { x: osm_sinf(hx), y: 0.0.to_f32, z: 0.0.to_f32, w: osm_cosf(hx) }
+  qy = OsmiumQuat { x: 0.0.to_f32, y: osm_sinf(hy), z: 0.0.to_f32, w: osm_cosf(hy) }
+  qz = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: osm_sinf(hz), w: osm_cosf(hz) }
+
+  osm_quat_normalize(osm_quat_mul(osm_quat_mul(qy, qx), qz))
+end
+
+# Computes orthonormal camera basis vectors directly from qy(-yaw) * qx(pitch) * qz(-roll).
+# Free of gimbal cross-product singularities at pitch = +-89..90 deg and roll = +-180 deg.
+@[nogc]
+def cam_ext_basis_vectors(yaw_rad: F32, pitch_rad: F32, roll_rad: F32) -> CamExtBasis
+  q = cam_ext_quat_from_ypr(yaw_rad, pitch_rad, roll_rad)
+  right_local = OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  up_local = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  fwd_local = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -1.0.to_f32 }
+  CamExtBasis {
+    right: osm_quat_rotate_vec3(q, right_local),
+    up: osm_quat_rotate_vec3(q, up_local),
+    forward: osm_quat_rotate_vec3(q, fwd_local)
+  }
+end
+
+# Builds a column-major right-handed orthonormal view matrix with roll.
+# Matches osmium_h_mat4_look_at layout: rows are (right, up, -forward).
+@[nogc]
+def cam_ext_build_view_matrix_roll(
+  eye: OsmiumVec3,
+  yaw_rad: F32,
+  pitch_rad: F32,
+  roll_rad: F32
+) -> OsmiumMat4
+  ex = cam_ext_sanitize_f32(eye.x, 0.0.to_f32)
+  ey = cam_ext_sanitize_f32(eye.y, 0.0.to_f32)
+  ez = cam_ext_sanitize_f32(eye.z, 0.0.to_f32)
+  e = OsmiumVec3 { x: ex, y: ey, z: ez }
+
+  b = cam_ext_basis_vectors(yaw_rad, pitch_rad, roll_rad)
+  s = b.right
+  u = b.up
+  f = b.forward
+
+  r = OsmiumMat4.zero()
+  osm_mat4_identity(&r)
+  r.m[0] = s.x;  r.m[4] = s.y;  r.m[8]  = s.z
+  r.m[1] = u.x;  r.m[5] = u.y;  r.m[9]  = u.z
+  r.m[2] = -f.x; r.m[6] = -f.y; r.m[10] = -f.z
+  r.m[12] = -osm_vec3_dot(s, e)
+  r.m[13] = -osm_vec3_dot(u, e)
+  r.m[14] = osm_vec3_dot(f, e)
+  r
+end
+
+# Camera-relative (eye = 0) orthonormal view matrix matching vk_renderer_3d.hln.
+@[nogc]
+def cam_ext_build_view_matrix_roll_origin(
+  yaw_rad: F32,
+  pitch_rad: F32,
+  roll_rad: F32
+) -> OsmiumMat4
+  cam_ext_build_view_matrix_roll(OsmiumVec3.zero(), yaw_rad, pitch_rad, roll_rad)
+end
+
+# Full-world view matrix performing eye dot-products in F64 before F32 translation output.
+@[nogc]
+def cam_ext_build_view_matrix_roll_world_f64(
+  eye_world: OsmiumVec3d,
+  yaw_rad: F32,
+  pitch_rad: F32,
+  roll_rad: F32
+) -> OsmiumMat4
+  b = cam_ext_basis_vectors(yaw_rad, pitch_rad, roll_rad)
+  s = b.right
+  u = b.up
+  f = b.forward
+
+  ex: F64 = 0.0
+  ey: F64 = 0.0
+  ez: F64 = 0.0
+  if (eye_world.x == eye_world.x) and ((eye_world.x - eye_world.x) == 0.0) ex = eye_world.x end
+  if (eye_world.y == eye_world.y) and ((eye_world.y - eye_world.y) == 0.0) ey = eye_world.y end
+  if (eye_world.z == eye_world.z) and ((eye_world.z - eye_world.z) == 0.0) ez = eye_world.z end
+
+  r = OsmiumMat4.zero()
+  osm_mat4_identity(&r)
+  r.m[0] = s.x;  r.m[4] = s.y;  r.m[8]  = s.z
+  r.m[1] = u.x;  r.m[5] = u.y;  r.m[9]  = u.z
+  r.m[2] = -f.x; r.m[6] = -f.y; r.m[10] = -f.z
+  r.m[12] = (-(s.x.to_f64 * ex + s.y.to_f64 * ey + s.z.to_f64 * ez)).to_f32
+  r.m[13] = (-(u.x.to_f64 * ex + u.y.to_f64 * ey + u.z.to_f64 * ez)).to_f32
+  r.m[14] = (f.x.to_f64 * ex + f.y.to_f64 * ey + f.z.to_f64 * ez).to_f32
+  r
+end
+
+# Independent fixed-FOV Vulkan [0, 1] perspective matrix for first-person viewmodels.
+# Allows tight near planes (e.g. 0.02..0.04m) and decouples weapon framing from world FOV.
+@[nogc]
+def cam_ext_viewmodel_proj(fov_y_deg: F32, aspect: F32, near_z: F32, far_z: F32) -> OsmiumMat4
+  fov_d = osm_f32_clamp(cam_ext_sanitize_f32(fov_y_deg, cam_ext_default_vm_fov_deg()), 15.0.to_f32, 120.0.to_f32)
+  fov_rad = fov_d * (cam_ext_pi() / 180.0.to_f32)
+  tan_half = osm_tanf(fov_rad * 0.5.to_f32)
+  a = osm_f32_max(cam_ext_sanitize_f32(aspect, 1.0.to_f32), 0.001.to_f32)
+  n = osm_f32_max(cam_ext_sanitize_f32(near_z, cam_ext_default_vm_near_z()), 0.005.to_f32)
+  f = osm_f32_max(cam_ext_sanitize_f32(far_z, cam_ext_default_vm_far_z()), n + 0.1.to_f32)
+
+  r = OsmiumMat4.zero()
+  r.m[0] = 1.0.to_f32 / (a * tan_half)
+  r.m[5] = -1.0.to_f32 / tan_half
+  r.m[10] = f / (n - f)
+  r.m[11] = -1.0.to_f32
+  r.m[14] = (f * n) / (n - f)
+  r
+end
+
+# Linearly remaps Vulkan clip NDC depth [0, 1] into [0, scale_max] (default 0.08).
+# Strictly monotonic on [0, 1] for scale_max > 0.
+@[nogc]
+def cam_ext_viewmodel_depth_remap(z_ndc: F32, scale_max: F32) -> F32
+  z = osm_f32_clamp(cam_ext_sanitize_f32(z_ndc, 0.0.to_f32), 0.0.to_f32, 1.0.to_f32)
+  s_raw = cam_ext_sanitize_f32(scale_max, cam_ext_default_vm_depth_max())
+  s = osm_f32_clamp(s_raw, 0.0001.to_f32, 1.0.to_f32)
+  z * s
+end
+
+# Returns a VkViewport-compatible depth-range config for the viewmodel pass:
+# min_depth = 0.0, max_depth = clamped scale_max (0.08 when scale_max <= 0 or non-finite).
+@[nogc]
+def cam_ext_viewmodel_viewport(width: F32, height: F32, scale_max: F32) -> CamExtViewportDepthConfig
+  w = osm_f32_max(cam_ext_sanitize_f32(width, 1.0.to_f32), 1.0.to_f32)
+  h = osm_f32_max(cam_ext_sanitize_f32(height, 1.0.to_f32), 1.0.to_f32)
+  s_raw = cam_ext_sanitize_f32(scale_max, cam_ext_default_vm_depth_max())
+  s = cam_ext_default_vm_depth_max()
+  if s_raw > 0.0.to_f32
+    s = osm_f32_clamp(s_raw, 0.0001.to_f32, 1.0.to_f32)
+  end
+  CamExtViewportDepthConfig {
+    x: 0.0.to_f32,
+    y: 0.0.to_f32,
+    width: w,
+    height: h,
+    min_depth: 0.0.to_f32,
+    max_depth: s
+  }
+end
+
+# Standard full-range world viewport depth config [0.0, 1.0].
+@[nogc]
+def cam_ext_world_viewport(width: F32, height: F32) -> CamExtViewportDepthConfig
+  w = osm_f32_max(cam_ext_sanitize_f32(width, 1.0.to_f32), 1.0.to_f32)
+  h = osm_f32_max(cam_ext_sanitize_f32(height, 1.0.to_f32), 1.0.to_f32)
+  CamExtViewportDepthConfig {
+    x: 0.0.to_f32,
+    y: 0.0.to_f32,
+    width: w,
+    height: h,
+    min_depth: 0.0.to_f32,
+    max_depth: 1.0.to_f32
+  }
+end
+
+# Symmetrically clamps roll_rad within [-max_abs_rad, +max_abs_rad] with NaN/Inf safety.
+@[nogc]
+def cam_ext_clamp_roll(roll_rad: F32, max_abs_rad: F32) -> F32
+  if !cam_ext_is_finite_f32(roll_rad) or !cam_ext_is_finite_f32(max_abs_rad)
+    return 0.0.to_f32
+  end
+  if max_abs_rad <= 0.0.to_f32
+    return 0.0.to_f32
+  end
+  osm_f32_clamp(roll_rad, -max_abs_rad, max_abs_rad)
+end
+
+# Frame-rate-independent exponential roll smoother (alpha = 1 - exp(-rate * dt)).
+@[nogc]
+def cam_ext_step_roll(cur: F32, target: F32, rate: F32, dt: F32) -> F32
+  cur_s = cam_ext_sanitize_f32(cur, 0.0.to_f32)
+  if !cam_ext_is_finite_f32(target) or !cam_ext_is_finite_f32(rate) or !cam_ext_is_finite_f32(dt)
+    return cur_s
+  end
+  if rate <= 0.0.to_f32 or dt <= 0.0.to_f32
+    return cur_s
+  end
+  k = rate * dt
+  if k >= 50.0.to_f32
+    return target
+  end
+  alpha = 1.0.to_f32 - cam_ext_expf(-k)
+  cur_s + (target - cur_s) * alpha
+end
+
+# Single-pass fallback pullback offset (meters along -forward) to keep a viewmodel
+# clear of close walls. Negative hit_dist denotes no hit and returns 0.0.
+# Result is clamped to [0.0, weapon_len] so the mesh never flips behind the camera eye.
+@[nogc]
+def cam_ext_viewmodel_clip_guard(hit_dist: F32, weapon_len: F32, near_z: F32) -> F32
+  if !cam_ext_is_finite_f32(hit_dist) or !cam_ext_is_finite_f32(weapon_len)
+    return 0.0.to_f32
+  end
+  if hit_dist < 0.0.to_f32 or weapon_len <= 0.0.to_f32
+    return 0.0.to_f32
+  end
+  safe_near = osm_f32_max(cam_ext_sanitize_f32(near_z, 0.0.to_f32), 0.0.to_f32)
+  needed = weapon_len + safe_near
+  if hit_dist >= needed
+    return 0.0.to_f32
+  end
+  osm_f32_clamp(needed - hit_dist, 0.0.to_f32, weapon_len)
+end

@@ -1,0 +1,1103 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Pure-H @[nogc] XPBD / Verlet rope (up to 32 nodes) and cloth sheet
+# (up to 12x12 grid) constraint solver with floor/AABB collisions, wind gusts,
+# finite/NaN guards, and smooth PBR vertex normal computation.
+# Zero heap allocations and zero external C dependencies.
+
+const vc_ok: I32 = 0
+const vc_err_null: I32 = -1
+const vc_err_range: I32 = -2
+const vc_err_invalid: I32 = -3
+const vc_err_full: I32 = -4
+
+const vc_rope_max_nodes: Usize = 32
+const vc_cloth_max_dim: Usize = 12
+const vc_cloth_max_nodes: Usize = 144
+const vc_max_colliders: Usize = 8
+
+const vc_pi: F32 = 3.14159265359
+const vc_two_pi: F32 = 6.28318530718
+const vc_half_pi: F32 = 1.57079632679
+const vc_max_dt: F32 = 0.05
+const vc_max_speed: F32 = 100.0
+
+const vc_pin_none: U32 = 0
+const vc_pin_corners: U32 = 1
+const vc_pin_top_edge: U32 = 2
+
+@[repr(C)]
+struct VcVec3
+  x: F32
+  y: F32
+  z: F32
+end
+
+@[repr(C)]
+struct VcAabb
+  min_p: VcVec3
+  max_p: VcVec3
+end
+
+@[repr(C)]
+struct VcRope
+  pos: StaticArray[VcVec3, 32]
+  prev_pos: StaticArray[VcVec3, 32]
+  vel: StaticArray[VcVec3, 32]
+  inv_mass: StaticArray[F32, 32]
+  pinned: StaticArray[U8, 32]
+  lambda: StaticArray[F32, 31]
+  colliders: StaticArray[VcAabb, 8]
+  node_count: U32
+  collider_count: U32
+  substeps: U32
+  segment_len: F32
+  compliance: F32
+  damping: F32
+  node_radius: F32
+  gravity: VcVec3
+  wind: VcVec3
+  wind_gust_freq: F32
+  wind_gust_amp: F32
+  time_sec: F32
+  floor_y: F32
+  floor_enabled: U8
+  pad: StaticArray[U8, 3]
+end
+
+@[repr(C)]
+struct VcCloth
+  pos: StaticArray[VcVec3, 144]
+  prev_pos: StaticArray[VcVec3, 144]
+  vel: StaticArray[VcVec3, 144]
+  normals: StaticArray[VcVec3, 144]
+  inv_mass: StaticArray[F32, 144]
+  pinned: StaticArray[U8, 144]
+  colliders: StaticArray[VcAabb, 8]
+  cols: U32
+  rows: U32
+  collider_count: U32
+  substeps: U32
+  dx: F32
+  dy: F32
+  struct_compliance: F32
+  shear_compliance: F32
+  bend_compliance: F32
+  damping: F32
+  node_radius: F32
+  gravity: VcVec3
+  wind: VcVec3
+  wind_turb_freq: F32
+  wind_turb_amp: F32
+  time_sec: F32
+  floor_y: F32
+  floor_enabled: U8
+  pad: StaticArray[U8, 3]
+end
+
+@[nogc]
+def vc_v3(x: F32, y: F32, z: F32) -> VcVec3
+  VcVec3 { x: x, y: y, z: z }
+end
+
+@[nogc]
+def vc_is_finite(x: F32) -> Bool
+  x == x and (x - x) == 0.0.to_f32
+end
+
+@[nogc]
+priv def vc_min_f32(a: F32, b: F32) -> F32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+priv def vc_max_f32(a: F32, b: F32) -> F32
+  if a > b return a end
+  b
+end
+
+@[nogc]
+def vc_v3_is_finite(v: VcVec3) -> Bool
+  vc_is_finite(v.x) and vc_is_finite(v.y) and vc_is_finite(v.z)
+end
+
+@[nogc]
+priv def vc_san_f32(x: F32, fb: F32) -> F32
+  if vc_is_finite(x) return x end
+  fb
+end
+
+@[nogc]
+priv def vc_san_v3(v: VcVec3, fb: VcVec3) -> VcVec3
+  if vc_v3_is_finite(v) return v end
+  fb
+end
+
+@[nogc]
+priv def vc_abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+@[nogc]
+priv def vc_clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  if !vc_is_finite(x) return lo end
+  if x < lo return lo end
+  if x > hi return hi end
+  x
+end
+
+# Pure-H Newton-Raphson square root covering arbitrary positive magnitudes.
+@[nogc]
+def vc_sqrt_f32(x: F32) -> F32
+  if !vc_is_finite(x) or x <= 0.0.to_f32 return 0.0.to_f32 end
+  # Normalize into [0.25, 4.0) by powers of 4 for fast quadratic convergence.
+  m = x
+  scale: F32 = 1.0
+  guard: I32 = 0
+  while m >= 4.0.to_f32 and guard < 64
+    m = m * 0.25.to_f32
+    scale = scale * 2.0.to_f32
+    guard += 1
+  end
+  guard = 0
+  while m < 0.25.to_f32 and guard < 64
+    m = m * 4.0.to_f32
+    scale = scale * 0.5.to_f32
+    guard += 1
+  end
+  g = 0.5.to_f32 * (m + 1.0.to_f32)
+  g = 0.5.to_f32 * (g + m / g)
+  g = 0.5.to_f32 * (g + m / g)
+  g = 0.5.to_f32 * (g + m / g)
+  g = 0.5.to_f32 * (g + m / g)
+  g * scale
+end
+
+# Range-reduced degree-9 sine approximation in pure H (< 4e-6 max error).
+@[nogc]
+def vc_sin_f32(x_in: F32) -> F32
+  if !vc_is_finite(x_in) return 0.0.to_f32 end
+  x = x_in
+  # Wrap into [-pi, pi].
+  cycles = (x / vc_two_pi).to_i32
+  x = x - cycles.to_f32 * vc_two_pi
+  if x > vc_pi x = x - vc_two_pi end
+  if x < -vc_pi x = x + vc_two_pi end
+  # Fold into [-pi/2, pi/2].
+  if x > vc_half_pi
+    x = vc_pi - x
+  elsif x < -vc_half_pi
+    x = -vc_pi - x
+  end
+  x2 = x * x
+  x * (1.0.to_f32 + x2 * (-0.16666667.to_f32 + x2 * (0.00833333.to_f32 + x2 * (-0.00019841.to_f32 + x2 * 0.00000276.to_f32))))
+end
+
+@[nogc]
+priv def vc_v3_add(a: VcVec3, b: VcVec3) -> VcVec3
+  VcVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+priv def vc_v3_sub(a: VcVec3, b: VcVec3) -> VcVec3
+  VcVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+priv def vc_v3_scale(a: VcVec3, s: F32) -> VcVec3
+  VcVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+priv def vc_v3_dot(a: VcVec3, b: VcVec3) -> F32
+  a.x * b.x + a.y * b.y + a.z * b.z
+end
+
+@[nogc]
+priv def vc_v3_cross(a: VcVec3, b: VcVec3) -> VcVec3
+  VcVec3 {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x
+  }
+end
+
+@[nogc]
+priv def vc_v3_len(v: VcVec3) -> F32
+  vc_sqrt_f32(v.x * v.x + v.y * v.y + v.z * v.z)
+end
+
+@[nogc]
+priv def vc_v3_clamp_speed(v: VcVec3) -> VcVec3
+  if !vc_v3_is_finite(v) return vc_v3(0.0, 0.0, 0.0) end
+  lsq = v.x * v.x + v.y * v.y + v.z * v.z
+  if lsq > vc_max_speed * vc_max_speed
+    s = vc_max_speed / vc_sqrt_f32(lsq)
+    return vc_v3_scale(v, s)
+  end
+  v
+end
+
+@[nogc]
+priv def vc_resolve_floor_and_aabbs(
+  pos: Ptr[VcVec3],
+  prev_pos: Ptr[VcVec3],
+  radius: F32,
+  floor_enabled: U8,
+  floor_y: F32,
+  colliders: Ptr[VcAabb],
+  collider_count: U32
+) -> Void
+  p = pos.*
+  if floor_enabled != 0 and p.y < floor_y + radius
+    p.y = floor_y + radius
+    # Gentle ground friction dampens tangential slip along the floor plane.
+    pr = prev_pos.*
+    pr.x = p.x - (p.x - pr.x) * 0.75.to_f32
+    pr.z = p.z - (p.z - pr.z) * 0.75.to_f32
+    prev_pos.* = pr
+  end
+
+  ci: U32 = 0
+  while ci < collider_count
+    b = colliders[ci.to_usize]
+    min_x = b.min_p.x - radius
+    min_y = b.min_p.y - radius
+    min_z = b.min_p.z - radius
+    max_x = b.max_p.x + radius
+    max_y = b.max_p.y + radius
+    max_z = b.max_p.z + radius
+    if p.x > min_x and p.x < max_x and p.y > min_y and p.y < max_y and p.z > min_z and p.z < max_z
+      dl_x = p.x - min_x
+      dr_x = max_x - p.x
+      dl_y = p.y - min_y
+      dr_y = max_y - p.y
+      dl_z = p.z - min_z
+      dr_z = max_z - p.z
+
+      best = dl_x
+      axis: I32 = 0
+      if dr_x < best
+        best = dr_x; axis = 1
+      end
+      if dl_y < best
+        best = dl_y; axis = 2
+      end
+      if dr_y < best
+        best = dr_y; axis = 3
+      end
+      if dl_z < best
+        best = dl_z; axis = 4
+      end
+      if dr_z < best
+        best = dr_z; axis = 5
+      end
+
+      if axis == 0
+        p.x = min_x
+      elsif axis == 1
+        p.x = max_x
+      elsif axis == 2
+        p.y = min_y
+      elsif axis == 3
+        p.y = max_y
+      elsif axis == 4
+        p.z = min_z
+      else
+        p.z = max_z
+      end
+    end
+    ci += 1
+  end
+
+  pos.* = p
+end
+
+# ---------------------------------------------------------------------------
+# Rope Solver (up to 32 nodes, XPBD distance constraints + wind + colliders)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def vc_rope_init(r_opt: Ptr[VcRope]?, node_count: U32, start_p: VcVec3, end_p: VcVec3, slack: F32) -> I32
+  if r_opt == nil return vc_err_null end
+  if node_count < 2 or node_count.to_usize > vc_rope_max_nodes return vc_err_range end
+  if !vc_v3_is_finite(start_p) or !vc_v3_is_finite(end_p) return vc_err_invalid end
+  r: Ptr[VcRope] = r_opt
+
+  s_factor = vc_clamp_f32(slack, 1.0, 4.0)
+  chord = vc_v3_len(vc_v3_sub(end_p, start_p))
+  segs = (node_count - 1).to_f32
+  seg_len = (chord * s_factor) / segs
+  if seg_len < 0.001.to_f32 seg_len = 0.001.to_f32 end
+
+  i: U32 = 0
+  while i < node_count
+    t = i.to_f32 / segs
+    px = start_p.x + (end_p.x - start_p.x) * t
+    py = start_p.y + (end_p.y - start_p.y) * t
+    pz = start_p.z + (end_p.z - start_p.z) * t
+    p = vc_v3(px, py, pz)
+    r.pos[i.to_usize] = p
+    r.prev_pos[i.to_usize] = p
+    r.vel[i.to_usize] = vc_v3(0.0, 0.0, 0.0)
+    if i == 0 or i == (node_count - 1)
+      r.pinned[i.to_usize] = 1
+      r.inv_mass[i.to_usize] = 0.0
+    else
+      r.pinned[i.to_usize] = 0
+      r.inv_mass[i.to_usize] = 1.0
+    end
+    if i < node_count - 1
+      r.lambda[i.to_usize] = 0.0
+    end
+    i += 1
+  end
+
+  r.node_count = node_count
+  r.collider_count = 0
+  r.substeps = 6
+  r.segment_len = seg_len
+  r.compliance = 0.0
+  r.damping = 0.04
+  r.node_radius = 0.02
+  r.gravity = vc_v3(0.0, -9.81, 0.0)
+  r.wind = vc_v3(0.0, 0.0, 0.0)
+  r.wind_gust_freq = 0.0
+  r.wind_gust_amp = 0.0
+  r.time_sec = 0.0
+  r.floor_y = 0.0
+  r.floor_enabled = 0
+  r.pad[0] = 0; r.pad[1] = 0; r.pad[2] = 0
+  vc_ok
+end
+
+@[nogc]
+def vc_rope_set_pin(r_opt: Ptr[VcRope]?, idx: U32, is_pinned: Bool, pos: VcVec3) -> I32
+  if r_opt == nil return vc_err_null end
+  r: Ptr[VcRope] = r_opt
+  if idx >= r.node_count return vc_err_range end
+  if !vc_v3_is_finite(pos) return vc_err_invalid end
+  if is_pinned
+    r.pinned[idx.to_usize] = 1
+    r.inv_mass[idx.to_usize] = 0.0
+    r.pos[idx.to_usize] = pos
+    r.prev_pos[idx.to_usize] = pos
+    r.vel[idx.to_usize] = vc_v3(0.0, 0.0, 0.0)
+  else
+    r.pinned[idx.to_usize] = 0
+    r.inv_mass[idx.to_usize] = 1.0
+  end
+  vc_ok
+end
+
+@[nogc]
+def vc_rope_set_anchor(r_opt: Ptr[VcRope]?, idx: U32, pos: VcVec3) -> I32
+  if r_opt == nil return vc_err_null end
+  r: Ptr[VcRope] = r_opt
+  if idx >= r.node_count return vc_err_range end
+  if !vc_v3_is_finite(pos) return vc_err_invalid end
+  r.pos[idx.to_usize] = pos
+  r.prev_pos[idx.to_usize] = pos
+  r.vel[idx.to_usize] = vc_v3(0.0, 0.0, 0.0)
+  vc_ok
+end
+
+@[nogc]
+def vc_rope_set_floor(r_opt: Ptr[VcRope]?, enabled: Bool, floor_y: F32) -> I32
+  if r_opt == nil return vc_err_null end
+  if !vc_is_finite(floor_y) return vc_err_invalid end
+  r: Ptr[VcRope] = r_opt
+  if enabled
+    r.floor_enabled = 1
+  else
+    r.floor_enabled = 0
+  end
+  r.floor_y = floor_y
+  vc_ok
+end
+
+@[nogc]
+def vc_rope_clear_colliders(r_opt: Ptr[VcRope]?) -> Void
+  if r_opt == nil return end
+  r: Ptr[VcRope] = r_opt
+  r.collider_count = 0
+end
+
+@[nogc]
+def vc_rope_add_aabb(r_opt: Ptr[VcRope]?, min_p: VcVec3, max_p: VcVec3) -> I32
+  if r_opt == nil return vc_err_null end
+  if !vc_v3_is_finite(min_p) or !vc_v3_is_finite(max_p) return vc_err_invalid end
+  r: Ptr[VcRope] = r_opt
+  if r.collider_count.to_usize >= vc_max_colliders return vc_err_full end
+  lo = vc_v3(
+    vc_min_f32(min_p.x, max_p.x),
+    vc_min_f32(min_p.y, max_p.y),
+    vc_min_f32(min_p.z, max_p.z)
+  )
+  hi = vc_v3(
+    vc_max_f32(min_p.x, max_p.x),
+    vc_max_f32(min_p.y, max_p.y),
+    vc_max_f32(min_p.z, max_p.z)
+  )
+  idx = r.collider_count.to_usize
+  r.colliders[idx] = VcAabb { min_p: lo, max_p: hi }
+  r.collider_count += 1
+  vc_ok
+end
+
+@[nogc]
+def vc_rope_set_wind(r_opt: Ptr[VcRope]?, wind: VcVec3, gust_freq_hz: F32, gust_amp: F32) -> Void
+  if r_opt == nil return end
+  r: Ptr[VcRope] = r_opt
+  r.wind = vc_san_v3(wind, vc_v3(0.0, 0.0, 0.0))
+  r.wind_gust_freq = vc_clamp_f32(gust_freq_hz, 0.0, 20.0)
+  r.wind_gust_amp = vc_clamp_f32(gust_amp, 0.0, 4.0)
+end
+
+@[nogc]
+def vc_rope_set_params(r_opt: Ptr[VcRope]?, gravity: VcVec3, damping: F32, compliance: F32, substeps: U32, node_radius: F32) -> Void
+  if r_opt == nil return end
+  r: Ptr[VcRope] = r_opt
+  r.gravity = vc_san_v3(gravity, vc_v3(0.0, -9.81, 0.0))
+  r.damping = vc_clamp_f32(damping, 0.0, 10.0)
+  r.compliance = vc_clamp_f32(compliance, 0.0, 10.0)
+  r.node_radius = vc_clamp_f32(node_radius, 0.0, 2.0)
+  subs = substeps
+  if subs < 1 subs = 1 end
+  if subs > 16 subs = 16 end
+  r.substeps = subs
+end
+
+@[nogc]
+def vc_rope_step(r_opt: Ptr[VcRope]?, dt_in: F32) -> I32
+  if r_opt == nil return vc_err_null end
+  r: Ptr[VcRope] = r_opt
+  if r.node_count < 2 or r.node_count.to_usize > vc_rope_max_nodes return vc_err_range end
+  if !vc_is_finite(dt_in) or dt_in <= 0.0.to_f32 return vc_ok end
+
+  dt = dt_in
+  if dt > vc_max_dt dt = vc_max_dt end
+
+  nc = r.node_count.to_usize
+  r.gravity = vc_san_v3(r.gravity, vc_v3(0.0, -9.81, 0.0))
+  r.wind = vc_san_v3(r.wind, vc_v3(0.0, 0.0, 0.0))
+  r.time_sec = vc_san_f32(r.time_sec, 0.0)
+  seg_len = vc_clamp_f32(r.segment_len, 0.001, 100.0)
+  comp = vc_clamp_f32(r.compliance, 0.0, 10.0)
+  damp = vc_clamp_f32(r.damping, 0.0, 10.0)
+  subs = r.substeps
+  if subs < 1 subs = 1 end
+  if subs > 16 subs = 16 end
+
+  # Sanitize node state against external corruption before integrating.
+  i: Usize = 0
+  while i < nc
+    p = vc_san_v3(r.pos[i], vc_v3(0.0, 0.0, 0.0))
+    r.pos[i] = p
+    r.prev_pos[i] = vc_san_v3(r.prev_pos[i], p)
+    r.vel[i] = vc_v3_clamp_speed(r.vel[i])
+    i += 1
+  end
+
+  h = dt / subs.to_f32
+  drag = 1.0.to_f32 - damp * h
+  if drag < 0.0.to_f32 drag = 0.0.to_f32 end
+  alpha_tilde = comp / (h * h)
+
+  s: U32 = 0
+  while s < subs
+    r.time_sec += h
+    gust: F32 = 1.0
+    if r.wind_gust_freq > 0.0.to_f32 and r.wind_gust_amp > 0.0.to_f32
+      gust = 1.0.to_f32 + r.wind_gust_amp * vc_sin_f32(r.time_sec * r.wind_gust_freq * vc_two_pi)
+    end
+    wind_acc = vc_v3_scale(r.wind, gust)
+
+    # Reset XPBD multipliers each substep.
+    li: Usize = 0
+    while li < nc - 1
+      r.lambda[li] = 0.0
+      li += 1
+    end
+
+    # Predict positions for unpinned nodes.
+    i = 0
+    while i < nc
+      if r.pinned[i] == 0 and r.inv_mass[i] > 0.0.to_f32
+        r.prev_pos[i] = r.pos[i]
+        acc = vc_v3_add(r.gravity, wind_acc)
+        v = vc_v3_scale(vc_v3_add(r.vel[i], vc_v3_scale(acc, h)), drag)
+        v = vc_v3_clamp_speed(v)
+        r.pos[i] = vc_v3_add(r.pos[i], vc_v3_scale(v, h))
+      else
+        r.prev_pos[i] = r.pos[i]
+      end
+      i += 1
+    end
+
+    # Alternating Gauss-Seidel XPBD distance solves remove directional bias.
+    pass: I32 = 0
+    while pass < 2
+      k: Usize = 0
+      while k < nc - 1
+        si = k
+        if (pass & 1) != 0
+          si = (nc - 2) - k
+        end
+        w0 = r.inv_mass[si]
+        w1 = r.inv_mass[si + 1]
+        w_sum = w0 + w1
+        if w_sum > 0.0.to_f32
+          d = vc_v3_sub(r.pos[si + 1], r.pos[si])
+          dist = vc_v3_len(d)
+          if dist > 0.00001.to_f32
+            c_val = dist - seg_len
+            dlam = (-c_val - alpha_tilde * r.lambda[si]) / (w_sum + alpha_tilde)
+            if vc_is_finite(dlam)
+              r.lambda[si] += dlam
+              corr = vc_v3_scale(d, dlam / dist)
+              if w0 > 0.0.to_f32
+                r.pos[si] = vc_v3_sub(r.pos[si], vc_v3_scale(corr, w0))
+              end
+              if w1 > 0.0.to_f32
+                r.pos[si + 1] = vc_v3_add(r.pos[si + 1], vc_v3_scale(corr, w1))
+              end
+            end
+          end
+        end
+        k += 1
+      end
+      pass += 1
+    end
+
+    # Floor & AABB collision resolution + pin lock + velocity update.
+    i = 0
+    while i < nc
+      if r.pinned[i] == 0 and r.inv_mass[i] > 0.0.to_f32
+        p_cur = r.pos[i]
+        p_prev = r.prev_pos[i]
+        vc_resolve_floor_and_aabbs(
+          &p_cur, &p_prev, r.node_radius, r.floor_enabled, r.floor_y,
+          &r.colliders[0], r.collider_count
+        )
+        r.pos[i] = p_cur
+        r.prev_pos[i] = p_prev
+        r.vel[i] = vc_v3_clamp_speed(vc_v3_scale(vc_v3_sub(p_cur, p_prev), 1.0.to_f32 / h))
+      else
+        r.pos[i] = r.prev_pos[i]
+        r.vel[i] = vc_v3(0.0, 0.0, 0.0)
+      end
+      i += 1
+    end
+
+    s += 1
+  end
+
+  vc_ok
+end
+
+@[nogc]
+def vc_rope_get_node(r_opt: Ptr[VcRope]?, idx: U32) -> VcVec3
+  if r_opt == nil return vc_v3(0.0, 0.0, 0.0) end
+  r: Ptr[VcRope] = r_opt
+  if idx >= r.node_count return vc_v3(0.0, 0.0, 0.0) end
+  r.pos[idx.to_usize]
+end
+
+@[nogc]
+def vc_rope_midpoint(r_opt: Ptr[VcRope]?) -> VcVec3
+  if r_opt == nil return vc_v3(0.0, 0.0, 0.0) end
+  r: Ptr[VcRope] = r_opt
+  if r.node_count == 0 return vc_v3(0.0, 0.0, 0.0) end
+  if (r.node_count & 1) != 0
+    return r.pos[(r.node_count / 2).to_usize]
+  end
+  a = r.pos[(r.node_count / 2 - 1).to_usize]
+  b = r.pos[(r.node_count / 2).to_usize]
+  vc_v3_scale(vc_v3_add(a, b), 0.5.to_f32)
+end
+
+@[nogc]
+def vc_rope_total_length(r_opt: Ptr[VcRope]?) -> F32
+  if r_opt == nil return 0.0.to_f32 end
+  r: Ptr[VcRope] = r_opt
+  if r.node_count < 2 return 0.0.to_f32 end
+  acc: F32 = 0.0
+  i: U32 = 0
+  while i + 1 < r.node_count
+    acc += vc_v3_len(vc_v3_sub(r.pos[(i + 1).to_usize], r.pos[i.to_usize]))
+    i += 1
+  end
+  acc
+end
+
+@[nogc]
+def vc_rope_is_finite(r_opt: Ptr[VcRope]?) -> Bool
+  if r_opt == nil return false end
+  r: Ptr[VcRope] = r_opt
+  i: U32 = 0
+  while i < r.node_count
+    if !vc_v3_is_finite(r.pos[i.to_usize]) or !vc_v3_is_finite(r.vel[i.to_usize])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+# ---------------------------------------------------------------------------
+# Cloth Sheet Solver (up to 12x12 grid, structural/shear/bend XPBD + normals)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def vc_cloth_idx(cols: U32, col: U32, row: U32) -> Usize
+  (row * cols + col).to_usize
+end
+
+@[nogc]
+priv def vc_cloth_solve_pair(c: Ptr[VcCloth], i0: Usize, i1: Usize, rest_len: F32, alpha_tilde: F32) -> Void
+  w0 = c.inv_mass[i0]
+  w1 = c.inv_mass[i1]
+  w_sum = w0 + w1
+  if w_sum <= 0.0.to_f32 return end
+  d = vc_v3_sub(c.pos[i1], c.pos[i0])
+  dist = vc_v3_len(d)
+  if dist <= 0.00001.to_f32 return end
+  c_val = dist - rest_len
+  dlam = -c_val / (w_sum + alpha_tilde)
+  if !vc_is_finite(dlam) return end
+  corr = vc_v3_scale(d, dlam / dist)
+  if w0 > 0.0.to_f32
+    c.pos[i0] = vc_v3_sub(c.pos[i0], vc_v3_scale(corr, w0))
+  end
+  if w1 > 0.0.to_f32
+    c.pos[i1] = vc_v3_add(c.pos[i1], vc_v3_scale(corr, w1))
+  end
+end
+
+@[nogc]
+def vc_cloth_compute_normals(c_opt: Ptr[VcCloth]?) -> Void
+  if c_opt == nil return end
+  c: Ptr[VcCloth] = c_opt
+  cols = c.cols
+  rows = c.rows
+  n_total = cols * rows
+  if cols < 2 or rows < 2 or n_total.to_usize > vc_cloth_max_nodes return end
+
+  i: U32 = 0
+  while i < n_total
+    c.normals[i.to_usize] = vc_v3(0.0, 0.0, 0.0)
+    i += 1
+  end
+
+  row: U32 = 0
+  while row + 1 < rows
+    col: U32 = 0
+    while col + 1 < cols
+      i00 = vc_cloth_idx(cols, col, row)
+      i10 = vc_cloth_idx(cols, col + 1, row)
+      i01 = vc_cloth_idx(cols, col, row + 1)
+      i11 = vc_cloth_idx(cols, col + 1, row + 1)
+      p00 = c.pos[i00]
+      p10 = c.pos[i10]
+      p01 = c.pos[i01]
+      p11 = c.pos[i11]
+
+      n0 = vc_v3_cross(vc_v3_sub(p01, p00), vc_v3_sub(p10, p00))
+      if vc_v3_is_finite(n0)
+        c.normals[i00] = vc_v3_add(c.normals[i00], n0)
+        c.normals[i01] = vc_v3_add(c.normals[i01], n0)
+        c.normals[i10] = vc_v3_add(c.normals[i10], n0)
+      end
+
+      n1 = vc_v3_cross(vc_v3_sub(p01, p10), vc_v3_sub(p11, p10))
+      if vc_v3_is_finite(n1)
+        c.normals[i10] = vc_v3_add(c.normals[i10], n1)
+        c.normals[i01] = vc_v3_add(c.normals[i01], n1)
+        c.normals[i11] = vc_v3_add(c.normals[i11], n1)
+      end
+
+      col += 1
+    end
+    row += 1
+  end
+
+  i = 0
+  while i < n_total
+    n = c.normals[i.to_usize]
+    nl = vc_v3_len(n)
+    if nl > 0.00001.to_f32 and vc_is_finite(nl)
+      c.normals[i.to_usize] = vc_v3_scale(n, 1.0.to_f32 / nl)
+    else
+      c.normals[i.to_usize] = vc_v3(0.0, 0.0, 1.0)
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def vc_cloth_init(
+  c_opt: Ptr[VcCloth]?,
+  cols: U32,
+  rows: U32,
+  top_left: VcVec3,
+  right_dir: VcVec3,
+  down_dir: VcVec3,
+  width: F32,
+  height: F32,
+  pin_mode: U32
+) -> I32
+  if c_opt == nil return vc_err_null end
+  if cols < 2 or rows < 2 or cols.to_usize > vc_cloth_max_dim or rows.to_usize > vc_cloth_max_dim
+    return vc_err_range
+  end
+  if !vc_v3_is_finite(top_left) or !vc_v3_is_finite(right_dir) or !vc_v3_is_finite(down_dir)
+    return vc_err_invalid
+  end
+  if !vc_is_finite(width) or !vc_is_finite(height) or width <= 0.0.to_f32 or height <= 0.0.to_f32
+    return vc_err_invalid
+  end
+
+  rl = vc_v3_len(right_dir)
+  dl = vc_v3_len(down_dir)
+  if rl < 0.0001.to_f32 or dl < 0.0001.to_f32 return vc_err_invalid end
+  r_unit = vc_v3_scale(right_dir, 1.0.to_f32 / rl)
+  d_unit = vc_v3_scale(down_dir, 1.0.to_f32 / dl)
+
+  c: Ptr[VcCloth] = c_opt
+  dx = width / (cols - 1).to_f32
+  dy = height / (rows - 1).to_f32
+
+  row: U32 = 0
+  while row < rows
+    col: U32 = 0
+    while col < cols
+      idx = vc_cloth_idx(cols, col, row)
+      p = vc_v3_add(top_left, vc_v3_add(vc_v3_scale(r_unit, col.to_f32 * dx), vc_v3_scale(d_unit, row.to_f32 * dy)))
+      c.pos[idx] = p
+      c.prev_pos[idx] = p
+      c.vel[idx] = vc_v3(0.0, 0.0, 0.0)
+      is_pin = false
+      if pin_mode == vc_pin_top_edge and row == 0
+        is_pin = true
+      elsif pin_mode == vc_pin_corners and row == 0 and (col == 0 or col == (cols - 1))
+        is_pin = true
+      end
+      if is_pin
+        c.pinned[idx] = 1
+        c.inv_mass[idx] = 0.0
+      else
+        c.pinned[idx] = 0
+        c.inv_mass[idx] = 1.0
+      end
+      col += 1
+    end
+    row += 1
+  end
+
+  c.cols = cols
+  c.rows = rows
+  c.collider_count = 0
+  c.substeps = 4
+  c.dx = dx
+  c.dy = dy
+  c.struct_compliance = 0.0
+  c.shear_compliance = 0.0002
+  c.bend_compliance = 0.002
+  c.damping = 0.05
+  c.node_radius = 0.02
+  c.gravity = vc_v3(0.0, -9.81, 0.0)
+  c.wind = vc_v3(0.0, 0.0, 0.0)
+  c.wind_turb_freq = 0.0
+  c.wind_turb_amp = 0.0
+  c.time_sec = 0.0
+  c.floor_y = 0.0
+  c.floor_enabled = 0
+  c.pad[0] = 0; c.pad[1] = 0; c.pad[2] = 0
+
+  vc_cloth_compute_normals(c)
+  vc_ok
+end
+
+@[nogc]
+def vc_cloth_set_pin(c_opt: Ptr[VcCloth]?, col: U32, row: U32, is_pinned: Bool, pos: VcVec3) -> I32
+  if c_opt == nil return vc_err_null end
+  c: Ptr[VcCloth] = c_opt
+  if col >= c.cols or row >= c.rows return vc_err_range end
+  if !vc_v3_is_finite(pos) return vc_err_invalid end
+  idx = vc_cloth_idx(c.cols, col, row)
+  if is_pinned
+    c.pinned[idx] = 1
+    c.inv_mass[idx] = 0.0
+    c.pos[idx] = pos
+    c.prev_pos[idx] = pos
+    c.vel[idx] = vc_v3(0.0, 0.0, 0.0)
+  else
+    c.pinned[idx] = 0
+    c.inv_mass[idx] = 1.0
+  end
+  vc_ok
+end
+
+@[nogc]
+def vc_cloth_set_floor(c_opt: Ptr[VcCloth]?, enabled: Bool, floor_y: F32) -> I32
+  if c_opt == nil return vc_err_null end
+  if !vc_is_finite(floor_y) return vc_err_invalid end
+  c: Ptr[VcCloth] = c_opt
+  if enabled
+    c.floor_enabled = 1
+  else
+    c.floor_enabled = 0
+  end
+  c.floor_y = floor_y
+  vc_ok
+end
+
+@[nogc]
+def vc_cloth_clear_colliders(c_opt: Ptr[VcCloth]?) -> Void
+  if c_opt == nil return end
+  c: Ptr[VcCloth] = c_opt
+  c.collider_count = 0
+end
+
+@[nogc]
+def vc_cloth_add_aabb(c_opt: Ptr[VcCloth]?, min_p: VcVec3, max_p: VcVec3) -> I32
+  if c_opt == nil return vc_err_null end
+  if !vc_v3_is_finite(min_p) or !vc_v3_is_finite(max_p) return vc_err_invalid end
+  c: Ptr[VcCloth] = c_opt
+  if c.collider_count.to_usize >= vc_max_colliders return vc_err_full end
+  lo = vc_v3(
+    vc_min_f32(min_p.x, max_p.x),
+    vc_min_f32(min_p.y, max_p.y),
+    vc_min_f32(min_p.z, max_p.z)
+  )
+  hi = vc_v3(
+    vc_max_f32(min_p.x, max_p.x),
+    vc_max_f32(min_p.y, max_p.y),
+    vc_max_f32(min_p.z, max_p.z)
+  )
+  idx = c.collider_count.to_usize
+  c.colliders[idx] = VcAabb { min_p: lo, max_p: hi }
+  c.collider_count += 1
+  vc_ok
+end
+
+@[nogc]
+def vc_cloth_set_wind(c_opt: Ptr[VcCloth]?, base_wind: VcVec3, turb_freq_hz: F32, turb_amp: F32) -> Void
+  if c_opt == nil return end
+  c: Ptr[VcCloth] = c_opt
+  c.wind = vc_san_v3(base_wind, vc_v3(0.0, 0.0, 0.0))
+  c.wind_turb_freq = vc_clamp_f32(turb_freq_hz, 0.0, 20.0)
+  c.wind_turb_amp = vc_clamp_f32(turb_amp, 0.0, 4.0)
+end
+
+@[nogc]
+def vc_cloth_set_params(
+  c_opt: Ptr[VcCloth]?,
+  gravity: VcVec3,
+  damping: F32,
+  struct_c: F32,
+  shear_c: F32,
+  bend_c: F32,
+  substeps: U32,
+  node_radius: F32
+) -> Void
+  if c_opt == nil return end
+  c: Ptr[VcCloth] = c_opt
+  c.gravity = vc_san_v3(gravity, vc_v3(0.0, -9.81, 0.0))
+  c.damping = vc_clamp_f32(damping, 0.0, 10.0)
+  c.struct_compliance = vc_clamp_f32(struct_c, 0.0, 10.0)
+  c.shear_compliance = vc_clamp_f32(shear_c, 0.0, 10.0)
+  c.bend_compliance = vc_clamp_f32(bend_c, 0.0, 10.0)
+  c.node_radius = vc_clamp_f32(node_radius, 0.0, 2.0)
+  subs = substeps
+  if subs < 1 subs = 1 end
+  if subs > 16 subs = 16 end
+  c.substeps = subs
+end
+
+@[nogc]
+def vc_cloth_step(c_opt: Ptr[VcCloth]?, dt_in: F32) -> I32
+  if c_opt == nil return vc_err_null end
+  c: Ptr[VcCloth] = c_opt
+  cols = c.cols
+  rows = c.rows
+  n_total = cols * rows
+  if cols < 2 or rows < 2 or n_total.to_usize > vc_cloth_max_nodes return vc_err_range end
+  if !vc_is_finite(dt_in) or dt_in <= 0.0.to_f32 return vc_ok end
+
+  dt = dt_in
+  if dt > vc_max_dt dt = vc_max_dt end
+
+  c.gravity = vc_san_v3(c.gravity, vc_v3(0.0, -9.81, 0.0))
+  c.wind = vc_san_v3(c.wind, vc_v3(0.0, 0.0, 0.0))
+  c.time_sec = vc_san_f32(c.time_sec, 0.0)
+  dx = vc_clamp_f32(c.dx, 0.001, 100.0)
+  dy = vc_clamp_f32(c.dy, 0.001, 100.0)
+  diag = vc_sqrt_f32(dx * dx + dy * dy)
+  damp = vc_clamp_f32(c.damping, 0.0, 10.0)
+  subs = c.substeps
+  if subs < 1 subs = 1 end
+  if subs > 16 subs = 16 end
+
+  i: U32 = 0
+  while i < n_total
+    p = vc_san_v3(c.pos[i.to_usize], vc_v3(0.0, 0.0, 0.0))
+    c.pos[i.to_usize] = p
+    c.prev_pos[i.to_usize] = vc_san_v3(c.prev_pos[i.to_usize], p)
+    c.vel[i.to_usize] = vc_v3_clamp_speed(c.vel[i.to_usize])
+    i += 1
+  end
+
+  h = dt / subs.to_f32
+  drag = 1.0.to_f32 - damp * h
+  if drag < 0.0.to_f32 drag = 0.0.to_f32 end
+  inv_h2 = 1.0.to_f32 / (h * h)
+  a_struct = vc_clamp_f32(c.struct_compliance, 0.0, 10.0) * inv_h2
+  a_shear = vc_clamp_f32(c.shear_compliance, 0.0, 10.0) * inv_h2
+  a_bend = vc_clamp_f32(c.bend_compliance, 0.0, 10.0) * inv_h2
+
+  wind_len = vc_v3_len(c.wind)
+  wind_dir = vc_v3(0.0, 0.0, 0.0)
+  if wind_len > 0.0001.to_f32
+    wind_dir = vc_v3_scale(c.wind, 1.0.to_f32 / wind_len)
+  end
+
+  s: U32 = 0
+  while s < subs
+    c.time_sec += h
+
+    # Predict positions with gravity + oscillating aerodynamic wind gust turbulence.
+    row: U32 = 0
+    while row < rows
+      col: U32 = 0
+      while col < cols
+        idx = vc_cloth_idx(cols, col, row)
+        if c.pinned[idx] == 0 and c.inv_mass[idx] > 0.0.to_f32
+          c.prev_pos[idx] = c.pos[idx]
+          acc = c.gravity
+          if wind_len > 0.0001.to_f32
+            phase = c.time_sec * c.wind_turb_freq * vc_two_pi + col.to_f32 * 0.7.to_f32 + row.to_f32 * 1.1.to_f32
+            gust = 1.0.to_f32 + c.wind_turb_amp * vc_sin_f32(phase)
+            ndot = vc_abs_f32(vc_v3_dot(c.normals[idx], wind_dir))
+            aero = 0.25.to_f32 + 0.75.to_f32 * ndot
+            acc = vc_v3_add(acc, vc_v3_scale(c.wind, gust * aero))
+          end
+          v = vc_v3_scale(vc_v3_add(c.vel[idx], vc_v3_scale(acc, h)), drag)
+          v = vc_v3_clamp_speed(v)
+          c.pos[idx] = vc_v3_add(c.pos[idx], vc_v3_scale(v, h))
+        else
+          c.prev_pos[idx] = c.pos[idx]
+        end
+        col += 1
+      end
+      row += 1
+    end
+
+    # Structural distance constraints.
+    row = 0
+    while row < rows
+      col: U32 = 0
+      while col < cols
+        i0 = vc_cloth_idx(cols, col, row)
+        if col + 1 < cols
+          vc_cloth_solve_pair(c, i0, vc_cloth_idx(cols, col + 1, row), dx, a_struct)
+        end
+        if row + 1 < rows
+          vc_cloth_solve_pair(c, i0, vc_cloth_idx(cols, col, row + 1), dy, a_struct)
+        end
+        col += 1
+      end
+      row += 1
+    end
+
+    # Shear (diagonal) distance constraints.
+    row = 0
+    while row + 1 < rows
+      col: U32 = 0
+      while col + 1 < cols
+        vc_cloth_solve_pair(c, vc_cloth_idx(cols, col, row), vc_cloth_idx(cols, col + 1, row + 1), diag, a_shear)
+        vc_cloth_solve_pair(c, vc_cloth_idx(cols, col + 1, row), vc_cloth_idx(cols, col, row + 1), diag, a_shear)
+        col += 1
+      end
+      row += 1
+    end
+
+    # Bend (skip-1) distance constraints.
+    row = 0
+    while row < rows
+      col: U32 = 0
+      while col < cols
+        i0 = vc_cloth_idx(cols, col, row)
+        if col + 2 < cols
+          vc_cloth_solve_pair(c, i0, vc_cloth_idx(cols, col + 2, row), dx * 2.0.to_f32, a_bend)
+        end
+        if row + 2 < rows
+          vc_cloth_solve_pair(c, i0, vc_cloth_idx(cols, col, row + 2), dy * 2.0.to_f32, a_bend)
+        end
+        col += 1
+      end
+      row += 1
+    end
+
+    # Collisions, pin lock, and velocity update.
+    i = 0
+    while i < n_total
+      idx = i.to_usize
+      if c.pinned[idx] == 0 and c.inv_mass[idx] > 0.0.to_f32
+        p_cur = c.pos[idx]
+        p_prev = c.prev_pos[idx]
+        vc_resolve_floor_and_aabbs(
+          &p_cur, &p_prev, c.node_radius, c.floor_enabled, c.floor_y,
+          &c.colliders[0], c.collider_count
+        )
+        c.pos[idx] = p_cur
+        c.prev_pos[idx] = p_prev
+        c.vel[idx] = vc_v3_clamp_speed(vc_v3_scale(vc_v3_sub(p_cur, p_prev), 1.0.to_f32 / h))
+      else
+        c.pos[idx] = c.prev_pos[idx]
+        c.vel[idx] = vc_v3(0.0, 0.0, 0.0)
+      end
+      i += 1
+    end
+
+    s += 1
+  end
+
+  vc_cloth_compute_normals(c)
+  vc_ok
+end
+
+@[nogc]
+def vc_cloth_get_node(c_opt: Ptr[VcCloth]?, col: U32, row: U32) -> VcVec3
+  if c_opt == nil return vc_v3(0.0, 0.0, 0.0) end
+  c: Ptr[VcCloth] = c_opt
+  if col >= c.cols or row >= c.rows return vc_v3(0.0, 0.0, 0.0) end
+  c.pos[vc_cloth_idx(c.cols, col, row)]
+end
+
+@[nogc]
+def vc_cloth_get_normal(c_opt: Ptr[VcCloth]?, col: U32, row: U32) -> VcVec3
+  if c_opt == nil return vc_v3(0.0, 0.0, 1.0) end
+  c: Ptr[VcCloth] = c_opt
+  if col >= c.cols or row >= c.rows return vc_v3(0.0, 0.0, 1.0) end
+  c.normals[vc_cloth_idx(c.cols, col, row)]
+end
+
+@[nogc]
+def vc_cloth_is_finite(c_opt: Ptr[VcCloth]?) -> Bool
+  if c_opt == nil return false end
+  c: Ptr[VcCloth] = c_opt
+  n_total = c.cols * c.rows
+  i: U32 = 0
+  while i < n_total
+    idx = i.to_usize
+    if !vc_v3_is_finite(c.pos[idx]) or !vc_v3_is_finite(c.vel[idx]) or !vc_v3_is_finite(c.normals[idx])
+      return false
+    end
+    i += 1
+  end
+  true
+end

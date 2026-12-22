@@ -1,0 +1,1391 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Pure-H @[nogc] acoustic occlusion, zone reverb presets,
+# biquad low-pass filtering, and 4-line Hadamard FDN reverb.
+# Zero heap allocations, zero external C/libc dependencies.
+
+# ---------------------------------------------------------------------------
+# Constants & Public Getters
+# ---------------------------------------------------------------------------
+
+const aa_default_sr: F32 = 48000.0
+const aa_min_sr: F32 = 8000.0
+const aa_max_sr: F32 = 192000.0
+const aa_min_cutoff_hz: F32 = 20.0
+const aa_max_cutoff_ratio: F32 = 0.45
+const aa_pi_f64: F64 = 3.14159265358979323846
+const aa_two_pi_f64: F64 = 6.28318530717958647692
+const aa_half_pi_f64: F64 = 1.57079632679489661923
+const aa_ln2_f64: F64 = 0.69314718055994530942
+const aa_ln10_f64: F64 = 2.30258509299404568402
+const aa_inv_sqrt2_f32: F32 = 0.70710678
+
+# Mutually prime 48 kHz delay lengths (31.2, 37.2, 43.4, 49.6 ms).
+const aa_fdn_len0: Usize = 1499
+const aa_fdn_len1: Usize = 1787
+const aa_fdn_len2: Usize = 2083
+const aa_fdn_len3: Usize = 2381
+const aa_fdn_off0: Usize = 0
+const aa_fdn_off1: Usize = 1499
+const aa_fdn_off2: Usize = 3286
+const aa_fdn_off3: Usize = 5369
+const aa_fdn_total_buf: Usize = 7750
+const aa_fdn_max_predelay: Usize = 2400
+
+@[nogc] def aa_mat_air() -> U32 0 end
+@[nogc] def aa_mat_glass() -> U32 1 end
+@[nogc] def aa_mat_wood() -> U32 2 end
+@[nogc] def aa_mat_brick() -> U32 3 end
+@[nogc] def aa_mat_concrete() -> U32 4 end
+@[nogc] def aa_mat_metal() -> U32 5 end
+@[nogc] def aa_mat_water() -> U32 6 end
+@[nogc] def aa_mat_count() -> U32 7 end
+
+@[nogc] def aa_zone_courtyard() -> U32 0 end
+@[nogc] def aa_zone_tunnel() -> U32 1 end
+@[nogc] def aa_zone_viaduct() -> U32 2 end
+@[nogc] def aa_zone_underwater() -> U32 3 end
+@[nogc] def aa_zone_count() -> U32 4 end
+
+@[nogc] def aa_fdn_delay_buf_size() -> Usize aa_fdn_total_buf end
+@[nogc] def aa_fdn_predelay_size() -> Usize aa_fdn_max_predelay end
+
+# ---------------------------------------------------------------------------
+# Pure-H @[nogc] Math Helpers (Freestanding Safe, Zero extern "C")
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def aa_is_finite_f32(v: F32) -> Bool
+  v == v and (v - v) == 0.0.to_f32
+end
+
+@[nogc]
+def aa_is_finite_f64(v: F64) -> Bool
+  v == v and (v - v) == 0.0
+end
+
+@[nogc]
+def aa_fabs_f32(v: F32) -> F32
+  if v < 0.0.to_f32 return -v end
+  v
+end
+
+@[nogc]
+def aa_fabs_f64(v: F64) -> F64
+  if v < 0.0 return -v end
+  v
+end
+
+@[nogc]
+def aa_clamp_f32(v: F32, lo: F32, hi: F32) -> F32
+  if !aa_is_finite_f32(v) return lo end
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def aa_clamp_f64(v: F64, lo: F64, hi: F64) -> F64
+  if !aa_is_finite_f64(v) return lo end
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def aa_clamp_sr(sr: F32) -> F32
+  if !aa_is_finite_f32(sr) or sr <= 0.0.to_f32 return aa_default_sr end
+  aa_clamp_f32(sr, aa_min_sr, aa_max_sr)
+end
+
+@[nogc]
+def aa_flush_denorm_f32(v: F32) -> F32
+  if !aa_is_finite_f32(v) return 0.0.to_f32 end
+  if v > 64.0.to_f32 return 64.0.to_f32 end
+  if v < -64.0.to_f32 return -64.0.to_f32 end
+  if v < 0.0000000001.to_f32 and v > -0.0000000001.to_f32
+    return 0.0.to_f32
+  end
+  v
+end
+
+@[nogc]
+def aa_sqrt_f64(x: F64) -> F64
+  if !aa_is_finite_f64(x) or x <= 0.0 return 0.0 end
+  bits = bitcast[U64](x)
+  guess_bits = (bits >> 1) + 0x1FF7A3BEA91D9B1B
+  g = bitcast[F64](guess_bits)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g = 0.5 * (g + x / g)
+  g
+end
+
+@[nogc]
+def aa_sqrt_f32(x: F32) -> F32
+  aa_sqrt_f64(x.to_f64).to_f32
+end
+
+@[nogc]
+def aa_sin_poly_f64(r: F64) -> F64
+  r2 = r * r
+  term = r
+  acc = term
+  term = term * (-r2) / 6.0
+  acc += term
+  term = term * (-r2) / 20.0
+  acc += term
+  term = term * (-r2) / 42.0
+  acc += term
+  term = term * (-r2) / 72.0
+  acc += term
+  term = term * (-r2) / 110.0
+  acc += term
+  acc
+end
+
+@[nogc]
+def aa_cos_poly_f64(r: F64) -> F64
+  r2 = r * r
+  term = 1.0
+  acc = term
+  term = term * (-r2) / 2.0
+  acc += term
+  term = term * (-r2) / 12.0
+  acc += term
+  term = term * (-r2) / 30.0
+  acc += term
+  term = term * (-r2) / 56.0
+  acc += term
+  term = term * (-r2) / 90.0
+  acc += term
+  term = term * (-r2) / 132.0
+  acc += term
+  acc
+end
+
+@[nogc]
+def aa_reduce_angle_f64(x: F64) -> F64
+  if !aa_is_finite_f64(x) return 0.0 end
+  q = (x / aa_two_pi_f64)
+  qi: I64 = 0
+  if q >= 0.0
+    qi = (q + 0.5).to_i64
+  else
+    qi = (q - 0.5).to_i64
+  end
+  x - qi.to_f64 * aa_two_pi_f64
+end
+
+@[nogc]
+def aa_sin_f64(x: F64) -> F64
+  r = aa_reduce_angle_f64(x)
+  if r > aa_half_pi_f64
+    return aa_sin_poly_f64(aa_pi_f64 - r)
+  elsif r < -aa_half_pi_f64
+    return aa_sin_poly_f64(-aa_pi_f64 - r)
+  end
+  aa_sin_poly_f64(r)
+end
+
+@[nogc]
+def aa_cos_f64(x: F64) -> F64
+  r = aa_reduce_angle_f64(x)
+  if r > aa_half_pi_f64
+    return -aa_cos_poly_f64(aa_pi_f64 - r)
+  elsif r < -aa_half_pi_f64
+    return -aa_cos_poly_f64(-aa_pi_f64 - r)
+  end
+  aa_cos_poly_f64(r)
+end
+
+@[nogc]
+def aa_exp_f64(x: F64) -> F64
+  if !aa_is_finite_f64(x) return 0.0 end
+  xc = aa_clamp_f64(x, -700.0, 700.0)
+  kf = xc / aa_ln2_f64
+  k: I64 = 0
+  if kf >= 0.0
+    k = (kf + 0.5).to_i64
+  else
+    k = (kf - 0.5).to_i64
+  end
+  r = xc - k.to_f64 * aa_ln2_f64
+  term = 1.0
+  acc = 1.0
+  term = term * r / 1.0
+  acc += term
+  term = term * r / 2.0
+  acc += term
+  term = term * r / 3.0
+  acc += term
+  term = term * r / 4.0
+  acc += term
+  term = term * r / 5.0
+  acc += term
+  term = term * r / 6.0
+  acc += term
+  term = term * r / 7.0
+  acc += term
+  term = term * r / 8.0
+  acc += term
+  term = term * r / 9.0
+  acc += term
+  term = term * r / 10.0
+  acc += term
+  exp_bias: I64 = k + 1023
+  if exp_bias <= 0 return 0.0 end
+  if exp_bias >= 2047 return 1.0e300 end
+  scale = bitcast[F64](exp_bias.to_u64 << 52)
+  acc * scale
+end
+
+@[nogc]
+def aa_ln_f64(x: F64) -> F64
+  if !aa_is_finite_f64(x) or x <= 0.0 return -1000.0 end
+  bits = bitcast[U64](x)
+  exp_raw: I64 = ((bits >> 52) & 0x7FF).to_i64 - 1023
+  mant_bits = (bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000
+  m = bitcast[F64](mant_bits)
+  if m > 1.4142135623730951
+    m *= 0.5
+    exp_raw += 1
+  end
+  u = (m - 1.0) / (m + 1.0)
+  u2 = u * u
+  p = u
+  sum = p
+  p *= u2
+  sum += p / 3.0
+  p *= u2
+  sum += p / 5.0
+  p *= u2
+  sum += p / 7.0
+  p *= u2
+  sum += p / 9.0
+  p *= u2
+  sum += p / 11.0
+  p *= u2
+  sum += p / 13.0
+  exp_raw.to_f64 * aa_ln2_f64 + 2.0 * sum
+end
+
+@[nogc]
+def aa_pow10_f64(x: F64) -> F64
+  aa_exp_f64(x * aa_ln10_f64)
+end
+
+@[nogc]
+def aa_log10_f64(x: F64) -> F64
+  aa_ln_f64(x) / aa_ln10_f64
+end
+
+@[nogc]
+def aa_db_to_gain(db: F32) -> F32
+  if !aa_is_finite_f32(db) return 0.0.to_f32 end
+  if db <= -120.0.to_f32 return 0.0.to_f32 end
+  aa_pow10_f64(db.to_f64 / 20.0).to_f32
+end
+
+@[nogc]
+def aa_gain_to_db(gain: F32) -> F32
+  if !aa_is_finite_f32(gain) or gain <= 0.000001.to_f32 return -120.0.to_f32 end
+  (20.0 * aa_log10_f64(gain.to_f64)).to_f32
+end
+
+@[nogc]
+def aa_lerp_f32(a: F32, b: F32, t: F32) -> F32
+  a + (b - a) * t
+end
+
+@[nogc]
+def aa_lerp_log_hz(a_hz: F32, b_hz: F32, t: F32) -> F32
+  fa = aa_clamp_f32(a_hz, aa_min_cutoff_hz, 24000.0.to_f32).to_f64
+  fb = aa_clamp_f32(b_hz, aa_min_cutoff_hz, 24000.0.to_f32).to_f64
+  la = aa_ln_f64(fa)
+  lb = aa_ln_f64(fb)
+  aa_exp_f64(la + (lb - la) * t.to_f64).to_f32
+end
+
+# ---------------------------------------------------------------------------
+# Core Structs (@[repr(C)], zero heap allocations)
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct AaVec3
+  x: F32
+  y: F32
+  z: F32
+end
+
+@[repr(C)]
+struct AaVec3d
+  x: F64
+  y: F64
+  z: F64
+end
+
+@[repr(C)]
+struct AaMaterialProps
+  absorption_db: F32
+  hf_lpf_factor: F32
+  occlusion_weight: F32
+  pad0: F32
+end
+
+@[repr(C)]
+struct AaRayHit
+  material_id: U32
+  thickness_m: F32
+  is_hit: U8
+  pad0: U8
+  pad1: U8
+  pad2: U8
+end
+
+@[repr(C)]
+struct AaOccluderBox
+  min_x: F32
+  min_y: F32
+  min_z: F32
+  max_x: F32
+  max_y: F32
+  max_z: F32
+  material_id: U32
+  enabled: U8
+  pad0: U8
+  pad1: U8
+  pad2: U8
+end
+
+@[repr(C)]
+struct AaOcclusionResult
+  lpf_hz: F32
+  gain_db: F32
+  occlusion_01: F32
+  gain_linear: F32
+end
+
+@[repr(C)]
+struct AaOcclusionSmoother
+  cur_lpf_hz: F32
+  cur_gain_db: F32
+  cur_occlusion_01: F32
+  initialized: U8
+  pad0: U8
+  pad1: U8
+  pad2: U8
+end
+
+@[repr(C)]
+struct AaZonePreset
+  zone_id: U32
+  lpf_hz: F32
+  hp_hz: F32
+  reverb_wet: F32
+  reverb_dry: F32
+  rt60_sec: F32
+  damping: F32
+  predelay_ms: F32
+  delay_scale: F32
+  early_gain: F32
+  flutter_amount: F32
+  air_gain_db: F32
+end
+
+@[repr(C)]
+struct AaZoneBox
+  min_x: F32
+  min_y: F32
+  min_z: F32
+  max_x: F32
+  max_y: F32
+  max_z: F32
+  zone_id: U32
+  priority: I32
+end
+
+@[repr(C)]
+struct AaBiquadCoeffs
+  b0: F32
+  b1: F32
+  b2: F32
+  a1: F32
+  a2: F32
+  cutoff_hz: F32
+  q: F32
+  sample_rate: F32
+end
+
+@[repr(C)]
+struct AaBiquadStereo
+  z1_l: F32
+  z2_l: F32
+  z1_r: F32
+  z2_r: F32
+end
+
+# Fixed-buffer 4-line Hadamard Feedback Delay Network with stereo pre-delay.
+# Allocate inside engine/static/arena storage and pass via Ptr[AaFdnReverb].
+@[repr(C)]
+struct AaFdnReverb
+  delay_buf: StaticArray[F32, 7750]
+  predelay_l: StaticArray[F32, 2400]
+  predelay_r: StaticArray[F32, 2400]
+  write_idx: StaticArray[U32, 4]
+  delay_cap: StaticArray[U32, 4]
+  lp_state: StaticArray[F32, 4]
+  fb_gain: StaticArray[F32, 4]
+  pd_write: U32
+  pd_samples: U32
+  sample_rate: F32
+  damp: F32
+  wet: F32
+  dry: F32
+  early_gain: F32
+  flutter_amount: F32
+  rt60_sec: F32
+  delay_scale: F32
+  hp_alpha: F32
+  hp_prev_l: F32
+  hp_prev_r: F32
+  hp_out_l: F32
+  hp_out_r: F32
+  initialized: U8
+  pad0: U8
+  pad1: U8
+  pad2: U8
+end
+
+# ---------------------------------------------------------------------------
+# Material Attenuation Table & Multi-Ray Occlusion Estimator
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def aa_material_props(material_id: U32) -> AaMaterialProps
+  if material_id == aa_mat_glass()
+    return AaMaterialProps { absorption_db: 3.5.to_f32, hf_lpf_factor: 0.18.to_f32, occlusion_weight: 0.18.to_f32, pad0: 0.0.to_f32 }
+  elsif material_id == aa_mat_wood()
+    return AaMaterialProps { absorption_db: 6.0.to_f32, hf_lpf_factor: 0.30.to_f32, occlusion_weight: 0.32.to_f32, pad0: 0.0.to_f32 }
+  elsif material_id == aa_mat_brick()
+    return AaMaterialProps { absorption_db: 11.0.to_f32, hf_lpf_factor: 0.50.to_f32, occlusion_weight: 0.55.to_f32, pad0: 0.0.to_f32 }
+  elsif material_id == aa_mat_concrete()
+    return AaMaterialProps { absorption_db: 14.5.to_f32, hf_lpf_factor: 0.62.to_f32, occlusion_weight: 0.72.to_f32, pad0: 0.0.to_f32 }
+  elsif material_id == aa_mat_metal()
+    return AaMaterialProps { absorption_db: 17.0.to_f32, hf_lpf_factor: 0.68.to_f32, occlusion_weight: 0.80.to_f32, pad0: 0.0.to_f32 }
+  elsif material_id == aa_mat_water()
+    return AaMaterialProps { absorption_db: 20.0.to_f32, hf_lpf_factor: 0.85.to_f32, occlusion_weight: 0.90.to_f32, pad0: 0.0.to_f32 }
+  end
+  AaMaterialProps { absorption_db: 0.0.to_f32, hf_lpf_factor: 0.0.to_f32, occlusion_weight: 0.0.to_f32, pad0: 0.0.to_f32 }
+end
+
+@[nogc]
+priv def aa_smooth_occlusion_result(
+  raw: AaOcclusionResult,
+  smoother: Ptr[AaOcclusionSmoother]?,
+  dt_sec: F32,
+  tau_sec: F32
+) -> AaOcclusionResult
+  if smoother == nil return raw end
+  sm: Ptr[AaOcclusionSmoother] = smoother
+  if sm.initialized == 0 or tau_sec <= 0.0001.to_f32
+    sm.cur_lpf_hz = raw.lpf_hz
+    sm.cur_gain_db = raw.gain_db
+    sm.cur_occlusion_01 = raw.occlusion_01
+    sm.initialized = 1
+    return raw
+  end
+  dt = aa_clamp_f32(dt_sec, 0.0.to_f32, 1.0.to_f32)
+  if dt <= 0.0.to_f32
+    return AaOcclusionResult {
+      lpf_hz: sm.cur_lpf_hz,
+      gain_db: sm.cur_gain_db,
+      occlusion_01: sm.cur_occlusion_01,
+      gain_linear: aa_db_to_gain(sm.cur_gain_db)
+    }
+  end
+  tau = aa_clamp_f32(tau_sec, 0.001.to_f32, 2.0.to_f32)
+  alpha = aa_clamp_f32((1.0 - aa_exp_f64(-dt.to_f64 / tau.to_f64)).to_f32, 0.0.to_f32, 1.0.to_f32)
+  lpf = aa_lerp_log_hz(sm.cur_lpf_hz, raw.lpf_hz, alpha)
+  gdb = aa_lerp_f32(sm.cur_gain_db, raw.gain_db, alpha)
+  occ = aa_lerp_f32(sm.cur_occlusion_01, raw.occlusion_01, alpha)
+  sm.cur_lpf_hz = aa_clamp_f32(lpf, 380.0.to_f32, 20000.0.to_f32)
+  sm.cur_gain_db = aa_clamp_f32(gdb, -48.0.to_f32, 0.0.to_f32)
+  sm.cur_occlusion_01 = aa_clamp_f32(occ, 0.0.to_f32, 1.0.to_f32)
+  AaOcclusionResult {
+    lpf_hz: sm.cur_lpf_hz,
+    gain_db: sm.cur_gain_db,
+    occlusion_01: sm.cur_occlusion_01,
+    gain_linear: aa_db_to_gain(sm.cur_gain_db)
+  }
+end
+
+@[nogc]
+priv def aa_eval_ray_loss(loss_db_sum: F32, hf_sum: F32, occ_sum: F32, out_lpf_ln: Ptr[F64], out_db: Ptr[F64], out_occ: Ptr[F64]) -> Void
+  open_hz = 20000.0
+  min_hz = 400.0
+  ln_open = aa_ln_f64(open_hz)
+  ln_min = aa_ln_f64(min_hz)
+  hf_norm = aa_clamp_f64(hf_sum.to_f64 / 2.2, 0.0, 1.0)
+  out_lpf_ln.* = ln_open - (ln_open - ln_min) * hf_norm
+  out_db.* = -aa_clamp_f64(loss_db_sum.to_f64, 0.0, 48.0)
+  out_occ.* = aa_clamp_f64(1.0 - aa_exp_f64(-occ_sum.to_f64 * 1.15), 0.0, 1.0)
+end
+
+# Estimate occlusion from caller-supplied ray hits (`ray_count * max_hits_per_ray`).
+# Ray 0 is treated as the center line-of-sight ray and weighted 2x against outer rays.
+@[nogc]
+def aa_estimate_occlusion_from_rays(
+  hits: Ptr[AaRayHit]?,
+  ray_count: U32,
+  max_hits_per_ray: U32,
+  smoother: Ptr[AaOcclusionSmoother]?,
+  dt_sec: F32,
+  smooth_tau_sec: F32
+) -> AaOcclusionResult
+  clear_res = AaOcclusionResult {
+    lpf_hz: 20000.0.to_f32,
+    gain_db: 0.0.to_f32,
+    occlusion_01: 0.0.to_f32,
+    gain_linear: 1.0.to_f32
+  }
+  if hits == nil or ray_count == 0 or max_hits_per_ray == 0
+    return aa_smooth_occlusion_result(clear_res, smoother, dt_sec, smooth_tau_sec)
+  end
+  hp: Ptr[AaRayHit] = hits
+  sum_w: F64 = 0.0
+  sum_lpf_ln: F64 = 0.0
+  sum_db: F64 = 0.0
+  sum_occ: F64 = 0.0
+
+  r: U32 = 0
+  while r < ray_count
+    w: F64 = 1.0
+    if r == 0 w = 2.0 end
+    loss_db: F32 = 0.0.to_f32
+    hf_acc: F32 = 0.0.to_f32
+    occ_acc: F32 = 0.0.to_f32
+    base = r.to_usize * max_hits_per_ray.to_usize
+    h: U32 = 0
+    while h < max_hits_per_ray
+      hit = hp[base + h.to_usize]
+      if hit.is_hit != 0
+        props = aa_material_props(hit.material_id)
+        thick = aa_clamp_f32(hit.thickness_m, 0.0.to_f32, 4.0.to_f32)
+        t_scale = 0.75.to_f32 + 0.25.to_f32 * thick
+        loss_db += props.absorption_db * t_scale
+        hf_acc += props.hf_lpf_factor * t_scale
+        occ_acc += props.occlusion_weight * t_scale
+      end
+      h += 1
+    end
+    r_lpf_ln: F64 = 0.0
+    r_db: F64 = 0.0
+    r_occ: F64 = 0.0
+    aa_eval_ray_loss(loss_db, hf_acc, occ_acc, &r_lpf_ln, &r_db, &r_occ)
+    sum_lpf_ln += r_lpf_ln * w
+    sum_db += r_db * w
+    sum_occ += r_occ * w
+    sum_w += w
+    r += 1
+  end
+
+  inv_w = 1.0 / sum_w
+  lpf_hz = aa_clamp_f32(aa_exp_f64(sum_lpf_ln * inv_w).to_f32, 400.0.to_f32, 20000.0.to_f32)
+  gain_db = aa_clamp_f32((sum_db * inv_w).to_f32, -48.0.to_f32, 0.0.to_f32)
+  occ_01 = aa_clamp_f32((sum_occ * inv_w).to_f32, 0.0.to_f32, 1.0.to_f32)
+  raw = AaOcclusionResult {
+    lpf_hz: lpf_hz,
+    gain_db: gain_db,
+    occlusion_01: occ_01,
+    gain_linear: aa_db_to_gain(gain_db)
+  }
+  aa_smooth_occlusion_result(raw, smoother, dt_sec, smooth_tau_sec)
+end
+
+@[nogc]
+priv def aa_slab_axis(o: F32, d: F32, mn: F32, mx: F32, tmin: Ptr[F32], tmax: Ptr[F32]) -> Bool
+  if aa_fabs_f32(d) < 0.000001.to_f32
+    return o >= mn and o <= mx
+  end
+  inv = 1.0.to_f32 / d
+  t0 = (mn - o) * inv
+  t1 = (mx - o) * inv
+  if t0 > t1
+    tmp = t0
+    t0 = t1
+    t1 = tmp
+  end
+  if t0 > tmin.* tmin.* = t0 end
+  if t1 < tmax.* tmax.* = t1 end
+  tmax.* >= tmin.*
+end
+
+@[nogc]
+priv def aa_intersect_segment_box(
+  ox: F32, oy: F32, oz: F32,
+  dx: F32, dy: F32, dz: F32,
+  seg_len: F32,
+  box: AaOccluderBox,
+  out_thick: Ptr[F32]
+) -> Bool
+  if box.enabled == 0 return false end
+  tmin: F32 = 0.0.to_f32
+  tmax: F32 = 1.0.to_f32
+  if !aa_slab_axis(ox, dx, box.min_x, box.max_x, &tmin, &tmax) return false end
+  if !aa_slab_axis(oy, dy, box.min_y, box.max_y, &tmin, &tmax) return false end
+  if !aa_slab_axis(oz, dz, box.min_z, box.max_z, &tmin, &tmax) return false end
+  if tmax <= 0.0001.to_f32 or tmin >= 0.9999.to_f32 return false end
+  t_enter = aa_clamp_f32(tmin, 0.0.to_f32, 1.0.to_f32)
+  t_exit = aa_clamp_f32(tmax, 0.0.to_f32, 1.0.to_f32)
+  if t_exit <= t_enter return false end
+  out_thick.* = (t_exit - t_enter) * seg_len
+  true
+end
+
+# Multi-ray acoustic occlusion estimator against axis-aligned occluder boxes.
+# Fires a 5-ray cross pattern (center + +/-0.35 m horizontal/vertical offsets)
+# and applies exponential temporal smoothing to prevent zipper noise.
+@[nogc]
+def aa_compute_occlusion(
+  listener: AaVec3d,
+  source: AaVec3d,
+  boxes: Ptr[AaOccluderBox]?,
+  box_count: U32,
+  smoother: Ptr[AaOcclusionSmoother]?,
+  dt_sec: F32,
+  smooth_tau_sec: F32
+) -> AaOcclusionResult
+  clear_res = AaOcclusionResult {
+    lpf_hz: 20000.0.to_f32,
+    gain_db: 0.0.to_f32,
+    occlusion_01: 0.0.to_f32,
+    gain_linear: 1.0.to_f32
+  }
+  if boxes == nil or box_count == 0
+    return aa_smooth_occlusion_result(clear_res, smoother, dt_sec, smooth_tau_sec)
+  end
+  bp: Ptr[AaOccluderBox] = boxes
+
+  vx = (source.x - listener.x).to_f32
+  vy = (source.y - listener.y).to_f32
+  vz = (source.z - listener.z).to_f32
+  dist_sq = vx * vx + vy * vy + vz * vz
+  if dist_sq < 0.0001.to_f32
+    return aa_smooth_occlusion_result(clear_res, smoother, dt_sec, smooth_tau_sec)
+  end
+  dist = aa_sqrt_f32(dist_sq)
+  inv_d = 1.0.to_f32 / dist
+  fx = vx * inv_d
+  fy = vy * inv_d
+  fz = vz * inv_d
+
+  # Build orthonormal right/up basis perpendicular to ray direction.
+  rx = -fz
+  ry: F32 = 0.0.to_f32
+  rz = fx
+  r_len_sq = rx * rx + rz * rz
+  if r_len_sq < 0.0001.to_f32
+    rx = 1.0.to_f32
+    ry = 0.0.to_f32
+    rz = 0.0.to_f32
+  else
+    inv_r = 1.0.to_f32 / aa_sqrt_f32(r_len_sq)
+    rx *= inv_r
+    rz *= inv_r
+  end
+  ux = ry * fz - rz * fy
+  uy = rz * fx - rx * fz
+  uz = rx * fy - ry * fx
+
+  spread: F32 = 0.35.to_f32
+  ox_list: StaticArray[F32, 5] = StaticArray[F32, 5].zero()
+  oy_list: StaticArray[F32, 5] = StaticArray[F32, 5].zero()
+  oz_list: StaticArray[F32, 5] = StaticArray[F32, 5].zero()
+  ox_list[1] = rx * spread
+  oy_list[1] = ry * spread
+  oz_list[1] = rz * spread
+  ox_list[2] = -rx * spread
+  oy_list[2] = -ry * spread
+  oz_list[2] = -rz * spread
+  ox_list[3] = ux * spread
+  oy_list[3] = uy * spread
+  oz_list[3] = uz * spread
+  ox_list[4] = -ux * spread
+  oy_list[4] = -uy * spread
+  oz_list[4] = -uz * spread
+
+  lx0 = listener.x.to_f32
+  ly0 = listener.y.to_f32
+  lz0 = listener.z.to_f32
+
+  sum_w: F64 = 0.0
+  sum_lpf_ln: F64 = 0.0
+  sum_db: F64 = 0.0
+  sum_occ: F64 = 0.0
+
+  r: Usize = 0
+  while r < 5
+    w: F64 = 1.0
+    if r == 0 w = 2.0 end
+    ox = lx0 + ox_list[r]
+    oy = ly0 + oy_list[r]
+    oz = lz0 + oz_list[r]
+    loss_db: F32 = 0.0.to_f32
+    hf_acc: F32 = 0.0.to_f32
+    occ_acc: F32 = 0.0.to_f32
+
+    bi: U32 = 0
+    while bi < box_count
+      box = bp[bi.to_usize]
+      thick: F32 = 0.0.to_f32
+      if aa_intersect_segment_box(ox, oy, oz, vx, vy, vz, dist, box, &thick)
+        props = aa_material_props(box.material_id)
+        t_scale = 0.75.to_f32 + 0.25.to_f32 * aa_clamp_f32(thick, 0.0.to_f32, 4.0.to_f32)
+        loss_db += props.absorption_db * t_scale
+        hf_acc += props.hf_lpf_factor * t_scale
+        occ_acc += props.occlusion_weight * t_scale
+      end
+      bi += 1
+    end
+
+    r_lpf_ln: F64 = 0.0
+    r_db: F64 = 0.0
+    r_occ: F64 = 0.0
+    aa_eval_ray_loss(loss_db, hf_acc, occ_acc, &r_lpf_ln, &r_db, &r_occ)
+    sum_lpf_ln += r_lpf_ln * w
+    sum_db += r_db * w
+    sum_occ += r_occ * w
+    sum_w += w
+    r += 1
+  end
+
+  inv_w = 1.0 / sum_w
+  lpf_hz = aa_clamp_f32(aa_exp_f64(sum_lpf_ln * inv_w).to_f32, 400.0.to_f32, 20000.0.to_f32)
+  gain_db = aa_clamp_f32((sum_db * inv_w).to_f32, -48.0.to_f32, 0.0.to_f32)
+  occ_01 = aa_clamp_f32((sum_occ * inv_w).to_f32, 0.0.to_f32, 1.0.to_f32)
+  raw = AaOcclusionResult {
+    lpf_hz: lpf_hz,
+    gain_db: gain_db,
+    occlusion_01: occ_01,
+    gain_linear: aa_db_to_gain(gain_db)
+  }
+  aa_smooth_occlusion_result(raw, smoother, dt_sec, smooth_tau_sec)
+end
+
+# ---------------------------------------------------------------------------
+# Zone Reverb Preset Bank & Crossfade
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def aa_preset_courtyard() -> AaZonePreset
+  AaZonePreset {
+    zone_id: aa_zone_courtyard(),
+    lpf_hz: 16500.0.to_f32,
+    hp_hz: 140.0.to_f32,
+    reverb_wet: 0.16.to_f32,
+    reverb_dry: 0.96.to_f32,
+    rt60_sec: 0.40.to_f32,
+    damping: 0.28.to_f32,
+    predelay_ms: 22.0.to_f32,
+    delay_scale: 0.55.to_f32,
+    early_gain: 0.22.to_f32,
+    flutter_amount: 0.0.to_f32,
+    air_gain_db: 0.0.to_f32
+  }
+end
+
+@[nogc]
+def aa_preset_tunnel() -> AaZonePreset
+  AaZonePreset {
+    zone_id: aa_zone_tunnel(),
+    lpf_hz: 4800.0.to_f32,
+    hp_hz: 55.0.to_f32,
+    reverb_wet: 0.42.to_f32,
+    reverb_dry: 0.86.to_f32,
+    rt60_sec: 2.60.to_f32,
+    damping: 0.58.to_f32,
+    predelay_ms: 32.0.to_f32,
+    delay_scale: 1.00.to_f32,
+    early_gain: 0.28.to_f32,
+    flutter_amount: 0.04.to_f32,
+    air_gain_db: -1.0.to_f32
+  }
+end
+
+@[nogc]
+def aa_preset_viaduct() -> AaZonePreset
+  AaZonePreset {
+    zone_id: aa_zone_viaduct(),
+    lpf_hz: 8400.0.to_f32,
+    hp_hz: 220.0.to_f32,
+    reverb_wet: 0.34.to_f32,
+    reverb_dry: 0.90.to_f32,
+    rt60_sec: 1.25.to_f32,
+    damping: 0.18.to_f32,
+    predelay_ms: 26.0.to_f32,
+    delay_scale: 0.72.to_f32,
+    early_gain: 0.34.to_f32,
+    flutter_amount: 0.24.to_f32,
+    air_gain_db: -0.5.to_f32
+  }
+end
+
+@[nogc]
+def aa_preset_underwater() -> AaZonePreset
+  AaZonePreset {
+    zone_id: aa_zone_underwater(),
+    lpf_hz: 420.0.to_f32,
+    hp_hz: 38.0.to_f32,
+    reverb_wet: 0.54.to_f32,
+    reverb_dry: 0.72.to_f32,
+    rt60_sec: 1.85.to_f32,
+    damping: 0.80.to_f32,
+    predelay_ms: 12.0.to_f32,
+    delay_scale: 0.85.to_f32,
+    early_gain: 0.12.to_f32,
+    flutter_amount: 0.0.to_f32,
+    air_gain_db: -3.5.to_f32
+  }
+end
+
+@[nogc]
+def aa_preset_by_id(zone_id: U32) -> AaZonePreset
+  if zone_id == aa_zone_tunnel() return aa_preset_tunnel() end
+  if zone_id == aa_zone_viaduct() return aa_preset_viaduct() end
+  if zone_id == aa_zone_underwater() return aa_preset_underwater() end
+  aa_preset_courtyard()
+end
+
+@[nogc]
+def aa_blend_zone_params(a: AaZonePreset, b: AaZonePreset, t_in: F32) -> AaZonePreset
+  t = aa_clamp_f32(t_in, 0.0.to_f32, 1.0.to_f32)
+  zid = b.zone_id
+  if t < 0.5.to_f32 zid = a.zone_id end
+  AaZonePreset {
+    zone_id: zid,
+    lpf_hz: aa_lerp_log_hz(a.lpf_hz, b.lpf_hz, t),
+    hp_hz: aa_lerp_log_hz(a.hp_hz, b.hp_hz, t),
+    reverb_wet: aa_clamp_f32(aa_lerp_f32(a.reverb_wet, b.reverb_wet, t), 0.0.to_f32, 1.0.to_f32),
+    reverb_dry: aa_clamp_f32(aa_lerp_f32(a.reverb_dry, b.reverb_dry, t), 0.0.to_f32, 1.0.to_f32),
+    rt60_sec: aa_clamp_f32(aa_lerp_f32(a.rt60_sec, b.rt60_sec, t), 0.10.to_f32, 8.0.to_f32),
+    damping: aa_clamp_f32(aa_lerp_f32(a.damping, b.damping, t), 0.0.to_f32, 0.92.to_f32),
+    predelay_ms: aa_clamp_f32(aa_lerp_f32(a.predelay_ms, b.predelay_ms, t), 0.0.to_f32, 50.0.to_f32),
+    delay_scale: aa_clamp_f32(aa_lerp_f32(a.delay_scale, b.delay_scale, t), 0.35.to_f32, 1.0.to_f32),
+    early_gain: aa_clamp_f32(aa_lerp_f32(a.early_gain, b.early_gain, t), 0.0.to_f32, 0.60.to_f32),
+    flutter_amount: aa_clamp_f32(aa_lerp_f32(a.flutter_amount, b.flutter_amount, t), 0.0.to_f32, 0.40.to_f32),
+    air_gain_db: aa_clamp_f32(aa_lerp_f32(a.air_gain_db, b.air_gain_db, t), -24.0.to_f32, 0.0.to_f32)
+  }
+end
+
+@[nogc]
+def aa_step_zone_blend(cur: Ptr[AaZonePreset]?, target: AaZonePreset, dt_sec: F32, tau_sec: F32) -> Void
+  if cur == nil return end
+  cp: Ptr[AaZonePreset] = cur
+  dt = aa_clamp_f32(dt_sec, 0.0.to_f32, 1.0.to_f32)
+  if dt <= 0.0.to_f32 return end
+  tau = aa_clamp_f32(tau_sec, 0.005.to_f32, 4.0.to_f32)
+  alpha = aa_clamp_f32((1.0 - aa_exp_f64(-dt.to_f64 / tau.to_f64)).to_f32, 0.0.to_f32, 1.0.to_f32)
+  cp.* = aa_blend_zone_params(cp.*, target, alpha)
+end
+
+# Populate default example acoustic zone boxes (courtyard, underpass,
+# tunnel, and submerged water volume). Returns the number of boxes written (up to 4).
+@[nogc]
+def aa_init_default_zones(out_zones: Ptr[AaZoneBox]?, cap: U32) -> U32
+  if out_zones == nil or cap == 0 return 0 end
+  zp: Ptr[AaZoneBox] = out_zones
+  n: U32 = 0
+
+  # Courtyard fallback bounds (priority 10).
+  if n < cap
+    zp[n.to_usize] = AaZoneBox {
+      min_x: -72.0.to_f32, min_y: -6.0.to_f32, min_z: -48.0.to_f32,
+      max_x: 72.0.to_f32, max_y: 48.0.to_f32, max_z: 48.0.to_f32,
+      zone_id: aa_zone_courtyard(), priority: 10
+    }
+    n += 1
+  end
+
+  # Covered viaduct/underpass corridor (X [36.8, 47.2], Y < 12.2, Z [-45, 45]).
+  if n < cap
+    zp[n.to_usize] = AaZoneBox {
+      min_x: 36.8.to_f32, min_y: -4.0.to_f32, min_z: -45.0.to_f32,
+      max_x: 47.2.to_f32, max_y: 12.2.to_f32, max_z: 45.0.to_f32,
+      zone_id: aa_zone_viaduct(), priority: 60
+    }
+    n += 1
+  end
+
+  # Enclosed tunnel volume (X [-30.0, -22.0], Y < 4.5, Z [-44.5, -32.8]).
+  if n < cap
+    zp[n.to_usize] = AaZoneBox {
+      min_x: -30.0.to_f32, min_y: -1.0.to_f32, min_z: -44.5.to_f32,
+      max_x: -22.0.to_f32, max_y: 4.5.to_f32, max_z: -32.8.to_f32,
+      zone_id: aa_zone_tunnel(), priority: 80
+    }
+    n += 1
+  end
+
+  # Submerged water volume below surface y=-2.78 (priority 100 overrides viaduct/courtyard).
+  if n < cap
+    zp[n.to_usize] = AaZoneBox {
+      min_x: -66.0.to_f32, min_y: -6.0.to_f32, min_z: -9.5.to_f32,
+      max_x: 66.0.to_f32, max_y: -2.78.to_f32, max_z: 9.5.to_f32,
+      zone_id: aa_zone_underwater(), priority: 100
+    }
+    n += 1
+  end
+
+  n
+end
+
+@[nogc]
+def aa_eval_zone_id(zones: Ptr[AaZoneBox]?, count: U32, x: F64, y: F64, z: F64) -> U32
+  if zones == nil or count == 0 return aa_zone_courtyard() end
+  zp: Ptr[AaZoneBox] = zones
+  px = x.to_f32
+  py = y.to_f32
+  pz = z.to_f32
+  best_id = aa_zone_courtyard()
+  best_prio: I32 = -2147483647
+  found = false
+  i: U32 = 0
+  while i < count
+    zb = zp[i.to_usize]
+    if px >= zb.min_x and px <= zb.max_x and py >= zb.min_y and py <= zb.max_y and pz >= zb.min_z and pz <= zb.max_z
+      if !found or zb.priority > best_prio
+        best_prio = zb.priority
+        best_id = zb.zone_id
+        found = true
+      end
+    end
+    i += 1
+  end
+  best_id
+end
+
+@[nogc]
+def aa_eval_zone_preset(zones: Ptr[AaZoneBox]?, count: U32, x: F64, y: F64, z: F64) -> AaZonePreset
+  aa_preset_by_id(aa_eval_zone_id(zones, count, x, y, z))
+end
+
+# ---------------------------------------------------------------------------
+# Direct-Form II Transposed Biquad Low-Pass Filter (@[nogc])
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def aa_biquad_lpf_coeffs(cutoff_hz: F32, sample_rate: F32, q_in: F32) -> AaBiquadCoeffs
+  sr = aa_clamp_sr(sample_rate)
+  max_fc = sr * aa_max_cutoff_ratio
+  fc = aa_clamp_f32(cutoff_hz, aa_min_cutoff_hz, max_fc)
+  q = aa_clamp_f32(q_in, 0.1.to_f32, 12.0.to_f32)
+  w0 = aa_two_pi_f64 * fc.to_f64 / sr.to_f64
+  cos_w0 = aa_cos_f64(w0)
+  sin_w0 = aa_sin_f64(w0)
+  alpha = sin_w0 / (2.0 * q.to_f64)
+  inv_a0 = 1.0 / (1.0 + alpha)
+  one_minus_cos = 1.0 - cos_w0
+  b0 = (one_minus_cos * 0.5) * inv_a0
+  b1 = one_minus_cos * inv_a0
+  a1 = (-2.0 * cos_w0) * inv_a0
+  a2 = (1.0 - alpha) * inv_a0
+  AaBiquadCoeffs {
+    b0: b0.to_f32,
+    b1: b1.to_f32,
+    b2: b0.to_f32,
+    a1: a1.to_f32,
+    a2: a2.to_f32,
+    cutoff_hz: fc,
+    q: q,
+    sample_rate: sr
+  }
+end
+
+@[nogc]
+def aa_biquad_lpf_butterworth(cutoff_hz: F32, sample_rate: F32) -> AaBiquadCoeffs
+  aa_biquad_lpf_coeffs(cutoff_hz, sample_rate, aa_inv_sqrt2_f32)
+end
+
+@[nogc]
+def aa_biquad_reset(st: Ptr[AaBiquadStereo]?) -> Void
+  if st == nil return end
+  s: Ptr[AaBiquadStereo] = st
+  s.z1_l = 0.0.to_f32
+  s.z2_l = 0.0.to_f32
+  s.z1_r = 0.0.to_f32
+  s.z2_r = 0.0.to_f32
+end
+
+@[nogc]
+def aa_biquad_process_stereo(
+  st: Ptr[AaBiquadStereo]?,
+  coeffs: Ptr[AaBiquadCoeffs]?,
+  buf_interleaved: Ptr[F32]?,
+  frame_count: U32
+) -> Void
+  if st == nil or coeffs == nil or buf_interleaved == nil or frame_count == 0
+    return
+  end
+  s: Ptr[AaBiquadStereo] = st
+  c: Ptr[AaBiquadCoeffs] = coeffs
+  buf: Ptr[F32] = buf_interleaved
+
+  b0 = c.b0
+  b1 = c.b1
+  b2 = c.b2
+  a1 = c.a1
+  a2 = c.a2
+  if !aa_is_finite_f32(b0) or !aa_is_finite_f32(b1) or !aa_is_finite_f32(b2) or !aa_is_finite_f32(a1) or !aa_is_finite_f32(a2)
+    return
+  end
+
+  z1_l = aa_flush_denorm_f32(s.z1_l)
+  z2_l = aa_flush_denorm_f32(s.z2_l)
+  z1_r = aa_flush_denorm_f32(s.z1_r)
+  z2_r = aa_flush_denorm_f32(s.z2_r)
+
+  i: U32 = 0
+  while i < frame_count
+    di = i.to_usize * 2
+    xl = buf[di]
+    xr = buf[di + 1]
+    if !aa_is_finite_f32(xl) xl = 0.0.to_f32 end
+    if !aa_is_finite_f32(xr) xr = 0.0.to_f32 end
+
+    yl = b0 * xl + z1_l
+    z1_l = aa_flush_denorm_f32(b1 * xl - a1 * yl + z2_l)
+    z2_l = aa_flush_denorm_f32(b2 * xl - a2 * yl)
+
+    yr = b0 * xr + z1_r
+    z1_r = aa_flush_denorm_f32(b1 * xr - a1 * yr + z2_r)
+    z2_r = aa_flush_denorm_f32(b2 * xr - a2 * yr)
+
+    buf[di] = aa_flush_denorm_f32(yl)
+    buf[di + 1] = aa_flush_denorm_f32(yr)
+    i += 1
+  end
+
+  s.z1_l = z1_l
+  s.z2_l = z2_l
+  s.z1_r = z1_r
+  s.z2_r = z2_r
+end
+
+# ---------------------------------------------------------------------------
+# Fixed-Buffer 4-Line Hadamard FDN Reverb (@[nogc], Zero Heap Allocations)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def aa_fdn_max_len(line: Usize) -> U32
+  if line == 1 return aa_fdn_len1.to_u32 end
+  if line == 2 return aa_fdn_len2.to_u32 end
+  if line == 3 return aa_fdn_len3.to_u32 end
+  aa_fdn_len0.to_u32
+end
+
+@[nogc]
+def aa_fdn_reset(rev: Ptr[AaFdnReverb]?) -> Void
+  if rev == nil return end
+  r: Ptr[AaFdnReverb] = rev
+  i: Usize = 0
+  while i < aa_fdn_total_buf
+    r.delay_buf[i] = 0.0.to_f32
+    i += 1
+  end
+  p: Usize = 0
+  while p < aa_fdn_max_predelay
+    r.predelay_l[p] = 0.0.to_f32
+    r.predelay_r[p] = 0.0.to_f32
+    p += 1
+  end
+  k: Usize = 0
+  while k < 4
+    r.write_idx[k] = 0
+    r.lp_state[k] = 0.0.to_f32
+    k += 1
+  end
+  r.pd_write = 0
+  r.hp_prev_l = 0.0.to_f32
+  r.hp_prev_r = 0.0.to_f32
+  r.hp_out_l = 0.0.to_f32
+  r.hp_out_r = 0.0.to_f32
+end
+
+@[nogc]
+priv def aa_fdn_update_gains(r: Ptr[AaFdnReverb]) -> Void
+  sr = aa_clamp_sr(r.sample_rate)
+  rt60 = aa_clamp_f32(r.rt60_sec, 0.10.to_f32, 8.0.to_f32)
+  d_scale = aa_clamp_f32(r.delay_scale, 0.35.to_f32, 1.0.to_f32)
+  k: Usize = 0
+  while k < 4
+    cap = r.delay_cap[k].to_f32
+    if cap < 64.0.to_f32 cap = aa_fdn_max_len(k).to_f32 end
+    d_eff = aa_clamp_f32(cap * d_scale, 32.0.to_f32, cap - 2.0.to_f32)
+    exponent = (-3.0 * d_eff.to_f64) / (sr.to_f64 * rt60.to_f64)
+    g = aa_pow10_f64(exponent).to_f32
+    r.fb_gain[k] = aa_clamp_f32(g, 0.0.to_f32, 0.985.to_f32)
+    k += 1
+  end
+end
+
+@[nogc]
+def aa_fdn_init(rev: Ptr[AaFdnReverb]?, sample_rate: F32) -> Void
+  if rev == nil return end
+  r: Ptr[AaFdnReverb] = rev
+  sr = aa_clamp_sr(sample_rate)
+  r.sample_rate = sr
+  sr_ratio = sr.to_f64 / aa_default_sr.to_f64
+  k: Usize = 0
+  while k < 4
+    max_l = aa_fdn_max_len(k)
+    scaled = (max_l.to_f64 * sr_ratio + 0.5).to_u32
+    if scaled < 64 scaled = 64 end
+    if scaled > max_l scaled = max_l end
+    r.delay_cap[k] = scaled
+    k += 1
+  end
+  aa_fdn_reset(r)
+  preset = aa_preset_courtyard()
+  r.initialized = 1
+  aa_fdn_configure(r, &preset)
+end
+
+@[nogc]
+def aa_fdn_configure(rev: Ptr[AaFdnReverb]?, preset: Ptr[AaZonePreset]?) -> Void
+  if rev == nil or preset == nil return end
+  r: Ptr[AaFdnReverb] = rev
+  p: Ptr[AaZonePreset] = preset
+  if r.initialized == 0
+    aa_fdn_init(r, aa_default_sr)
+  end
+  sr = aa_clamp_sr(r.sample_rate)
+  r.wet = aa_clamp_f32(p.reverb_wet, 0.0.to_f32, 1.0.to_f32)
+  r.dry = aa_clamp_f32(p.reverb_dry, 0.0.to_f32, 1.0.to_f32)
+  r.rt60_sec = aa_clamp_f32(p.rt60_sec, 0.10.to_f32, 8.0.to_f32)
+  r.damp = aa_clamp_f32(p.damping, 0.0.to_f32, 0.92.to_f32)
+  r.delay_scale = aa_clamp_f32(p.delay_scale, 0.35.to_f32, 1.0.to_f32)
+  r.early_gain = aa_clamp_f32(p.early_gain, 0.0.to_f32, 0.60.to_f32)
+  r.flutter_amount = aa_clamp_f32(p.flutter_amount, 0.0.to_f32, 0.40.to_f32)
+
+  pd_ms = aa_clamp_f32(p.predelay_ms, 0.0.to_f32, 50.0.to_f32)
+  pd_s = (pd_ms.to_f64 * sr.to_f64 * 0.001 + 0.5).to_u32
+  if pd_s >= aa_fdn_max_predelay.to_u32 pd_s = aa_fdn_max_predelay.to_u32 - 1 end
+  r.pd_samples = pd_s
+
+  hp_hz = aa_clamp_f32(p.hp_hz, 20.0.to_f32, 1200.0.to_f32)
+  omega = aa_two_pi_f64 * hp_hz.to_f64 / sr.to_f64
+  r.hp_alpha = aa_clamp_f32((1.0 / (1.0 + omega)).to_f32, 0.5.to_f32, 0.9999.to_f32)
+
+  aa_fdn_update_gains(r)
+end
+
+@[nogc]
+def aa_fdn_process_stereo(
+  rev: Ptr[AaFdnReverb]?,
+  buf_interleaved: Ptr[F32]?,
+  frame_count: U32
+) -> Void
+  if rev == nil or buf_interleaved == nil or frame_count == 0
+    return
+  end
+  r: Ptr[AaFdnReverb] = rev
+  if r.initialized == 0
+    aa_fdn_init(r, aa_default_sr)
+  end
+  buf: Ptr[F32] = buf_interleaved
+
+  wet = r.wet
+  dry = r.dry
+  damp1 = r.damp
+  damp2 = 1.0.to_f32 - damp1
+  early_g = r.early_gain
+  flutter_g = r.flutter_amount
+  hp_a = r.hp_alpha
+  d_scale = r.delay_scale
+  pd_s = r.pd_samples
+  pd_cap = aa_fdn_max_predelay.to_u32
+
+  off0 = aa_fdn_off0
+  off1 = aa_fdn_off1
+  off2 = aa_fdn_off2
+  off3 = aa_fdn_off3
+
+  cap0 = r.delay_cap[0]
+  cap1 = r.delay_cap[1]
+  cap2 = r.delay_cap[2]
+  cap3 = r.delay_cap[3]
+
+  d0_f = aa_clamp_f32(cap0.to_f32 * d_scale, 32.0.to_f32, (cap0 - 2).to_f32)
+  d1_f = aa_clamp_f32(cap1.to_f32 * d_scale, 32.0.to_f32, (cap1 - 2).to_f32)
+  d2_f = aa_clamp_f32(cap2.to_f32 * d_scale, 32.0.to_f32, (cap2 - 2).to_f32)
+  d3_f = aa_clamp_f32(cap3.to_f32 * d_scale, 32.0.to_f32, (cap3 - 2).to_f32)
+
+  d0_i = d0_f.to_u32
+  d1_i = d1_f.to_u32
+  d2_i = d2_f.to_u32
+  d3_i = d3_f.to_u32
+
+  frac0 = d0_f - d0_i.to_f32
+  frac1 = d1_f - d1_i.to_f32
+  frac2 = d2_f - d2_i.to_f32
+  frac3 = d3_f - d3_i.to_f32
+  omf0 = 1.0.to_f32 - frac0
+  omf1 = 1.0.to_f32 - frac1
+  omf2 = 1.0.to_f32 - frac2
+  omf3 = 1.0.to_f32 - frac3
+
+  g0 = r.fb_gain[0]
+  g1 = r.fb_gain[1]
+  g2 = r.fb_gain[2]
+  g3 = r.fb_gain[3]
+
+  w0 = r.write_idx[0]
+  w1 = r.write_idx[1]
+  w2 = r.write_idx[2]
+  w3 = r.write_idx[3]
+  if w0 >= cap0 w0 = 0 end
+  if w1 >= cap1 w1 = 0 end
+  if w2 >= cap2 w2 = 0 end
+  if w3 >= cap3 w3 = 0 end
+
+  lp0 = aa_flush_denorm_f32(r.lp_state[0])
+  lp1 = aa_flush_denorm_f32(r.lp_state[1])
+  lp2 = aa_flush_denorm_f32(r.lp_state[2])
+  lp3 = aa_flush_denorm_f32(r.lp_state[3])
+
+  pd_w = r.pd_write
+  if pd_w >= pd_cap pd_w = 0 end
+  hp_pl = aa_flush_denorm_f32(r.hp_prev_l)
+  hp_pr = aa_flush_denorm_f32(r.hp_prev_r)
+  hp_ol = aa_flush_denorm_f32(r.hp_out_l)
+  hp_or = aa_flush_denorm_f32(r.hp_out_r)
+
+  i: U32 = 0
+  while i < frame_count
+    di = i.to_usize * 2
+    in_l = buf[di]
+    in_r = buf[di + 1]
+    if !aa_is_finite_f32(in_l) in_l = 0.0.to_f32 end
+    if !aa_is_finite_f32(in_r) in_r = 0.0.to_f32 end
+
+    # Stereo pre-delay write and slapback / flutter feedforward taps.
+    r.predelay_l[pd_w.to_usize] = aa_flush_denorm_f32(in_l)
+    r.predelay_r[pd_w.to_usize] = aa_flush_denorm_f32(in_r)
+    pd_l = in_l
+    pd_r = in_r
+    early_l: F32 = 0.0.to_f32
+    early_r: F32 = 0.0.to_f32
+    if pd_s > 0
+      pd_r_idx = pd_w + pd_cap - pd_s
+      if pd_r_idx >= pd_cap pd_r_idx -= pd_cap end
+      pd_l = r.predelay_l[pd_r_idx.to_usize]
+      pd_r = r.predelay_r[pd_r_idx.to_usize]
+      early_l = pd_l * early_g
+      early_r = pd_r * early_g
+      if flutter_g > 0.001.to_f32
+        half_s = pd_s >> 1
+        if half_s > 0
+          hf_idx = pd_w + pd_cap - half_s
+          if hf_idx >= pd_cap hf_idx -= pd_cap end
+          fg = flutter_g * 0.5.to_f32
+          early_l += r.predelay_r[hf_idx.to_usize] * fg
+          early_r += r.predelay_l[hf_idx.to_usize] * fg
+        end
+      end
+    end
+    pd_w += 1
+    if pd_w >= pd_cap pd_w = 0 end
+
+    # Read 4 linearly interpolated delay taps (click-free when delay_scale changes).
+    r0a = w0 + cap0 - d0_i
+    if r0a >= cap0 r0a -= cap0 end
+    r0b = r0a
+    if r0b == 0 r0b = cap0 - 1 else r0b -= 1 end
+    y0 = r.delay_buf[off0 + r0a.to_usize] * omf0 + r.delay_buf[off0 + r0b.to_usize] * frac0
+
+    r1a = w1 + cap1 - d1_i
+    if r1a >= cap1 r1a -= cap1 end
+    r1b = r1a
+    if r1b == 0 r1b = cap1 - 1 else r1b -= 1 end
+    y1 = r.delay_buf[off1 + r1a.to_usize] * omf1 + r.delay_buf[off1 + r1b.to_usize] * frac1
+
+    r2a = w2 + cap2 - d2_i
+    if r2a >= cap2 r2a -= cap2 end
+    r2b = r2a
+    if r2b == 0 r2b = cap2 - 1 else r2b -= 1 end
+    y2 = r.delay_buf[off2 + r2a.to_usize] * omf2 + r.delay_buf[off2 + r2b.to_usize] * frac2
+
+    r3a = w3 + cap3 - d3_i
+    if r3a >= cap3 r3a -= cap3 end
+    r3b = r3a
+    if r3b == 0 r3b = cap3 - 1 else r3b -= 1 end
+    y3 = r.delay_buf[off3 + r3a.to_usize] * omf3 + r.delay_buf[off3 + r3b.to_usize] * frac3
+
+    # Per-line 1-pole damping LPF inside the feedback path.
+    lp0 = aa_flush_denorm_f32(y0 * damp2 + lp0 * damp1)
+    lp1 = aa_flush_denorm_f32(y1 * damp2 + lp1 * damp1)
+    lp2 = aa_flush_denorm_f32(y2 * damp2 + lp2 * damp1)
+    lp3 = aa_flush_denorm_f32(y3 * damp2 + lp3 * damp1)
+
+    # Orthogonal 4x4 Hadamard mixing matrix (unitary: 0.5 * H4).
+    t0 = lp0 + lp1
+    t1 = lp0 - lp1
+    t2 = lp2 + lp3
+    t3 = lp2 - lp3
+    h0 = 0.5.to_f32 * (t0 + t2)
+    h1 = 0.5.to_f32 * (t1 + t3)
+    h2 = 0.5.to_f32 * (t0 - t2)
+    h3 = 0.5.to_f32 * (t1 - t3)
+
+    # Unity-energy stereo injection across all 4 lines.
+    x0 = 0.5.to_f32 * pd_l
+    x1 = 0.5.to_f32 * pd_r
+    x2 = 0.35355339.to_f32 * (pd_l + pd_r)
+    x3 = 0.35355339.to_f32 * (pd_l - pd_r)
+
+    r.delay_buf[off0 + w0.to_usize] = aa_flush_denorm_f32(x0 + h0 * g0)
+    r.delay_buf[off1 + w1.to_usize] = aa_flush_denorm_f32(x1 + h1 * g1)
+    r.delay_buf[off2 + w2.to_usize] = aa_flush_denorm_f32(x2 + h2 * g2)
+    r.delay_buf[off3 + w3.to_usize] = aa_flush_denorm_f32(x3 + h3 * g3)
+
+    w0 += 1
+    if w0 >= cap0 w0 = 0 end
+    w1 += 1
+    if w1 >= cap1 w1 = 0 end
+    w2 += 1
+    if w2 >= cap2 w2 = 0 end
+    w3 += 1
+    if w3 >= cap3 w3 = 0 end
+
+    # Decorrelated stereo output tap + 1-pole tail high-pass filter.
+    raw_wl = 0.5.to_f32 * (y0 + y2)
+    raw_wr = 0.5.to_f32 * (y1 + y3)
+    hp_ol = aa_flush_denorm_f32(hp_a * (hp_ol + raw_wl - hp_pl))
+    hp_or = aa_flush_denorm_f32(hp_a * (hp_or + raw_wr - hp_pr))
+    hp_pl = raw_wl
+    hp_pr = raw_wr
+
+    out_l = in_l * dry + (hp_ol + early_l) * wet
+    out_r = in_r * dry + (hp_or + early_r) * wet
+    buf[di] = aa_flush_denorm_f32(out_l)
+    buf[di + 1] = aa_flush_denorm_f32(out_r)
+    i += 1
+  end
+
+  r.write_idx[0] = w0
+  r.write_idx[1] = w1
+  r.write_idx[2] = w2
+  r.write_idx[3] = w3
+  r.lp_state[0] = lp0
+  r.lp_state[1] = lp1
+  r.lp_state[2] = lp2
+  r.lp_state[3] = lp3
+  r.pd_write = pd_w
+  r.hp_prev_l = hp_pl
+  r.hp_prev_r = hp_pr
+  r.hp_out_l = hp_ol
+  r.hp_out_r = hp_or
+end

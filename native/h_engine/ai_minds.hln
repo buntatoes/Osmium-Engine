@@ -1,0 +1,2537 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Minds and Moods: agent decision making in @[nogc] H.
+#
+# Minds: a Mind blueprint is a shared, validated tree of Thought nodes
+# (composites, single-child modifiers, and leaves). Each agent owns a separate
+# OsmMindAgent record holding per-node runtime state, a seeded random stream,
+# a clock, a per-node debug trace of the last tick, and a Memory board of typed
+# key/value entries. Many agents can tick the same blueprint independently.
+#
+# Tick model: a node that returned "running" stays open and resumes from its
+# stored cursor/counters on the next tick. After a non-leaf node finishes its
+# evaluation, any open child it did not visit this tick (or every open child,
+# once the node itself completes) is aborted depth-first, so interrupted action
+# leaves receive their abort callback before the parent returns. A final sweep
+# after the root returns catches anything left open.
+#
+# Moods: a layered state machine. States nest up to 8 levels, run enter/exit/
+# tick hooks, switch on prioritised shift rules guarded by callbacks or Memory
+# board comparisons, track time in state and a ring of recent shifts, and may
+# host a Mind blueprint that ticks while the state is active.
+#
+# All storage is caller-owned and fixed-capacity; nothing touches the GC heap.
+
+import "math_3d"
+
+# ---------------------------------------------------------------------------
+# Capacities, status codes, kinds, value types, comparison operators
+# ---------------------------------------------------------------------------
+
+const osm_mind_cap_nodes: U32 = 256
+const osm_mind_cap_children: U32 = 8
+const osm_mind_cap_depth: U32 = 32
+const osm_mind_cap_memory: U32 = 32
+const osm_mind_cap_name: U32 = 16
+const osm_mood_cap_states: U32 = 64
+const osm_mood_cap_shifts: U32 = 128
+const osm_mood_cap_depth: U32 = 8
+const osm_mood_cap_history: U32 = 16
+
+const osm_mind_e_ok: I32 = 0
+const osm_mind_e_null: I32 = -1
+const osm_mind_e_full: I32 = -2
+const osm_mind_e_range: I32 = -3
+const osm_mind_e_arg: I32 = -4
+const osm_mind_e_child_count: I32 = -5
+const osm_mind_e_cycle: I32 = -6
+const osm_mind_e_shared: I32 = -7
+const osm_mind_e_depth: I32 = -8
+const osm_mind_e_unreachable: I32 = -9
+const osm_mind_e_no_root: I32 = -10
+const osm_mind_e_not_ready: I32 = -11
+const osm_mind_e_missing: I32 = -12
+const osm_mind_e_type: I32 = -13
+const osm_mind_e_leaf: I32 = -14
+const osm_mind_e_default: I32 = -15
+const osm_mind_e_not_started: I32 = -16
+const osm_mind_e_bad_shift: I32 = -17
+
+const osm_mind_s_idle: U8 = 0
+const osm_mind_s_success: U8 = 1
+const osm_mind_s_failure: U8 = 2
+const osm_mind_s_running: U8 = 3
+const osm_mind_s_aborted: U8 = 4
+
+const osm_mind_k_in_order: U8 = 1
+const osm_mind_k_first_success: U8 = 2
+const osm_mind_k_all_at_once: U8 = 3
+const osm_mind_k_weighted_pick: U8 = 4
+const osm_mind_k_invert: U8 = 10
+const osm_mind_k_force_success: U8 = 11
+const osm_mind_k_force_failure: U8 = 12
+const osm_mind_k_repeat: U8 = 13
+const osm_mind_k_retry: U8 = 14
+const osm_mind_k_cooldown: U8 = 15
+const osm_mind_k_time_limit: U8 = 16
+const osm_mind_k_memory_gate: U8 = 17
+const osm_mind_k_action: U8 = 20
+const osm_mind_k_condition: U8 = 21
+const osm_mind_k_wait: U8 = 22
+const osm_mind_k_set_memory: U8 = 23
+
+const osm_mind_t_none: U8 = 0
+const osm_mind_t_i64: U8 = 1
+const osm_mind_t_f64: U8 = 2
+const osm_mind_t_bool: U8 = 3
+const osm_mind_t_vec3: U8 = 4
+const osm_mind_t_entity: U8 = 5
+
+const osm_mind_c_equals: I32 = 1
+const osm_mind_c_less: I32 = 2
+const osm_mind_c_greater: I32 = 3
+const osm_mind_c_is_set: I32 = 4
+const osm_mind_c_not_set: I32 = 5
+
+const osm_mind_f_reactive: U8 = 1
+
+const osm_mood_r_guard: U8 = 1
+const osm_mood_r_memory: U8 = 2
+
+# ---------------------------------------------------------------------------
+# Callback signatures (raw C-ABI function pointers)
+# ---------------------------------------------------------------------------
+
+# Action leaf: returns osm_mind_success / osm_mind_failure / osm_mind_running.
+type OsmMindActionFn = @[nogc] Fn(Ptr[Void]?, U32, U32, Ptr[OsmMindMemory], F32) -> I32
+# Condition leaf: (user, agent_index, node_id, memory) -> passes.
+type OsmMindCheckFn = @[nogc] Fn(Ptr[Void]?, U32, U32, Ptr[OsmMindMemory]) -> Bool
+# Abort notification for an interrupted running action leaf.
+type OsmMindAbortFn = @[nogc] Fn(Ptr[Void]?, U32, U32, Ptr[OsmMindMemory]) -> Void
+# Mood enter/exit hook: (user, agent_index, state_id, memory).
+type OsmMoodHookFn = @[nogc] Fn(Ptr[Void]?, U32, U32, Ptr[OsmMindMemory]) -> Void
+# Mood per-tick hook: (user, agent_index, state_id, memory, dt).
+type OsmMoodTickFn = @[nogc] Fn(Ptr[Void]?, U32, U32, Ptr[OsmMindMemory], F32) -> Void
+# Mood shift guard: (user, agent_index, current_leaf_state, memory) -> allow.
+type OsmMoodGuardFn = @[nogc] Fn(Ptr[Void]?, U32, U32, Ptr[OsmMindMemory]) -> Bool
+
+# ---------------------------------------------------------------------------
+# Public data layouts
+# ---------------------------------------------------------------------------
+
+# Tagged value stored on a Memory board or used as a comparison operand.
+# bits holds I64 / F64 / Bool (0 or 1) / U64 entity refs; vec holds Vec3.
+@[repr(C)]
+struct OsmMindValue
+  vtype: U8
+  pad0: StaticArray[U8, 7]
+  bits: U64
+  vec: OsmiumVec3
+  pad1: U32
+end
+
+@[repr(C)]
+struct OsmMindMemEntry
+  key_id: U32
+  name_len: U8
+  pad0: StaticArray[U8, 3]
+  name: StaticArray[U8, 16]
+  value: OsmMindValue
+end
+
+# Per-agent Memory board: up to 32 typed entries keyed by 32-bit key ids.
+@[repr(C)]
+struct OsmMindMemory
+  count: U32
+  revision: U32
+  entries: StaticArray[OsmMindMemEntry, 32]
+end
+
+# One Thought node of a Mind blueprint.
+@[repr(C)]
+struct OsmMindNode
+  kind: U8
+  child_count: U8
+  op: U8
+  flags: U8
+  parent: I16
+  depth: U8
+  pad0: U8
+  children: StaticArray[U16, 8]
+  weights: StaticArray[F32, 8]
+  count_a: I32
+  count_b: I32
+  seconds: F32
+  key_id: U32
+  value: OsmMindValue
+  act_fn: Ptr[Void]?
+  abort_fn: Ptr[Void]?
+end
+
+# Shared, immutable-after-finalize decision tree.
+@[repr(C)]
+struct OsmMindBlueprint
+  node_count: U32
+  root: I32
+  valid: U8
+  max_depth: U8
+  pad0: U16
+  last_error: I32
+  error_node: I32
+  generation: U32
+  nodes: StaticArray[OsmMindNode, 256]
+end
+
+# Per-agent runtime record for one node.
+@[repr(C)]
+struct OsmMindNodeRt
+  cursor: U8
+  open: U8
+  trace: U8
+  latched: U8
+  counter: I32
+  timer: F32
+  pad0: U32
+  stamp: F64
+end
+
+# Per-agent Mind runtime: clock, random stream, Memory board, node records.
+@[repr(C)]
+struct OsmMindAgent
+  agent_index: U32
+  generation: U32
+  bound_bp: U64
+  seed: U64
+  rng: U64
+  time_s: F64
+  tick_count: U32
+  last_status: I32
+  memory: OsmMindMemory
+  rt: StaticArray[OsmMindNodeRt, 256]
+end
+
+@[repr(C)]
+struct OsmMoodState
+  parent: I16
+  default_child: I16
+  depth: U8
+  child_count: U8
+  pad0: U16
+  on_enter: Ptr[Void]?
+  on_exit: Ptr[Void]?
+  on_tick: Ptr[Void]?
+  mind: Ptr[OsmMindBlueprint]?
+end
+
+# Shift rule: moves the machine to `to` when `from` is active (or any state
+# when from == -1) and the guard or Memory comparison passes.
+@[repr(C)]
+struct OsmMoodShift
+  from: I16
+  to: I16
+  priority: I32
+  kind: U8
+  op: U8
+  pad0: U16
+  key_id: U32
+  min_time: F32
+  pad1: U32
+  value: OsmMindValue
+  guard: Ptr[Void]?
+end
+
+@[repr(C)]
+struct OsmMoodMachine
+  state_count: U32
+  shift_count: U32
+  initial: I32
+  valid: U8
+  pad0: StaticArray[U8, 3]
+  last_error: I32
+  error_index: I32
+  generation: U32
+  pad1: U32
+  states: StaticArray[OsmMoodState, 64]
+  shifts: StaticArray[OsmMoodShift, 128]
+end
+
+# One recorded state change (leaf to leaf). via_shift is -1 for forced changes
+# and starts.
+@[repr(C)]
+struct OsmMoodShiftRecord
+  from_state: I16
+  to_state: I16
+  via_shift: I32
+  time_s: F64
+end
+
+@[repr(C)]
+struct OsmMoodAgent
+  agent_index: U32
+  current: I32
+  chain_len: U32
+  host_state: I32
+  history_count: U32
+  history_head: U32
+  change_count: U32
+  started: U8
+  pad0: StaticArray[U8, 3]
+  time_s: F64
+  chain: StaticArray[I16, 8]
+  state_time: StaticArray[F32, 64]
+  history: StaticArray[OsmMoodShiftRecord, 16]
+  mind: OsmMindAgent
+end
+
+static_assert(sizeof[OsmMindValue]() == 32, "OsmMindValue must be 32 bytes")
+static_assert(sizeof[OsmMindMemEntry]() == 56, "OsmMindMemEntry must be 56 bytes")
+static_assert(sizeof[OsmMindMemory]() == 1800, "OsmMindMemory must be 1800 bytes")
+static_assert(sizeof[OsmMindNodeRt]() == 24, "OsmMindNodeRt must be 24 bytes")
+static_assert(sizeof[OsmMoodShiftRecord]() == 16, "OsmMoodShiftRecord must be 16 bytes")
+static_assert(Target.ptr_bits != 64 or sizeof[OsmMindNode]() == 120, "OsmMindNode must be 120 bytes on 64-bit targets")
+static_assert(Target.ptr_bits != 64 or sizeof[OsmMindBlueprint]() == 30744, "OsmMindBlueprint must be 30744 bytes on 64-bit targets")
+static_assert(sizeof[OsmMindAgent]() == 7992, "OsmMindAgent must be 7992 bytes")
+static_assert(Target.ptr_bits != 64 or sizeof[OsmMoodState]() == 40, "OsmMoodState must be 40 bytes on 64-bit targets")
+static_assert(Target.ptr_bits != 64 or sizeof[OsmMoodShift]() == 64, "OsmMoodShift must be 64 bytes on 64-bit targets")
+static_assert(Target.ptr_bits != 64 or sizeof[OsmMoodMachine]() == 10784, "OsmMoodMachine must be 10784 bytes on 64-bit targets")
+static_assert(sizeof[OsmMoodAgent]() == 8560, "OsmMoodAgent must be 8560 bytes")
+
+# ---------------------------------------------------------------------------
+# Public constant getters
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_mind_success() -> I32
+  1
+end
+
+@[nogc]
+def osm_mind_failure() -> I32
+  2
+end
+
+@[nogc]
+def osm_mind_running() -> I32
+  3
+end
+
+@[nogc]
+def osm_mind_trace_idle() -> I32
+  0
+end
+
+@[nogc]
+def osm_mind_trace_aborted() -> I32
+  4
+end
+
+@[nogc]
+def osm_mind_ok() -> I32
+  osm_mind_e_ok
+end
+
+@[nogc]
+def osm_mind_err_null() -> I32
+  osm_mind_e_null
+end
+
+@[nogc]
+def osm_mind_err_full() -> I32
+  osm_mind_e_full
+end
+
+@[nogc]
+def osm_mind_err_range() -> I32
+  osm_mind_e_range
+end
+
+@[nogc]
+def osm_mind_err_arg() -> I32
+  osm_mind_e_arg
+end
+
+@[nogc]
+def osm_mind_err_child_count() -> I32
+  osm_mind_e_child_count
+end
+
+@[nogc]
+def osm_mind_err_cycle() -> I32
+  osm_mind_e_cycle
+end
+
+@[nogc]
+def osm_mind_err_shared() -> I32
+  osm_mind_e_shared
+end
+
+@[nogc]
+def osm_mind_err_depth() -> I32
+  osm_mind_e_depth
+end
+
+@[nogc]
+def osm_mind_err_unreachable() -> I32
+  osm_mind_e_unreachable
+end
+
+@[nogc]
+def osm_mind_err_no_root() -> I32
+  osm_mind_e_no_root
+end
+
+@[nogc]
+def osm_mind_err_not_ready() -> I32
+  osm_mind_e_not_ready
+end
+
+@[nogc]
+def osm_mind_err_missing() -> I32
+  osm_mind_e_missing
+end
+
+@[nogc]
+def osm_mind_err_type() -> I32
+  osm_mind_e_type
+end
+
+@[nogc]
+def osm_mind_err_leaf() -> I32
+  osm_mind_e_leaf
+end
+
+@[nogc]
+def osm_mood_err_default() -> I32
+  osm_mind_e_default
+end
+
+@[nogc]
+def osm_mood_err_not_started() -> I32
+  osm_mind_e_not_started
+end
+
+@[nogc]
+def osm_mood_err_bad_shift() -> I32
+  osm_mind_e_bad_shift
+end
+
+@[nogc]
+def osm_mind_max_nodes() -> U32
+  osm_mind_cap_nodes
+end
+
+@[nogc]
+def osm_mind_max_children() -> U32
+  osm_mind_cap_children
+end
+
+@[nogc]
+def osm_mind_max_depth() -> U32
+  osm_mind_cap_depth
+end
+
+@[nogc]
+def osm_mind_max_memory() -> U32
+  osm_mind_cap_memory
+end
+
+@[nogc]
+def osm_mood_max_states() -> U32
+  osm_mood_cap_states
+end
+
+@[nogc]
+def osm_mood_max_shifts() -> U32
+  osm_mood_cap_shifts
+end
+
+@[nogc]
+def osm_mood_max_depth() -> U32
+  osm_mood_cap_depth
+end
+
+@[nogc]
+def osm_mood_max_history() -> U32
+  osm_mood_cap_history
+end
+
+@[nogc]
+def osm_mind_type_none() -> I32
+  0
+end
+
+@[nogc]
+def osm_mind_type_i64() -> I32
+  1
+end
+
+@[nogc]
+def osm_mind_type_f64() -> I32
+  2
+end
+
+@[nogc]
+def osm_mind_type_bool() -> I32
+  3
+end
+
+@[nogc]
+def osm_mind_type_vec3() -> I32
+  4
+end
+
+@[nogc]
+def osm_mind_type_entity() -> I32
+  5
+end
+
+@[nogc]
+def osm_mind_cmp_equals() -> I32
+  osm_mind_c_equals
+end
+
+@[nogc]
+def osm_mind_cmp_less() -> I32
+  osm_mind_c_less
+end
+
+@[nogc]
+def osm_mind_cmp_greater() -> I32
+  osm_mind_c_greater
+end
+
+@[nogc]
+def osm_mind_cmp_is_set() -> I32
+  osm_mind_c_is_set
+end
+
+@[nogc]
+def osm_mind_cmp_not_set() -> I32
+  osm_mind_c_not_set
+end
+
+@[nogc]
+def osm_mind_kind_in_order() -> I32
+  osm_mind_k_in_order.to_i32
+end
+
+@[nogc]
+def osm_mind_kind_first_success() -> I32
+  osm_mind_k_first_success.to_i32
+end
+
+@[nogc]
+def osm_mind_kind_all_at_once() -> I32
+  osm_mind_k_all_at_once.to_i32
+end
+
+@[nogc]
+def osm_mind_kind_weighted_pick() -> I32
+  osm_mind_k_weighted_pick.to_i32
+end
+
+@[nogc]
+def osm_mind_kind_action() -> I32
+  osm_mind_k_action.to_i32
+end
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def osm_mind_finite32(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+@[nogc]
+priv def osm_mind_finite64(x: F64) -> Bool
+  (x == x) and ((x - x) == 0.0)
+end
+
+@[nogc]
+priv def osm_mind_clean_dt(dt: F32) -> F32
+  if !osm_mind_finite32(dt) return 0.0.to_f32 end
+  if dt < 0.0.to_f32 return 0.0.to_f32 end
+  dt
+end
+
+@[nogc]
+priv def osm_mind_is_composite(kind: U8) -> Bool
+  kind >= osm_mind_k_in_order and kind <= osm_mind_k_weighted_pick
+end
+
+@[nogc]
+priv def osm_mind_is_modifier(kind: U8) -> Bool
+  kind >= osm_mind_k_invert and kind <= osm_mind_k_memory_gate
+end
+
+@[nogc]
+priv def osm_mind_is_leaf(kind: U8) -> Bool
+  kind >= osm_mind_k_action and kind <= osm_mind_k_set_memory
+end
+
+@[nogc]
+priv def osm_mind_valid_op(op: I32) -> Bool
+  op >= osm_mind_c_equals and op <= osm_mind_c_not_set
+end
+
+@[nogc]
+priv def osm_mind_value_ok(v: OsmMindValue) -> Bool
+  if v.vtype == osm_mind_t_f64
+    return osm_mind_finite64(bitcast[F64](v.bits))
+  end
+  if v.vtype == osm_mind_t_vec3
+    return osm_mind_finite32(v.vec.x) and osm_mind_finite32(v.vec.y) and osm_mind_finite32(v.vec.z)
+  end
+  v.vtype <= osm_mind_t_entity
+end
+
+# ---------------------------------------------------------------------------
+# Values and Memory board
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_mind_value_none() -> OsmMindValue
+  OsmMindValue.zero()
+end
+
+@[nogc]
+def osm_mind_value_i64(v: I64) -> OsmMindValue
+  OsmMindValue { vtype: osm_mind_t_i64, bits: bitcast[U64](v) }
+end
+
+@[nogc]
+def osm_mind_value_f64(v: F64) -> OsmMindValue
+  OsmMindValue { vtype: osm_mind_t_f64, bits: bitcast[U64](v) }
+end
+
+@[nogc]
+def osm_mind_value_bool(v: Bool) -> OsmMindValue
+  b: U64 = 0
+  if v b = 1 end
+  OsmMindValue { vtype: osm_mind_t_bool, bits: b }
+end
+
+@[nogc]
+def osm_mind_value_vec3(v: OsmiumVec3) -> OsmMindValue
+  OsmMindValue { vtype: osm_mind_t_vec3, vec: v }
+end
+
+@[nogc]
+def osm_mind_value_entity(v: U64) -> OsmMindValue
+  OsmMindValue { vtype: osm_mind_t_entity, bits: v }
+end
+
+@[nogc]
+priv def osm_mind_value_num(v: OsmMindValue) -> F64
+  if v.vtype == osm_mind_t_i64 return bitcast[I64](v.bits).to_f64 end
+  bitcast[F64](v.bits)
+end
+
+# Compares lhs `op` rhs. I64 and F64 compare numerically with each other;
+# Bool, Vec3, and entity refs support equality only. is_set / not_set are
+# Memory-board presence tests and return false here.
+@[nogc]
+def osm_mind_value_compare(lhs: OsmMindValue, op: I32, rhs: OsmMindValue) -> Bool
+  lnum = lhs.vtype == osm_mind_t_i64 or lhs.vtype == osm_mind_t_f64
+  rnum = rhs.vtype == osm_mind_t_i64 or rhs.vtype == osm_mind_t_f64
+  both_int = lhs.vtype == osm_mind_t_i64 and rhs.vtype == osm_mind_t_i64
+  if op == osm_mind_c_equals
+    if lnum and rnum
+      if both_int return lhs.bits == rhs.bits end
+      return osm_mind_value_num(lhs) == osm_mind_value_num(rhs)
+    end
+    if lhs.vtype != rhs.vtype or lhs.vtype == osm_mind_t_none return false end
+    if lhs.vtype == osm_mind_t_vec3
+      return lhs.vec.x == rhs.vec.x and lhs.vec.y == rhs.vec.y and lhs.vec.z == rhs.vec.z
+    end
+    return lhs.bits == rhs.bits
+  end
+  if op == osm_mind_c_less or op == osm_mind_c_greater
+    if !(lnum and rnum) return false end
+    if both_int
+      li = bitcast[I64](lhs.bits)
+      ri = bitcast[I64](rhs.bits)
+      if op == osm_mind_c_less return li < ri end
+      return li > ri
+    end
+    lf = osm_mind_value_num(lhs)
+    rf = osm_mind_value_num(rhs)
+    if op == osm_mind_c_less return lf < rf end
+    return lf > rf
+  end
+  false
+end
+
+# FNV-1a over the first 16 bytes of a NUL-terminated name. Returns 0 for nil
+# or empty names (0 is never a valid key id).
+@[nogc]
+def osm_mind_key_id(name_opt: Ptr[U8]?) -> U32
+  if name_opt == nil return 0 end
+  name: Ptr[U8] = name_opt
+  h: U32 = 2166136261
+  i: U32 = 0
+  while i < osm_mind_cap_name
+    c = name[i.to_usize]
+    if c == 0 break end
+    h = h ^ c.to_u32
+    h = h * 16777619
+    i += 1
+  end
+  if i == 0 return 0 end
+  if h == 0 h = 1 end
+  h
+end
+
+@[nogc]
+def osm_mind_mem_init(mem_opt: Ptr[OsmMindMemory]?) -> I32
+  if mem_opt == nil return osm_mind_e_null end
+  mem: Ptr[OsmMindMemory] = mem_opt
+  mem.count = 0
+  mem.revision = 0
+  i: U32 = 0
+  while i < osm_mind_cap_memory
+    mem.entries[i] = OsmMindMemEntry.zero()
+    i += 1
+  end
+  osm_mind_e_ok
+end
+
+@[nogc]
+priv def osm_mind_mem_find(mem: Ptr[OsmMindMemory], key: U32) -> I32
+  if key == 0 return -1 end
+  n = mem.count
+  if n > osm_mind_cap_memory n = osm_mind_cap_memory end
+  i: U32 = 0
+  while i < n
+    if mem.entries[i].key_id == key return i.to_i32 end
+    i += 1
+  end
+  -1
+end
+
+# Writes a typed value. A key keeps the type it was first written with:
+# writing a different type returns osm_mind_err_type (clear the key first).
+@[nogc]
+def osm_mind_mem_put(mem_opt: Ptr[OsmMindMemory]?, key: U32, val: OsmMindValue) -> I32
+  if mem_opt == nil return osm_mind_e_null end
+  mem: Ptr[OsmMindMemory] = mem_opt
+  if key == 0 return osm_mind_e_arg end
+  if val.vtype == osm_mind_t_none or !osm_mind_value_ok(val) return osm_mind_e_arg end
+  idx = osm_mind_mem_find(mem, key)
+  if idx >= 0
+    e = &mem.entries[idx]
+    if e.value.vtype != val.vtype return osm_mind_e_type end
+    e.value = val
+    mem.revision += 1
+    return osm_mind_e_ok
+  end
+  if mem.count >= osm_mind_cap_memory return osm_mind_e_full end
+  slot = mem.count
+  mem.entries[slot] = OsmMindMemEntry.zero()
+  e2 = &mem.entries[slot]
+  e2.key_id = key
+  e2.value = val
+  mem.count = slot + 1
+  mem.revision += 1
+  osm_mind_e_ok
+end
+
+@[nogc]
+def osm_mind_mem_fetch(mem_opt: Ptr[OsmMindMemory]?, key: U32, out_opt: Ptr[OsmMindValue]?) -> I32
+  if mem_opt == nil or out_opt == nil return osm_mind_e_null end
+  mem: Ptr[OsmMindMemory] = mem_opt
+  out: Ptr[OsmMindValue] = out_opt
+  idx = osm_mind_mem_find(mem, key)
+  if idx < 0 return osm_mind_e_missing end
+  out.* = mem.entries[idx].value
+  osm_mind_e_ok
+end
+
+# Name-keyed write: hashes the name and records it on the entry for tools.
+@[nogc]
+def osm_mind_mem_put_named(mem_opt: Ptr[OsmMindMemory]?, name_opt: Ptr[U8]?, val: OsmMindValue) -> I32
+  if mem_opt == nil or name_opt == nil return osm_mind_e_null end
+  mem: Ptr[OsmMindMemory] = mem_opt
+  name: Ptr[U8] = name_opt
+  key = osm_mind_key_id(name)
+  if key == 0 return osm_mind_e_arg end
+  rc = osm_mind_mem_put(mem, key, val)
+  if rc != osm_mind_e_ok return rc end
+  idx = osm_mind_mem_find(mem, key)
+  if idx >= 0
+    e = &mem.entries[idx]
+    if e.name_len == 0
+      n: U32 = 0
+      while n < osm_mind_cap_name
+        c = name[n.to_usize]
+        if c == 0 break end
+        e.name[n] = c
+        n += 1
+      end
+      e.name_len = n.to_u8
+    end
+  end
+  osm_mind_e_ok
+end
+
+@[nogc]
+def osm_mind_mem_fetch_named(mem_opt: Ptr[OsmMindMemory]?, name_opt: Ptr[U8]?, out_opt: Ptr[OsmMindValue]?) -> I32
+  if name_opt == nil return osm_mind_e_null end
+  osm_mind_mem_fetch(mem_opt, osm_mind_key_id(name_opt), out_opt)
+end
+
+@[nogc]
+def osm_mind_mem_has(mem_opt: Ptr[OsmMindMemory]?, key: U32) -> Bool
+  if mem_opt == nil return false end
+  mem: Ptr[OsmMindMemory] = mem_opt
+  osm_mind_mem_find(mem, key) >= 0
+end
+
+@[nogc]
+def osm_mind_mem_has_named(mem_opt: Ptr[OsmMindMemory]?, name_opt: Ptr[U8]?) -> Bool
+  osm_mind_mem_has(mem_opt, osm_mind_key_id(name_opt))
+end
+
+# Returns the stored value type (osm_mind_type_*), 0 when absent.
+@[nogc]
+def osm_mind_mem_type_of(mem_opt: Ptr[OsmMindMemory]?, key: U32) -> I32
+  if mem_opt == nil return 0 end
+  mem: Ptr[OsmMindMemory] = mem_opt
+  idx = osm_mind_mem_find(mem, key)
+  if idx < 0 return 0 end
+  mem.entries[idx].value.vtype.to_i32
+end
+
+@[nogc]
+def osm_mind_mem_count(mem_opt: Ptr[OsmMindMemory]?) -> U32
+  if mem_opt == nil return 0 end
+  mem: Ptr[OsmMindMemory] = mem_opt
+  mem.count
+end
+
+# Removes a key (swap-with-last; entry order is not stable).
+@[nogc]
+def osm_mind_mem_clear(mem_opt: Ptr[OsmMindMemory]?, key: U32) -> I32
+  if mem_opt == nil return osm_mind_e_null end
+  mem: Ptr[OsmMindMemory] = mem_opt
+  idx = osm_mind_mem_find(mem, key)
+  if idx < 0 return osm_mind_e_missing end
+  last = mem.count - 1
+  if idx.to_u32 != last
+    mem.entries[idx] = mem.entries[last]
+  end
+  mem.entries[last] = OsmMindMemEntry.zero()
+  mem.count = last
+  mem.revision += 1
+  osm_mind_e_ok
+end
+
+@[nogc]
+def osm_mind_mem_clear_named(mem_opt: Ptr[OsmMindMemory]?, name_opt: Ptr[U8]?) -> I32
+  if name_opt == nil return osm_mind_e_null end
+  osm_mind_mem_clear(mem_opt, osm_mind_key_id(name_opt))
+end
+
+# Copies the recorded name of a key (if written by name) into out; returns
+# the name length, 0 when no name was recorded, or a negative error.
+@[nogc]
+def osm_mind_mem_name_of(mem_opt: Ptr[OsmMindMemory]?, key: U32, out_opt: Ptr[U8]?, cap: U32) -> I32
+  if mem_opt == nil or out_opt == nil return osm_mind_e_null end
+  if cap == 0 return osm_mind_e_arg end
+  mem: Ptr[OsmMindMemory] = mem_opt
+  out: Ptr[U8] = out_opt
+  idx = osm_mind_mem_find(mem, key)
+  if idx < 0 return osm_mind_e_missing end
+  e = &mem.entries[idx]
+  n = e.name_len.to_u32
+  if n >= cap n = cap - 1 end
+  i: U32 = 0
+  while i < n
+    out[i.to_usize] = e.name[i]
+    i += 1
+  end
+  out[n.to_usize] = 0
+  n.to_i32
+end
+
+# Presence or value test used by memory gates and Mood shift rules.
+@[nogc]
+def osm_mind_mem_test(mem_opt: Ptr[OsmMindMemory]?, key: U32, op: I32, rhs: OsmMindValue) -> Bool
+  if mem_opt == nil return false end
+  mem: Ptr[OsmMindMemory] = mem_opt
+  idx = osm_mind_mem_find(mem, key)
+  if op == osm_mind_c_is_set return idx >= 0 end
+  if op == osm_mind_c_not_set return idx < 0 end
+  if idx < 0 return false end
+  osm_mind_value_compare(mem.entries[idx].value, op, rhs)
+end
+
+@[nogc]
+def osm_mind_mem_set_i64(mem_opt: Ptr[OsmMindMemory]?, key: U32, v: I64) -> I32
+  osm_mind_mem_put(mem_opt, key, osm_mind_value_i64(v))
+end
+
+@[nogc]
+def osm_mind_mem_set_f64(mem_opt: Ptr[OsmMindMemory]?, key: U32, v: F64) -> I32
+  osm_mind_mem_put(mem_opt, key, osm_mind_value_f64(v))
+end
+
+@[nogc]
+def osm_mind_mem_set_bool(mem_opt: Ptr[OsmMindMemory]?, key: U32, v: Bool) -> I32
+  osm_mind_mem_put(mem_opt, key, osm_mind_value_bool(v))
+end
+
+@[nogc]
+def osm_mind_mem_set_vec3(mem_opt: Ptr[OsmMindMemory]?, key: U32, v: OsmiumVec3) -> I32
+  osm_mind_mem_put(mem_opt, key, osm_mind_value_vec3(v))
+end
+
+@[nogc]
+def osm_mind_mem_set_entity(mem_opt: Ptr[OsmMindMemory]?, key: U32, v: U64) -> I32
+  osm_mind_mem_put(mem_opt, key, osm_mind_value_entity(v))
+end
+
+@[nogc]
+priv def osm_mind_mem_typed(mem_opt: Ptr[OsmMindMemory]?, key: U32, want: U8, out: Ptr[OsmMindValue]) -> I32
+  rc = osm_mind_mem_fetch(mem_opt, key, out)
+  if rc != osm_mind_e_ok return rc end
+  if out.vtype != want return osm_mind_e_type end
+  osm_mind_e_ok
+end
+
+@[nogc]
+def osm_mind_mem_get_i64(mem_opt: Ptr[OsmMindMemory]?, key: U32, out_opt: Ptr[I64]?) -> I32
+  if out_opt == nil return osm_mind_e_null end
+  out: Ptr[I64] = out_opt
+  v = OsmMindValue.zero()
+  rc = osm_mind_mem_typed(mem_opt, key, osm_mind_t_i64, &v)
+  if rc == osm_mind_e_ok out.* = bitcast[I64](v.bits) end
+  rc
+end
+
+@[nogc]
+def osm_mind_mem_get_f64(mem_opt: Ptr[OsmMindMemory]?, key: U32, out_opt: Ptr[F64]?) -> I32
+  if out_opt == nil return osm_mind_e_null end
+  out: Ptr[F64] = out_opt
+  v = OsmMindValue.zero()
+  rc = osm_mind_mem_typed(mem_opt, key, osm_mind_t_f64, &v)
+  if rc == osm_mind_e_ok out.* = bitcast[F64](v.bits) end
+  rc
+end
+
+@[nogc]
+def osm_mind_mem_get_bool(mem_opt: Ptr[OsmMindMemory]?, key: U32, out_opt: Ptr[Bool]?) -> I32
+  if out_opt == nil return osm_mind_e_null end
+  out: Ptr[Bool] = out_opt
+  v = OsmMindValue.zero()
+  rc = osm_mind_mem_typed(mem_opt, key, osm_mind_t_bool, &v)
+  if rc == osm_mind_e_ok out.* = v.bits != 0 end
+  rc
+end
+
+@[nogc]
+def osm_mind_mem_get_vec3(mem_opt: Ptr[OsmMindMemory]?, key: U32, out_opt: Ptr[OsmiumVec3]?) -> I32
+  if out_opt == nil return osm_mind_e_null end
+  out: Ptr[OsmiumVec3] = out_opt
+  v = OsmMindValue.zero()
+  rc = osm_mind_mem_typed(mem_opt, key, osm_mind_t_vec3, &v)
+  if rc == osm_mind_e_ok out.* = v.vec end
+  rc
+end
+
+@[nogc]
+def osm_mind_mem_get_entity(mem_opt: Ptr[OsmMindMemory]?, key: U32, out_opt: Ptr[U64]?) -> I32
+  if out_opt == nil return osm_mind_e_null end
+  out: Ptr[U64] = out_opt
+  v = OsmMindValue.zero()
+  rc = osm_mind_mem_typed(mem_opt, key, osm_mind_t_entity, &v)
+  if rc == osm_mind_e_ok out.* = v.bits end
+  rc
+end
+
+# ---------------------------------------------------------------------------
+# Blueprint builder
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_mind_bp_init(bp_opt: Ptr[OsmMindBlueprint]?) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  bp.node_count = 0
+  bp.root = -1
+  bp.valid = 0
+  bp.max_depth = 0
+  bp.last_error = osm_mind_e_ok
+  bp.error_node = -1
+  osm_mind_e_ok
+end
+
+@[nogc]
+priv def osm_mind_bp_push(bp: Ptr[OsmMindBlueprint], kind: U8) -> I32
+  if bp.node_count >= osm_mind_cap_nodes return osm_mind_e_full end
+  id = bp.node_count
+  bp.nodes[id] = OsmMindNode.zero()
+  n = &bp.nodes[id]
+  n.kind = kind
+  n.parent = -1
+  bp.node_count = id + 1
+  bp.valid = 0
+  id.to_i32
+end
+
+@[nogc]
+priv def osm_mind_bp_add_plain(bp_opt: Ptr[OsmMindBlueprint]?, kind: U8) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  osm_mind_bp_push(bp, kind)
+end
+
+# Ticks children left to right; fails on the first failure, succeeds when all
+# succeed. Resumes at the running child unless marked reactive.
+@[nogc]
+def osm_mind_bp_add_in_order(bp_opt: Ptr[OsmMindBlueprint]?) -> I32
+  osm_mind_bp_add_plain(bp_opt, osm_mind_k_in_order)
+end
+
+# Tries children left to right until one succeeds; fails when all fail.
+@[nogc]
+def osm_mind_bp_add_first_success(bp_opt: Ptr[OsmMindBlueprint]?) -> I32
+  osm_mind_bp_add_plain(bp_opt, osm_mind_k_first_success)
+end
+
+# Ticks every unfinished child each tick. Succeeds once need_success children
+# have succeeded, fails once need_failure have failed (0 means "all children"),
+# and fails if every child finished without reaching either threshold.
+@[nogc]
+def osm_mind_bp_add_all_at_once(bp_opt: Ptr[OsmMindBlueprint]?, need_success: I32, need_failure: I32) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  if need_success < 0 or need_failure < 0 return osm_mind_e_arg end
+  if need_success > 8 or need_failure > 8 return osm_mind_e_arg end
+  id = osm_mind_bp_push(bp, osm_mind_k_all_at_once)
+  if id < 0 return id end
+  bp.nodes[id].count_a = need_success
+  bp.nodes[id].count_b = need_failure
+  id
+end
+
+# Picks one child per activation using the agent's random stream and the
+# per-child weights given to osm_mind_bp_attach_weighted (default 1).
+@[nogc]
+def osm_mind_bp_add_weighted_pick(bp_opt: Ptr[OsmMindBlueprint]?) -> I32
+  osm_mind_bp_add_plain(bp_opt, osm_mind_k_weighted_pick)
+end
+
+@[nogc]
+def osm_mind_bp_add_invert(bp_opt: Ptr[OsmMindBlueprint]?) -> I32
+  osm_mind_bp_add_plain(bp_opt, osm_mind_k_invert)
+end
+
+@[nogc]
+def osm_mind_bp_add_force_success(bp_opt: Ptr[OsmMindBlueprint]?) -> I32
+  osm_mind_bp_add_plain(bp_opt, osm_mind_k_force_success)
+end
+
+@[nogc]
+def osm_mind_bp_add_force_failure(bp_opt: Ptr[OsmMindBlueprint]?) -> I32
+  osm_mind_bp_add_plain(bp_opt, osm_mind_k_force_failure)
+end
+
+# Runs the child `times` times, one completed iteration per tick, failing if
+# the child fails. times == 0 repeats until the child fails, then succeeds.
+@[nogc]
+def osm_mind_bp_add_repeat(bp_opt: Ptr[OsmMindBlueprint]?, times: I32) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  if times < 0 return osm_mind_e_arg end
+  id = osm_mind_bp_push(bp, osm_mind_k_repeat)
+  if id < 0 return id end
+  bp.nodes[id].count_a = times
+  id
+end
+
+# Re-runs a failing child (one attempt per tick) up to `attempts` attempts in
+# total; succeeds on the first child success.
+@[nogc]
+def osm_mind_bp_add_retry(bp_opt: Ptr[OsmMindBlueprint]?, attempts: I32) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  if attempts < 1 return osm_mind_e_arg end
+  id = osm_mind_bp_push(bp, osm_mind_k_retry)
+  if id < 0 return id end
+  bp.nodes[id].count_a = attempts
+  id
+end
+
+@[nogc]
+priv def osm_mind_bp_add_timed(bp_opt: Ptr[OsmMindBlueprint]?, kind: U8, seconds: F32) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  if !osm_mind_finite32(seconds) or seconds < 0.0.to_f32 return osm_mind_e_arg end
+  id = osm_mind_bp_push(bp, kind)
+  if id < 0 return id end
+  bp.nodes[id].seconds = seconds
+  id
+end
+
+# After the child finishes (either result) the node reports failure without
+# ticking the child until `seconds` of agent time have passed.
+@[nogc]
+def osm_mind_bp_add_cooldown(bp_opt: Ptr[OsmMindBlueprint]?, seconds: F32) -> I32
+  osm_mind_bp_add_timed(bp_opt, osm_mind_k_cooldown, seconds)
+end
+
+# Fails and aborts the child once it has been running longer than `seconds`
+# (dt of every tick since activation is counted, including the first).
+@[nogc]
+def osm_mind_bp_add_time_limit(bp_opt: Ptr[OsmMindBlueprint]?, seconds: F32) -> I32
+  osm_mind_bp_add_timed(bp_opt, osm_mind_k_time_limit, seconds)
+end
+
+# Leaf that reports running until `seconds` of dt have accumulated.
+@[nogc]
+def osm_mind_bp_add_wait(bp_opt: Ptr[OsmMindBlueprint]?, seconds: F32) -> I32
+  osm_mind_bp_add_timed(bp_opt, osm_mind_k_wait, seconds)
+end
+
+# Re-checks Memory board `key op value` on every tick; ticks the child only
+# while it holds, otherwise fails (aborting a running child).
+@[nogc]
+def osm_mind_bp_add_memory_gate(bp_opt: Ptr[OsmMindBlueprint]?, key: U32, op: I32, value: OsmMindValue) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  if key == 0 or !osm_mind_valid_op(op) or !osm_mind_value_ok(value) return osm_mind_e_arg end
+  id = osm_mind_bp_push(bp, osm_mind_k_memory_gate)
+  if id < 0 return id end
+  n = &bp.nodes[id]
+  n.key_id = key
+  n.op = op.to_u8
+  n.value = value
+  id
+end
+
+@[nogc]
+def osm_mind_bp_add_action(bp_opt: Ptr[OsmMindBlueprint]?, cb: OsmMindActionFn) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  id = osm_mind_bp_push(bp, osm_mind_k_action)
+  if id < 0 return id end
+  bp.nodes[id].act_fn = bitcast[Ptr[Void]](cb)
+  id
+end
+
+@[nogc]
+def osm_mind_bp_add_condition(bp_opt: Ptr[OsmMindBlueprint]?, cb: OsmMindCheckFn) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  id = osm_mind_bp_push(bp, osm_mind_k_condition)
+  if id < 0 return id end
+  bp.nodes[id].act_fn = bitcast[Ptr[Void]](cb)
+  id
+end
+
+# Leaf that writes `value` to `key` and succeeds (fails on a type clash or a
+# full board). A none value clears the key instead.
+@[nogc]
+def osm_mind_bp_add_set_memory(bp_opt: Ptr[OsmMindBlueprint]?, key: U32, value: OsmMindValue) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  if key == 0 or !osm_mind_value_ok(value) return osm_mind_e_arg end
+  id = osm_mind_bp_push(bp, osm_mind_k_set_memory)
+  if id < 0 return id end
+  bp.nodes[id].key_id = key
+  bp.nodes[id].value = value
+  id
+end
+
+@[nogc]
+def osm_mind_bp_set_abort(bp_opt: Ptr[OsmMindBlueprint]?, node: I32, cb: OsmMindAbortFn) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  if node < 0 or node.to_u32 >= bp.node_count return osm_mind_e_range end
+  if bp.nodes[node].kind != osm_mind_k_action return osm_mind_e_arg end
+  bp.nodes[node].abort_fn = bitcast[Ptr[Void]](cb)
+  bp.valid = 0
+  osm_mind_e_ok
+end
+
+# Reactive in-order / first-success nodes restart from their first child on
+# every tick so earlier children can pre-empt a running later child.
+@[nogc]
+def osm_mind_bp_set_reactive(bp_opt: Ptr[OsmMindBlueprint]?, node: I32, on: Bool) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  if node < 0 or node.to_u32 >= bp.node_count return osm_mind_e_range end
+  n = &bp.nodes[node]
+  if n.kind != osm_mind_k_in_order and n.kind != osm_mind_k_first_success return osm_mind_e_arg end
+  if on
+    n.flags = n.flags | osm_mind_f_reactive
+  else
+    n.flags = n.flags & ~osm_mind_f_reactive
+  end
+  bp.valid = 0
+  osm_mind_e_ok
+end
+
+@[nogc]
+priv def osm_mind_bp_link(bp: Ptr[OsmMindBlueprint], parent: I32, child: I32, weight: F32) -> I32
+  if parent < 0 or parent.to_u32 >= bp.node_count return osm_mind_e_range end
+  if child < 0 or child.to_u32 >= bp.node_count return osm_mind_e_range end
+  if parent == child return osm_mind_e_cycle end
+  p = &bp.nodes[parent]
+  if osm_mind_is_leaf(p.kind) return osm_mind_e_leaf end
+  if p.child_count.to_u32 >= osm_mind_cap_children return osm_mind_e_full end
+  slot = p.child_count
+  p.children[slot] = child.to_u16
+  p.weights[slot] = weight
+  p.child_count = slot + 1
+  bp.valid = 0
+  slot.to_i32
+end
+
+# Appends `child` to `parent`; returns the child slot or a negative error.
+@[nogc]
+def osm_mind_bp_attach(bp_opt: Ptr[OsmMindBlueprint]?, parent: I32, child: I32) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  osm_mind_bp_link(bp, parent, child, 1.0.to_f32)
+end
+
+@[nogc]
+def osm_mind_bp_attach_weighted(bp_opt: Ptr[OsmMindBlueprint]?, parent: I32, child: I32, weight: F32) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  if !osm_mind_finite32(weight) or weight <= 0.0.to_f32 return osm_mind_e_arg end
+  if parent < 0 or parent.to_u32 >= bp.node_count return osm_mind_e_range end
+  if bp.nodes[parent].kind != osm_mind_k_weighted_pick return osm_mind_e_arg end
+  osm_mind_bp_link(bp, parent, child, weight)
+end
+
+@[nogc]
+def osm_mind_bp_set_root(bp_opt: Ptr[OsmMindBlueprint]?, node: I32) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  if node < 0 or node.to_u32 >= bp.node_count return osm_mind_e_range end
+  bp.root = node
+  bp.valid = 0
+  osm_mind_e_ok
+end
+
+@[nogc]
+priv def osm_mind_bp_fail(bp: Ptr[OsmMindBlueprint], code: I32, node: I32) -> I32
+  bp.valid = 0
+  bp.last_error = code
+  bp.error_node = node
+  code
+end
+
+@[nogc]
+priv def osm_mind_bp_check_node(bp: Ptr[OsmMindBlueprint], i: U32) -> I32
+  n = &bp.nodes[i]
+  k = n.kind
+  cc = n.child_count.to_u32
+  if !(osm_mind_is_composite(k) or osm_mind_is_modifier(k) or osm_mind_is_leaf(k)) return osm_mind_e_arg end
+  if cc > osm_mind_cap_children return osm_mind_e_child_count end
+  j: U32 = 0
+  while j < cc
+    if n.children[j].to_u32 >= bp.node_count return osm_mind_e_range end
+    j += 1
+  end
+  if osm_mind_is_composite(k)
+    if cc < 1 return osm_mind_e_child_count end
+    if k == osm_mind_k_all_at_once
+      if n.count_a < 0 or n.count_b < 0 return osm_mind_e_arg end
+      if n.count_a.to_u32 > cc or n.count_b.to_u32 > cc return osm_mind_e_arg end
+    end
+    if k == osm_mind_k_weighted_pick
+      total: F32 = 0.0.to_f32
+      w: U32 = 0
+      while w < cc
+        wv = n.weights[w]
+        if !osm_mind_finite32(wv) or wv <= 0.0.to_f32 return osm_mind_e_arg end
+        total += wv
+        w += 1
+      end
+      if !osm_mind_finite32(total) return osm_mind_e_arg end
+    end
+  elsif osm_mind_is_modifier(k)
+    if cc != 1 return osm_mind_e_child_count end
+    if k == osm_mind_k_retry and n.count_a < 1 return osm_mind_e_arg end
+    if k == osm_mind_k_repeat and n.count_a < 0 return osm_mind_e_arg end
+    if k == osm_mind_k_cooldown or k == osm_mind_k_time_limit
+      if !osm_mind_finite32(n.seconds) or n.seconds < 0.0.to_f32 return osm_mind_e_arg end
+    end
+    if k == osm_mind_k_memory_gate
+      if n.key_id == 0 or !osm_mind_valid_op(n.op.to_i32) return osm_mind_e_arg end
+    end
+  else
+    if cc != 0 return osm_mind_e_child_count end
+    if k == osm_mind_k_action or k == osm_mind_k_condition
+      if n.act_fn == nil return osm_mind_e_arg end
+    end
+    if k == osm_mind_k_wait
+      if !osm_mind_finite32(n.seconds) or n.seconds < 0.0.to_f32 return osm_mind_e_arg end
+    end
+    if k == osm_mind_k_set_memory and n.key_id == 0 return osm_mind_e_arg end
+  end
+  osm_mind_e_ok
+end
+
+# Validates the blueprint: per-kind child counts and parameters, no cycles,
+# every node has at most one parent, every node is reachable from the root,
+# and the tree is at most osm_mind_max_depth() levels deep. On failure the
+# error code is returned and osm_mind_bp_error_node() names the first
+# offending node.
+@[nogc]
+def osm_mind_bp_finalize(bp_opt: Ptr[OsmMindBlueprint]?) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  bp.valid = 0
+  bp.last_error = osm_mind_e_ok
+  bp.error_node = -1
+  count = bp.node_count
+  if count == 0 or count > osm_mind_cap_nodes return osm_mind_bp_fail(bp, osm_mind_e_no_root, -1) end
+  if bp.root < 0 or bp.root.to_u32 >= count return osm_mind_bp_fail(bp, osm_mind_e_no_root, -1) end
+
+  i: U32 = 0
+  while i < count
+    rc = osm_mind_bp_check_node(bp, i)
+    if rc != osm_mind_e_ok return osm_mind_bp_fail(bp, rc, i.to_i32) end
+    i += 1
+  end
+
+  # Cycle search: iterative depth-first walk with white/grey/black colouring.
+  color: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  stack: StaticArray[U16, 256] = StaticArray[U16, 256].zero()
+  pos: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  s: U32 = 0
+  while s < count
+    if color[s] == 0
+      sp: U32 = 1
+      stack[0] = s.to_u16
+      pos[0] = 0
+      color[s] = 1
+      while sp > 0
+        top = stack[sp - 1].to_u32
+        tn = &bp.nodes[top]
+        if pos[sp - 1] < tn.child_count
+          c = tn.children[pos[sp - 1]].to_u32
+          pos[sp - 1] = pos[sp - 1] + 1
+          if color[c] == 1 return osm_mind_bp_fail(bp, osm_mind_e_cycle, c.to_i32) end
+          if color[c] == 0
+            color[c] = 1
+            stack[sp] = c.to_u16
+            pos[sp] = 0
+            sp += 1
+          end
+        else
+          color[top] = 2
+          sp -= 1
+        end
+      end
+    end
+    s += 1
+  end
+
+  # Single-parent rule.
+  indeg: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+  i = 0
+  while i < count
+    pn = &bp.nodes[i]
+    pn.parent = -1
+    pn.depth = 0
+    i += 1
+  end
+  i = 0
+  while i < count
+    pn = &bp.nodes[i]
+    j: U32 = 0
+    while j < pn.child_count.to_u32
+      c = pn.children[j].to_u32
+      if indeg[c] != 0 return osm_mind_bp_fail(bp, osm_mind_e_shared, c.to_i32) end
+      indeg[c] = 1
+      bp.nodes[c].parent = i.to_i16
+      j += 1
+    end
+    i += 1
+  end
+
+  # Depth and reachability from the root (the graph is now a forest).
+  root = bp.root.to_u32
+  bp.nodes[root].depth = 1
+  max_d: U32 = 1
+  sp2: U32 = 1
+  stack[0] = root.to_u16
+  seen: U32 = 0
+  while sp2 > 0
+    sp2 -= 1
+    cur = stack[sp2].to_u32
+    seen += 1
+    cn = &bp.nodes[cur]
+    d = cn.depth.to_u32
+    if d > max_d max_d = d end
+    if d > osm_mind_cap_depth return osm_mind_bp_fail(bp, osm_mind_e_depth, cur.to_i32) end
+    j: U32 = 0
+    while j < cn.child_count.to_u32
+      c = cn.children[j].to_u32
+      bp.nodes[c].depth = (d + 1).to_u8
+      stack[sp2] = c.to_u16
+      sp2 += 1
+      j += 1
+    end
+  end
+  if seen != count
+    i = 0
+    while i < count
+      if bp.nodes[i].depth == 0 return osm_mind_bp_fail(bp, osm_mind_e_unreachable, i.to_i32) end
+      i += 1
+    end
+  end
+
+  bp.max_depth = max_d.to_u8
+  bp.generation += 1
+  bp.valid = 1
+  osm_mind_e_ok
+end
+
+@[nogc]
+def osm_mind_bp_error_node(bp_opt: Ptr[OsmMindBlueprint]?) -> I32
+  if bp_opt == nil return -1 end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  bp.error_node
+end
+
+@[nogc]
+def osm_mind_bp_last_error(bp_opt: Ptr[OsmMindBlueprint]?) -> I32
+  if bp_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  bp.last_error
+end
+
+@[nogc]
+def osm_mind_bp_is_valid(bp_opt: Ptr[OsmMindBlueprint]?) -> Bool
+  if bp_opt == nil return false end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  bp.valid != 0
+end
+
+# ---------------------------------------------------------------------------
+# Agents: init, random stream, reset, trace access
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def osm_mind_rng_seed_state(seed: U64) -> U64
+  s = seed * 0x9E3779B97F4A7C15 + 0x632BE59BD9B4E019
+  s = s ^ (s >> 31)
+  if s == 0 s = 0x2545F4914F6CDD1D end
+  s
+end
+
+# 64-bit linear congruential step (Knuth's MMIX multiplier) followed by an
+# xor-shift and a data-dependent rotation of the high half.
+@[nogc]
+priv def osm_mind_rng_step(agent: Ptr[OsmMindAgent]) -> U32
+  agent.rng = agent.rng * 6364136223846793005 + 1442695040888963407
+  x = agent.rng
+  mixed = ((x >> 18) ^ x) >> 27
+  rot = (x >> 59).to_u32
+  mixed.to_u32.rotr(rot)
+end
+
+@[nogc]
+def osm_mind_agent_next_random(agent_opt: Ptr[OsmMindAgent]?) -> U32
+  if agent_opt == nil return 0 end
+  agent: Ptr[OsmMindAgent] = agent_opt
+  osm_mind_rng_step(agent)
+end
+
+@[nogc]
+priv def osm_mind_rt_clear_all(agent: Ptr[OsmMindAgent]) -> Void
+  i: U32 = 0
+  while i < osm_mind_cap_nodes
+    agent.rt[i] = OsmMindNodeRt.zero()
+    i += 1
+  end
+end
+
+@[nogc]
+def osm_mind_agent_init(agent_opt: Ptr[OsmMindAgent]?, agent_index: U32, seed: U64) -> I32
+  if agent_opt == nil return osm_mind_e_null end
+  agent: Ptr[OsmMindAgent] = agent_opt
+  agent.agent_index = agent_index
+  agent.generation = 0
+  agent.bound_bp = 0
+  agent.seed = seed
+  agent.rng = osm_mind_rng_seed_state(seed)
+  agent.time_s = 0.0
+  agent.tick_count = 0
+  agent.last_status = 0
+  _ = osm_mind_mem_init(&agent.memory)
+  osm_mind_rt_clear_all(agent)
+  osm_mind_e_ok
+end
+
+@[nogc]
+priv def osm_mind_bp_addr(bp: Ptr[OsmMindBlueprint]) -> U64
+  bitcast[Usize](bp).to_u64
+end
+
+@[nogc]
+priv def osm_mind_is_bound(bp: Ptr[OsmMindBlueprint], agent: Ptr[OsmMindAgent]) -> Bool
+  agent.bound_bp == osm_mind_bp_addr(bp) and agent.generation == bp.generation
+end
+
+@[nogc]
+priv def osm_mind_bind(bp: Ptr[OsmMindBlueprint], agent: Ptr[OsmMindAgent]) -> Void
+  if osm_mind_is_bound(bp, agent) return end
+  osm_mind_rt_clear_all(agent)
+  agent.bound_bp = osm_mind_bp_addr(bp)
+  agent.generation = bp.generation
+end
+
+@[nogc]
+priv def osm_mind_rt_close(rt: Ptr[OsmMindNodeRt]) -> Void
+  rt.open = 0
+  rt.cursor = 0
+  rt.counter = 0
+  rt.timer = 0.0.to_f32
+end
+
+# Aborts one open node: notifies action leaves, drops latched child results
+# held by all-at-once nodes, and clears the node's runtime cursor/counters.
+# Cooldown stamps survive aborts.
+@[nogc]
+priv def osm_mind_abort_one(bp: Ptr[OsmMindBlueprint], agent: Ptr[OsmMindAgent], user: Ptr[Void]?, id: U32) -> Void
+  rt = &agent.rt[id]
+  if rt.open == 0 return end
+  n = &bp.nodes[id]
+  if n.kind == osm_mind_k_action
+    afn = n.abort_fn
+    if afn != nil
+      f = bitcast[OsmMindAbortFn](afn)
+      f(user, agent.agent_index, id, &agent.memory)
+    end
+  end
+  if n.kind == osm_mind_k_all_at_once
+    j: U32 = 0
+    while j < n.child_count.to_u32
+      agent.rt[n.children[j].to_u32].latched = 0
+      j += 1
+    end
+  end
+  osm_mind_rt_close(rt)
+  rt.trace = osm_mind_s_aborted
+end
+
+# Depth-first abort of an open subtree (deepest nodes are notified first).
+@[nogc]
+priv def osm_mind_abort_tree(bp: Ptr[OsmMindBlueprint], agent: Ptr[OsmMindAgent], user: Ptr[Void]?, id: U32) -> Void
+  if agent.rt[id].open == 0 return end
+  n = &bp.nodes[id]
+  j: U32 = 0
+  while j < n.child_count.to_u32
+    osm_mind_abort_tree(bp, agent, user, n.children[j].to_u32)
+    j += 1
+  end
+  osm_mind_abort_one(bp, agent, user, id)
+end
+
+# Resets an agent's Mind runtime. When the agent is bound to `bp` every open
+# node is aborted first (running action leaves get their abort callback).
+# Clears the clock, cooldowns and trace, rewinds the random stream to its
+# seed, and optionally wipes the Memory board.
+@[nogc]
+def osm_mind_agent_reset(bp_opt: Ptr[OsmMindBlueprint]?, agent_opt: Ptr[OsmMindAgent]?, user: Ptr[Void]?, clear_memory: Bool) -> I32
+  if agent_opt == nil return osm_mind_e_null end
+  agent: Ptr[OsmMindAgent] = agent_opt
+  if bp_opt != nil
+    bp: Ptr[OsmMindBlueprint] = bp_opt
+    if bp.valid != 0 and osm_mind_is_bound(bp, agent)
+      osm_mind_abort_tree(bp, agent, user, bp.root.to_u32)
+      i: U32 = 0
+      while i < bp.node_count
+        osm_mind_abort_one(bp, agent, user, i)
+        i += 1
+      end
+    end
+  end
+  osm_mind_rt_clear_all(agent)
+  agent.rng = osm_mind_rng_seed_state(agent.seed)
+  agent.time_s = 0.0
+  agent.tick_count = 0
+  agent.last_status = 0
+  if clear_memory
+    _ = osm_mind_mem_init(&agent.memory)
+  end
+  osm_mind_e_ok
+end
+
+@[nogc]
+def osm_mind_agent_memory(agent_opt: Ptr[OsmMindAgent]?) -> Ptr[OsmMindMemory]?
+  if agent_opt == nil return nil end
+  agent: Ptr[OsmMindAgent] = agent_opt
+  &agent.memory
+end
+
+# Last-tick status of a node: 0 idle (not visited), 1 success, 2 failure,
+# 3 running, 4 aborted. Negative on invalid input.
+@[nogc]
+def osm_mind_agent_trace(agent_opt: Ptr[OsmMindAgent]?, node: I32) -> I32
+  if agent_opt == nil return osm_mind_e_null end
+  if node < 0 or node.to_u32 >= osm_mind_cap_nodes return osm_mind_e_range end
+  agent: Ptr[OsmMindAgent] = agent_opt
+  agent.rt[node].trace.to_i32
+end
+
+# Copies up to `cap` trace bytes (node order) into out; returns the count.
+@[nogc]
+def osm_mind_agent_copy_trace(agent_opt: Ptr[OsmMindAgent]?, out_opt: Ptr[U8]?, cap: U32) -> I32
+  if agent_opt == nil or out_opt == nil return osm_mind_e_null end
+  agent: Ptr[OsmMindAgent] = agent_opt
+  out: Ptr[U8] = out_opt
+  n = cap
+  if n > osm_mind_cap_nodes n = osm_mind_cap_nodes end
+  i: U32 = 0
+  while i < n
+    out[i.to_usize] = agent.rt[i].trace
+    i += 1
+  end
+  n.to_i32
+end
+
+@[nogc]
+def osm_mind_agent_is_running(agent_opt: Ptr[OsmMindAgent]?, node: I32) -> Bool
+  if agent_opt == nil return false end
+  if node < 0 or node.to_u32 >= osm_mind_cap_nodes return false end
+  agent: Ptr[OsmMindAgent] = agent_opt
+  agent.rt[node].open != 0
+end
+
+@[nogc]
+def osm_mind_agent_time(agent_opt: Ptr[OsmMindAgent]?) -> F64
+  if agent_opt == nil return 0.0 end
+  agent: Ptr[OsmMindAgent] = agent_opt
+  agent.time_s
+end
+
+# ---------------------------------------------------------------------------
+# Tick evaluation
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def osm_mind_pick(bp: Ptr[OsmMindBlueprint], agent: Ptr[OsmMindAgent], n: Ptr[OsmMindNode]) -> U8
+  cc = n.child_count.to_u32
+  total: F32 = 0.0.to_f32
+  j: U32 = 0
+  while j < cc
+    total += n.weights[j]
+    j += 1
+  end
+  r = osm_mind_rng_step(agent)
+  unit = (r >> 8).to_f32 / 16777216.0.to_f32
+  target = unit * total
+  acc: F32 = 0.0.to_f32
+  j = 0
+  while j < cc
+    acc += n.weights[j]
+    if target < acc return j.to_u8 end
+    j += 1
+  end
+  (cc - 1).to_u8
+end
+
+@[nogc]
+priv def osm_mind_run(bp: Ptr[OsmMindBlueprint], agent: Ptr[OsmMindAgent], user: Ptr[Void]?, id: U32, dt: F32) -> U8
+  n = &bp.nodes[id]
+  rt = &agent.rt[id]
+  was_open = rt.open != 0
+  if !was_open
+    osm_mind_rt_close(rt)
+  end
+  k = n.kind
+  cc = n.child_count.to_u32
+  s = osm_mind_s_failure
+
+  if k == osm_mind_k_in_order or k == osm_mind_k_first_success
+    stop_on = osm_mind_s_failure
+    if k == osm_mind_k_first_success stop_on = osm_mind_s_success end
+    i: U32 = 0
+    if was_open and (n.flags & osm_mind_f_reactive) == 0
+      i = rt.cursor.to_u32
+    end
+    s = osm_mind_s_success
+    if k == osm_mind_k_first_success s = osm_mind_s_failure end
+    while i < cc
+      cs = osm_mind_run(bp, agent, user, n.children[i].to_u32, dt)
+      if cs == osm_mind_s_running
+        rt.cursor = i.to_u8
+        s = osm_mind_s_running
+        break
+      end
+      if cs == stop_on
+        s = stop_on
+        break
+      end
+      i += 1
+    end
+  elsif k == osm_mind_k_all_at_once
+    if !was_open
+      j0: U32 = 0
+      while j0 < cc
+        agent.rt[n.children[j0].to_u32].latched = 0
+        j0 += 1
+      end
+    end
+    succ: U32 = 0
+    fail: U32 = 0
+    j: U32 = 0
+    while j < cc
+      c = n.children[j].to_u32
+      crt = &agent.rt[c]
+      if crt.latched == 0
+        cs = osm_mind_run(bp, agent, user, c, dt)
+        if cs == osm_mind_s_success
+          crt.latched = 1
+        elsif cs == osm_mind_s_failure
+          crt.latched = 2
+        end
+      end
+      if crt.latched == 1
+        succ += 1
+      elsif crt.latched == 2
+        fail += 1
+      end
+      j += 1
+    end
+    need_s = cc
+    if n.count_a > 0 need_s = n.count_a.to_u32 end
+    need_f = cc
+    if n.count_b > 0 need_f = n.count_b.to_u32 end
+    if succ >= need_s
+      s = osm_mind_s_success
+    elsif fail >= need_f
+      s = osm_mind_s_failure
+    elsif succ + fail >= cc
+      s = osm_mind_s_failure
+    else
+      s = osm_mind_s_running
+    end
+    if s != osm_mind_s_running
+      j = 0
+      while j < cc
+        agent.rt[n.children[j].to_u32].latched = 0
+        j += 1
+      end
+    end
+  elsif k == osm_mind_k_weighted_pick
+    if !was_open
+      rt.cursor = osm_mind_pick(bp, agent, n)
+    end
+    s = osm_mind_run(bp, agent, user, n.children[rt.cursor].to_u32, dt)
+  elsif k == osm_mind_k_invert
+    cs = osm_mind_run(bp, agent, user, n.children[0].to_u32, dt)
+    s = cs
+    if cs == osm_mind_s_success
+      s = osm_mind_s_failure
+    elsif cs == osm_mind_s_failure
+      s = osm_mind_s_success
+    end
+  elsif k == osm_mind_k_force_success or k == osm_mind_k_force_failure
+    cs = osm_mind_run(bp, agent, user, n.children[0].to_u32, dt)
+    if cs == osm_mind_s_running
+      s = osm_mind_s_running
+    elsif k == osm_mind_k_force_success
+      s = osm_mind_s_success
+    else
+      s = osm_mind_s_failure
+    end
+  elsif k == osm_mind_k_repeat
+    cs = osm_mind_run(bp, agent, user, n.children[0].to_u32, dt)
+    if cs == osm_mind_s_running
+      s = osm_mind_s_running
+    elsif cs == osm_mind_s_failure
+      s = osm_mind_s_failure
+      if n.count_a == 0 s = osm_mind_s_success end
+    else
+      rt.counter += 1
+      if n.count_a > 0 and rt.counter >= n.count_a
+        s = osm_mind_s_success
+      else
+        s = osm_mind_s_running
+      end
+    end
+  elsif k == osm_mind_k_retry
+    cs = osm_mind_run(bp, agent, user, n.children[0].to_u32, dt)
+    if cs == osm_mind_s_failure
+      rt.counter += 1
+      if rt.counter >= n.count_a
+        s = osm_mind_s_failure
+      else
+        s = osm_mind_s_running
+      end
+    else
+      s = cs
+    end
+  elsif k == osm_mind_k_cooldown
+    if !was_open and agent.time_s < rt.stamp - 0.000001
+      s = osm_mind_s_failure
+    else
+      s = osm_mind_run(bp, agent, user, n.children[0].to_u32, dt)
+      if s != osm_mind_s_running
+        rt.stamp = agent.time_s + n.seconds.to_f64
+      end
+    end
+  elsif k == osm_mind_k_time_limit
+    if was_open
+      rt.timer += dt
+    else
+      rt.timer = dt
+    end
+    if rt.timer > n.seconds + 0.00001.to_f32
+      s = osm_mind_s_failure
+    else
+      s = osm_mind_run(bp, agent, user, n.children[0].to_u32, dt)
+    end
+  elsif k == osm_mind_k_memory_gate
+    if osm_mind_mem_test(&agent.memory, n.key_id, n.op.to_i32, n.value)
+      s = osm_mind_run(bp, agent, user, n.children[0].to_u32, dt)
+    else
+      s = osm_mind_s_failure
+    end
+  elsif k == osm_mind_k_action
+    afn = n.act_fn
+    if afn != nil
+      f = bitcast[OsmMindActionFn](afn)
+      r = f(user, agent.agent_index, id, &agent.memory, dt)
+      if r == 1 or r == 2 or r == 3
+        s = r.to_u8
+      else
+        s = osm_mind_s_failure
+      end
+    end
+  elsif k == osm_mind_k_condition
+    cfn = n.act_fn
+    if cfn != nil
+      g = bitcast[OsmMindCheckFn](cfn)
+      if g(user, agent.agent_index, id, &agent.memory)
+        s = osm_mind_s_success
+      end
+    end
+  elsif k == osm_mind_k_wait
+    if was_open
+      rt.timer += dt
+    else
+      rt.timer = dt
+    end
+    if rt.timer + 0.00001.to_f32 >= n.seconds
+      s = osm_mind_s_success
+    else
+      s = osm_mind_s_running
+    end
+  elsif k == osm_mind_k_set_memory
+    if n.value.vtype == osm_mind_t_none
+      _ = osm_mind_mem_clear(&agent.memory, n.key_id)
+      s = osm_mind_s_success
+    elsif osm_mind_mem_put(&agent.memory, n.key_id, n.value) == osm_mind_e_ok
+      s = osm_mind_s_success
+    end
+  end
+
+  # Abort open children this node skipped this tick, or every open child once
+  # this node has completed.
+  if cc > 0
+    j2: U32 = 0
+    while j2 < cc
+      c2 = n.children[j2].to_u32
+      crt2 = &agent.rt[c2]
+      if crt2.open != 0
+        if crt2.trace == osm_mind_s_idle or s != osm_mind_s_running
+          osm_mind_abort_tree(bp, agent, user, c2)
+        end
+      end
+      j2 += 1
+    end
+  end
+
+  rt.trace = s
+  if s == osm_mind_s_running
+    rt.open = 1
+  else
+    osm_mind_rt_close(rt)
+  end
+  s
+end
+
+# Ticks one agent against a finalized blueprint. Returns the root status
+# (osm_mind_success / failure / running) or a negative error. Agents that
+# were last ticked against a different blueprint (or an older finalize of
+# this one) start from a clean runtime record without abort notifications.
+@[nogc]
+def osm_mind_tick(bp_opt: Ptr[OsmMindBlueprint]?, agent_opt: Ptr[OsmMindAgent]?, user: Ptr[Void]?, dt: F32) -> I32
+  if bp_opt == nil or agent_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  agent: Ptr[OsmMindAgent] = agent_opt
+  if bp.valid == 0 return osm_mind_e_not_ready end
+  osm_mind_bind(bp, agent)
+  step = osm_mind_clean_dt(dt)
+  agent.time_s += step.to_f64
+  count = bp.node_count
+  i: U32 = 0
+  while i < count
+    agent.rt[i].trace = osm_mind_s_idle
+    i += 1
+  end
+  s = osm_mind_run(bp, agent, user, bp.root.to_u32, step)
+  i = 0
+  while i < count
+    if agent.rt[i].open != 0 and agent.rt[i].trace == osm_mind_s_idle
+      osm_mind_abort_one(bp, agent, user, i)
+    end
+    i += 1
+  end
+  agent.tick_count += 1
+  agent.last_status = s.to_i32
+  s.to_i32
+end
+
+# Ticks `count` contiguous agents sharing one blueprint. Returns the number
+# of agents ticked or a negative error.
+@[nogc]
+def osm_mind_tick_many(bp_opt: Ptr[OsmMindBlueprint]?, agents_opt: Ptr[OsmMindAgent]?, count: U32, user: Ptr[Void]?, dt: F32) -> I32
+  if bp_opt == nil or agents_opt == nil return osm_mind_e_null end
+  bp: Ptr[OsmMindBlueprint] = bp_opt
+  agents: Ptr[OsmMindAgent] = agents_opt
+  if bp.valid == 0 return osm_mind_e_not_ready end
+  i: U32 = 0
+  while i < count
+    _ = osm_mind_tick(bp, &agents[i.to_usize], user, dt)
+    i += 1
+  end
+  count.to_i32
+end
+
+# ---------------------------------------------------------------------------
+# Moods: machine builder
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_mood_init(m_opt: Ptr[OsmMoodMachine]?) -> I32
+  if m_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  m.state_count = 0
+  m.shift_count = 0
+  m.initial = -1
+  m.valid = 0
+  m.last_error = osm_mind_e_ok
+  m.error_index = -1
+  osm_mind_e_ok
+end
+
+# Adds a state under `parent` (-1 for a top-level state). Parents must already
+# exist. The first child added to a state becomes its default child.
+@[nogc]
+def osm_mood_add_state(m_opt: Ptr[OsmMoodMachine]?, parent: I32) -> I32
+  if m_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  if m.state_count >= osm_mood_cap_states return osm_mind_e_full end
+  if parent < -1 or (parent >= 0 and parent.to_u32 >= m.state_count) return osm_mind_e_range end
+  depth: U32 = 1
+  if parent >= 0
+    depth = m.states[parent].depth.to_u32 + 1
+  end
+  if depth > osm_mood_cap_depth return osm_mind_e_depth end
+  id = m.state_count
+  m.states[id] = OsmMoodState.zero()
+  st = &m.states[id]
+  st.parent = parent.to_i16
+  st.default_child = -1
+  st.depth = depth.to_u8
+  if parent >= 0
+    ps = &m.states[parent]
+    ps.child_count = ps.child_count + 1
+    if ps.default_child < 0 ps.default_child = id.to_i16 end
+  end
+  m.state_count = id + 1
+  m.valid = 0
+  id.to_i32
+end
+
+@[nogc]
+priv def osm_mood_state_ok(m: Ptr[OsmMoodMachine], state: I32) -> Bool
+  state >= 0 and state.to_u32 < m.state_count
+end
+
+@[nogc]
+def osm_mood_set_default(m_opt: Ptr[OsmMoodMachine]?, state: I32, child: I32) -> I32
+  if m_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  if !osm_mood_state_ok(m, state) or !osm_mood_state_ok(m, child) return osm_mind_e_range end
+  if m.states[child].parent.to_i32 != state return osm_mind_e_arg end
+  m.states[state].default_child = child.to_i16
+  m.valid = 0
+  osm_mind_e_ok
+end
+
+@[nogc]
+def osm_mood_set_initial(m_opt: Ptr[OsmMoodMachine]?, state: I32) -> I32
+  if m_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  if !osm_mood_state_ok(m, state) return osm_mind_e_range end
+  m.initial = state
+  m.valid = 0
+  osm_mind_e_ok
+end
+
+@[nogc]
+def osm_mood_set_on_enter(m_opt: Ptr[OsmMoodMachine]?, state: I32, cb: OsmMoodHookFn) -> I32
+  if m_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  if !osm_mood_state_ok(m, state) return osm_mind_e_range end
+  m.states[state].on_enter = bitcast[Ptr[Void]](cb)
+  osm_mind_e_ok
+end
+
+@[nogc]
+def osm_mood_set_on_exit(m_opt: Ptr[OsmMoodMachine]?, state: I32, cb: OsmMoodHookFn) -> I32
+  if m_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  if !osm_mood_state_ok(m, state) return osm_mind_e_range end
+  m.states[state].on_exit = bitcast[Ptr[Void]](cb)
+  osm_mind_e_ok
+end
+
+@[nogc]
+def osm_mood_set_on_tick(m_opt: Ptr[OsmMoodMachine]?, state: I32, cb: OsmMoodTickFn) -> I32
+  if m_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  if !osm_mood_state_ok(m, state) return osm_mind_e_range end
+  m.states[state].on_tick = bitcast[Ptr[Void]](cb)
+  osm_mind_e_ok
+end
+
+# Hosts a Mind blueprint on a state (nil removes it). While the state is
+# active, the innermost active state hosting a Mind ticks it every Mood tick.
+@[nogc]
+def osm_mood_set_mind(m_opt: Ptr[OsmMoodMachine]?, state: I32, bp: Ptr[OsmMindBlueprint]?) -> I32
+  if m_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  if !osm_mood_state_ok(m, state) return osm_mind_e_range end
+  m.states[state].mind = bp
+  m.valid = 0
+  osm_mind_e_ok
+end
+
+@[nogc]
+priv def osm_mood_push_shift(m: Ptr[OsmMoodMachine], from: I32, to: I32, priority: I32) -> I32
+  if m.shift_count >= osm_mood_cap_shifts return osm_mind_e_full end
+  if from < -1 or (from >= 0 and from.to_u32 >= m.state_count) return osm_mind_e_range end
+  if !osm_mood_state_ok(m, to) return osm_mind_e_range end
+  id = m.shift_count
+  m.shifts[id] = OsmMoodShift.zero()
+  sh = &m.shifts[id]
+  sh.from = from.to_i16
+  sh.to = to.to_i16
+  sh.priority = priority
+  m.shift_count = id + 1
+  m.valid = 0
+  id.to_i32
+end
+
+# Adds a shift rule guarded by a callback. Higher priority wins; equal
+# priorities resolve in insertion order. from == -1 means "from any state".
+@[nogc]
+def osm_mood_add_guard_shift(m_opt: Ptr[OsmMoodMachine]?, from: I32, to: I32, priority: I32, guard: OsmMoodGuardFn) -> I32
+  if m_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  id = osm_mood_push_shift(m, from, to, priority)
+  if id < 0 return id end
+  m.shifts[id].kind = osm_mood_r_guard
+  m.shifts[id].guard = bitcast[Ptr[Void]](guard)
+  id
+end
+
+# Adds a shift rule that fires when the agent's Memory board satisfies
+# `key op value`.
+@[nogc]
+def osm_mood_add_memory_shift(m_opt: Ptr[OsmMoodMachine]?, from: I32, to: I32, priority: I32, key: U32, op: I32, value: OsmMindValue) -> I32
+  if m_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  if key == 0 or !osm_mind_valid_op(op) or !osm_mind_value_ok(value) return osm_mind_e_arg end
+  id = osm_mood_push_shift(m, from, to, priority)
+  if id < 0 return id end
+  sh = &m.shifts[id]
+  sh.kind = osm_mood_r_memory
+  sh.key_id = key
+  sh.op = op.to_u8
+  sh.value = value
+  id
+end
+
+# Requires the rule's source state (or the current leaf for any-state rules)
+# to have been active for at least `seconds` before the rule may fire.
+@[nogc]
+def osm_mood_set_shift_min_time(m_opt: Ptr[OsmMoodMachine]?, shift: I32, seconds: F32) -> I32
+  if m_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  if shift < 0 or shift.to_u32 >= m.shift_count return osm_mind_e_range end
+  if !osm_mind_finite32(seconds) or seconds < 0.0.to_f32 return osm_mind_e_arg end
+  m.shifts[shift].min_time = seconds
+  osm_mind_e_ok
+end
+
+@[nogc]
+priv def osm_mood_fail(m: Ptr[OsmMoodMachine], code: I32, index: I32) -> I32
+  m.valid = 0
+  m.last_error = code
+  m.error_index = index
+  code
+end
+
+# Validates the machine: an initial state, acyclic parent links no deeper than
+# osm_mood_max_depth(), a valid default child for every state with children,
+# finalized hosted Minds, and well-formed shift rules (reported as
+# osm_mood_err_bad_shift with the rule index).
+@[nogc]
+def osm_mood_finalize(m_opt: Ptr[OsmMoodMachine]?) -> I32
+  if m_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  m.valid = 0
+  m.last_error = osm_mind_e_ok
+  m.error_index = -1
+  count = m.state_count
+  if count == 0 or count > osm_mood_cap_states return osm_mood_fail(m, osm_mind_e_no_root, -1) end
+  if m.initial < 0 or m.initial.to_u32 >= count return osm_mood_fail(m, osm_mind_e_no_root, -1) end
+  kids: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  i: U32 = 0
+  while i < count
+    p = m.states[i].parent.to_i32
+    if p < -1 or p.to_i64 >= count.to_i64 or p == i.to_i32 return osm_mood_fail(m, osm_mind_e_range, i.to_i32) end
+    if p >= 0 kids[p] = kids[p] + 1 end
+    i += 1
+  end
+  i = 0
+  while i < count
+    depth: U32 = 0
+    cur = i.to_i32
+    while cur >= 0
+      depth += 1
+      if depth > count return osm_mood_fail(m, osm_mind_e_cycle, i.to_i32) end
+      cur = m.states[cur].parent.to_i32
+    end
+    if depth > osm_mood_cap_depth return osm_mood_fail(m, osm_mind_e_depth, i.to_i32) end
+    m.states[i].depth = depth.to_u8
+    m.states[i].child_count = kids[i]
+    i += 1
+  end
+  i = 0
+  while i < count
+    st = &m.states[i]
+    if st.child_count > 0
+      d = st.default_child.to_i32
+      if d < 0 or d.to_u32 >= count return osm_mood_fail(m, osm_mind_e_default, i.to_i32) end
+      if m.states[d].parent.to_i32 != i.to_i32 return osm_mood_fail(m, osm_mind_e_default, i.to_i32) end
+    end
+    hb = st.mind
+    if hb != nil
+      if hb.valid == 0 return osm_mood_fail(m, osm_mind_e_not_ready, i.to_i32) end
+    end
+    i += 1
+  end
+  r: U32 = 0
+  while r < m.shift_count
+    sh = &m.shifts[r]
+    f = sh.from.to_i32
+    to = sh.to.to_i32
+    bad = false
+    if f < -1 or f.to_i64 >= count.to_i64 bad = true end
+    if to < 0 or to.to_u32 >= count bad = true end
+    if sh.kind == osm_mood_r_guard
+      if sh.guard == nil bad = true end
+    elsif sh.kind == osm_mood_r_memory
+      if sh.key_id == 0 or !osm_mind_valid_op(sh.op.to_i32) bad = true end
+    else
+      bad = true
+    end
+    if !osm_mind_finite32(sh.min_time) or sh.min_time < 0.0.to_f32 bad = true end
+    if bad return osm_mood_fail(m, osm_mind_e_bad_shift, r.to_i32) end
+    r += 1
+  end
+  m.generation += 1
+  m.valid = 1
+  osm_mind_e_ok
+end
+
+@[nogc]
+def osm_mood_error_index(m_opt: Ptr[OsmMoodMachine]?) -> I32
+  if m_opt == nil return -1 end
+  m: Ptr[OsmMoodMachine] = m_opt
+  m.error_index
+end
+
+# ---------------------------------------------------------------------------
+# Moods: per-agent runtime
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_mood_agent_init(inst_opt: Ptr[OsmMoodAgent]?, agent_index: U32, seed: U64) -> I32
+  if inst_opt == nil return osm_mind_e_null end
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  inst.agent_index = agent_index
+  inst.current = -1
+  inst.chain_len = 0
+  inst.host_state = -1
+  inst.history_count = 0
+  inst.history_head = 0
+  inst.change_count = 0
+  inst.started = 0
+  inst.time_s = 0.0
+  i: U32 = 0
+  while i < osm_mood_cap_depth
+    inst.chain[i] = -1
+    i += 1
+  end
+  i = 0
+  while i < osm_mood_cap_states
+    inst.state_time[i] = 0.0.to_f32
+    i += 1
+  end
+  i = 0
+  while i < osm_mood_cap_history
+    inst.history[i] = OsmMoodShiftRecord.zero()
+    i += 1
+  end
+  osm_mind_agent_init(&inst.mind, agent_index, seed)
+end
+
+@[nogc]
+priv def osm_mood_chain_pos(inst: Ptr[OsmMoodAgent], state: I32) -> I32
+  i: U32 = 0
+  while i < inst.chain_len
+    if inst.chain[i].to_i32 == state return i.to_i32 end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+priv def osm_mood_call_hook(fp: Ptr[Void]?, user: Ptr[Void]?, inst: Ptr[OsmMoodAgent], state: I32) -> Void
+  if fp == nil return end
+  f = bitcast[OsmMoodHookFn](fp)
+  f(user, inst.agent_index, state.to_u32, &inst.mind.memory)
+end
+
+@[nogc]
+priv def osm_mood_push_history(inst: Ptr[OsmMoodAgent], from: I32, to: I32, via: I32) -> Void
+  slot = inst.history_head
+  inst.history[slot] = OsmMoodShiftRecord {
+    from_state: from.to_i16,
+    to_state: to.to_i16,
+    via_shift: via,
+    time_s: inst.time_s
+  }
+  inst.history_head = (slot + 1) % osm_mood_cap_history
+  if inst.history_count < osm_mood_cap_history inst.history_count += 1 end
+  inst.change_count += 1
+end
+
+# Moves the active chain to `target`: exits run from the current leaf up to
+# (not including) the deepest common ancestor, then enters run from just
+# below it down to `target` and on through default children to a leaf. A
+# target that is already active is exited and re-entered.
+@[nogc]
+priv def osm_mood_move(m: Ptr[OsmMoodMachine], inst: Ptr[OsmMoodAgent], user: Ptr[Void]?, target: I32, via: I32) -> I32
+  up: StaticArray[I16, 8] = StaticArray[I16, 8].zero()
+  dest: StaticArray[I16, 8] = StaticArray[I16, 8].zero()
+  n: U32 = 0
+  s = target
+  while s >= 0
+    if n >= osm_mood_cap_depth return osm_mind_e_depth end
+    up[n] = s.to_i16
+    n += 1
+    s = m.states[s].parent.to_i32
+  end
+  dl: U32 = 0
+  while dl < n
+    dest[dl] = up[n - 1 - dl]
+    dl += 1
+  end
+  s = target
+  while m.states[s].child_count > 0
+    d = m.states[s].default_child.to_i32
+    if d < 0 or dl >= osm_mood_cap_depth return osm_mind_e_default end
+    dest[dl] = d.to_i16
+    dl += 1
+    s = d
+  end
+
+  k: U32 = 0
+  while k < inst.chain_len and k < dl and inst.chain[k] == dest[k]
+    k += 1
+  end
+  if k > n - 1 k = n - 1 end
+
+  new_host: I32 = -1
+  j: U32 = 0
+  while j < dl
+    if m.states[dest[j].to_i32].mind != nil new_host = dest[j].to_i32 end
+    j += 1
+  end
+  old_host = inst.host_state
+  if old_host >= 0
+    hp = osm_mood_chain_pos(inst, old_host)
+    if hp < 0 or hp.to_u32 >= k or new_host != old_host
+      _ = osm_mind_agent_reset(m.states[old_host].mind, &inst.mind, user, false)
+      inst.host_state = -1
+    end
+  end
+
+  from_leaf = inst.current
+  if inst.chain_len > 0
+    i = inst.chain_len
+    while i > k
+      i -= 1
+      st = inst.chain[i].to_i32
+      inst.state_time[st] = 0.0.to_f32
+      inst.chain_len = i
+      osm_mood_call_hook(m.states[st].on_exit, user, inst, st)
+    end
+  end
+  inst.chain_len = k
+  j = k
+  while j < dl
+    st2 = dest[j].to_i32
+    inst.chain[j] = dest[j]
+    inst.chain_len = j + 1
+    inst.state_time[st2] = 0.0.to_f32
+    inst.current = st2
+    osm_mood_call_hook(m.states[st2].on_enter, user, inst, st2)
+    j += 1
+  end
+  inst.chain_len = dl
+  inst.current = dest[dl - 1].to_i32
+  inst.host_state = new_host
+  osm_mood_push_history(inst, from_leaf, inst.current, via)
+  osm_mind_e_ok
+end
+
+# Enters the initial state (through default children) for an agent. If the
+# agent was already running, its active states are exited first.
+@[nogc]
+def osm_mood_agent_start(m_opt: Ptr[OsmMoodMachine]?, inst_opt: Ptr[OsmMoodAgent]?, user: Ptr[Void]?) -> I32
+  if m_opt == nil or inst_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  if m.valid == 0 return osm_mind_e_not_ready end
+  if inst.started != 0
+    _ = osm_mood_agent_stop(m, inst, user)
+  end
+  inst.chain_len = 0
+  inst.current = -1
+  inst.host_state = -1
+  inst.started = 1
+  osm_mood_move(m, inst, user, m.initial, -1)
+end
+
+# Exits every active state (leaf first) and resets the hosted Mind.
+@[nogc]
+def osm_mood_agent_stop(m_opt: Ptr[OsmMoodMachine]?, inst_opt: Ptr[OsmMoodAgent]?, user: Ptr[Void]?) -> I32
+  if m_opt == nil or inst_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  if inst.started == 0 return osm_mind_e_not_started end
+  if inst.host_state >= 0 and inst.host_state.to_u32 < m.state_count
+    _ = osm_mind_agent_reset(m.states[inst.host_state].mind, &inst.mind, user, false)
+  end
+  inst.host_state = -1
+  while inst.chain_len > 0
+    i = inst.chain_len - 1
+    st = inst.chain[i].to_i32
+    inst.chain_len = i
+    if st >= 0 and st.to_u32 < m.state_count
+      inst.state_time[st] = 0.0.to_f32
+      osm_mood_call_hook(m.states[st].on_exit, user, inst, st)
+    end
+  end
+  inst.current = -1
+  inst.started = 0
+  osm_mind_e_ok
+end
+
+# Forces a change to `target` (recorded in history with via_shift == -1).
+@[nogc]
+def osm_mood_change(m_opt: Ptr[OsmMoodMachine]?, inst_opt: Ptr[OsmMoodAgent]?, user: Ptr[Void]?, target: I32) -> I32
+  if m_opt == nil or inst_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  if m.valid == 0 return osm_mind_e_not_ready end
+  if inst.started == 0 return osm_mind_e_not_started end
+  if !osm_mood_state_ok(m, target) return osm_mind_e_range end
+  osm_mood_move(m, inst, user, target, -1)
+end
+
+@[nogc]
+priv def osm_mood_rule_passes(m: Ptr[OsmMoodMachine], inst: Ptr[OsmMoodAgent], user: Ptr[Void]?, sh: Ptr[OsmMoodShift]) -> Bool
+  if sh.kind == osm_mood_r_guard
+    gp = sh.guard
+    if gp == nil return false end
+    g = bitcast[OsmMoodGuardFn](gp)
+    return g(user, inst.agent_index, inst.current.to_u32, &inst.mind.memory)
+  end
+  if sh.kind == osm_mood_r_memory
+    return osm_mind_mem_test(&inst.mind.memory, sh.key_id, sh.op.to_i32, sh.value)
+  end
+  false
+end
+
+# Advances one agent: accumulates time in state, applies at most one shift
+# (the highest-priority passing rule; guards that cannot beat the current
+# best are not called), then runs tick hooks root to leaf and ticks the
+# hosted Mind. Returns 1 if the state changed, 0 if not, or a negative error.
+@[nogc]
+def osm_mood_tick(m_opt: Ptr[OsmMoodMachine]?, inst_opt: Ptr[OsmMoodAgent]?, user: Ptr[Void]?, dt: F32) -> I32
+  if m_opt == nil or inst_opt == nil return osm_mind_e_null end
+  m: Ptr[OsmMoodMachine] = m_opt
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  if m.valid == 0 return osm_mind_e_not_ready end
+  if inst.started == 0 return osm_mind_e_not_started end
+  step = osm_mind_clean_dt(dt)
+  inst.time_s += step.to_f64
+  i: U32 = 0
+  while i < inst.chain_len
+    st = inst.chain[i].to_i32
+    inst.state_time[st] += step
+    i += 1
+  end
+
+  best: I32 = -1
+  best_pri: I32 = 0
+  r: U32 = 0
+  while r < m.shift_count
+    sh = &m.shifts[r]
+    from = sh.from.to_i32
+    to = sh.to.to_i32
+    eligible = true
+    if from >= 0 and osm_mood_chain_pos(inst, from) < 0 eligible = false end
+    if eligible and to != from and osm_mood_chain_pos(inst, to) >= 0 eligible = false end
+    if eligible and best >= 0 and sh.priority <= best_pri eligible = false end
+    if eligible and sh.min_time > 0.0.to_f32
+      timed = inst.current
+      if from >= 0 timed = from end
+      if inst.state_time[timed] + 0.00001.to_f32 < sh.min_time eligible = false end
+    end
+    if eligible and osm_mood_rule_passes(m, inst, user, sh)
+      best = r.to_i32
+      best_pri = sh.priority
+    end
+    r += 1
+  end
+
+  changed: I32 = 0
+  if best >= 0
+    rc = osm_mood_move(m, inst, user, m.shifts[best].to.to_i32, best)
+    if rc != osm_mind_e_ok return rc end
+    changed = 1
+  end
+
+  i = 0
+  while i < inst.chain_len
+    st3 = inst.chain[i].to_i32
+    tp = m.states[st3].on_tick
+    if tp != nil
+      tf = bitcast[OsmMoodTickFn](tp)
+      tf(user, inst.agent_index, st3.to_u32, &inst.mind.memory, step)
+    end
+    i += 1
+  end
+
+  if inst.host_state >= 0
+    hb = m.states[inst.host_state].mind
+    if hb != nil
+      _ = osm_mind_tick(hb, &inst.mind, user, step)
+    end
+  end
+  changed
+end
+
+@[nogc]
+def osm_mood_current(inst_opt: Ptr[OsmMoodAgent]?) -> I32
+  if inst_opt == nil return -1 end
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  inst.current
+end
+
+@[nogc]
+def osm_mood_is_active(inst_opt: Ptr[OsmMoodAgent]?, state: I32) -> Bool
+  if inst_opt == nil return false end
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  if state < 0 return false end
+  osm_mood_chain_pos(inst, state) >= 0
+end
+
+# Seconds the state has been continuously active (0 when inactive).
+@[nogc]
+def osm_mood_time_in_state(inst_opt: Ptr[OsmMoodAgent]?, state: I32) -> F32
+  if inst_opt == nil return 0.0.to_f32 end
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  if state < 0 or state.to_u32 >= osm_mood_cap_states return 0.0.to_f32 end
+  if osm_mood_chain_pos(inst, state) < 0 return 0.0.to_f32 end
+  inst.state_time[state]
+end
+
+# Copies the active chain (outermost first) into out; returns its length.
+@[nogc]
+def osm_mood_active_chain(inst_opt: Ptr[OsmMoodAgent]?, out_opt: Ptr[I32]?, cap: U32) -> I32
+  if inst_opt == nil or out_opt == nil return osm_mind_e_null end
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  out: Ptr[I32] = out_opt
+  n = inst.chain_len
+  if n > cap n = cap end
+  i: U32 = 0
+  while i < n
+    out[i.to_usize] = inst.chain[i].to_i32
+    i += 1
+  end
+  inst.chain_len.to_i32
+end
+
+@[nogc]
+def osm_mood_history_count(inst_opt: Ptr[OsmMoodAgent]?) -> I32
+  if inst_opt == nil return 0 end
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  inst.history_count.to_i32
+end
+
+@[nogc]
+def osm_mood_change_count(inst_opt: Ptr[OsmMoodAgent]?) -> U32
+  if inst_opt == nil return 0 end
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  inst.change_count
+end
+
+# Reads a history record; back == 0 is the most recent change.
+@[nogc]
+def osm_mood_history_at(inst_opt: Ptr[OsmMoodAgent]?, back: U32, out_opt: Ptr[OsmMoodShiftRecord]?) -> I32
+  if inst_opt == nil or out_opt == nil return osm_mind_e_null end
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  out: Ptr[OsmMoodShiftRecord] = out_opt
+  if back >= inst.history_count return osm_mind_e_range end
+  slot = (inst.history_head + osm_mood_cap_history - 1 - back) % osm_mood_cap_history
+  out.* = inst.history[slot]
+  osm_mind_e_ok
+end
+
+@[nogc]
+def osm_mood_agent_memory(inst_opt: Ptr[OsmMoodAgent]?) -> Ptr[OsmMindMemory]?
+  if inst_opt == nil return nil end
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  &inst.mind.memory
+end
+
+@[nogc]
+def osm_mood_agent_mind(inst_opt: Ptr[OsmMoodAgent]?) -> Ptr[OsmMindAgent]?
+  if inst_opt == nil return nil end
+  inst: Ptr[OsmMoodAgent] = inst_opt
+  &inst.mind
+end

@@ -1,0 +1,1073 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Tests for native/h_engine/lingua.hln: locale tag normalization, fallback chain,
+# plural rule families, Slot formatting and UTF-8-safe truncation, CSV and
+# key = value import (quoting, BOM, CRLF, error positions, UTF-8 validation),
+# hash collision handling, hot-swap, capacity limits, and invalid inputs.
+
+import "std/test" as t
+import "lingua"
+
+struct MissLog
+  calls: U32
+  last_len: U32
+end
+
+struct ByteBuf
+  len: U32
+  data: StaticArray[U8, 1024]
+end
+
+struct BigText
+  data: StaticArray[U8, 70000]
+end
+
+@[nogc]
+def on_missing(user: Ptr[Void]?, key: Ptr[U8], len: U32) -> Void
+  if user == nil return end
+  u: Ptr[Void] = user
+  log = bitcast[Ptr[MissLog]](u)
+  log.calls += 1
+  log.last_len = len
+end
+
+def slen(s: Ptr[U8]) -> U32
+  i: U32 = 0
+  while s[i.to_usize] != 0
+    i += 1
+  end
+  i
+end
+
+def bytes_is(p: Ptr[U8], n: U32, s: Ptr[U8]) -> Bool
+  sl = slen(s)
+  if sl != n return false end
+  i: U32 = 0
+  while i < n
+    if p[i.to_usize] != s[i.to_usize] return false end
+    i += 1
+  end
+  true
+end
+
+def view_is(v: Ptr[OsmLinguaView], s: Ptr[U8]) -> Bool
+  vp = v.ptr
+  if vp == nil return false end
+  p: Ptr[U8] = vp
+  bytes_is(p, v.len, s)
+end
+
+def cstr_is(p: Ptr[U8], s: Ptr[U8]) -> Bool
+  bytes_is(p, slen(p), s)
+end
+
+def new_ctx() -> Ptr[OsmLinguaContext]
+  c = Heap.alloc[OsmLinguaContext]()
+  _ = osm_lingua_init(c)
+  c
+end
+
+def buf_add(b: Ptr[ByteBuf], s: Ptr[U8]) -> Void
+  n = slen(s)
+  i: U32 = 0
+  while i < n
+    b.data[b.len.to_usize] = s[i.to_usize]
+    b.len += 1
+    i += 1
+  end
+end
+
+def buf_byte(b: Ptr[ByteBuf], x: U8) -> Void
+  b.data[b.len.to_usize] = x
+  b.len += 1
+end
+
+# Writes `prefix` followed by a zero-padded 4-digit number; returns the length.
+def make_key(dst: Ptr[U8], prefix: U8, n: U32) -> I32
+  dst[0] = prefix
+  dst[1] = '0' + ((n / 1000) % 10).to_u8
+  dst[2] = '0' + ((n / 100) % 10).to_u8
+  dst[3] = '0' + ((n / 10) % 10).to_u8
+  dst[4] = '0' + (n % 10).to_u8
+  dst[5] = 0
+  5
+end
+
+def put_text(c: Ptr[OsmLinguaContext], slot: I32, key: Ptr[U8], text: Ptr[U8]) -> I32
+  osm_lingua_put(c, slot, key, -1, osm_lingua_form_plain(), text, -1)
+end
+
+def import_csv_str(c: Ptr[OsmLinguaContext], s: Ptr[U8], replace: Bool, rep: Ptr[OsmLinguaImportReport]) -> I32
+  osm_lingua_import_csv(c, s, slen(s), replace, rep)
+end
+
+def tmpl(s: Ptr[U8], args: Ptr[OsmLinguaArg]?, n: U32, out: Ptr[U8], cap: U32, res: Ptr[OsmLinguaFormatResult]) -> I32
+  osm_lingua_format_template(s, -1, args, n, out, cap, res)
+end
+
+# ---------------------------------------------------------------------------
+
+def test_fnv1a64_reference_vectors() -> Void
+  t.assert_eq_u64(osm_lingua_fnv1a64("", 0), 14695981039346656037, "fnv1a64 of empty input is the offset basis")
+  t.assert_eq_u64(osm_lingua_fnv1a64("a", 1), 12638187200555641996, "fnv1a64 of 'a'")
+  t.assert_eq_u64(osm_lingua_fnv1a64("foobar", 6), 9625390261332436968, "fnv1a64 of 'foobar'")
+  t.assert_eq_u64(osm_lingua_fnv1a64("greeting", 8), 15842577513599806198, "fnv1a64 of 'greeting'")
+  t.assert_eq_u64(osm_lingua_fnv1a64(nil, 5), 14695981039346656037, "nil input hashes as empty")
+end
+
+def test_tag_normalization() -> Void
+  out = StaticArray[U8, 16].zero()
+  t.assert_eq_i64(osm_lingua_normalize_tag("EN_gb", -1, &out[0], 16).to_i64, 5, "EN_gb normalizes to 5 bytes")
+  t.assert(cstr_is(&out[0], "en-GB"), "EN_gb -> en-GB")
+  t.assert_eq_i64(osm_lingua_normalize_tag("ZH-hant-tw", -1, &out[0], 16).to_i64, 10, "script tag length")
+  t.assert(cstr_is(&out[0], "zh-Hant-TW"), "script subtag titlecased, region uppercased")
+  _ = osm_lingua_normalize_tag("ES-419", -1, &out[0], 16)
+  t.assert(cstr_is(&out[0], "es-419"), "numeric region kept")
+  _ = osm_lingua_normalize_tag("JA", -1, &out[0], 16)
+  t.assert(cstr_is(&out[0], "ja"), "language lowercased")
+  bad = osm_lingua_err_bad_tag().to_i64
+  t.assert_eq_i64(osm_lingua_normalize_tag("", -1, &out[0], 16).to_i64, bad, "empty tag rejected")
+  t.assert_eq_i64(osm_lingua_normalize_tag("e", -1, &out[0], 16).to_i64, bad, "1-letter language rejected")
+  t.assert_eq_i64(osm_lingua_normalize_tag("en--GB", -1, &out[0], 16).to_i64, bad, "empty subtag rejected")
+  t.assert_eq_i64(osm_lingua_normalize_tag("en-", -1, &out[0], 16).to_i64, bad, "trailing separator rejected")
+  t.assert_eq_i64(osm_lingua_normalize_tag("1n", -1, &out[0], 16).to_i64, bad, "digit language rejected")
+  t.assert_eq_i64(osm_lingua_normalize_tag("en GB", -1, &out[0], 16).to_i64, bad, "space rejected")
+  t.assert_eq_i64(osm_lingua_normalize_tag("abcdefghijklmnop", -1, &out[0], 16).to_i64, bad, "16+ byte tag rejected")
+  t.assert_eq_i64(osm_lingua_normalize_tag("en-abcdefghi", -1, &out[0], 16).to_i64, bad, "9-char subtag rejected")
+  small = StaticArray[U8, 4].zero()
+  t.assert_eq_i64(osm_lingua_normalize_tag("en-GB", -1, &small[0], 4).to_i64, osm_lingua_err_invalid().to_i64, "too-small destination rejected")
+end
+
+def test_case_insensitive_book_tags() -> Void
+  c = new_ctx()
+  s = osm_lingua_book_open(c, "pt-BR", -1)
+  t.assert(s >= 0, "pt-BR opened")
+  t.assert_eq_i64(osm_lingua_book_open(c, "PT_br", -1).to_i64, s.to_i64, "reopen with different case returns same slot")
+  t.assert_eq_i64(osm_lingua_book_find(c, "pt-br", -1).to_i64, s.to_i64, "find is case-insensitive")
+  t.assert_eq_i64(osm_lingua_book_find(c, "pt", -1).to_i64, osm_lingua_err_not_found().to_i64, "base language not implicitly created")
+  tag = StaticArray[U8, 16].zero()
+  t.assert_eq_i64(osm_lingua_book_tag(c, s, &tag[0], 16).to_i64, 5, "stored tag length")
+  t.assert(cstr_is(&tag[0], "pt-BR"), "stored tag normalized")
+  _ = put_text(c, s, "hi", "Oi")
+  _ = osm_lingua_set_active(c, "PT-br", -1)
+  v = OsmLinguaView.zero()
+  t.assert_eq_i64(osm_lingua_lookup(c, "hi", -1, &v).to_i64, 0, "active set with other casing resolves")
+  t.assert(view_is(&v, "Oi"), "case-insensitive active tag text")
+  Heap.free(c)
+end
+
+def test_fallback_chain_order() -> Void
+  c = new_ctx()
+  en = osm_lingua_book_open(c, "en", -1)
+  fr = osm_lingua_book_open(c, "fr", -1)
+  frca = osm_lingua_book_open(c, "fr-CA", -1)
+  _ = put_text(c, en, "a", "a-en")
+  _ = put_text(c, fr, "a", "a-fr")
+  _ = put_text(c, frca, "a", "a-frca")
+  _ = put_text(c, en, "b", "b-en")
+  _ = put_text(c, fr, "b", "b-fr")
+  _ = put_text(c, en, "c", "c-en")
+  _ = osm_lingua_set_default(c, "en", -1)
+  _ = osm_lingua_set_active(c, "fr-CA", -1)
+  v = OsmLinguaView.zero()
+  t.assert_eq_i64(osm_lingua_lookup(c, "a", -1, &v).to_i64, 0, "exact found")
+  t.assert(view_is(&v, "a-frca") and v.tier == 0 and v.book == frca, "exact tag wins")
+  _ = osm_lingua_lookup(c, "b", -1, &v)
+  t.assert(view_is(&v, "b-fr") and v.tier == 1 and v.book == fr, "base language second")
+  _ = osm_lingua_lookup(c, "c", -1, &v)
+  t.assert(view_is(&v, "c-en") and v.tier == 2 and v.book == en, "default locale third")
+  t.assert_eq_u64(osm_lingua_missing_count(c), 0, "no misses yet")
+  t.assert_eq_i64(osm_lingua_lookup(c, "d", -1, &v).to_i64, osm_lingua_status_missing().to_i64, "missing status")
+  t.assert(view_is(&v, "d") and v.tier == 3 and v.book == -1, "missing returns the key itself")
+  t.assert_eq_u64(osm_lingua_missing_count(c), 1, "missing counted")
+  _ = osm_lingua_set_missing_marker(c, "<?>", -1)
+  _ = osm_lingua_lookup(c, "d", -1, &v)
+  t.assert(view_is(&v, "<?>"), "missing marker returned when configured")
+  t.assert_eq_u64(osm_lingua_missing_count(c), 2, "missing counted again")
+  _ = osm_lingua_set_missing_marker(c, nil, 0)
+  _ = osm_lingua_lookup(c, "d", -1, &v)
+  t.assert(view_is(&v, "d"), "marker cleared restores key")
+  # Regional active tag without its own book falls to the base language.
+  _ = osm_lingua_set_active(c, "fr-BE", -1)
+  _ = osm_lingua_lookup(c, "a", -1, &v)
+  t.assert(view_is(&v, "a-fr") and v.tier == 1, "fr-BE falls back to fr")
+  # No active locale: default only.
+  _ = osm_lingua_set_active(c, nil, 0)
+  _ = osm_lingua_lookup(c, "a", -1, &v)
+  t.assert(view_is(&v, "a-en") and v.tier == 2, "without active, default is used")
+  # Default given as a region falls back to its base book.
+  _ = osm_lingua_set_default(c, "en-AU", -1)
+  _ = osm_lingua_lookup(c, "c", -1, &v)
+  t.assert(view_is(&v, "c-en"), "default en-AU resolves via en")
+  t.assert_eq_i64(osm_lingua_reset_missing_count(c).to_i64, 0, "reset missing count")
+  t.assert_eq_u64(osm_lingua_missing_count(c), 0, "missing count cleared")
+  Heap.free(c)
+end
+
+def test_missing_callback_reports_key() -> Void
+  c = new_ctx()
+  log = MissLog { calls: 0, last_len: 0 }
+  _ = osm_lingua_set_missing_callback(c, bitcast[Ptr[Void]](&on_missing), bitcast[Ptr[Void]](&log))
+  v = OsmLinguaView.zero()
+  _ = osm_lingua_lookup(c, "menu.title", -1, &v)
+  _ = osm_lingua_lookup_plural(c, "items", -1, 3, &v)
+  t.assert_eq_i64(log.calls.to_i64, 2, "callback fired per miss")
+  t.assert_eq_i64(log.last_len.to_i64, 5, "callback received key length")
+  _ = osm_lingua_set_missing_callback(c, nil, nil)
+  _ = osm_lingua_lookup(c, "x", -1, &v)
+  t.assert_eq_i64(log.calls.to_i64, 2, "disabled callback not called")
+  t.assert_eq_u64(osm_lingua_missing_count(c), 3, "counter still advances")
+  Heap.free(c)
+end
+
+def test_plural_one_other_family() -> Void
+  fam = osm_lingua_family_one_other()
+  langs = StaticArray[I32, 6].zero()
+  langs[0] = osm_lingua_plural_family_for_tag("en", -1)
+  langs[1] = osm_lingua_plural_family_for_tag("de-AT", -1)
+  langs[2] = osm_lingua_plural_family_for_tag("nl", -1)
+  langs[3] = osm_lingua_plural_family_for_tag("es-MX", -1)
+  langs[4] = osm_lingua_plural_family_for_tag("it", -1)
+  langs[5] = osm_lingua_plural_family_for_tag("pt-BR", -1)
+  i = 0
+  while i < 6
+    t.assert_eq_i64(langs[i].to_i64, fam.to_i64, "one/other family")
+    i += 1
+  end
+  one = osm_lingua_form_one().to_i64
+  other = osm_lingua_form_other().to_i64
+  t.assert_eq_i64(osm_lingua_plural_select(fam, 0).to_i64, other, "en 0 -> other")
+  t.assert_eq_i64(osm_lingua_plural_select(fam, 1).to_i64, one, "en 1 -> one")
+  t.assert_eq_i64(osm_lingua_plural_select(fam, 2).to_i64, other, "en 2 -> other")
+  t.assert_eq_i64(osm_lingua_plural_select(fam, 21).to_i64, other, "en 21 -> other")
+  t.assert_eq_i64(osm_lingua_plural_select(fam, -1).to_i64, one, "en -1 -> one (magnitude)")
+end
+
+def test_plural_french_family() -> Void
+  fam = osm_lingua_plural_family_for_tag("fr-FR", -1)
+  t.assert_eq_i64(fam.to_i64, osm_lingua_family_zero_one().to_i64, "French family")
+  f = fam.to_u32
+  one = osm_lingua_form_one().to_i64
+  other = osm_lingua_form_other().to_i64
+  t.assert_eq_i64(osm_lingua_plural_select(f, 0).to_i64, one, "fr 0 -> one")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 1).to_i64, one, "fr 1 -> one")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 2).to_i64, other, "fr 2 -> other")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 100).to_i64, other, "fr 100 -> other")
+end
+
+def test_plural_east_slavic_family() -> Void
+  t.assert_eq_i64(osm_lingua_plural_family_for_tag("ru", -1).to_i64, osm_lingua_family_east_slavic().to_i64, "ru family")
+  t.assert_eq_i64(osm_lingua_plural_family_for_tag("uk-UA", -1).to_i64, osm_lingua_family_east_slavic().to_i64, "uk family")
+  f = osm_lingua_family_east_slavic()
+  one = osm_lingua_form_one().to_i64
+  few = osm_lingua_form_few().to_i64
+  many = osm_lingua_form_many().to_i64
+  t.assert_eq_i64(osm_lingua_plural_select(f, 1).to_i64, one, "ru 1 one")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 2).to_i64, few, "ru 2 few")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 4).to_i64, few, "ru 4 few")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 5).to_i64, many, "ru 5 many")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 11).to_i64, many, "ru 11 many")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 12).to_i64, many, "ru 12 many")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 14).to_i64, many, "ru 14 many")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 21).to_i64, one, "ru 21 one")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 22).to_i64, few, "ru 22 few")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 25).to_i64, many, "ru 25 many")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 111).to_i64, many, "ru 111 many")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 101).to_i64, one, "ru 101 one")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 0).to_i64, many, "ru 0 many")
+  t.assert_eq_i64(osm_lingua_plural_select(f, -22).to_i64, few, "ru -22 few")
+end
+
+def test_plural_polish_family() -> Void
+  t.assert_eq_i64(osm_lingua_plural_family_for_tag("pl", -1).to_i64, osm_lingua_family_polish().to_i64, "pl family")
+  f = osm_lingua_family_polish()
+  one = osm_lingua_form_one().to_i64
+  few = osm_lingua_form_few().to_i64
+  many = osm_lingua_form_many().to_i64
+  t.assert_eq_i64(osm_lingua_plural_select(f, 1).to_i64, one, "pl 1 one")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 2).to_i64, few, "pl 2 few")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 5).to_i64, many, "pl 5 many")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 12).to_i64, many, "pl 12 many")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 21).to_i64, many, "pl 21 many (differs from ru)")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 22).to_i64, few, "pl 22 few")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 0).to_i64, many, "pl 0 many")
+end
+
+def test_plural_czech_slovak_family() -> Void
+  t.assert_eq_i64(osm_lingua_plural_family_for_tag("cs", -1).to_i64, osm_lingua_family_czech_slovak().to_i64, "cs family")
+  t.assert_eq_i64(osm_lingua_plural_family_for_tag("sk", -1).to_i64, osm_lingua_family_czech_slovak().to_i64, "sk family")
+  f = osm_lingua_family_czech_slovak()
+  one = osm_lingua_form_one().to_i64
+  few = osm_lingua_form_few().to_i64
+  other = osm_lingua_form_other().to_i64
+  t.assert_eq_i64(osm_lingua_plural_select(f, 1).to_i64, one, "cs 1 one")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 2).to_i64, few, "cs 2 few")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 3).to_i64, few, "cs 3 few")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 4).to_i64, few, "cs 4 few")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 5).to_i64, other, "cs 5 other")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 0).to_i64, other, "cs 0 other")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 22).to_i64, other, "cs 22 other")
+end
+
+def test_plural_arabic_family() -> Void
+  t.assert_eq_i64(osm_lingua_plural_family_for_tag("ar-EG", -1).to_i64, osm_lingua_family_arabic().to_i64, "ar family")
+  f = osm_lingua_family_arabic()
+  t.assert_eq_i64(osm_lingua_plural_select(f, 0).to_i64, osm_lingua_form_zero().to_i64, "ar 0 zero")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 1).to_i64, osm_lingua_form_one().to_i64, "ar 1 one")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 2).to_i64, osm_lingua_form_two().to_i64, "ar 2 two")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 3).to_i64, osm_lingua_form_few().to_i64, "ar 3 few")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 10).to_i64, osm_lingua_form_few().to_i64, "ar 10 few")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 11).to_i64, osm_lingua_form_many().to_i64, "ar 11 many")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 99).to_i64, osm_lingua_form_many().to_i64, "ar 99 many")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 100).to_i64, osm_lingua_form_other().to_i64, "ar 100 other")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 102).to_i64, osm_lingua_form_other().to_i64, "ar 102 other")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 103).to_i64, osm_lingua_form_few().to_i64, "ar 103 few")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 111).to_i64, osm_lingua_form_many().to_i64, "ar 111 many")
+end
+
+def test_plural_east_asian_family() -> Void
+  other = osm_lingua_form_other().to_i64
+  t.assert_eq_i64(osm_lingua_plural_family_for_tag("ja", -1).to_i64, osm_lingua_family_other_only().to_i64, "ja family")
+  t.assert_eq_i64(osm_lingua_plural_family_for_tag("zh-Hans", -1).to_i64, osm_lingua_family_other_only().to_i64, "zh family")
+  t.assert_eq_i64(osm_lingua_plural_family_for_tag("ko-KR", -1).to_i64, osm_lingua_family_other_only().to_i64, "ko family")
+  f = osm_lingua_family_other_only()
+  t.assert_eq_i64(osm_lingua_plural_select(f, 0).to_i64, other, "ja 0 other")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 1).to_i64, other, "ja 1 other")
+  t.assert_eq_i64(osm_lingua_plural_select(f, 2).to_i64, other, "ja 2 other")
+  t.assert_eq_i64(osm_lingua_plural_select(99, 1).to_i64, osm_lingua_err_invalid().to_i64, "unknown family rejected")
+  t.assert_eq_i64(osm_lingua_plural_family_for_tag("xx", -1).to_i64, osm_lingua_family_one_other().to_i64, "unknown language defaults to one/other")
+end
+
+def test_plural_lookup_through_chain() -> Void
+  c = new_ctx()
+  rep = OsmLinguaImportReport.zero()
+  csv: Ptr[U8] = "key,en,ru,ja\napples#one,{count} apple,{count} яблоко,\napples#other,{count} apples,,{count}個のりんご\napples#few,,{count} яблока,\napples#many,,{count} яблок,\nplain_only,Plain,,\n"
+  t.assert_eq_i64(import_csv_str(c, csv, false, &rep).to_i64, 0, "plural csv imported")
+  t.assert_eq_i64(rep.entries_added.to_i64, 7, "seven cells stored")
+  _ = osm_lingua_set_default(c, "en", -1)
+  v = OsmLinguaView.zero()
+  _ = osm_lingua_set_active(c, "ru", -1)
+  _ = osm_lingua_lookup_plural(c, "apples", -1, 21, &v)
+  t.assert(view_is(&v, "{count} яблоко") and v.form == osm_lingua_form_one(), "ru 21 -> one")
+  _ = osm_lingua_lookup_plural(c, "apples", -1, 22, &v)
+  t.assert(view_is(&v, "{count} яблока"), "ru 22 -> few")
+  _ = osm_lingua_lookup_plural(c, "apples", -1, 25, &v)
+  t.assert(view_is(&v, "{count} яблок"), "ru 25 -> many")
+  _ = osm_lingua_lookup_plural(c, "plain_only", -1, 5, &v)
+  t.assert(view_is(&v, "Plain") and v.tier == 2, "plural lookup falls back to plain entry in default book")
+  _ = osm_lingua_set_active(c, "ja", -1)
+  _ = osm_lingua_lookup_plural(c, "apples", -1, 1, &v)
+  t.assert(view_is(&v, "{count}個のりんご") and v.form == osm_lingua_form_other(), "ja always other")
+  _ = osm_lingua_set_active(c, "en", -1)
+  _ = osm_lingua_lookup_plural(c, "apples", -1, 1, &v)
+  t.assert(view_is(&v, "{count} apple"), "en 1 -> one")
+  _ = osm_lingua_lookup_plural(c, "apples", -1, 0, &v)
+  t.assert(view_is(&v, "{count} apples"), "en 0 -> other")
+  _ = osm_lingua_lookup(c, "apples", -1, &v)
+  t.assert(view_is(&v, "{count} apples"), "plain lookup of plural-only key serves other")
+  Heap.free(c)
+end
+
+def test_format_text_and_numbers() -> Void
+  out = StaticArray[U8, 128].zero()
+  res = OsmLinguaFormatResult.zero()
+  args = StaticArray[OsmLinguaArg, 4].zero()
+  args[0] = osm_lingua_arg_text("name", "Ada")
+  args[1] = osm_lingua_arg_i64("n", -42)
+  t.assert_eq_i64(tmpl("Hello, {name}! ({n})", &args[0], 2, &out[0], 128, &res).to_i64, 0, "format ok")
+  t.assert(cstr_is(&out[0], "Hello, Ada! (-42)"), "text and int slots")
+  t.assert_eq_i64(res.required.to_i64, 17, "required length")
+  t.assert_eq_i64(res.written.to_i64, 17, "written length")
+  min_v: I64 = -9223372036854775807 - 1
+  args[0] = osm_lingua_arg_i64("v", min_v)
+  _ = tmpl("{v}", &args[0], 1, &out[0], 128, &res)
+  t.assert(cstr_is(&out[0], "-9223372036854775808"), "I64 min formatted")
+  args[0] = osm_lingua_arg_i64("v", 0)
+  _ = tmpl("{v}", &args[0], 1, &out[0], 128, &res)
+  t.assert(cstr_is(&out[0], "0"), "zero formatted")
+  args[0] = osm_lingua_arg_f64("v", 3.14159, 2)
+  _ = tmpl("{v}", &args[0], 1, &out[0], 128, &res)
+  t.assert(cstr_is(&out[0], "3.14"), "F64 two decimals")
+  args[0] = osm_lingua_arg_f64("v", 2.5, 0)
+  _ = tmpl("{v}", &args[0], 1, &out[0], 128, &res)
+  t.assert(cstr_is(&out[0], "3"), "half rounds away from zero")
+  args[0] = osm_lingua_arg_f64("v", -2.5, 0)
+  _ = tmpl("{v}", &args[0], 1, &out[0], 128, &res)
+  t.assert(cstr_is(&out[0], "-3"), "negative half rounds away from zero")
+  args[0] = osm_lingua_arg_f64("v", 1234.5678, 3)
+  _ = tmpl("{v}", &args[0], 1, &out[0], 128, &res)
+  t.assert(cstr_is(&out[0], "1234.568"), "three decimals with carry")
+  args[0] = osm_lingua_arg_f64("v", 0.05, 3)
+  _ = tmpl("{v}", &args[0], 1, &out[0], 128, &res)
+  t.assert(cstr_is(&out[0], "0.050"), "fraction zero-padded")
+  args[0] = osm_lingua_arg_f64("v", -0.004, 2)
+  _ = tmpl("{v}", &args[0], 1, &out[0], 128, &res)
+  t.assert(cstr_is(&out[0], "0.00"), "negative value rounding to zero has no sign")
+  args[0] = osm_lingua_arg_f64("v", 1.5, 20)
+  _ = tmpl("{v}", &args[0], 1, &out[0], 128, &res)
+  t.assert(cstr_is(&out[0], "1.500000000"), "decimals clamp to 9")
+  args[0] = osm_lingua_arg_f64("v", 100000000000000000000.0, 0)
+  _ = tmpl("{v}", &args[0], 1, &out[0], 128, &res)
+  t.assert(cstr_is(&out[0], "100000000000000000000"), "large magnitude formatted")
+  z = 0.0
+  args[0] = osm_lingua_arg_f64("v", z / z, 2)
+  args[1] = osm_lingua_arg_f64("p", 1.0 / z, 2)
+  args[2] = osm_lingua_arg_f64("m", -1.0 / z, 2)
+  _ = tmpl("{v} {p} {m}", &args[0], 3, &out[0], 128, &res)
+  t.assert(cstr_is(&out[0], "NaN inf -inf"), "non-finite values spelled out")
+  args[0] = osm_lingua_arg_text("s", nil)
+  _ = tmpl("[{s}]", &args[0], 1, &out[0], 128, &res)
+  t.assert(cstr_is(&out[0], "[]"), "nil text substitutes nothing")
+  args[0] = osm_lingua_arg_text_n("s", "abcdef", 3)
+  _ = tmpl("[{s}]", &args[0], 1, &out[0], 128, &res)
+  t.assert(cstr_is(&out[0], "[abc]"), "explicit-length text")
+end
+
+def test_format_escapes_and_unknown_slots() -> Void
+  out = StaticArray[U8, 160].zero()
+  res = OsmLinguaFormatResult.zero()
+  args = StaticArray[OsmLinguaArg, 2].zero()
+  args[0] = osm_lingua_arg_text("name", "X")
+  st = tmpl("{{name}} is {name}, {{ and }} and } and { alone, {unknown} and {}", &args[0], 1, &out[0], 160, &res)
+  t.assert_eq_i64(st.to_i64, 0, "format ok")
+  t.assert(cstr_is(&out[0], "{name} is X, { and } and } and { alone, {unknown} and {}"), "escapes, lone braces, unknown slots")
+  t.assert_eq_i64(res.unknown_slots.to_i64, 1, "one unknown slot reported")
+  _ = tmpl("{a{name}", &args[0], 1, &out[0], 160, &res)
+  t.assert(cstr_is(&out[0], "{aX"), "nested brace treated as literal")
+  _ = tmpl("tail {name", &args[0], 1, &out[0], 160, &res)
+  t.assert(cstr_is(&out[0], "tail {name"), "unterminated slot kept")
+  _ = tmpl("{name}{name}", nil, 0, &out[0], 160, &res)
+  t.assert(cstr_is(&out[0], "{name}{name}"), "no args leaves slots visible")
+  t.assert_eq_i64(res.unknown_slots.to_i64, 2, "both unknown")
+end
+
+def test_format_truncation_utf8_boundary() -> Void
+  out = StaticArray[U8, 32].zero()
+  res = OsmLinguaFormatResult.zero()
+  src: Ptr[U8] = "aé€😀"
+  t.assert_eq_i64(slen(src).to_i64, 10, "fixture is 10 bytes")
+  t.assert_eq_i64(osm_lingua_format_template(src, -1, nil, 0, nil, 0, &res).to_i64, 0, "measure mode ok")
+  t.assert_eq_i64(res.required.to_i64, 10, "measure reports required length")
+  caps = StaticArray[U32, 8].zero()
+  want = StaticArray[U32, 8].zero()
+  caps[0] = 1
+  want[0] = 0
+  caps[1] = 2
+  want[1] = 1
+  caps[2] = 3
+  want[2] = 1
+  caps[3] = 4
+  want[3] = 3
+  caps[4] = 6
+  want[4] = 3
+  caps[5] = 7
+  want[5] = 6
+  caps[6] = 10
+  want[6] = 6
+  caps[7] = 11
+  want[7] = 10
+  i = 0
+  while i < 8
+    j = 0
+    while j < 32
+      out[j] = 0xEE
+      j += 1
+    end
+    st = osm_lingua_format_template(src, -1, nil, 0, &out[0], caps[i], &res)
+    w = want[i]
+    t.assert_eq_i64(res.written.to_i64, w.to_i64, "written stops on a code point boundary")
+    t.assert(out[w.to_usize] == 0, "output NUL-terminated")
+    t.assert_eq_i64(res.required.to_i64, 10, "required always full length")
+    t.assert(osm_lingua_utf8_validate(&out[0], w) < 0, "truncated output is valid UTF-8")
+    if w == 10
+      t.assert_eq_i64(st.to_i64, 0, "fits: not truncated")
+    else
+      t.assert_eq_i64(st.to_i64, osm_lingua_status_truncated().to_i64, "truncation reported")
+    end
+    i += 1
+  end
+  t.assert_eq_i64(osm_lingua_format_template(src, -1, nil, 0, &out[0], 0, &res).to_i64, osm_lingua_status_truncated().to_i64, "zero capacity buffer is truncation")
+  t.assert_eq_i64(osm_lingua_format_template(src, -1, nil, 0, nil, 8, &res).to_i64, osm_lingua_err_null().to_i64, "nil buffer with capacity rejected")
+end
+
+def test_format_lookup_count_drives_plural() -> Void
+  c = new_ctx()
+  rep = OsmLinguaImportReport.zero()
+  csv: Ptr[U8] = "key,en,ru\nbasket#one,{count} apple in {where},{count} яблоко\nbasket#other,{count} apples in {where},\nbasket#few,,{count} яблока\nbasket#many,,{count} яблок\nitem.sword,a rusty sword,\nfound,You found {item}.,\n"
+  t.assert_eq_i64(import_csv_str(c, csv, false, &rep).to_i64, 0, "csv ok")
+  _ = osm_lingua_set_active(c, "en", -1)
+  out = StaticArray[U8, 96].zero()
+  res = OsmLinguaFormatResult.zero()
+  args = StaticArray[OsmLinguaArg, 3].zero()
+  args[0] = osm_lingua_arg_i64("count", 1)
+  args[1] = osm_lingua_arg_text("where", "the cart")
+  t.assert_eq_i64(osm_lingua_format(c, "basket", -1, &args[0], 2, &out[0], 96, &res).to_i64, 0, "format ok")
+  t.assert(cstr_is(&out[0], "1 apple in the cart"), "count 1 selects one")
+  args[0] = osm_lingua_arg_i64("count", 7)
+  _ = osm_lingua_format(c, "basket", -1, &args[0], 2, &out[0], 96, &res)
+  t.assert(cstr_is(&out[0], "7 apples in the cart"), "count 7 selects other")
+  args[0] = osm_lingua_arg_f64("count", 1.5, 1)
+  _ = osm_lingua_format(c, "basket", -1, &args[0], 2, &out[0], 96, &res)
+  t.assert(cstr_is(&out[0], "1.5 apples in the cart"), "fractional count selects other")
+  args[0] = osm_lingua_arg_f64("count", 1.0, 0)
+  _ = osm_lingua_format(c, "basket", -1, &args[0], 2, &out[0], 96, &res)
+  t.assert(cstr_is(&out[0], "1 apple in the cart"), "integral F64 count selects one")
+  _ = osm_lingua_set_active(c, "ru", -1)
+  args[0] = osm_lingua_arg_i64("count", 22)
+  _ = osm_lingua_format(c, "basket", -1, &args[0], 1, &out[0], 96, &res)
+  t.assert(cstr_is(&out[0], "22 яблока"), "ru 22 few via format")
+  args[0] = osm_lingua_arg_i64("count", 111)
+  _ = osm_lingua_format(c, "basket", -1, &args[0], 1, &out[0], 96, &res)
+  t.assert(cstr_is(&out[0], "111 яблок"), "ru 111 many via format")
+  # Nested lookup used as a Slot value.
+  _ = osm_lingua_set_active(c, "en", -1)
+  item = OsmLinguaView.zero()
+  _ = osm_lingua_lookup(c, "item.sword", -1, &item)
+  args[0] = osm_lingua_arg_view("item", &item)
+  _ = osm_lingua_format(c, "found", -1, &args[0], 1, &out[0], 96, &res)
+  t.assert(cstr_is(&out[0], "You found a rusty sword."), "view argument nests localized text")
+  # Missing key formats the key itself and reports missing.
+  st = osm_lingua_format(c, "no.such.{x}", -1, nil, 0, &out[0], 96, &res)
+  t.assert_eq_i64(st.to_i64, osm_lingua_status_missing().to_i64, "missing reported by format")
+  t.assert(cstr_is(&out[0], "no.such.{x}"), "missing key used as template")
+  st2 = osm_lingua_format(c, "found", -1, &args[0], 1, &out[0], 8, &res)
+  t.assert_eq_i64(st2.to_i64, osm_lingua_status_truncated().to_i64, "truncated status from lookup format")
+  t.assert(cstr_is(&out[0], "You fou"), "truncated text")
+  Heap.free(c)
+end
+
+def test_csv_quoting_edge_cases() -> Void
+  c = new_ctx()
+  rep = OsmLinguaImportReport.zero()
+  csv: Ptr[U8] = "key,en,de\ncomma,\"one, two\",\"eins, zwei\"\nquote,\"say \"\"hi\"\"\",\nmulti,\"line1\nline2\",\nmulticr,\"a\r\nb\",\nempty_q,\"\",\nskip,,nur deutsch\n\"quoted,key\",qk,\n,,\n\n"
+  t.assert_eq_i64(import_csv_str(c, csv, false, &rep).to_i64, 0, "quoted csv imported")
+  t.assert_eq_i64(rep.rows.to_i64, 7, "seven keyed rows")
+  t.assert_eq_i64(rep.locales.to_i64, 2, "two locale columns")
+  t.assert_eq_i64(rep.entries_added.to_i64, 8, "eight non-empty cells")
+  en = osm_lingua_book_find(c, "en", -1)
+  de = osm_lingua_book_find(c, "de", -1)
+  plain = osm_lingua_form_plain()
+  v = OsmLinguaView.zero()
+  _ = osm_lingua_lookup_in(c, en, "comma", -1, plain, &v)
+  t.assert(view_is(&v, "one, two"), "embedded comma")
+  _ = osm_lingua_lookup_in(c, de, "comma", -1, plain, &v)
+  t.assert(view_is(&v, "eins, zwei"), "embedded comma de")
+  _ = osm_lingua_lookup_in(c, en, "quote", -1, plain, &v)
+  t.assert(view_is(&v, "say \"hi\""), "doubled quotes unescaped")
+  _ = osm_lingua_lookup_in(c, en, "multi", -1, plain, &v)
+  t.assert(view_is(&v, "line1\nline2"), "embedded newline")
+  _ = osm_lingua_lookup_in(c, en, "multicr", -1, plain, &v)
+  t.assert(view_is(&v, "a\nb"), "embedded CRLF normalized to LF")
+  t.assert_eq_i64(osm_lingua_lookup_in(c, en, "empty_q", -1, plain, &v).to_i64, 0, "quoted empty cell stored")
+  t.assert(v.len == 0, "empty text")
+  t.assert_eq_i64(osm_lingua_lookup_in(c, en, "skip", -1, plain, &v).to_i64, osm_lingua_err_not_found().to_i64, "unquoted empty cell skipped")
+  _ = osm_lingua_lookup_in(c, de, "skip", -1, plain, &v)
+  t.assert(view_is(&v, "nur deutsch"), "other column still stored")
+  _ = osm_lingua_lookup_in(c, en, "quoted,key", -1, plain, &v)
+  t.assert(view_is(&v, "qk"), "quoted key with comma")
+  # Found texts are NUL-terminated in the pool.
+  vp = v.ptr
+  if vp != nil
+    p: Ptr[U8] = vp
+    t.assert(p[v.len.to_usize] == 0, "pool text NUL-terminated")
+  end
+  # Trailing empty extra field is tolerated; file without final newline is fine.
+  t.assert_eq_i64(import_csv_str(c, "key,en\nlast,value,", false, &rep).to_i64, 0, "trailing empty field and no final newline")
+  _ = osm_lingua_lookup_in(c, en, "last", -1, plain, &v)
+  t.assert(view_is(&v, "value"), "last row stored")
+  Heap.free(c)
+end
+
+def test_csv_bom_and_crlf() -> Void
+  c = new_ctx()
+  b = ByteBuf.zero()
+  buf_byte(&b, 0xEF)
+  buf_byte(&b, 0xBB)
+  buf_byte(&b, 0xBF)
+  buf_add(&b, "KEY,EN-us,fr\r\nhello,Hello,Bonjour\r\nbye,Bye,\"Au\r\nrevoir\"\r\n")
+  rep = OsmLinguaImportReport.zero()
+  t.assert_eq_i64(osm_lingua_import_csv(c, &b.data[0], b.len, false, &rep).to_i64, 0, "BOM + CRLF csv imported")
+  t.assert_eq_i64(rep.rows.to_i64, 2, "two rows")
+  en = osm_lingua_book_find(c, "en-US", -1)
+  t.assert(en >= 0, "header tag normalized and case-insensitive key header")
+  v = OsmLinguaView.zero()
+  _ = osm_lingua_lookup_in(c, en, "hello", -1, osm_lingua_form_plain(), &v)
+  t.assert(view_is(&v, "Hello"), "no stray CR in value")
+  fr = osm_lingua_book_find(c, "fr", -1)
+  _ = osm_lingua_lookup_in(c, fr, "bye", -1, osm_lingua_form_plain(), &v)
+  t.assert(view_is(&v, "Au\nrevoir"), "quoted CRLF normalized")
+  # Error position after BOM: BOM bytes are not counted as columns.
+  b2 = ByteBuf.zero()
+  buf_byte(&b2, 0xEF)
+  buf_byte(&b2, 0xBB)
+  buf_byte(&b2, 0xBF)
+  buf_add(&b2, "key,en\r\nk,\"x\r\n")
+  t.assert_eq_i64(osm_lingua_import_csv(c, &b2.data[0], b2.len, false, &rep).to_i64, osm_lingua_err_csv_syntax().to_i64, "unterminated quote")
+  t.assert_eq_i64(rep.line.to_i64, 2, "error line")
+  t.assert_eq_i64(rep.column.to_i64, 3, "error column of opening quote")
+  t.assert_eq_i64(rep.byte_offset.to_i64, 13, "byte offset includes BOM")
+  Heap.free(c)
+end
+
+def test_csv_plural_suffixes() -> Void
+  c = new_ctx()
+  rep = OsmLinguaImportReport.zero()
+  t.assert_eq_i64(import_csv_str(c, "key,ar\nbooks#zero,z\nbooks#one,o\nbooks#two,t\nbooks#few,f\nbooks#many,m\nbooks#other,x\n#hash,h\n", false, &rep).to_i64, 0, "all suffixes accepted")
+  ar = osm_lingua_book_find(c, "ar", -1)
+  t.assert_eq_i64(osm_lingua_book_entry_count(c, ar).to_i64, 7, "seven entries")
+  _ = osm_lingua_set_active(c, "ar", -1)
+  v = OsmLinguaView.zero()
+  _ = osm_lingua_lookup_plural(c, "books", -1, 0, &v)
+  t.assert(view_is(&v, "z"), "ar 0 zero form")
+  _ = osm_lingua_lookup_plural(c, "books", -1, 2, &v)
+  t.assert(view_is(&v, "t"), "ar 2 two form")
+  _ = osm_lingua_lookup_plural(c, "books", -1, 3, &v)
+  t.assert(view_is(&v, "f"), "ar 3 few form")
+  _ = osm_lingua_lookup_plural(c, "books", -1, 11, &v)
+  t.assert(view_is(&v, "m"), "ar 11 many form")
+  _ = osm_lingua_lookup_plural(c, "books", -1, 100, &v)
+  t.assert(view_is(&v, "x"), "ar 100 other form")
+  _ = osm_lingua_lookup(c, "#hash", -1, &v)
+  t.assert(view_is(&v, "h"), "leading # is part of the key")
+  t.assert_eq_i64(import_csv_str(c, "key,en\napples#lots,x\n", false, &rep).to_i64, osm_lingua_err_plural_suffix().to_i64, "unknown suffix rejected")
+  t.assert_eq_i64(rep.line.to_i64, 2, "suffix error line")
+  t.assert_eq_i64(rep.column.to_i64, 7, "suffix error column at '#'")
+  Heap.free(c)
+end
+
+def test_csv_malformed_positions() -> Void
+  c = new_ctx()
+  rep = OsmLinguaImportReport.zero()
+  t.assert_eq_i64(import_csv_str(c, "key,en\nhello,\"abc\n", false, &rep).to_i64, osm_lingua_err_csv_syntax().to_i64, "unterminated quote")
+  t.assert(rep.line == 2 and rep.column == 7 and rep.byte_offset == 13, "unterminated quote position")
+  t.assert_eq_i64(import_csv_str(c, "key,en\nhel\"lo,x\n", false, &rep).to_i64, osm_lingua_err_csv_syntax().to_i64, "bare quote")
+  t.assert(rep.line == 2 and rep.column == 4, "bare quote position")
+  t.assert_eq_i64(import_csv_str(c, "key,en\nk,\"ab\"x\n", false, &rep).to_i64, osm_lingua_err_csv_syntax().to_i64, "text after closing quote")
+  t.assert(rep.line == 2 and rep.column == 7, "after-quote position")
+  t.assert_eq_i64(import_csv_str(c, "id,en\nk,v\n", false, &rep).to_i64, osm_lingua_err_csv_header().to_i64, "header must start with key")
+  t.assert(rep.line == 1 and rep.column == 1, "header error position")
+  t.assert_eq_i64(import_csv_str(c, "key,en,EN\nk,a,b\n", false, &rep).to_i64, osm_lingua_err_duplicate_column().to_i64, "duplicate locale column")
+  t.assert(rep.line == 1 and rep.column == 8, "duplicate column position")
+  t.assert_eq_i64(import_csv_str(c, "key,en\nk,a,b\n", false, &rep).to_i64, osm_lingua_err_too_many_fields().to_i64, "too many fields")
+  t.assert(rep.line == 2 and rep.column == 5, "extra field position")
+  t.assert_eq_i64(import_csv_str(c, "key,en,e!\n", false, &rep).to_i64, osm_lingua_err_bad_tag().to_i64, "bad tag in header")
+  t.assert(rep.line == 1 and rep.column == 8, "bad tag position")
+  t.assert_eq_i64(import_csv_str(c, "", false, &rep).to_i64, osm_lingua_err_csv_header().to_i64, "empty input")
+  t.assert_eq_i64(import_csv_str(c, "key\nk\n", false, &rep).to_i64, osm_lingua_err_csv_header().to_i64, "no locale columns")
+  t.assert_eq_i64(import_csv_str(c, "key,en\nok,fine\n,orphan\n", false, &rep).to_i64, osm_lingua_err_bad_key().to_i64, "value without key")
+  t.assert(rep.line == 3 and rep.column == 1, "missing key position")
+  st = OsmLinguaStats.zero()
+  _ = osm_lingua_get_stats(c, &st)
+  t.assert_eq_i64(st.entries_live.to_i64, 0, "failed imports wrote nothing")
+  t.assert_eq_i64(st.books_in_use.to_i64, 0, "failed imports created no phrasebooks")
+  Heap.free(c)
+end
+
+def test_invalid_utf8_rejected() -> Void
+  c = new_ctx()
+  rep = OsmLinguaImportReport.zero()
+  b = ByteBuf.zero()
+  buf_add(&b, "key,en\nk,ab")
+  buf_byte(&b, 0xC3)
+  buf_byte(&b, 0x28)
+  buf_add(&b, "\n")
+  t.assert_eq_i64(osm_lingua_import_csv(c, &b.data[0], b.len, false, &rep).to_i64, osm_lingua_err_invalid_utf8().to_i64, "bad continuation rejected")
+  t.assert(rep.line == 2 and rep.column == 5, "invalid byte position")
+  seqs = StaticArray[U8, 4].zero()
+  # Overlong encoding of '/'.
+  seqs[0] = 0xC0
+  seqs[1] = 0xAF
+  t.assert_eq_i64(osm_lingua_utf8_validate(&seqs[0], 2), 0, "overlong rejected")
+  # UTF-16 surrogate half.
+  seqs[0] = 0xED
+  seqs[1] = 0xA0
+  seqs[2] = 0x80
+  t.assert_eq_i64(osm_lingua_utf8_validate(&seqs[0], 3), 0, "surrogate rejected")
+  # Beyond U+10FFFF.
+  seqs[0] = 0xF4
+  seqs[1] = 0x90
+  seqs[2] = 0x80
+  seqs[3] = 0x80
+  t.assert_eq_i64(osm_lingua_utf8_validate(&seqs[0], 4), 0, "above U+10FFFF rejected")
+  seqs[0] = 0xF5
+  t.assert_eq_i64(osm_lingua_utf8_validate(&seqs[0], 1), 0, "invalid lead byte rejected")
+  seqs[0] = 'o'
+  seqs[1] = 'k'
+  seqs[2] = 0xE2
+  seqs[3] = 0x82
+  t.assert_eq_i64(osm_lingua_utf8_validate(&seqs[0], 4), 2, "truncated sequence at end rejected at its lead byte")
+  t.assert_eq_i64(osm_lingua_utf8_validate("aé€😀", 10), -1, "valid multi-byte text accepted")
+  t.assert_eq_i64(osm_lingua_utf8_validate(nil, 0), -1, "empty nil input is valid")
+  slot = osm_lingua_book_open(c, "en", -1)
+  seqs[0] = 0xFF
+  t.assert_eq_i64(osm_lingua_put(c, slot, "k", -1, osm_lingua_form_plain(), &seqs[0], 1).to_i64, osm_lingua_err_invalid_utf8().to_i64, "put rejects invalid text")
+  t.assert_eq_i64(osm_lingua_put(c, slot, &seqs[0], 1, osm_lingua_form_plain(), "v", -1).to_i64, osm_lingua_err_invalid_utf8().to_i64, "put rejects invalid key")
+  t.assert_eq_i64(osm_lingua_set_missing_marker(c, &seqs[0], 1).to_i64, osm_lingua_err_invalid_utf8().to_i64, "marker must be valid UTF-8")
+  Heap.free(c)
+end
+
+def test_pairs_import() -> Void
+  c = new_ctx()
+  rep = OsmLinguaImportReport.zero()
+  data: Ptr[U8] = "# menu strings\n\n  greet = Hello\\sWorld\\n\r\nspaced   =    padded value   \napples#one = {count} apple\napples#other = {count} apples\ntabbed\t=\tv\\tx\npath = C:\\\\dir\nempty =\n"
+  t.assert_eq_i64(osm_lingua_import_pairs(c, "EN_us", -1, data, slen(data), false, &rep).to_i64, 0, "pairs imported")
+  t.assert_eq_i64(rep.entries_added.to_i64, 7, "seven entries")
+  slot = osm_lingua_book_find(c, "en-US", -1)
+  t.assert(slot >= 0, "book created with normalized tag")
+  plain = osm_lingua_form_plain()
+  v = OsmLinguaView.zero()
+  _ = osm_lingua_lookup_in(c, slot, "greet", -1, plain, &v)
+  t.assert(view_is(&v, "Hello World\n"), "escapes decoded, CRLF stripped")
+  _ = osm_lingua_lookup_in(c, slot, "spaced", -1, plain, &v)
+  t.assert(view_is(&v, "padded value"), "key and value trimmed")
+  _ = osm_lingua_lookup_in(c, slot, "apples", -1, osm_lingua_form_one(), &v)
+  t.assert(view_is(&v, "{count} apple"), "plural suffix in pairs")
+  _ = osm_lingua_lookup_in(c, slot, "tabbed", -1, plain, &v)
+  t.assert(view_is(&v, "v\tx"), "tab separators and \\t escape")
+  _ = osm_lingua_lookup_in(c, slot, "path", -1, plain, &v)
+  t.assert(view_is(&v, "C:\\dir"), "escaped backslash")
+  t.assert_eq_i64(osm_lingua_lookup_in(c, slot, "empty", -1, plain, &v).to_i64, 0, "empty value stored")
+  t.assert(v.len == 0, "empty value length")
+  bad1: Ptr[U8] = "# c\nok = 1\n\nbroken line\n"
+  t.assert_eq_i64(osm_lingua_import_pairs(c, "en", -1, bad1, slen(bad1), false, &rep).to_i64, osm_lingua_err_pairs_syntax().to_i64, "missing '=' rejected")
+  t.assert(rep.line == 4 and rep.column == 1, "missing '=' position")
+  bad2: Ptr[U8] = "a = x\\q\n"
+  t.assert_eq_i64(osm_lingua_import_pairs(c, "en", -1, bad2, slen(bad2), false, &rep).to_i64, osm_lingua_err_escape().to_i64, "unknown escape rejected")
+  t.assert(rep.line == 1 and rep.column == 6, "escape position")
+  bad3: Ptr[U8] = "  = v\n"
+  t.assert_eq_i64(osm_lingua_import_pairs(c, "en", -1, bad3, slen(bad3), false, &rep).to_i64, osm_lingua_err_bad_key().to_i64, "empty key rejected")
+  t.assert(rep.line == 1 and rep.column == 3, "empty key position")
+  bad4: Ptr[U8] = "a = trailing\\\n"
+  t.assert_eq_i64(osm_lingua_import_pairs(c, "en", -1, bad4, slen(bad4), false, &rep).to_i64, osm_lingua_err_escape().to_i64, "dangling backslash rejected")
+  t.assert_eq_i64(osm_lingua_import_pairs(c, "e!", -1, bad4, slen(bad4), false, &rep).to_i64, osm_lingua_err_bad_tag().to_i64, "bad tag rejected")
+  t.assert_eq_i64(osm_lingua_book_find(c, "en", -1).to_i64, osm_lingua_err_not_found().to_i64, "failed imports created no book")
+  Heap.free(c)
+end
+
+def test_hash_collision_path() -> Void
+  c = new_ctx()
+  t.assert_eq_i64(osm_lingua_set_hash_bits(c, 0).to_i64, 0, "hash bits set to 0")
+  b1 = osm_lingua_bucket_of(c, "alpha", -1)
+  b2 = osm_lingua_bucket_of(c, "omega", -1)
+  t.assert(b1 == 0 and b2 == 0, "every key forced into the same bucket")
+  slot = osm_lingua_book_open(c, "en", -1)
+  slot2 = osm_lingua_book_open(c, "de", -1)
+  key = StaticArray[U8, 8].zero()
+  txt = StaticArray[U8, 8].zero()
+  i: U32 = 0
+  while i < 200
+    _ = make_key(&key[0], 'k', i)
+    _ = make_key(&txt[0], 'v', i)
+    t.assert_eq_i64(osm_lingua_put(c, slot, &key[0], -1, osm_lingua_form_plain(), &txt[0], -1).to_i64, 0, "put in single chain")
+    i += 1
+  end
+  _ = put_text(c, slot2, "k0007", "de-7")
+  _ = osm_lingua_put(c, slot, "k0007", -1, osm_lingua_form_one(), "one-7", -1)
+  v = OsmLinguaView.zero()
+  ok = true
+  i = 0
+  while i < 200
+    _ = make_key(&key[0], 'k', i)
+    _ = make_key(&txt[0], 'v', i)
+    if osm_lingua_lookup_in(c, slot, &key[0], -1, osm_lingua_form_plain(), &v) != 0 ok = false end
+    if !view_is(&v, &txt[0]) ok = false end
+    i += 1
+  end
+  t.assert(ok, "all 200 colliding keys resolve to their own text")
+  _ = osm_lingua_lookup_in(c, slot2, "k0007", -1, osm_lingua_form_plain(), &v)
+  t.assert(view_is(&v, "de-7"), "same key in another book distinguished")
+  _ = osm_lingua_lookup_in(c, slot, "k0007", -1, osm_lingua_form_one(), &v)
+  t.assert(view_is(&v, "one-7"), "same key with another form distinguished")
+  t.assert_eq_i64(osm_lingua_erase(c, slot, "k0100", -1, osm_lingua_form_plain()).to_i64, 0, "erase from chain middle")
+  t.assert_eq_i64(osm_lingua_lookup_in(c, slot, "k0100", -1, osm_lingua_form_plain(), &v).to_i64, osm_lingua_err_not_found().to_i64, "erased key gone")
+  _ = osm_lingua_lookup_in(c, slot, "k0099", -1, osm_lingua_form_plain(), &v)
+  t.assert(view_is(&v, "v0099"), "neighbour before erased survives")
+  _ = osm_lingua_lookup_in(c, slot, "k0101", -1, osm_lingua_form_plain(), &v)
+  t.assert(view_is(&v, "v0101"), "neighbour after erased survives")
+  t.assert_eq_i64(osm_lingua_set_hash_bits(c, 64).to_i64, osm_lingua_err_busy().to_i64, "hash width locked once entries exist")
+  # One-bit hashes: identical stored hashes across many keys in two buckets.
+  c2 = new_ctx()
+  _ = osm_lingua_set_hash_bits(c2, 1)
+  s2 = osm_lingua_book_open(c2, "en", -1)
+  i = 0
+  while i < 64
+    _ = make_key(&key[0], 'q', i)
+    _ = make_key(&txt[0], 'w', i)
+    _ = osm_lingua_put(c2, s2, &key[0], -1, osm_lingua_form_plain(), &txt[0], -1)
+    i += 1
+  end
+  ok2 = true
+  i = 0
+  while i < 64
+    _ = make_key(&key[0], 'q', i)
+    _ = make_key(&txt[0], 'w', i)
+    _ = osm_lingua_lookup_in(c2, s2, &key[0], -1, osm_lingua_form_plain(), &v)
+    if !view_is(&v, &txt[0]) ok2 = false end
+    bk = osm_lingua_bucket_of(c2, &key[0], -1)
+    if bk < 0 or bk > 1 ok2 = false end
+    i += 1
+  end
+  t.assert(ok2, "1-bit hashes verified by key bytes")
+  t.assert_eq_i64(osm_lingua_set_hash_bits(c2, 65).to_i64, osm_lingua_err_invalid().to_i64, "hash bits above 64 rejected")
+  Heap.free(c2)
+  Heap.free(c)
+end
+
+def test_hot_swap_reload() -> Void
+  c = new_ctx()
+  rep = OsmLinguaImportReport.zero()
+  _ = import_csv_str(c, "key,en,fr\nyes,Yes,Oui\nno,No,Non\nold,Old,Vieux\n", false, &rep)
+  en = osm_lingua_book_find(c, "en", -1)
+  fr = osm_lingua_book_find(c, "fr", -1)
+  en_bytes = osm_lingua_book_pool_bytes(c, en)
+  t.assert_eq_i64(osm_lingua_book_entry_count(c, fr).to_i64, 3, "fr has three entries")
+  pairs: Ptr[U8] = "yes = Ouais\nnew = Nouveau\n"
+  t.assert_eq_i64(osm_lingua_import_pairs(c, "FR", -1, pairs, slen(pairs), true, &rep).to_i64, 0, "fr reloaded with replace")
+  t.assert_eq_i64(osm_lingua_book_entry_count(c, fr).to_i64, 2, "fr replaced wholesale")
+  t.assert_eq_i64(osm_lingua_book_entry_count(c, en).to_i64, 3, "en untouched")
+  t.assert_eq_i64(osm_lingua_book_pool_bytes(c, en).to_i64, en_bytes.to_i64, "en pool bytes unchanged")
+  v = OsmLinguaView.zero()
+  plain = osm_lingua_form_plain()
+  t.assert_eq_i64(osm_lingua_lookup_in(c, fr, "old", -1, plain, &v).to_i64, osm_lingua_err_not_found().to_i64, "old fr key removed")
+  _ = osm_lingua_lookup_in(c, fr, "yes", -1, plain, &v)
+  t.assert(view_is(&v, "Ouais"), "fr text replaced")
+  _ = osm_lingua_lookup_in(c, en, "old", -1, plain, &v)
+  t.assert(view_is(&v, "Old"), "en text intact after compaction")
+  # Merge (no replace) updates in place without dropping other keys.
+  merge: Ptr[U8] = "no = Nan\n"
+  _ = osm_lingua_import_pairs(c, "fr", -1, merge, slen(merge), false, &rep)
+  t.assert_eq_i64(osm_lingua_book_entry_count(c, fr).to_i64, 3, "merge adds a key")
+  _ = osm_lingua_lookup_in(c, fr, "new", -1, plain, &v)
+  t.assert(view_is(&v, "Nouveau"), "merge keeps existing keys")
+  # Clear and remove.
+  t.assert_eq_i64(osm_lingua_book_clear(c, fr).to_i64, 0, "clear fr")
+  t.assert_eq_i64(osm_lingua_book_entry_count(c, fr).to_i64, 0, "fr empty")
+  t.assert_eq_i64(osm_lingua_book_find(c, "fr", -1).to_i64, fr.to_i64, "cleared book keeps its slot")
+  st = OsmLinguaStats.zero()
+  _ = osm_lingua_get_stats(c, &st)
+  t.assert(st.entries_live == 3 and st.entries_dead == 0, "stats after clear")
+  t.assert_eq_i64(st.pool_used.to_i64, en_bytes.to_i64, "pool compacted to en only")
+  t.assert_eq_i64(osm_lingua_book_remove(c, fr).to_i64, 0, "remove fr")
+  t.assert_eq_i64(osm_lingua_book_find(c, "fr", -1).to_i64, osm_lingua_err_not_found().to_i64, "removed book gone")
+  # CSV replace reloads only the named books.
+  _ = import_csv_str(c, "key,en\nyes,YES\n", true, &rep)
+  t.assert_eq_i64(osm_lingua_book_entry_count(c, en).to_i64, 1, "csv replace cleared en first")
+  _ = osm_lingua_get_stats(c, &st)
+  t.assert_eq_i64(st.books_in_use.to_i64, 1, "one book in use")
+  Heap.free(c)
+end
+
+def test_import_failure_is_atomic() -> Void
+  c = new_ctx()
+  rep = OsmLinguaImportReport.zero()
+  _ = import_csv_str(c, "key,en\na,A\nb,B\n", false, &rep)
+  before = OsmLinguaStats.zero()
+  _ = osm_lingua_get_stats(c, &before)
+  t.assert_eq_i64(import_csv_str(c, "key,en,de\na,AA,aa\nc,C,cc\nd,\"broken\n", true, &rep).to_i64, osm_lingua_err_csv_syntax().to_i64, "late syntax error")
+  t.assert_eq_i64(rep.line.to_i64, 4, "error on line 4")
+  after = OsmLinguaStats.zero()
+  _ = osm_lingua_get_stats(c, &after)
+  t.assert(after.entries_live == before.entries_live and after.pool_used == before.pool_used, "no entries written")
+  t.assert_eq_i64(after.books_in_use.to_i64, 1, "de book not created")
+  v = OsmLinguaView.zero()
+  en = osm_lingua_book_find(c, "en", -1)
+  _ = osm_lingua_lookup_in(c, en, "a", -1, osm_lingua_form_plain(), &v)
+  t.assert(view_is(&v, "A"), "replace did not clear on failure")
+  Heap.free(c)
+end
+
+def test_entry_capacity_limit() -> Void
+  c = new_ctx()
+  slot = osm_lingua_book_open(c, "en", -1)
+  key = StaticArray[U8, 8].zero()
+  max = osm_lingua_max_entries()
+  ok = true
+  i: U32 = 0
+  while i < max
+    _ = make_key(&key[0], 'k', i)
+    if osm_lingua_put(c, slot, &key[0], -1, osm_lingua_form_plain(), "v", -1) != 0 ok = false end
+    i += 1
+  end
+  t.assert(ok, "4096 entries fit")
+  t.assert_eq_i64(put_text(c, slot, "extra", "x").to_i64, osm_lingua_err_entries_full().to_i64, "4097th entry rejected")
+  t.assert_eq_i64(put_text(c, slot, "k0001", "w").to_i64, 0, "replacing at capacity allowed")
+  st = OsmLinguaStats.zero()
+  _ = osm_lingua_get_stats(c, &st)
+  t.assert_eq_i64(st.entries_live.to_i64, 4096, "still full")
+  t.assert_eq_i64(osm_lingua_erase(c, slot, "k0002", -1, osm_lingua_form_plain()).to_i64, 0, "erase one")
+  t.assert_eq_i64(put_text(c, slot, "extra", "x").to_i64, 0, "space reclaimed by compaction")
+  _ = osm_lingua_get_stats(c, &st)
+  t.assert(st.entries_live == 4096 and st.entries_dead == 0, "compacted full table")
+  v = OsmLinguaView.zero()
+  _ = osm_lingua_lookup_in(c, slot, "k0001", -1, osm_lingua_form_plain(), &v)
+  t.assert(view_is(&v, "w"), "replaced text survives compaction")
+  _ = osm_lingua_lookup_in(c, slot, "k4095", -1, osm_lingua_form_plain(), &v)
+  t.assert(view_is(&v, "v"), "last entry survives compaction")
+  _ = osm_lingua_lookup_in(c, slot, "extra", -1, osm_lingua_form_plain(), &v)
+  t.assert(view_is(&v, "x"), "new entry present")
+  rep = OsmLinguaImportReport.zero()
+  t.assert_eq_i64(import_csv_str(c, "key,en\nmore,m\n", false, &rep).to_i64, osm_lingua_err_entries_full().to_i64, "import precheck rejects overflow")
+  t.assert(rep.line == 0 and rep.column == 0, "capacity errors carry no position")
+  Heap.free(c)
+end
+
+def test_pool_capacity_limit() -> Void
+  c = new_ctx()
+  slot = osm_lingua_book_open(c, "en", -1)
+  big = Heap.alloc[BigText]()
+  i = 0
+  while i < 70000
+    big.data[i] = 'x'
+    i += 1
+  end
+  key = StaticArray[U8, 8].zero()
+  n: U32 = 0
+  while n < 4
+    _ = make_key(&key[0], 'b', n)
+    t.assert_eq_i64(osm_lingua_put(c, slot, &key[0], -1, osm_lingua_form_plain(), &big.data[0], 65000).to_i64, 0, "65000-byte text fits")
+    n += 1
+  end
+  _ = make_key(&key[0], 'b', 4)
+  t.assert_eq_i64(osm_lingua_put(c, slot, &key[0], -1, osm_lingua_form_plain(), &big.data[0], 65000).to_i64, osm_lingua_err_pool_full().to_i64, "pool overflow rejected")
+  st = OsmLinguaStats.zero()
+  _ = osm_lingua_get_stats(c, &st)
+  t.assert_eq_i64(st.pool_used.to_i64, 260024, "pool usage counts key + text + NUL")
+  t.assert_eq_i64(st.pool_capacity.to_i64, 262144, "pool capacity reported")
+  t.assert_eq_i64(put_text(c, slot, "b0000", "s").to_i64, 0, "shrink one entry")
+  t.assert_eq_i64(osm_lingua_put(c, slot, &key[0], -1, osm_lingua_form_plain(), &big.data[0], 65000).to_i64, 0, "fits after compaction")
+  v = OsmLinguaView.zero()
+  _ = osm_lingua_lookup_in(c, slot, "b0001", -1, osm_lingua_form_plain(), &v)
+  vp = v.ptr
+  t.assert(v.len == 65000 and vp != nil, "moved text length intact")
+  if vp != nil
+    p: Ptr[U8] = vp
+    t.assert(p[0] == 'x' and p[64999] == 'x' and p[65000] == 0, "moved text bytes intact")
+  end
+  _ = osm_lingua_lookup_in(c, slot, "b0000", -1, osm_lingua_form_plain(), &v)
+  t.assert(view_is(&v, "s"), "shrunk entry intact")
+  t.assert_eq_i64(osm_lingua_put(c, slot, "huge", -1, osm_lingua_form_plain(), &big.data[0], 70000).to_i64, osm_lingua_err_pool_full().to_i64, "text larger than free pool rejected")
+  Heap.free(big)
+  Heap.free(c)
+end
+
+def test_phrasebook_capacity_and_reuse() -> Void
+  c = new_ctx()
+  tag = StaticArray[U8, 4].zero()
+  tag[0] = 'x'
+  i: U32 = 0
+  while i < 16
+    tag[1] = 'a' + i.to_u8
+    t.assert_eq_i64(osm_lingua_book_open(c, &tag[0], 2).to_i64, i.to_i64, "slot assigned in order")
+    i += 1
+  end
+  tag[1] = 'z'
+  t.assert_eq_i64(osm_lingua_book_open(c, &tag[0], 2).to_i64, osm_lingua_err_books_full().to_i64, "17th phrasebook rejected")
+  rep = OsmLinguaImportReport.zero()
+  t.assert_eq_i64(import_csv_str(c, "key,ja\nk,v\n", false, &rep).to_i64, osm_lingua_err_books_full().to_i64, "import needing a new book rejected")
+  t.assert_eq_i64(osm_lingua_book_remove(c, 3).to_i64, 0, "remove slot 3")
+  t.assert_eq_i64(osm_lingua_book_open(c, &tag[0], 2).to_i64, 3, "freed slot reused")
+  t.assert_eq_i64(osm_lingua_book_remove(c, 3).to_i64, 0, "remove again")
+  t.assert_eq_i64(osm_lingua_book_remove(c, 3).to_i64, osm_lingua_err_not_found().to_i64, "double remove rejected")
+  t.assert_eq_i64(osm_lingua_book_entry_count(c, 99).to_i64, osm_lingua_err_not_found().to_i64, "out-of-range slot")
+  t.assert_eq_i64(osm_lingua_book_entry_count(c, -1).to_i64, osm_lingua_err_not_found().to_i64, "negative slot")
+  # Family override.
+  t.assert_eq_i64(osm_lingua_book_family(c, 0).to_i64, osm_lingua_family_one_other().to_i64, "default family")
+  t.assert_eq_i64(osm_lingua_book_set_family(c, 0, osm_lingua_family_arabic()).to_i64, 0, "override family")
+  t.assert_eq_i64(osm_lingua_book_family(c, 0).to_i64, osm_lingua_family_arabic().to_i64, "family overridden")
+  t.assert_eq_i64(osm_lingua_book_set_family(c, 0, 42).to_i64, osm_lingua_err_invalid().to_i64, "bad family rejected")
+  Heap.free(c)
+end
+
+def test_nil_and_invalid_inputs() -> Void
+  t.assert_eq_i64(osm_lingua_init(nil).to_i64, osm_lingua_err_null().to_i64, "init nil")
+  v = OsmLinguaView.zero()
+  t.assert_eq_i64(osm_lingua_lookup(nil, "k", -1, &v).to_i64, osm_lingua_err_null().to_i64, "lookup nil ctx")
+  t.assert(v.ptr == nil and v.len == 0, "view cleared on error")
+  raw = Heap.alloc[OsmLinguaContext]()
+  t.assert_eq_i64(osm_lingua_lookup(raw, "k", -1, &v).to_i64, osm_lingua_err_not_init().to_i64, "uninitialized context rejected")
+  t.assert_eq_i64(osm_lingua_book_open(raw, "en", -1).to_i64, osm_lingua_err_not_init().to_i64, "uninitialized book open rejected")
+  Heap.free(raw)
+  c = new_ctx()
+  t.assert_eq_i64(osm_lingua_lookup(c, nil, -1, &v).to_i64, osm_lingua_err_null().to_i64, "nil key")
+  t.assert_eq_i64(osm_lingua_lookup(c, "k", -1, nil).to_i64, osm_lingua_err_null().to_i64, "nil view")
+  t.assert_eq_i64(osm_lingua_lookup(c, "", -1, &v).to_i64, osm_lingua_err_bad_key().to_i64, "empty key")
+  long_key = StaticArray[U8, 160].zero()
+  i = 0
+  while i < 129
+    long_key[i] = 'a'
+    i += 1
+  end
+  t.assert_eq_i64(osm_lingua_lookup(c, &long_key[0], -1, &v).to_i64, osm_lingua_err_bad_key().to_i64, "129-byte key rejected")
+  t.assert_eq_i64(osm_lingua_lookup(c, &long_key[0], 128, &v).to_i64, osm_lingua_status_missing().to_i64, "128-byte key accepted")
+  slot = osm_lingua_book_open(c, "en", -1)
+  t.assert_eq_i64(osm_lingua_book_open(c, nil, -1).to_i64, osm_lingua_err_null().to_i64, "nil tag")
+  t.assert_eq_i64(osm_lingua_book_open(c, "e_", -1).to_i64, osm_lingua_err_bad_tag().to_i64, "bad tag")
+  t.assert_eq_i64(osm_lingua_set_active(c, "?", -1).to_i64, osm_lingua_err_bad_tag().to_i64, "bad active tag")
+  t.assert_eq_i64(osm_lingua_put(c, 9, "k", -1, osm_lingua_form_plain(), "v", -1).to_i64, osm_lingua_err_not_found().to_i64, "put to unused slot")
+  t.assert_eq_i64(osm_lingua_put(c, slot, "k", -1, 7, "v", -1).to_i64, osm_lingua_err_invalid().to_i64, "bad form")
+  t.assert_eq_i64(osm_lingua_put(c, slot, "k", -1, osm_lingua_form_plain(), nil, -1).to_i64, osm_lingua_err_null().to_i64, "nil text")
+  t.assert_eq_i64(osm_lingua_put(c, slot, "bad\nkey", -1, osm_lingua_form_plain(), "v", -1).to_i64, osm_lingua_err_bad_key().to_i64, "control byte in key")
+  t.assert_eq_i64(osm_lingua_erase(c, slot, "nope", -1, osm_lingua_form_plain()).to_i64, osm_lingua_err_not_found().to_i64, "erase missing key")
+  t.assert_eq_i64(osm_lingua_lookup_in(c, slot, "k", -1, 9, &v).to_i64, osm_lingua_err_invalid().to_i64, "lookup_in bad form")
+  rep = OsmLinguaImportReport.zero()
+  t.assert_eq_i64(osm_lingua_import_csv(c, nil, 10, false, &rep).to_i64, osm_lingua_err_null().to_i64, "csv nil data")
+  t.assert_eq_i64(rep.status.to_i64, osm_lingua_err_null().to_i64, "report carries status")
+  t.assert_eq_i64(osm_lingua_import_csv(nil, "key,en\n", 7, false, nil).to_i64, osm_lingua_err_null().to_i64, "csv nil ctx without report")
+  t.assert_eq_i64(osm_lingua_import_pairs(c, nil, -1, "a = b", 5, false, &rep).to_i64, osm_lingua_err_null().to_i64, "pairs nil tag")
+  res = OsmLinguaFormatResult.zero()
+  out = StaticArray[U8, 8].zero()
+  t.assert_eq_i64(osm_lingua_format_template(nil, -1, nil, 0, &out[0], 8, &res).to_i64, osm_lingua_err_null().to_i64, "template nil")
+  t.assert_eq_i64(osm_lingua_format_template("x", -1, nil, 2, &out[0], 8, &res).to_i64, osm_lingua_err_null().to_i64, "nil args with count")
+  t.assert_eq_i64(osm_lingua_format(nil, "k", -1, nil, 0, &out[0], 8, &res).to_i64, osm_lingua_err_null().to_i64, "format nil ctx")
+  t.assert_eq_i64(osm_lingua_get_stats(c, nil).to_i64, osm_lingua_err_null().to_i64, "stats nil out")
+  t.assert_eq_i64(osm_lingua_set_missing_marker(c, "0123456789012345678901234567890123", -1).to_i64, osm_lingua_err_invalid().to_i64, "marker too long")
+  t.assert_eq_u64(osm_lingua_missing_count(nil), 0, "missing count of nil ctx")
+  t.assert_eq_i64(osm_lingua_bucket_of(c, nil, -1).to_i64, osm_lingua_err_null().to_i64, "bucket nil key")
+  Heap.free(c)
+end
+
+def test_put_rejects_pool_aliasing() -> Void
+  c = new_ctx()
+  slot = osm_lingua_book_open(c, "en", -1)
+  _ = put_text(c, slot, "src", "some text")
+  v = OsmLinguaView.zero()
+  _ = osm_lingua_lookup_in(c, slot, "src", -1, osm_lingua_form_plain(), &v)
+  t.assert_eq_i64(osm_lingua_put(c, slot, "copy", -1, osm_lingua_form_plain(), v.ptr, v.len.to_i32).to_i64, osm_lingua_err_alias().to_i64, "text pointing into pool rejected")
+  st = OsmLinguaStats.zero()
+  _ = osm_lingua_get_stats(c, &st)
+  g0 = st.generation
+  _ = put_text(c, slot, "src", "replaced")
+  _ = osm_lingua_get_stats(c, &st)
+  t.assert(st.generation != g0, "generation advances on mutation")
+  t.assert(st.entries_live == 1 and st.entries_dead == 1, "replacement leaves one dead entry until compaction")
+  Heap.free(c)
+end
+
+def test_determinism_across_contexts() -> Void
+  a = new_ctx()
+  b = new_ctx()
+  csv: Ptr[U8] = "key,en,de,ru\nx,X,iks,икс\ny,Y,üpsilon,игрек\nz#one,one z,ein z,одна z\nz#other,zs,zs,zs\n"
+  rep = OsmLinguaImportReport.zero()
+  _ = import_csv_str(a, csv, false, &rep)
+  _ = import_csv_str(b, csv, false, &rep)
+  sa = OsmLinguaStats.zero()
+  sb = OsmLinguaStats.zero()
+  _ = osm_lingua_get_stats(a, &sa)
+  _ = osm_lingua_get_stats(b, &sb)
+  t.assert(sa.entries_live == sb.entries_live and sa.pool_used == sb.pool_used and sa.generation == sb.generation, "identical stats")
+  _ = osm_lingua_set_active(a, "ru", -1)
+  _ = osm_lingua_set_active(b, "ru", -1)
+  va = OsmLinguaView.zero()
+  vb = OsmLinguaView.zero()
+  _ = osm_lingua_lookup(a, "y", -1, &va)
+  _ = osm_lingua_lookup(b, "y", -1, &vb)
+  pa = va.ptr
+  t.assert(pa != nil and va.len == vb.len, "same lengths")
+  if pa != nil
+    p: Ptr[U8] = pa
+    t.assert(view_is(&vb, "игрек") and bytes_is(p, va.len, "игрек"), "same texts")
+  end
+  t.assert_eq_i64(osm_lingua_bucket_of(a, "z", -1).to_i64, osm_lingua_bucket_of(b, "z", -1).to_i64, "same bucket")
+  Heap.free(a)
+  Heap.free(b)
+end

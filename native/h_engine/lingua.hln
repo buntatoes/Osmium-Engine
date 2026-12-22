@@ -1,0 +1,2479 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Lingua text localization. A caller-owned context holds up to
+# 16 Phrasebooks (one per locale tag) sharing a fixed entry table and a UTF-8
+# text pool. Keys are hashed with 64-bit FNV-1a into chained buckets and verified
+# byte-for-byte. Lookups walk the fallback chain active tag -> base language ->
+# default locale -> key (or missing marker) and return pool views. Plural forms
+# are chosen by per-language-family integer rules. Templates fill {name} Slots
+# into caller buffers with UTF-8-safe truncation. Phrasebooks import from CSV
+# (quoted fields, BOM, CRLF) and from single-locale `key = value` text, with
+# UTF-8 validation and line/column error reporting. All runtime entry points are
+# @[nogc] and never touch the GC heap.
+#
+# Pool layout: every live entry owns one contiguous block [key bytes][text bytes][NUL].
+# Blocks are appended in entry-table order, so compaction is a single forward pass.
+# Replaced or erased entries are marked dead and reclaimed by compaction, which runs
+# on phrasebook clear/remove and whenever an append would not otherwise fit.
+# Mutations bump `generation`; pool views from earlier lookups must be re-fetched
+# once the generation changes.
+
+type OsmLinguaMissingFn = @[nogc] Fn(Ptr[Void]?, Ptr[U8], U32) -> Void
+
+const lg_max_books: U32 = 16
+const lg_max_entries: U32 = 4096
+const lg_pool_cap: U32 = 262144
+const lg_bucket_cap: U32 = 8192
+const lg_tag_cap: U32 = 16
+const lg_key_max: U32 = 128
+const lg_marker_cap: U32 = 32
+const lg_slot_name_max: U32 = 64
+const lg_max_args: U32 = 64
+const lg_text_scan_max: U32 = 2147483647
+const lg_magic: U32 = 0x4C4E4741
+const lg_dead: U8 = 255
+const lg_no_pos: U32 = 0xFFFFFFFF
+
+const lg_codec_raw: U32 = 0
+const lg_codec_csv: U32 = 1
+const lg_codec_pairs: U32 = 2
+
+const lg_form_zero: U32 = 0
+const lg_form_one: U32 = 1
+const lg_form_two: U32 = 2
+const lg_form_few: U32 = 3
+const lg_form_many: U32 = 4
+const lg_form_other: U32 = 5
+const lg_form_plain: U32 = 6
+
+const lg_family_other_only: U32 = 0
+const lg_family_one_other: U32 = 1
+const lg_family_zero_one: U32 = 2
+const lg_family_east_slavic: U32 = 3
+const lg_family_polish: U32 = 4
+const lg_family_czech_slovak: U32 = 5
+const lg_family_arabic: U32 = 6
+
+const lg_kind_text: U32 = 0
+const lg_kind_int: U32 = 1
+const lg_kind_float: U32 = 2
+
+const lg_ok: I32 = 0
+const lg_status_truncated: I32 = 1
+const lg_status_missing: I32 = 2
+const lg_err_null: I32 = -1
+const lg_err_invalid: I32 = -2
+const lg_err_bad_tag: I32 = -3
+const lg_err_books_full: I32 = -4
+const lg_err_entries_full: I32 = -5
+const lg_err_pool_full: I32 = -6
+const lg_err_bad_key: I32 = -7
+const lg_err_not_found: I32 = -8
+const lg_err_invalid_utf8: I32 = -9
+const lg_err_csv_syntax: I32 = -10
+const lg_err_csv_header: I32 = -11
+const lg_err_plural_suffix: I32 = -12
+const lg_err_pairs_syntax: I32 = -13
+const lg_err_busy: I32 = -14
+const lg_err_duplicate_column: I32 = -15
+const lg_err_too_many_fields: I32 = -16
+const lg_err_escape: I32 = -17
+const lg_err_not_init: I32 = -18
+const lg_err_alias: I32 = -19
+
+# One stored text. `chain` and bucket heads hold entry index + 1 (0 = end of chain).
+@[repr(C)]
+struct OsmLinguaEntry
+  hash: U64
+  key_off: U32
+  text_off: U32
+  chain: U32
+  text_len: U32
+  key_len: U16
+  book: U8
+  form: U8
+  pad0: U32
+end
+static_assert(sizeof[OsmLinguaEntry]() == 32, "OsmLinguaEntry must be 32 bytes")
+
+# A locale's table of entries; `tag` is the normalized, NUL-terminated locale tag.
+@[repr(C)]
+struct OsmLinguaPhrasebook
+  tag: StaticArray[U8, 16]
+  tag_len: U8
+  in_use: U8
+  family: U8
+  pad0: U8
+  entry_count: U32
+  pool_bytes: U32
+  generation: U32
+end
+static_assert(sizeof[OsmLinguaPhrasebook]() == 32, "OsmLinguaPhrasebook must be 32 bytes")
+
+# Zero-copy result of a lookup. Found texts are NUL-terminated in the pool.
+# tier: 0 exact tag, 1 base language, 2 default locale, 3 missing.
+@[repr(C)]
+struct OsmLinguaView
+  ptr: Ptr[U8]?
+  len: U32
+  book: I32
+  tier: U32
+  form: U32
+end
+static_assert(sizeof[OsmLinguaView]() == 24, "OsmLinguaView must be 24 bytes")
+
+# One named Slot value. kind 0 = text (text/text_len), 1 = I64, 2 = F64 with `decimals`.
+@[repr(C)]
+struct OsmLinguaArg
+  name: Ptr[U8]?
+  name_len: U32
+  kind: U32
+  text: Ptr[U8]?
+  text_len: U32
+  decimals: U32
+  int_value: I64
+  float_value: F64
+end
+static_assert(sizeof[OsmLinguaArg]() == 48, "OsmLinguaArg must be 48 bytes")
+
+@[repr(C)]
+struct OsmLinguaFormatResult
+  required: U32
+  written: U32
+  status: I32
+  unknown_slots: U32
+end
+static_assert(sizeof[OsmLinguaFormatResult]() == 16, "OsmLinguaFormatResult must be 16 bytes")
+
+# line/column are 1-based (column counts bytes; a leading BOM is not counted).
+# Both are 0 when the error has no source position (capacity errors).
+@[repr(C)]
+struct OsmLinguaImportReport
+  status: I32
+  line: U32
+  column: U32
+  byte_offset: U32
+  entries_added: U32
+  rows: U32
+  locales: U32
+  pad0: U32
+end
+static_assert(sizeof[OsmLinguaImportReport]() == 32, "OsmLinguaImportReport must be 32 bytes")
+
+@[repr(C)]
+struct OsmLinguaStats
+  books_in_use: U32
+  entries_live: U32
+  entries_dead: U32
+  pool_used: U32
+  pool_live: U32
+  pool_capacity: U32
+  entry_capacity: U32
+  generation: U32
+  missing_count: U64
+end
+static_assert(sizeof[OsmLinguaStats]() == 40, "OsmLinguaStats must be 40 bytes")
+
+@[repr(C)]
+struct OsmLinguaContext
+  missing_count: U64
+  missing_cb: Ptr[Void]?
+  missing_user: Ptr[Void]?
+  magic: U32
+  entry_count: U32
+  dead_count: U32
+  pool_used: U32
+  dead_bytes: U32
+  hash_bits: U32
+  bucket_mask: U32
+  generation: U32
+  active_tag: StaticArray[U8, 16]
+  default_tag: StaticArray[U8, 16]
+  marker: StaticArray[U8, 32]
+  active_len: U8
+  default_len: U8
+  marker_len: U8
+  pad0: U8
+  pad1: U32
+  books: StaticArray[OsmLinguaPhrasebook, 16]
+  buckets: StaticArray[U32, 8192]
+  entries: StaticArray[OsmLinguaEntry, 4096]
+  pool: StaticArray[U8, 262144]
+end
+static_assert(sizeof[OsmLinguaContext]() == 426624, "OsmLinguaContext must be 426624 bytes")
+
+priv struct LgWriter
+  out: Ptr[U8]?
+  cap: U32
+  written: U32
+  required: U32
+  stopped: U8
+  dropped_cont: U8
+  pad0: U16
+end
+
+priv struct LgCsvField
+  start: U32
+  raw_len: U32
+  after: U32
+  err_off: U32
+  quoted: U8
+  ends_row: U8
+  pad0: U16
+end
+
+priv struct LgImportState
+  tags: StaticArray[U8, 256]
+  tag_lens: StaticArray[U8, 16]
+  books: StaticArray[I32, 16]
+  ncols: U32
+  need_entries: U32
+  need_bytes: U64
+  rows: U32
+  added: U32
+  err_off: U32
+  pad0: U32
+end
+
+# ---------------------------------------------------------------------------
+# Public constants (top-level consts are module-private; these expose them)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_lingua_max_phrasebooks() -> U32
+  lg_max_books
+end
+
+@[nogc]
+def osm_lingua_max_entries() -> U32
+  lg_max_entries
+end
+
+@[nogc]
+def osm_lingua_pool_capacity() -> U32
+  lg_pool_cap
+end
+
+@[nogc]
+def osm_lingua_key_max() -> U32
+  lg_key_max
+end
+
+@[nogc]
+def osm_lingua_form_zero() -> U32
+  lg_form_zero
+end
+
+@[nogc]
+def osm_lingua_form_one() -> U32
+  lg_form_one
+end
+
+@[nogc]
+def osm_lingua_form_two() -> U32
+  lg_form_two
+end
+
+@[nogc]
+def osm_lingua_form_few() -> U32
+  lg_form_few
+end
+
+@[nogc]
+def osm_lingua_form_many() -> U32
+  lg_form_many
+end
+
+@[nogc]
+def osm_lingua_form_other() -> U32
+  lg_form_other
+end
+
+@[nogc]
+def osm_lingua_form_plain() -> U32
+  lg_form_plain
+end
+
+@[nogc]
+def osm_lingua_family_other_only() -> U32
+  lg_family_other_only
+end
+
+@[nogc]
+def osm_lingua_family_one_other() -> U32
+  lg_family_one_other
+end
+
+@[nogc]
+def osm_lingua_family_zero_one() -> U32
+  lg_family_zero_one
+end
+
+@[nogc]
+def osm_lingua_family_east_slavic() -> U32
+  lg_family_east_slavic
+end
+
+@[nogc]
+def osm_lingua_family_polish() -> U32
+  lg_family_polish
+end
+
+@[nogc]
+def osm_lingua_family_czech_slovak() -> U32
+  lg_family_czech_slovak
+end
+
+@[nogc]
+def osm_lingua_family_arabic() -> U32
+  lg_family_arabic
+end
+
+@[nogc]
+def osm_lingua_ok() -> I32
+  lg_ok
+end
+
+@[nogc]
+def osm_lingua_status_truncated() -> I32
+  lg_status_truncated
+end
+
+@[nogc]
+def osm_lingua_status_missing() -> I32
+  lg_status_missing
+end
+
+@[nogc]
+def osm_lingua_err_null() -> I32
+  lg_err_null
+end
+
+@[nogc]
+def osm_lingua_err_invalid() -> I32
+  lg_err_invalid
+end
+
+@[nogc]
+def osm_lingua_err_bad_tag() -> I32
+  lg_err_bad_tag
+end
+
+@[nogc]
+def osm_lingua_err_books_full() -> I32
+  lg_err_books_full
+end
+
+@[nogc]
+def osm_lingua_err_entries_full() -> I32
+  lg_err_entries_full
+end
+
+@[nogc]
+def osm_lingua_err_pool_full() -> I32
+  lg_err_pool_full
+end
+
+@[nogc]
+def osm_lingua_err_bad_key() -> I32
+  lg_err_bad_key
+end
+
+@[nogc]
+def osm_lingua_err_not_found() -> I32
+  lg_err_not_found
+end
+
+@[nogc]
+def osm_lingua_err_invalid_utf8() -> I32
+  lg_err_invalid_utf8
+end
+
+@[nogc]
+def osm_lingua_err_csv_syntax() -> I32
+  lg_err_csv_syntax
+end
+
+@[nogc]
+def osm_lingua_err_csv_header() -> I32
+  lg_err_csv_header
+end
+
+@[nogc]
+def osm_lingua_err_plural_suffix() -> I32
+  lg_err_plural_suffix
+end
+
+@[nogc]
+def osm_lingua_err_pairs_syntax() -> I32
+  lg_err_pairs_syntax
+end
+
+@[nogc]
+def osm_lingua_err_busy() -> I32
+  lg_err_busy
+end
+
+@[nogc]
+def osm_lingua_err_duplicate_column() -> I32
+  lg_err_duplicate_column
+end
+
+@[nogc]
+def osm_lingua_err_too_many_fields() -> I32
+  lg_err_too_many_fields
+end
+
+@[nogc]
+def osm_lingua_err_escape() -> I32
+  lg_err_escape
+end
+
+@[nogc]
+def osm_lingua_err_not_init() -> I32
+  lg_err_not_init
+end
+
+@[nogc]
+def osm_lingua_err_alias() -> I32
+  lg_err_alias
+end
+
+# ---------------------------------------------------------------------------
+# Byte helpers
+# ---------------------------------------------------------------------------
+
+# Returns `len` when non-negative, otherwise the NUL-terminated length capped at `cap`.
+@[nogc]
+priv def lg_measure(p: Ptr[U8], len: I32, cap: U32) -> U32
+  if len >= 0 return len.to_u32 end
+  i: U32 = 0
+  while i < cap
+    if p[i.to_usize] == 0 return i end
+    i += 1
+  end
+  cap
+end
+
+@[nogc]
+priv def lg_bytes_eq(a: Ptr[U8], b: Ptr[U8], n: U32) -> Bool
+  i: U32 = 0
+  while i < n
+    if a[i.to_usize] != b[i.to_usize] return false end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+priv def lg_copy(dst: Ptr[U8], src: Ptr[U8], n: U32) -> Void
+  i: U32 = 0
+  while i < n
+    dst[i.to_usize] = src[i.to_usize]
+    i += 1
+  end
+end
+
+@[nogc]
+priv def lg_is_alpha(c: U8) -> Bool
+  (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+end
+
+@[nogc]
+priv def lg_is_digit(c: U8) -> Bool
+  c >= '0' and c <= '9'
+end
+
+@[nogc]
+priv def lg_lower(c: U8) -> U8
+  if c >= 'A' and c <= 'Z' return c + 32 end
+  c
+end
+
+@[nogc]
+priv def lg_upper(c: U8) -> U8
+  if c >= 'a' and c <= 'z' return c - 32 end
+  c
+end
+
+@[nogc]
+priv def lg_is_space(c: U8) -> Bool
+  c == ' ' or c == '\t'
+end
+
+# True when `p` points inside the context pool (such inputs could move during compaction).
+@[nogc]
+priv def lg_in_pool(c: Ptr[OsmLinguaContext], p: Ptr[U8]) -> Bool
+  base = bitcast[Usize](&c.pool[0])
+  a = bitcast[Usize](p)
+  a >= base and a < base + lg_pool_cap.to_usize
+end
+
+# ---------------------------------------------------------------------------
+# UTF-8 validation (well-formed sequences only: no overlongs, surrogates, or > U+10FFFF)
+# ---------------------------------------------------------------------------
+
+# Returns -1 when valid, otherwise the byte offset of the first offending sequence.
+@[nogc]
+priv def lg_utf8_check(s: Ptr[U8], len: U32) -> I64
+  i: U32 = 0
+  while i < len
+    b0 = s[i.to_usize]
+    if b0 < 0x80
+      i += 1
+      next
+    end
+    need: U32 = 0
+    lo: U8 = 0x80
+    hi: U8 = 0xBF
+    if b0 >= 0xC2 and b0 <= 0xDF
+      need = 1
+    elsif b0 == 0xE0
+      need = 2
+      lo = 0xA0
+    elsif (b0 >= 0xE1 and b0 <= 0xEC) or b0 == 0xEE or b0 == 0xEF
+      need = 2
+    elsif b0 == 0xED
+      need = 2
+      hi = 0x9F
+    elsif b0 == 0xF0
+      need = 3
+      lo = 0x90
+    elsif b0 >= 0xF1 and b0 <= 0xF3
+      need = 3
+    elsif b0 == 0xF4
+      need = 3
+      hi = 0x8F
+    else
+      return i.to_i64
+    end
+    if len - i <= need return i.to_i64 end
+    b1 = s[(i + 1).to_usize]
+    if b1 < lo or b1 > hi return i.to_i64 end
+    k: U32 = 2
+    while k <= need
+      if (s[(i + k).to_usize] & 0xC0) != 0x80 return i.to_i64 end
+      k += 1
+    end
+    i += need + 1
+  end
+  -1
+end
+
+@[nogc]
+def osm_lingua_utf8_validate(data_opt: Ptr[U8]?, len: U32) -> I64
+  if data_opt == nil
+    if len == 0 return -1 end
+    return 0
+  end
+  d: Ptr[U8] = data_opt
+  lg_utf8_check(d, len)
+end
+
+# ---------------------------------------------------------------------------
+# Hashing
+# ---------------------------------------------------------------------------
+
+# 64-bit FNV-1a over raw bytes.
+@[nogc]
+def osm_lingua_fnv1a64(data_opt: Ptr[U8]?, len: U32) -> U64
+  h: U64 = 14695981039346656037
+  prime: U64 = 1099511628211
+  if data_opt == nil return h end
+  d: Ptr[U8] = data_opt
+  i: U32 = 0
+  while i < len
+    h = (h ^ d[i.to_usize].to_u64) * prime
+    i += 1
+  end
+  h
+end
+
+@[nogc]
+priv def lg_hash_mask(bits: U32) -> U64
+  if bits >= 64
+    all: U64 = 18446744073709551615
+    return all
+  end
+  one: U64 = 1
+  (one << bits.to_u64) - one
+end
+
+@[nogc]
+priv def lg_hash(c: Ptr[OsmLinguaContext], key: Ptr[U8], klen: U32) -> U64
+  osm_lingua_fnv1a64(key, klen) & lg_hash_mask(c.hash_bits)
+end
+
+@[nogc]
+priv def lg_bucket(c: Ptr[OsmLinguaContext], h: U64) -> U32
+  ((h ^ (h >> 32)) & c.bucket_mask.to_u64).to_u32
+end
+
+# ---------------------------------------------------------------------------
+# Locale tags and plural families
+# ---------------------------------------------------------------------------
+
+# Normalizes a locale tag into `dst` (16 bytes, NUL-terminated): '_' becomes '-',
+# the language subtag is lowercase (2-8 letters), 2-letter region subtags are
+# uppercase, 4-letter script subtags are titlecase, other subtags lowercase.
+@[nogc]
+priv def lg_normalize_tag(src: Ptr[U8], len: U32, dst: Ptr[U8]) -> I32
+  if len == 0 or len >= lg_tag_cap return lg_err_bad_tag end
+  i: U32 = 0
+  while i < len
+    ch = src[i.to_usize]
+    if ch == '-' or ch == '_'
+      dst[i.to_usize] = '-'
+    elsif lg_is_alpha(ch)
+      dst[i.to_usize] = lg_lower(ch)
+    elsif lg_is_digit(ch)
+      dst[i.to_usize] = ch
+    else
+      return lg_err_bad_tag
+    end
+    i += 1
+  end
+  dst[len.to_usize] = 0
+  start: U32 = 0
+  idx: U32 = 0
+  while true
+    stop = start
+    while stop < len and dst[stop.to_usize] != '-'
+      stop += 1
+    end
+    sl = stop - start
+    if sl == 0 or sl > 8 return lg_err_bad_tag end
+    all_alpha = true
+    k = start
+    while k < stop
+      if !lg_is_alpha(dst[k.to_usize]) all_alpha = false end
+      k += 1
+    end
+    if idx == 0
+      if !all_alpha or sl < 2 return lg_err_bad_tag end
+    elsif all_alpha and sl == 2
+      dst[start.to_usize] = lg_upper(dst[start.to_usize])
+      dst[(start + 1).to_usize] = lg_upper(dst[(start + 1).to_usize])
+    elsif all_alpha and sl == 4
+      dst[start.to_usize] = lg_upper(dst[start.to_usize])
+    end
+    idx += 1
+    if stop >= len break end
+    start = stop + 1
+  end
+  len.to_i32
+end
+
+@[nogc]
+priv def lg_base_len(tag: Ptr[U8], len: U32) -> U32
+  i: U32 = 0
+  while i < len
+    if tag[i.to_usize] == '-' return i end
+    i += 1
+  end
+  len
+end
+
+@[nogc]
+priv def lg_is2(tag: Ptr[U8], a: U8, b: U8) -> Bool
+  tag[0] == a and tag[1] == b
+end
+
+# Maps a normalized tag's language subtag to its plural rule family.
+@[nogc]
+priv def lg_family_of(tag: Ptr[U8], len: U32) -> U32
+  bl = lg_base_len(tag, len)
+  if bl == 2
+    if lg_is2(tag, 'j', 'a') or lg_is2(tag, 'z', 'h') or lg_is2(tag, 'k', 'o') or lg_is2(tag, 't', 'h') or lg_is2(tag, 'v', 'i') or lg_is2(tag, 'i', 'd') or lg_is2(tag, 'm', 's')
+      return lg_family_other_only
+    end
+    if lg_is2(tag, 'f', 'r') return lg_family_zero_one end
+    if lg_is2(tag, 'r', 'u') or lg_is2(tag, 'u', 'k') or lg_is2(tag, 'b', 'e')
+      return lg_family_east_slavic
+    end
+    if lg_is2(tag, 'p', 'l') return lg_family_polish end
+    if lg_is2(tag, 'c', 's') or lg_is2(tag, 's', 'k') return lg_family_czech_slovak end
+    if lg_is2(tag, 'a', 'r') return lg_family_arabic end
+  elsif bl == 3
+    if tag[0] == 'y' and tag[1] == 'u' and tag[2] == 'e' return lg_family_other_only end
+  end
+  lg_family_one_other
+end
+
+@[nogc]
+def osm_lingua_normalize_tag(src_opt: Ptr[U8]?, src_len: I32, dst_opt: Ptr[U8]?, dst_cap: U32) -> I32
+  if src_opt == nil or dst_opt == nil return lg_err_null end
+  src: Ptr[U8] = src_opt
+  dst: Ptr[U8] = dst_opt
+  n = lg_measure(src, src_len, lg_tag_cap)
+  tmp = StaticArray[U8, 16].zero()
+  r = lg_normalize_tag(src, n, &tmp[0])
+  if r < 0 return r end
+  if dst_cap <= r.to_u32 return lg_err_invalid end
+  lg_copy(dst, &tmp[0], r.to_u32 + 1)
+  r
+end
+
+@[nogc]
+def osm_lingua_plural_family_for_tag(tag_opt: Ptr[U8]?, tag_len: I32) -> I32
+  if tag_opt == nil return lg_err_null end
+  src: Ptr[U8] = tag_opt
+  n = lg_measure(src, tag_len, lg_tag_cap)
+  tmp = StaticArray[U8, 16].zero()
+  r = lg_normalize_tag(src, n, &tmp[0])
+  if r < 0 return r end
+  lg_family_of(&tmp[0], r.to_u32).to_i32
+end
+
+# Integer plural-category selection per family (magnitude of n is used).
+@[nogc]
+priv def lg_plural_select(family: U32, n: I64) -> U32
+  m: U64 = 0
+  if n < 0
+    m = (-(n + 1)).to_u64 + 1
+  else
+    m = n.to_u64
+  end
+  m10 = m % 10
+  m100 = m % 100
+  if family == lg_family_other_only
+    return lg_form_other
+  elsif family == lg_family_one_other
+    if m == 1 return lg_form_one end
+    return lg_form_other
+  elsif family == lg_family_zero_one
+    if m == 0 or m == 1 return lg_form_one end
+    return lg_form_other
+  elsif family == lg_family_east_slavic
+    if m10 == 1 and m100 != 11 return lg_form_one end
+    if m10 >= 2 and m10 <= 4 and (m100 < 12 or m100 > 14) return lg_form_few end
+    return lg_form_many
+  elsif family == lg_family_polish
+    if m == 1 return lg_form_one end
+    if m10 >= 2 and m10 <= 4 and (m100 < 12 or m100 > 14) return lg_form_few end
+    return lg_form_many
+  elsif family == lg_family_czech_slovak
+    if m == 1 return lg_form_one end
+    if m >= 2 and m <= 4 return lg_form_few end
+    return lg_form_other
+  elsif family == lg_family_arabic
+    if m == 0 return lg_form_zero end
+    if m == 1 return lg_form_one end
+    if m == 2 return lg_form_two end
+    if m100 >= 3 and m100 <= 10 return lg_form_few end
+    if m100 >= 11 and m100 <= 99 return lg_form_many end
+    return lg_form_other
+  end
+  if m == 1 return lg_form_one end
+  lg_form_other
+end
+
+@[nogc]
+def osm_lingua_plural_select(family: U32, n: I64) -> I32
+  if family > lg_family_arabic return lg_err_invalid end
+  lg_plural_select(family, n).to_i32
+end
+
+# Parses a plural suffix (zero/one/two/few/many/other); returns -1 when unknown.
+@[nogc]
+priv def lg_form_from_suffix(s: Ptr[U8], n: U32) -> I32
+  if n == 3
+    if s[0] == 'o' and s[1] == 'n' and s[2] == 'e' return lg_form_one.to_i32 end
+    if s[0] == 't' and s[1] == 'w' and s[2] == 'o' return lg_form_two.to_i32 end
+    if s[0] == 'f' and s[1] == 'e' and s[2] == 'w' return lg_form_few.to_i32 end
+  elsif n == 4
+    if s[0] == 'z' and s[1] == 'e' and s[2] == 'r' and s[3] == 'o' return lg_form_zero.to_i32 end
+    if s[0] == 'm' and s[1] == 'a' and s[2] == 'n' and s[3] == 'y' return lg_form_many.to_i32 end
+  elsif n == 5
+    if s[0] == 'o' and s[1] == 't' and s[2] == 'h' and s[3] == 'e' and s[4] == 'r' return lg_form_other.to_i32 end
+  end
+  -1
+end
+
+# ---------------------------------------------------------------------------
+# Context lifecycle
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def lg_ready(ctx_opt: Ptr[OsmLinguaContext]?) -> I32
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  if c.magic != lg_magic return lg_err_not_init end
+  lg_ok
+end
+
+@[nogc]
+def osm_lingua_init(ctx_opt: Ptr[OsmLinguaContext]?) -> I32
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  c.missing_count = 0
+  c.missing_cb = nil
+  c.missing_user = nil
+  c.entry_count = 0
+  c.dead_count = 0
+  c.pool_used = 0
+  c.dead_bytes = 0
+  c.hash_bits = 64
+  c.bucket_mask = lg_bucket_cap - 1
+  c.generation = 0
+  c.active_tag = StaticArray[U8, 16].zero()
+  c.default_tag = StaticArray[U8, 16].zero()
+  c.marker = StaticArray[U8, 32].zero()
+  c.active_len = 0
+  c.default_len = 0
+  c.marker_len = 0
+  c.pad0 = 0
+  c.pad1 = 0
+  i: U32 = 0
+  while i < lg_max_books
+    c.books[i.to_usize] = OsmLinguaPhrasebook.zero()
+    i += 1
+  end
+  i = 0
+  while i < lg_bucket_cap
+    c.buckets[i.to_usize] = 0
+    i += 1
+  end
+  c.magic = lg_magic
+  lg_ok
+end
+
+# Restricts stored hashes to the low `bits` bits (0..64). Fewer bits force bucket
+# and hash collisions; lookups stay correct because key bytes are always compared.
+# Only allowed while the context holds no entries.
+@[nogc]
+def osm_lingua_set_hash_bits(ctx_opt: Ptr[OsmLinguaContext]?, bits: U32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  if bits > 64 return lg_err_invalid end
+  if c.entry_count != 0 return lg_err_busy end
+  c.hash_bits = bits
+  if bits >= 13
+    c.bucket_mask = lg_bucket_cap - 1
+  else
+    one: U32 = 1
+    c.bucket_mask = (one << bits) - one
+  end
+  lg_ok
+end
+
+@[nogc]
+def osm_lingua_bucket_of(ctx_opt: Ptr[OsmLinguaContext]?, key_opt: Ptr[U8]?, key_len: I32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if key_opt == nil return lg_err_null end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  key: Ptr[U8] = key_opt
+  klen = lg_measure(key, key_len, lg_key_max + 1)
+  if klen == 0 or klen > lg_key_max return lg_err_bad_key end
+  lg_bucket(c, lg_hash(c, key, klen)).to_i32
+end
+
+# ---------------------------------------------------------------------------
+# Entry table and pool management
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def lg_block_len(e: Ptr[OsmLinguaEntry]) -> U32
+  e.key_len.to_u32 + e.text_len + 1
+end
+
+@[nogc]
+priv def lg_find(c: Ptr[OsmLinguaContext], book: U32, form: U32, key: Ptr[U8], klen: U32, h: U64) -> U32
+  cur = c.buckets[lg_bucket(c, h).to_usize]
+  while cur != 0
+    e = &c.entries[(cur - 1).to_usize]
+    if e.hash == h and e.book.to_u32 == book and e.form.to_u32 == form and e.key_len.to_u32 == klen
+      if lg_bytes_eq(&c.pool[e.key_off.to_usize], key, klen) return cur end
+    end
+    cur = e.chain
+  end
+  0
+end
+
+@[nogc]
+priv def lg_rebuild_buckets(c: Ptr[OsmLinguaContext]) -> Void
+  i: U32 = 0
+  while i < lg_bucket_cap
+    c.buckets[i.to_usize] = 0
+    i += 1
+  end
+  i = 0
+  while i < c.entry_count
+    e = &c.entries[i.to_usize]
+    if e.book != lg_dead
+      b = lg_bucket(c, e.hash).to_usize
+      e.chain = c.buckets[b]
+      c.buckets[b] = i + 1
+    else
+      e.chain = 0
+    end
+    i += 1
+  end
+end
+
+# Drops dead entries and slides live blocks down in one forward pass.
+@[nogc]
+priv def lg_compact(c: Ptr[OsmLinguaContext]) -> Void
+  w: U32 = 0
+  pw: U32 = 0
+  r: U32 = 0
+  while r < c.entry_count
+    e = c.entries[r.to_usize]
+    if e.book != lg_dead
+      blk = e.key_len.to_u32 + e.text_len + 1
+      if e.key_off != pw
+        k: U32 = 0
+        while k < blk
+          c.pool[(pw + k).to_usize] = c.pool[(e.key_off + k).to_usize]
+          k += 1
+        end
+      end
+      e.key_off = pw
+      e.text_off = pw + e.key_len.to_u32
+      e.chain = 0
+      c.entries[w.to_usize] = e
+      w += 1
+      pw += blk
+    end
+    r += 1
+  end
+  c.entry_count = w
+  c.pool_used = pw
+  c.dead_count = 0
+  c.dead_bytes = 0
+  lg_rebuild_buckets(c)
+end
+
+@[nogc]
+priv def lg_kill(c: Ptr[OsmLinguaContext], idx1: U32) -> Void
+  e = &c.entries[(idx1 - 1).to_usize]
+  b = lg_bucket(c, e.hash).to_usize
+  cur = c.buckets[b]
+  prev: U32 = 0
+  while cur != 0
+    if cur == idx1
+      if prev == 0
+        c.buckets[b] = e.chain
+      else
+        c.entries[(prev - 1).to_usize].chain = e.chain
+      end
+      break
+    end
+    prev = cur
+    cur = c.entries[(cur - 1).to_usize].chain
+  end
+  blk = lg_block_len(e)
+  bk = &c.books[e.book.to_usize]
+  bk.entry_count -= 1
+  bk.pool_bytes -= blk
+  bk.generation += 1
+  e.book = lg_dead
+  e.chain = 0
+  c.dead_count += 1
+  c.dead_bytes += blk
+  c.generation += 1
+end
+
+# Copies (or, with dst nil, measures) text through a codec:
+# raw = verbatim; csv = quoted CSV field ("" -> ", CRLF -> LF);
+# pairs = backslash escapes \n \t \r \s \\ (validated beforehand).
+@[nogc]
+priv def lg_codec_copy(codec: U32, src: Ptr[U8], raw_len: U32, dst_opt: Ptr[U8]?) -> U32
+  if codec == lg_codec_raw
+    if dst_opt != nil
+      d0: Ptr[U8] = dst_opt
+      lg_copy(d0, src, raw_len)
+    end
+    return raw_len
+  end
+  n: U32 = 0
+  i: U32 = 0
+  while i < raw_len
+    ch = src[i.to_usize]
+    ob = ch
+    if codec == lg_codec_csv
+      if ch == '"' and i + 1 < raw_len and src[(i + 1).to_usize] == '"'
+        i += 1
+      elsif ch == '\r' and i + 1 < raw_len and src[(i + 1).to_usize] == '\n'
+        i += 1
+        ob = '\n'
+      end
+    elsif ch == '\\' and i + 1 < raw_len
+      esc = src[(i + 1).to_usize]
+      i += 1
+      if esc == 'n'
+        ob = '\n'
+      elsif esc == 't'
+        ob = '\t'
+      elsif esc == 'r'
+        ob = '\r'
+      elsif esc == 's'
+        ob = ' '
+      else
+        ob = esc
+      end
+    end
+    if dst_opt != nil
+      d1: Ptr[U8] = dst_opt
+      d1[n.to_usize] = ob
+    end
+    n += 1
+    i += 1
+  end
+  n
+end
+
+# Inserts or replaces (book, form, key). Capacity is checked before any mutation,
+# so a failed call leaves the context unchanged.
+@[nogc]
+priv def lg_upsert(c: Ptr[OsmLinguaContext], book: U32, form: U32, key: Ptr[U8], klen: U32, src: Ptr[U8], raw_len: U32, codec: U32) -> I32
+  tlen = lg_codec_copy(codec, src, raw_len, nil)
+  blk64 = klen.to_u64 + tlen.to_u64 + 1
+  if blk64 > lg_pool_cap.to_u64 return lg_err_pool_full end
+  blk = blk64.to_u32
+  h = lg_hash(c, key, klen)
+  ex = lg_find(c, book, form, key, klen, h)
+  freed_e: U32 = 0
+  freed_b: U32 = 0
+  if ex != 0
+    freed_e = 1
+    freed_b = lg_block_len(&c.entries[(ex - 1).to_usize])
+  end
+  live_e = c.entry_count - c.dead_count - freed_e
+  live_b = c.pool_used - c.dead_bytes - freed_b
+  if live_e + 1 > lg_max_entries return lg_err_entries_full end
+  if live_b.to_u64 + blk64 > lg_pool_cap.to_u64 return lg_err_pool_full end
+  if ex != 0 lg_kill(c, ex) end
+  if c.entry_count >= lg_max_entries or c.pool_used.to_u64 + blk64 > lg_pool_cap.to_u64
+    lg_compact(c)
+  end
+  idx = c.entry_count
+  off = c.pool_used
+  lg_copy(&c.pool[off.to_usize], key, klen)
+  _ = lg_codec_copy(codec, src, raw_len, &c.pool[(off + klen).to_usize])
+  c.pool[(off + klen + tlen).to_usize] = 0
+  e = &c.entries[idx.to_usize]
+  e.hash = h
+  e.key_off = off
+  e.text_off = off + klen
+  e.text_len = tlen
+  e.key_len = klen.to_u16
+  e.book = book.to_u8
+  e.form = form.to_u8
+  e.pad0 = 0
+  b = lg_bucket(c, h).to_usize
+  e.chain = c.buckets[b]
+  c.buckets[b] = idx + 1
+  c.entry_count = idx + 1
+  c.pool_used = off + blk
+  bk = &c.books[book.to_usize]
+  bk.entry_count += 1
+  bk.pool_bytes += blk
+  bk.generation += 1
+  c.generation += 1
+  lg_ok
+end
+
+# Validates key bytes (non-empty, <= key_max, valid UTF-8, no control bytes).
+@[nogc]
+priv def lg_key_ok(key: Ptr[U8], klen: U32) -> I32
+  if klen == 0 or klen > lg_key_max return lg_err_bad_key end
+  if lg_utf8_check(key, klen) >= 0 return lg_err_invalid_utf8 end
+  i: U32 = 0
+  while i < klen
+    if key[i.to_usize] < 0x20 or key[i.to_usize] == 0x7F return lg_err_bad_key end
+    i += 1
+  end
+  lg_ok
+end
+
+# ---------------------------------------------------------------------------
+# Phrasebooks
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def lg_book_find_norm(c: Ptr[OsmLinguaContext], tag: Ptr[U8], tlen: U32) -> I32
+  i: U32 = 0
+  while i < lg_max_books
+    bk = &c.books[i.to_usize]
+    if bk.in_use != 0 and bk.tag_len.to_u32 == tlen and lg_bytes_eq(&bk.tag[0], tag, tlen)
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+priv def lg_books_in_use(c: Ptr[OsmLinguaContext]) -> U32
+  n: U32 = 0
+  i: U32 = 0
+  while i < lg_max_books
+    if c.books[i.to_usize].in_use != 0 n += 1 end
+    i += 1
+  end
+  n
+end
+
+@[nogc]
+priv def lg_book_open_norm(c: Ptr[OsmLinguaContext], tag: Ptr[U8], tlen: U32) -> I32
+  found = lg_book_find_norm(c, tag, tlen)
+  if found >= 0 return found end
+  i: U32 = 0
+  while i < lg_max_books
+    bk = &c.books[i.to_usize]
+    if bk.in_use == 0
+      bk.* = OsmLinguaPhrasebook.zero()
+      lg_copy(&bk.tag[0], tag, tlen)
+      bk.tag[tlen.to_usize] = 0
+      bk.tag_len = tlen.to_u8
+      bk.family = lg_family_of(tag, tlen).to_u8
+      bk.in_use = 1
+      c.generation += 1
+      return i.to_i32
+    end
+    i += 1
+  end
+  lg_err_books_full
+end
+
+@[nogc]
+priv def lg_book_clear_slot(c: Ptr[OsmLinguaContext], slot: U32) -> Void
+  i: U32 = 0
+  while i < c.entry_count
+    e = &c.entries[i.to_usize]
+    if e.book != lg_dead and e.book.to_u32 == slot
+      blk = lg_block_len(e)
+      e.book = lg_dead
+      c.dead_count += 1
+      c.dead_bytes += blk
+    end
+    i += 1
+  end
+  bk = &c.books[slot.to_usize]
+  bk.entry_count = 0
+  bk.pool_bytes = 0
+  bk.generation += 1
+  lg_compact(c)
+  c.generation += 1
+end
+
+@[nogc]
+priv def lg_slot_ok(c: Ptr[OsmLinguaContext], slot: I32) -> Bool
+  if slot < 0 or slot >= lg_max_books.to_i32 return false end
+  c.books[slot.to_usize].in_use != 0
+end
+
+# Opens (creating if needed) the Phrasebook for a locale tag; returns its slot.
+@[nogc]
+def osm_lingua_book_open(ctx_opt: Ptr[OsmLinguaContext]?, tag_opt: Ptr[U8]?, tag_len: I32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if tag_opt == nil return lg_err_null end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  src: Ptr[U8] = tag_opt
+  tmp = StaticArray[U8, 16].zero()
+  n = lg_normalize_tag(src, lg_measure(src, tag_len, lg_tag_cap), &tmp[0])
+  if n < 0 return n end
+  lg_book_open_norm(c, &tmp[0], n.to_u32)
+end
+
+@[nogc]
+def osm_lingua_book_find(ctx_opt: Ptr[OsmLinguaContext]?, tag_opt: Ptr[U8]?, tag_len: I32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if tag_opt == nil return lg_err_null end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  src: Ptr[U8] = tag_opt
+  tmp = StaticArray[U8, 16].zero()
+  n = lg_normalize_tag(src, lg_measure(src, tag_len, lg_tag_cap), &tmp[0])
+  if n < 0 return n end
+  found = lg_book_find_norm(c, &tmp[0], n.to_u32)
+  if found < 0 return lg_err_not_found end
+  found
+end
+
+# Removes every entry of one Phrasebook (keeping its slot and tag); other books are untouched.
+@[nogc]
+def osm_lingua_book_clear(ctx_opt: Ptr[OsmLinguaContext]?, slot: I32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  if !lg_slot_ok(c, slot) return lg_err_not_found end
+  lg_book_clear_slot(c, slot.to_u32)
+  lg_ok
+end
+
+# Clears a Phrasebook and releases its slot.
+@[nogc]
+def osm_lingua_book_remove(ctx_opt: Ptr[OsmLinguaContext]?, slot: I32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  if !lg_slot_ok(c, slot) return lg_err_not_found end
+  lg_book_clear_slot(c, slot.to_u32)
+  c.books[slot.to_usize] = OsmLinguaPhrasebook.zero()
+  c.generation += 1
+  lg_ok
+end
+
+@[nogc]
+def osm_lingua_book_entry_count(ctx_opt: Ptr[OsmLinguaContext]?, slot: I32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  if !lg_slot_ok(c, slot) return lg_err_not_found end
+  c.books[slot.to_usize].entry_count.to_i32
+end
+
+@[nogc]
+def osm_lingua_book_pool_bytes(ctx_opt: Ptr[OsmLinguaContext]?, slot: I32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  if !lg_slot_ok(c, slot) return lg_err_not_found end
+  c.books[slot.to_usize].pool_bytes.to_i32
+end
+
+# Copies the normalized tag of a slot (NUL-terminated); returns its length.
+@[nogc]
+def osm_lingua_book_tag(ctx_opt: Ptr[OsmLinguaContext]?, slot: I32, dst_opt: Ptr[U8]?, dst_cap: U32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if dst_opt == nil return lg_err_null end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  dst: Ptr[U8] = dst_opt
+  if !lg_slot_ok(c, slot) return lg_err_not_found end
+  bk = &c.books[slot.to_usize]
+  n = bk.tag_len.to_u32
+  if dst_cap <= n return lg_err_invalid end
+  lg_copy(dst, &bk.tag[0], n + 1)
+  n.to_i32
+end
+
+@[nogc]
+def osm_lingua_book_family(ctx_opt: Ptr[OsmLinguaContext]?, slot: I32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  if !lg_slot_ok(c, slot) return lg_err_not_found end
+  c.books[slot.to_usize].family.to_i32
+end
+
+# Overrides the plural family chosen from the tag.
+@[nogc]
+def osm_lingua_book_set_family(ctx_opt: Ptr[OsmLinguaContext]?, slot: I32, family: U32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  if !lg_slot_ok(c, slot) return lg_err_not_found end
+  if family > lg_family_arabic return lg_err_invalid end
+  c.books[slot.to_usize].family = family.to_u8
+  c.generation += 1
+  lg_ok
+end
+
+# ---------------------------------------------------------------------------
+# Active / default locale and missing-key reporting
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def lg_set_tag_field(dst: Ptr[U8], len_out: Ptr[U8], tag_opt: Ptr[U8]?, tag_len: I32) -> I32
+  if tag_opt == nil
+    dst[0] = 0
+    len_out.* = 0
+    return lg_ok
+  end
+  src: Ptr[U8] = tag_opt
+  tmp = StaticArray[U8, 16].zero()
+  n = lg_normalize_tag(src, lg_measure(src, tag_len, lg_tag_cap), &tmp[0])
+  if n < 0 return n end
+  lg_copy(dst, &tmp[0], n.to_u32 + 1)
+  len_out.* = n.to_u8
+  lg_ok
+end
+
+# Sets the active locale (nil clears). The Phrasebook need not exist yet.
+@[nogc]
+def osm_lingua_set_active(ctx_opt: Ptr[OsmLinguaContext]?, tag_opt: Ptr[U8]?, tag_len: I32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  lg_set_tag_field(&c.active_tag[0], &c.active_len, tag_opt, tag_len)
+end
+
+# Sets the default (last-resort) locale (nil clears).
+@[nogc]
+def osm_lingua_set_default(ctx_opt: Ptr[OsmLinguaContext]?, tag_opt: Ptr[U8]?, tag_len: I32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  lg_set_tag_field(&c.default_tag[0], &c.default_len, tag_opt, tag_len)
+end
+
+# Sets the text returned for missing keys (nil or empty restores "return the key").
+@[nogc]
+def osm_lingua_set_missing_marker(ctx_opt: Ptr[OsmLinguaContext]?, marker_opt: Ptr[U8]?, marker_len: I32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  if marker_opt == nil
+    c.marker_len = 0
+    c.marker[0] = 0
+    return lg_ok
+  end
+  m: Ptr[U8] = marker_opt
+  n = lg_measure(m, marker_len, lg_marker_cap)
+  if n >= lg_marker_cap return lg_err_invalid end
+  if lg_utf8_check(m, n) >= 0 return lg_err_invalid_utf8 end
+  lg_copy(&c.marker[0], m, n)
+  c.marker[n.to_usize] = 0
+  c.marker_len = n.to_u8
+  lg_ok
+end
+
+# Registers a missing-key callback (`OsmLinguaMissingFn` cast to Ptr[Void]; nil disables).
+@[nogc]
+def osm_lingua_set_missing_callback(ctx_opt: Ptr[OsmLinguaContext]?, cb: Ptr[Void]?, user: Ptr[Void]?) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  c.missing_cb = cb
+  c.missing_user = user
+  lg_ok
+end
+
+@[nogc]
+def osm_lingua_missing_count(ctx_opt: Ptr[OsmLinguaContext]?) -> U64
+  if lg_ready(ctx_opt) < 0 return 0 end
+  if ctx_opt == nil return 0 end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  c.missing_count
+end
+
+@[nogc]
+def osm_lingua_reset_missing_count(ctx_opt: Ptr[OsmLinguaContext]?) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  c.missing_count = 0
+  lg_ok
+end
+
+# ---------------------------------------------------------------------------
+# Lookup
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def lg_chain_push(chain: Ptr[I32], tiers: Ptr[U32], n: U32, slot: I32, tier: U32) -> U32
+  if slot < 0 return n end
+  i: U32 = 0
+  while i < n
+    if chain[i.to_usize] == slot return n end
+    i += 1
+  end
+  chain[n.to_usize] = slot
+  tiers[n.to_usize] = tier
+  n + 1
+end
+
+# Builds the fallback chain: active tag, its base language, default tag (or its base).
+@[nogc]
+priv def lg_build_chain(c: Ptr[OsmLinguaContext], chain: Ptr[I32], tiers: Ptr[U32]) -> U32
+  n: U32 = 0
+  al = c.active_len.to_u32
+  if al > 0
+    n = lg_chain_push(chain, tiers, n, lg_book_find_norm(c, &c.active_tag[0], al), 0)
+    bl = lg_base_len(&c.active_tag[0], al)
+    if bl < al
+      n = lg_chain_push(chain, tiers, n, lg_book_find_norm(c, &c.active_tag[0], bl), 1)
+    end
+  end
+  dl = c.default_len.to_u32
+  if dl > 0
+    ds = lg_book_find_norm(c, &c.default_tag[0], dl)
+    if ds < 0
+      dbl = lg_base_len(&c.default_tag[0], dl)
+      if dbl < dl
+        ds = lg_book_find_norm(c, &c.default_tag[0], dbl)
+      end
+    end
+    n = lg_chain_push(chain, tiers, n, ds, 2)
+  end
+  n
+end
+
+@[nogc]
+priv def lg_fill_view(c: Ptr[OsmLinguaContext], idx1: U32, tier: U32, out: Ptr[OsmLinguaView]) -> Void
+  e = &c.entries[(idx1 - 1).to_usize]
+  out.ptr = &c.pool[e.text_off.to_usize]
+  out.len = e.text_len
+  out.book = e.book.to_i32
+  out.tier = tier
+  out.form = e.form.to_u32
+end
+
+@[nogc]
+priv def lg_clear_view(out: Ptr[OsmLinguaView]) -> Void
+  out.ptr = nil
+  out.len = 0
+  out.book = -1
+  out.tier = 3
+  out.form = lg_form_plain
+end
+
+@[nogc]
+priv def lg_missing(c: Ptr[OsmLinguaContext], key: Ptr[U8], klen: U32, out: Ptr[OsmLinguaView]) -> Void
+  c.missing_count += 1
+  cbp = c.missing_cb
+  if cbp != nil
+    cb = bitcast[OsmLinguaMissingFn](cbp)
+    cb(c.missing_user, key, klen)
+  end
+  if c.marker_len > 0
+    out.ptr = &c.marker[0]
+    out.len = c.marker_len.to_u32
+  else
+    out.ptr = key
+    out.len = klen
+  end
+  out.book = -1
+  out.tier = 3
+  out.form = lg_form_plain
+end
+
+# mode: 0 plain, 1 plural driven by n, 2 plural with category forced to `other`.
+@[nogc]
+priv def lg_resolve(c: Ptr[OsmLinguaContext], key: Ptr[U8], klen: U32, mode: U32, n: I64, out: Ptr[OsmLinguaView]) -> I32
+  chain = StaticArray[I32, 4].zero()
+  tiers = StaticArray[U32, 4].zero()
+  cnt = lg_build_chain(c, &chain[0], &tiers[0])
+  h = lg_hash(c, key, klen)
+  i: U32 = 0
+  while i < cnt
+    b = chain[i.to_usize].to_u32
+    idx: U32 = 0
+    if mode == 0
+      idx = lg_find(c, b, lg_form_plain, key, klen, h)
+      if idx == 0
+        idx = lg_find(c, b, lg_form_other, key, klen, h)
+      end
+    else
+      cat = lg_form_other
+      if mode == 1
+        cat = lg_plural_select(c.books[b.to_usize].family.to_u32, n)
+      end
+      idx = lg_find(c, b, cat, key, klen, h)
+      if idx == 0 and cat != lg_form_other
+        idx = lg_find(c, b, lg_form_other, key, klen, h)
+      end
+      if idx == 0
+        idx = lg_find(c, b, lg_form_plain, key, klen, h)
+      end
+    end
+    if idx != 0
+      lg_fill_view(c, idx, tiers[i.to_usize], out)
+      return lg_ok
+    end
+    i += 1
+  end
+  lg_missing(c, key, klen, out)
+  lg_status_missing
+end
+
+@[nogc]
+priv def lg_lookup_common(ctx_opt: Ptr[OsmLinguaContext]?, key_opt: Ptr[U8]?, key_len: I32, mode: U32, n: I64, out_opt: Ptr[OsmLinguaView]?) -> I32
+  if out_opt == nil return lg_err_null end
+  out: Ptr[OsmLinguaView] = out_opt
+  lg_clear_view(out)
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if key_opt == nil return lg_err_null end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  key: Ptr[U8] = key_opt
+  klen = lg_measure(key, key_len, lg_key_max + 1)
+  if klen == 0 or klen > lg_key_max return lg_err_bad_key end
+  lg_resolve(c, key, klen, mode, n, out)
+end
+
+# Resolves a key through the fallback chain. Returns 0 when found, or
+# status_missing (2) with the view set to the key or the missing marker.
+@[nogc]
+def osm_lingua_lookup(ctx_opt: Ptr[OsmLinguaContext]?, key_opt: Ptr[U8]?, key_len: I32, out_opt: Ptr[OsmLinguaView]?) -> I32
+  lg_lookup_common(ctx_opt, key_opt, key_len, 0, 0, out_opt)
+end
+
+# Plural-aware lookup: each Phrasebook in the chain picks a category for `count`
+# using its family rule, then falls back to `other`, then to the plain entry.
+@[nogc]
+def osm_lingua_lookup_plural(ctx_opt: Ptr[OsmLinguaContext]?, key_opt: Ptr[U8]?, key_len: I32, count: I64, out_opt: Ptr[OsmLinguaView]?) -> I32
+  lg_lookup_common(ctx_opt, key_opt, key_len, 1, count, out_opt)
+end
+
+# Exact lookup in one Phrasebook and form; no fallback and no missing accounting.
+@[nogc]
+def osm_lingua_lookup_in(ctx_opt: Ptr[OsmLinguaContext]?, slot: I32, key_opt: Ptr[U8]?, key_len: I32, form: U32, out_opt: Ptr[OsmLinguaView]?) -> I32
+  if out_opt == nil return lg_err_null end
+  out: Ptr[OsmLinguaView] = out_opt
+  lg_clear_view(out)
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if key_opt == nil return lg_err_null end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  key: Ptr[U8] = key_opt
+  if !lg_slot_ok(c, slot) return lg_err_not_found end
+  if form > lg_form_plain return lg_err_invalid end
+  klen = lg_measure(key, key_len, lg_key_max + 1)
+  if klen == 0 or klen > lg_key_max return lg_err_bad_key end
+  idx = lg_find(c, slot.to_u32, form, key, klen, lg_hash(c, key, klen))
+  if idx == 0 return lg_err_not_found end
+  lg_fill_view(c, idx, 0, out)
+  lg_ok
+end
+
+# ---------------------------------------------------------------------------
+# Direct entry editing
+# ---------------------------------------------------------------------------
+
+# Inserts or replaces one entry. Text must be valid UTF-8 and must not point into the pool.
+@[nogc]
+def osm_lingua_put(ctx_opt: Ptr[OsmLinguaContext]?, slot: I32, key_opt: Ptr[U8]?, key_len: I32, form: U32, text_opt: Ptr[U8]?, text_len: I32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if key_opt == nil or text_opt == nil return lg_err_null end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  key: Ptr[U8] = key_opt
+  text: Ptr[U8] = text_opt
+  if !lg_slot_ok(c, slot) return lg_err_not_found end
+  if form > lg_form_plain return lg_err_invalid end
+  klen = lg_measure(key, key_len, lg_key_max + 1)
+  kr = lg_key_ok(key, klen)
+  if kr < 0 return kr end
+  tlen = lg_measure(text, text_len, lg_pool_cap)
+  if lg_utf8_check(text, tlen) >= 0 return lg_err_invalid_utf8 end
+  if lg_in_pool(c, key) or lg_in_pool(c, text) return lg_err_alias end
+  lg_upsert(c, slot.to_u32, form, key, klen, text, tlen, lg_codec_raw)
+end
+
+# Removes one entry; its pool block is reclaimed by the next compaction.
+@[nogc]
+def osm_lingua_erase(ctx_opt: Ptr[OsmLinguaContext]?, slot: I32, key_opt: Ptr[U8]?, key_len: I32, form: U32) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if key_opt == nil return lg_err_null end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  key: Ptr[U8] = key_opt
+  if !lg_slot_ok(c, slot) return lg_err_not_found end
+  if form > lg_form_plain return lg_err_invalid end
+  klen = lg_measure(key, key_len, lg_key_max + 1)
+  if klen == 0 or klen > lg_key_max return lg_err_bad_key end
+  idx = lg_find(c, slot.to_u32, form, key, klen, lg_hash(c, key, klen))
+  if idx == 0 return lg_err_not_found end
+  lg_kill(c, idx)
+  lg_ok
+end
+
+@[nogc]
+def osm_lingua_get_stats(ctx_opt: Ptr[OsmLinguaContext]?, out_opt: Ptr[OsmLinguaStats]?) -> I32
+  r = lg_ready(ctx_opt)
+  if r < 0 return r end
+  if out_opt == nil return lg_err_null end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  out: Ptr[OsmLinguaStats] = out_opt
+  out.books_in_use = lg_books_in_use(c)
+  out.entries_live = c.entry_count - c.dead_count
+  out.entries_dead = c.dead_count
+  out.pool_used = c.pool_used
+  out.pool_live = c.pool_used - c.dead_bytes
+  out.pool_capacity = lg_pool_cap
+  out.entry_capacity = lg_max_entries
+  out.generation = c.generation
+  out.missing_count = c.missing_count
+  lg_ok
+end
+
+# ---------------------------------------------------------------------------
+# Slot formatting
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def lg_w_byte(w: Ptr[LgWriter], b: U8) -> Void
+  w.required += 1
+  if w.stopped != 0 return end
+  o_opt = w.out
+  if o_opt != nil and w.written + 1 < w.cap
+    o: Ptr[U8] = o_opt
+    o[w.written.to_usize] = b
+    w.written += 1
+  else
+    w.stopped = 1
+    if (b & 0xC0) == 0x80 w.dropped_cont = 1 end
+  end
+end
+
+@[nogc]
+priv def lg_w_bytes(w: Ptr[LgWriter], p: Ptr[U8], n: U32) -> Void
+  i: U32 = 0
+  while i < n
+    lg_w_byte(w, p[i.to_usize])
+    i += 1
+  end
+end
+
+@[nogc]
+priv def lg_w_u64(w: Ptr[LgWriter], v: U64, min_digits: U32) -> Void
+  buf = StaticArray[U8, 24].zero()
+  n: U32 = 0
+  x = v
+  while x > 0 or n < min_digits or n == 0
+    buf[n.to_usize] = '0' + (x % 10).to_u8
+    x = x / 10
+    n += 1
+    if n >= 24 break end
+  end
+  while n > 0
+    n -= 1
+    lg_w_byte(w, buf[n.to_usize])
+  end
+end
+
+@[nogc]
+priv def lg_w_i64(w: Ptr[LgWriter], v: I64) -> Void
+  if v < 0
+    lg_w_byte(w, '-')
+    lg_w_u64(w, (-(v + 1)).to_u64 + 1, 1)
+  else
+    lg_w_u64(w, v.to_u64, 1)
+  end
+end
+
+# Writes integral digits of a large non-negative whole F64 (>= 9e18) by place value.
+@[nogc]
+priv def lg_w_big_whole(w: Ptr[LgWriter], whole_in: F64) -> Void
+  whole = whole_in
+  p = 1.0
+  nd: U32 = 1
+  while p * 10.0 <= whole and nd < 400
+    p = p * 10.0
+    nd += 1
+  end
+  while nd > 0
+    d = (whole / p).floor()
+    if d < 0.0 d = 0.0 end
+    if d > 9.0 d = 9.0 end
+    lg_w_byte(w, '0' + d.to_u8)
+    whole = whole - d * p
+    if whole < 0.0 whole = 0.0 end
+    p = p / 10.0
+    nd -= 1
+  end
+end
+
+# Fixed-point F64 with 0..9 decimals, rounding half away from zero; NaN/inf spelled out.
+@[nogc]
+priv def lg_w_f64(w: Ptr[LgWriter], v: F64, decimals: U32) -> Void
+  if v != v
+    lg_w_bytes(w, "NaN", 3)
+    return
+  end
+  if (v - v) != 0.0
+    if v < 0.0
+      lg_w_bytes(w, "-inf", 4)
+    else
+      lg_w_bytes(w, "inf", 3)
+    end
+    return
+  end
+  d = decimals
+  if d > 9 d = 9 end
+  scale_u: U64 = 1
+  k: U32 = 0
+  while k < d
+    scale_u = scale_u * 10
+    k += 1
+  end
+  scale_f = scale_u.to_f64
+  neg = v < 0.0
+  a = v.abs()
+  scaled = a * scale_f
+  if scaled < 9000000000000000000.0
+    rounded = (scaled + 0.5).floor().to_u64
+    ip = rounded / scale_u
+    fp = rounded % scale_u
+    if neg and rounded != 0 lg_w_byte(w, '-') end
+    lg_w_u64(w, ip, 1)
+    if d > 0
+      lg_w_byte(w, '.')
+      lg_w_u64(w, fp, d)
+    end
+    return
+  end
+  whole = a.floor()
+  frac = a - whole
+  fr = (frac * scale_f + 0.5).floor()
+  if fr >= scale_f
+    whole = whole + 1.0
+    fr = 0.0
+  end
+  if neg lg_w_byte(w, '-') end
+  if whole < 9000000000000000000.0
+    lg_w_u64(w, whole.to_u64, 1)
+  else
+    lg_w_big_whole(w, whole)
+  end
+  if d > 0
+    lg_w_byte(w, '.')
+    lg_w_u64(w, fr.to_u64, d)
+  end
+end
+
+@[nogc]
+priv def lg_find_arg(args_opt: Ptr[OsmLinguaArg]?, count: U32, name: Ptr[U8], nlen: U32) -> I32
+  if args_opt == nil return -1 end
+  args: Ptr[OsmLinguaArg] = args_opt
+  i: U32 = 0
+  while i < count
+    a = &args[i.to_usize]
+    an_opt = a.name
+    if an_opt != nil and a.name_len == nlen
+      an: Ptr[U8] = an_opt
+      if lg_bytes_eq(an, name, nlen) return i.to_i32 end
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+priv def lg_w_arg(w: Ptr[LgWriter], a: Ptr[OsmLinguaArg]) -> Void
+  if a.kind == lg_kind_int
+    lg_w_i64(w, a.int_value)
+  elsif a.kind == lg_kind_float
+    lg_w_f64(w, a.float_value, a.decimals)
+  else
+    tp = a.text
+    if tp != nil
+      t: Ptr[U8] = tp
+      lg_w_bytes(w, t, a.text_len)
+    end
+  end
+end
+
+# Expands `{name}` Slots, `{{`/`}}` escapes, and leaves unknown Slots verbatim.
+@[nogc]
+priv def lg_expand(t: Ptr[U8], tlen: U32, args_opt: Ptr[OsmLinguaArg]?, arg_count: U32, w: Ptr[LgWriter]) -> U32
+  unknown: U32 = 0
+  i: U32 = 0
+  while i < tlen
+    ch = t[i.to_usize]
+    if ch == '{'
+      if i + 1 < tlen and t[(i + 1).to_usize] == '{'
+        lg_w_byte(w, '{')
+        i += 2
+        next
+      end
+      j = i + 1
+      while j < tlen and t[j.to_usize] != '}' and t[j.to_usize] != '{' and j - i <= lg_slot_name_max
+        j += 1
+      end
+      if j < tlen and t[j.to_usize] == '}' and j > i + 1
+        nlen = j - i - 1
+        ai = lg_find_arg(args_opt, arg_count, &t[(i + 1).to_usize], nlen)
+        if ai >= 0
+          if args_opt == nil return unknown end
+          args: Ptr[OsmLinguaArg] = args_opt
+          lg_w_arg(w, &args[ai.to_usize])
+        else
+          lg_w_bytes(w, &t[i.to_usize], j - i + 1)
+          unknown += 1
+        end
+        i = j + 1
+        next
+      end
+      lg_w_byte(w, '{')
+      i += 1
+    elsif ch == '}'
+      lg_w_byte(w, '}')
+      if i + 1 < tlen and t[(i + 1).to_usize] == '}'
+        i += 2
+      else
+        i += 1
+      end
+    else
+      lg_w_byte(w, ch)
+      i += 1
+    end
+  end
+  unknown
+end
+
+# Finishes output: never leaves a split UTF-8 sequence, always NUL-terminates.
+@[nogc]
+priv def lg_w_finish(w: Ptr[LgWriter]) -> Void
+  o_opt = w.out
+  if o_opt == nil return end
+  o: Ptr[U8] = o_opt
+  if w.stopped != 0 and w.dropped_cont != 0
+    k: U32 = 0
+    while w.written > 0 and k < 3 and (o[(w.written - 1).to_usize] & 0xC0) == 0x80
+      w.written -= 1
+      k += 1
+    end
+    if w.written > 0 and o[(w.written - 1).to_usize] >= 0xC0
+      w.written -= 1
+    end
+  end
+  if w.cap > 0
+    o[w.written.to_usize] = 0
+  end
+end
+
+@[nogc]
+priv def lg_format_core(t: Ptr[U8], tlen: U32, args_opt: Ptr[OsmLinguaArg]?, arg_count: U32, out_opt: Ptr[U8]?, out_cap: U32, res_opt: Ptr[OsmLinguaFormatResult]?) -> I32
+  w = LgWriter.zero()
+  w.out = out_opt
+  w.cap = out_cap
+  unknown = lg_expand(t, tlen, args_opt, arg_count, &w)
+  lg_w_finish(&w)
+  st = lg_ok
+  if out_opt != nil and w.stopped != 0 st = lg_status_truncated end
+  if out_opt != nil and out_cap == 0 st = lg_status_truncated end
+  if res_opt != nil
+    res: Ptr[OsmLinguaFormatResult] = res_opt
+    res.required = w.required
+    res.written = w.written
+    res.status = st
+    res.unknown_slots = unknown
+  end
+  st
+end
+
+@[nogc]
+priv def lg_format_prechecks(args_opt: Ptr[OsmLinguaArg]?, arg_count: U32, out_opt: Ptr[U8]?, out_cap: U32, res_opt: Ptr[OsmLinguaFormatResult]?) -> I32
+  if res_opt != nil
+    res: Ptr[OsmLinguaFormatResult] = res_opt
+    res.* = OsmLinguaFormatResult.zero()
+  end
+  if args_opt == nil and arg_count > 0 return lg_err_null end
+  if arg_count > lg_max_args return lg_err_invalid end
+  if out_opt == nil and out_cap > 0 return lg_err_null end
+  lg_ok
+end
+
+# Formats a template directly (no lookup). out may be nil with out_cap 0 to only
+# measure. Returns 0, status_truncated (1), or a negative error.
+@[nogc]
+def osm_lingua_format_template(tmpl_opt: Ptr[U8]?, tmpl_len: I32, args_opt: Ptr[OsmLinguaArg]?, arg_count: U32, out_opt: Ptr[U8]?, out_cap: U32, res_opt: Ptr[OsmLinguaFormatResult]?) -> I32
+  pr = lg_format_prechecks(args_opt, arg_count, out_opt, out_cap, res_opt)
+  if pr < 0 return pr end
+  if tmpl_opt == nil return lg_err_null end
+  t: Ptr[U8] = tmpl_opt
+  tlen = lg_measure(t, tmpl_len, lg_text_scan_max)
+  lg_format_core(t, tlen, args_opt, arg_count, out_opt, out_cap, res_opt)
+end
+
+# Looks up `key` and formats it. An argument named `count` (I64, or an integral
+# F64) also selects the plural form; a non-integral F64 count selects `other`.
+# Returns a bitwise OR of status_truncated (1) and status_missing (2), or a negative error.
+@[nogc]
+def osm_lingua_format(ctx_opt: Ptr[OsmLinguaContext]?, key_opt: Ptr[U8]?, key_len: I32, args_opt: Ptr[OsmLinguaArg]?, arg_count: U32, out_opt: Ptr[U8]?, out_cap: U32, res_opt: Ptr[OsmLinguaFormatResult]?) -> I32
+  pr = lg_format_prechecks(args_opt, arg_count, out_opt, out_cap, res_opt)
+  if pr < 0 return pr end
+  mode: U32 = 0
+  n: I64 = 0
+  ci = lg_find_arg(args_opt, arg_count, "count", 5)
+  if ci >= 0
+    if args_opt == nil return lg_err_null end
+    args: Ptr[OsmLinguaArg] = args_opt
+    a = &args[ci.to_usize]
+    if a.kind == lg_kind_int
+      mode = 1
+      n = a.int_value
+    elsif a.kind == lg_kind_float
+      fv = a.float_value
+      if fv == fv and (fv - fv) == 0.0 and fv.abs() < 9000000000000000000.0 and fv.floor() == fv
+        mode = 1
+        n = fv.to_i64
+      else
+        mode = 2
+      end
+    end
+  end
+  view = OsmLinguaView.zero()
+  lr = lg_lookup_common(ctx_opt, key_opt, key_len, mode, n, &view)
+  if lr < 0 return lr end
+  tp = view.ptr
+  if tp == nil return lg_err_invalid end
+  t: Ptr[U8] = tp
+  fr = lg_format_core(t, view.len, args_opt, arg_count, out_opt, out_cap, res_opt)
+  if fr < 0 return fr end
+  st = fr | lr
+  if res_opt != nil
+    res: Ptr[OsmLinguaFormatResult] = res_opt
+    res.status = st
+  end
+  st
+end
+
+@[nogc]
+def osm_lingua_arg_text(name: Ptr[U8], value: Ptr[U8]?) -> OsmLinguaArg
+  a = OsmLinguaArg.zero()
+  a.name = name
+  a.name_len = lg_measure(name, -1, lg_slot_name_max + 1)
+  a.kind = lg_kind_text
+  if value != nil
+    v: Ptr[U8] = value
+    a.text = v
+    a.text_len = lg_measure(v, -1, lg_text_scan_max)
+  end
+  a
+end
+
+@[nogc]
+def osm_lingua_arg_text_n(name: Ptr[U8], value: Ptr[U8]?, value_len: U32) -> OsmLinguaArg
+  a = OsmLinguaArg.zero()
+  a.name = name
+  a.name_len = lg_measure(name, -1, lg_slot_name_max + 1)
+  a.kind = lg_kind_text
+  a.text = value
+  if value != nil a.text_len = value_len end
+  a
+end
+
+# Uses a lookup result as a Slot value (for nesting localized fragments).
+@[nogc]
+def osm_lingua_arg_view(name: Ptr[U8], view: Ptr[OsmLinguaView]?) -> OsmLinguaArg
+  a = OsmLinguaArg.zero()
+  a.name = name
+  a.name_len = lg_measure(name, -1, lg_slot_name_max + 1)
+  a.kind = lg_kind_text
+  if view != nil
+    v: Ptr[OsmLinguaView] = view
+    a.text = v.ptr
+    if v.ptr != nil a.text_len = v.len end
+  end
+  a
+end
+
+@[nogc]
+def osm_lingua_arg_i64(name: Ptr[U8], value: I64) -> OsmLinguaArg
+  a = OsmLinguaArg.zero()
+  a.name = name
+  a.name_len = lg_measure(name, -1, lg_slot_name_max + 1)
+  a.kind = lg_kind_int
+  a.int_value = value
+  a
+end
+
+@[nogc]
+def osm_lingua_arg_f64(name: Ptr[U8], value: F64, decimals: U32) -> OsmLinguaArg
+  a = OsmLinguaArg.zero()
+  a.name = name
+  a.name_len = lg_measure(name, -1, lg_slot_name_max + 1)
+  a.kind = lg_kind_float
+  a.float_value = value
+  a.decimals = decimals
+  if a.decimals > 9 a.decimals = 9 end
+  a
+end
+
+# ---------------------------------------------------------------------------
+# Import helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def lg_bom_skip(d: Ptr[U8], len: U32) -> U32
+  if len >= 3 and d[0] == 0xEF and d[1] == 0xBB and d[2] == 0xBF return 3 end
+  0
+end
+
+@[nogc]
+priv def lg_fail(st: Ptr[LgImportState], code: I32, off: U32) -> I32
+  st.err_off = off
+  code
+end
+
+@[nogc]
+priv def lg_fill_report(rep_opt: Ptr[OsmLinguaImportReport]?, d: Ptr[U8], len: U32, st: Ptr[LgImportState], code: I32) -> Void
+  if rep_opt == nil return end
+  rep: Ptr[OsmLinguaImportReport] = rep_opt
+  rep.* = OsmLinguaImportReport.zero()
+  rep.status = code
+  rep.rows = st.rows
+  rep.entries_added = st.added
+  if st.ncols > 0 rep.locales = st.ncols - 1 end
+  if code < 0 and st.err_off != lg_no_pos
+    base = lg_bom_skip(d, len)
+    line: U32 = 1
+    col: U32 = 1
+    i = base
+    while i < st.err_off and i < len
+      if d[i.to_usize] == '\n'
+        line += 1
+        col = 1
+      else
+        col += 1
+      end
+      i += 1
+    end
+    rep.line = line
+    rep.column = col
+    rep.byte_offset = st.err_off
+  end
+end
+
+# Decodes and validates a key, splitting an optional `#form` plural suffix.
+@[nogc]
+priv def lg_prepare_key(src: Ptr[U8], raw_len: U32, codec: U32, dst: Ptr[U8], klen_out: Ptr[U32], form_out: Ptr[U32], bad_off: Ptr[U32]) -> I32
+  bad_off.* = 0
+  bad = lg_utf8_check(src, raw_len)
+  if bad >= 0
+    bad_off.* = bad.to_u32
+    return lg_err_invalid_utf8
+  end
+  n = lg_codec_copy(codec, src, raw_len, nil)
+  if n == 0 or n > lg_key_max return lg_err_bad_key end
+  _ = lg_codec_copy(codec, src, raw_len, dst)
+  i: U32 = 0
+  while i < n
+    if dst[i.to_usize] < 0x20 or dst[i.to_usize] == 0x7F return lg_err_bad_key end
+    i += 1
+  end
+  form = lg_form_plain
+  h = n
+  while h > 1
+    if dst[(h - 1).to_usize] == '#' break end
+    h -= 1
+  end
+  if h > 1
+    hp = h - 1
+    f = lg_form_from_suffix(&dst[h.to_usize], n - h)
+    if f < 0
+      bad_off.* = hp
+      return lg_err_plural_suffix
+    end
+    form = f.to_u32
+    n = hp
+  end
+  klen_out.* = n
+  form_out.* = form
+  lg_ok
+end
+
+@[nogc]
+priv def lg_capacity_check(c: Ptr[OsmLinguaContext], st: Ptr[LgImportState], replace: Bool, ntags: U32) -> I32
+  freed_e: U32 = 0
+  freed_b: U32 = 0
+  if replace
+    i: U32 = 0
+    while i < ntags
+      s = lg_book_find_norm(c, &st.tags[(i * lg_tag_cap).to_usize], st.tag_lens[i.to_usize].to_u32)
+      if s >= 0
+        freed_e += c.books[s.to_usize].entry_count
+        freed_b += c.books[s.to_usize].pool_bytes
+      end
+      i += 1
+    end
+  end
+  live_e = c.entry_count - c.dead_count - freed_e
+  live_b = c.pool_used - c.dead_bytes - freed_b
+  if live_e.to_u64 + st.need_entries.to_u64 > lg_max_entries.to_u64
+    st.err_off = lg_no_pos
+    return lg_err_entries_full
+  end
+  if live_b.to_u64 + st.need_bytes > lg_pool_cap.to_u64
+    st.err_off = lg_no_pos
+    return lg_err_pool_full
+  end
+  # New Phrasebook slots.
+  fresh: U32 = 0
+  i2: U32 = 0
+  while i2 < ntags
+    if lg_book_find_norm(c, &st.tags[(i2 * lg_tag_cap).to_usize], st.tag_lens[i2.to_usize].to_u32) < 0
+      fresh += 1
+    end
+    i2 += 1
+  end
+  if lg_books_in_use(c) + fresh > lg_max_books
+    st.err_off = lg_no_pos
+    return lg_err_books_full
+  end
+  lg_ok
+end
+
+# ---------------------------------------------------------------------------
+# CSV import
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def lg_csv_term(d: Ptr[U8], len: U32, a: U32, f: Ptr[LgCsvField]) -> I32
+  if a >= len
+    f.after = len
+    f.ends_row = 1
+    return lg_ok
+  end
+  ch = d[a.to_usize]
+  if ch == ','
+    f.after = a + 1
+    return lg_ok
+  end
+  if ch == '\n'
+    f.after = a + 1
+    f.ends_row = 1
+    return lg_ok
+  end
+  if ch == '\r'
+    if a + 1 < len and d[(a + 1).to_usize] == '\n'
+      f.after = a + 2
+    else
+      f.after = a + 1
+    end
+    f.ends_row = 1
+    return lg_ok
+  end
+  f.err_off = a
+  lg_err_csv_syntax
+end
+
+# Parses one field starting at `pos` (quoted fields may span lines).
+@[nogc]
+priv def lg_csv_field(d: Ptr[U8], len: U32, pos: U32, f: Ptr[LgCsvField]) -> I32
+  f.quoted = 0
+  f.ends_row = 0
+  f.err_off = pos
+  if pos >= len
+    f.start = len
+    f.raw_len = 0
+    f.after = len
+    f.ends_row = 1
+    return lg_ok
+  end
+  if d[pos.to_usize] == '"'
+    f.quoted = 1
+    q = pos + 1
+    while true
+      if q >= len
+        f.err_off = pos
+        return lg_err_csv_syntax
+      end
+      if d[q.to_usize] == '"'
+        if q + 1 < len and d[(q + 1).to_usize] == '"'
+          q += 2
+          next
+        end
+        break
+      end
+      q += 1
+    end
+    f.start = pos + 1
+    f.raw_len = q - pos - 1
+    return lg_csv_term(d, len, q + 1, f)
+  end
+  q = pos
+  while q < len
+    ch = d[q.to_usize]
+    if ch == ',' or ch == '\n' or ch == '\r' break end
+    if ch == '"'
+      f.err_off = q
+      return lg_err_csv_syntax
+    end
+    q += 1
+  end
+  f.start = pos
+  f.raw_len = q - pos
+  lg_csv_term(d, len, q, f)
+end
+
+@[nogc]
+priv def lg_is_key_header(p: Ptr[U8], n: U32) -> Bool
+  n == 3 and lg_lower(p[0]) == 'k' and lg_lower(p[1]) == 'e' and lg_lower(p[2]) == 'y'
+end
+
+# One pass over CSV bytes. store=false validates and sizes; store=true writes entries.
+@[nogc]
+priv def lg_csv_run(c: Ptr[OsmLinguaContext], d: Ptr[U8], len: U32, replace: Bool, store: Bool, st: Ptr[LgImportState]) -> I32
+  pos = lg_bom_skip(d, len)
+  header_pos = pos
+  if pos >= len return lg_fail(st, lg_err_csv_header, pos) end
+  f = LgCsvField.zero()
+  col: U32 = 0
+  while true
+    rc = lg_csv_field(d, len, pos, &f)
+    if rc < 0 return lg_fail(st, rc, f.err_off) end
+    if col == 0
+      if !lg_is_key_header(&d[f.start.to_usize], f.raw_len) return lg_fail(st, lg_err_csv_header, f.start) end
+    else
+      if col > lg_max_books return lg_fail(st, lg_err_books_full, f.start) end
+      ti = col - 1
+      n = lg_normalize_tag(&d[f.start.to_usize], f.raw_len, &st.tags[(ti * lg_tag_cap).to_usize])
+      if n < 0 return lg_fail(st, lg_err_bad_tag, f.start) end
+      st.tag_lens[ti.to_usize] = n.to_u8
+      j: U32 = 0
+      while j < ti
+        if st.tag_lens[j.to_usize].to_u32 == n.to_u32 and lg_bytes_eq(&st.tags[(j * lg_tag_cap).to_usize], &st.tags[(ti * lg_tag_cap).to_usize], n.to_u32)
+          return lg_fail(st, lg_err_duplicate_column, f.start)
+        end
+        j += 1
+      end
+    end
+    col += 1
+    pos = f.after
+    if f.ends_row != 0 break end
+  end
+  if col < 2 return lg_fail(st, lg_err_csv_header, header_pos) end
+  st.ncols = col
+  if store
+    ti2: U32 = 0
+    while ti2 < col - 1
+      slot = lg_book_open_norm(c, &st.tags[(ti2 * lg_tag_cap).to_usize], st.tag_lens[ti2.to_usize].to_u32)
+      if slot < 0 return lg_fail(st, slot, lg_no_pos) end
+      st.books[ti2.to_usize] = slot
+      if replace lg_book_clear_slot(c, slot.to_u32) end
+      ti2 += 1
+    end
+  end
+  keybuf = StaticArray[U8, 128].zero()
+  while pos < len
+    col = 0
+    klen: U32 = 0
+    form: U32 = lg_form_plain
+    key_ok = false
+    key_off: U32 = pos
+    while true
+      rc2 = lg_csv_field(d, len, pos, &f)
+      if rc2 < 0 return lg_fail(st, rc2, f.err_off) end
+      has_value = f.raw_len > 0 or f.quoted != 0
+      if col == 0
+        key_off = f.start
+        if has_value
+          codec = lg_codec_raw
+          if f.quoted != 0 codec = lg_codec_csv end
+          bad: U32 = 0
+          rk = lg_prepare_key(&d[f.start.to_usize], f.raw_len, codec, &keybuf[0], &klen, &form, &bad)
+          if rk < 0 return lg_fail(st, rk, f.start + bad) end
+          key_ok = true
+        end
+      elsif has_value
+        if col >= st.ncols return lg_fail(st, lg_err_too_many_fields, f.start) end
+        if !key_ok return lg_fail(st, lg_err_bad_key, key_off) end
+        bad_u = lg_utf8_check(&d[f.start.to_usize], f.raw_len)
+        if bad_u >= 0 return lg_fail(st, lg_err_invalid_utf8, f.start + bad_u.to_u32) end
+        codec2 = lg_codec_raw
+        if f.quoted != 0 codec2 = lg_codec_csv end
+        if store
+          ur = lg_upsert(c, st.books[(col - 1).to_usize].to_u32, form, &keybuf[0], klen, &d[f.start.to_usize], f.raw_len, codec2)
+          if ur < 0 return lg_fail(st, ur, f.start) end
+          st.added += 1
+        else
+          tl = lg_codec_copy(codec2, &d[f.start.to_usize], f.raw_len, nil)
+          st.need_entries += 1
+          st.need_bytes += klen.to_u64 + tl.to_u64 + 1
+        end
+      end
+      col += 1
+      pos = f.after
+      if f.ends_row != 0 break end
+    end
+    if key_ok st.rows += 1 end
+  end
+  lg_ok
+end
+
+# Imports a CSV table: header `key,<tag>,<tag>...`, one row per key, optional
+# `#zero|#one|#two|#few|#many|#other` key suffixes for plural forms. Unquoted empty
+# cells are skipped; a quoted empty cell stores an empty text. With `replace`, every
+# Phrasebook named in the header is cleared first (hot reload). The whole input is
+# validated before anything is written, so failures leave the context unchanged.
+@[nogc]
+def osm_lingua_import_csv(ctx_opt: Ptr[OsmLinguaContext]?, data_opt: Ptr[U8]?, len: U32, replace: Bool, rep_opt: Ptr[OsmLinguaImportReport]?) -> I32
+  if rep_opt != nil
+    rp: Ptr[OsmLinguaImportReport] = rep_opt
+    rp.* = OsmLinguaImportReport.zero()
+  end
+  r = lg_ready(ctx_opt)
+  if r < 0
+    if rep_opt != nil
+      rq: Ptr[OsmLinguaImportReport] = rep_opt
+      rq.status = r
+    end
+    return r
+  end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  if data_opt == nil
+    if rep_opt != nil
+      rn: Ptr[OsmLinguaImportReport] = rep_opt
+      rn.status = lg_err_null
+    end
+    return lg_err_null
+  end
+  d: Ptr[U8] = data_opt
+  st = LgImportState.zero()
+  st.err_off = lg_no_pos
+  rc = lg_csv_run(c, d, len, replace, false, &st)
+  if rc == 0
+    rc = lg_capacity_check(c, &st, replace, st.ncols - 1)
+  end
+  if rc == 0
+    st.rows = 0
+    st.added = 0
+    rc = lg_csv_run(c, d, len, replace, true, &st)
+  end
+  lg_fill_report(rep_opt, d, len, &st, rc)
+  rc
+end
+
+# ---------------------------------------------------------------------------
+# key = value import (single locale)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def lg_pairs_run(c: Ptr[OsmLinguaContext], d: Ptr[U8], len: U32, slot: U32, store: Bool, st: Ptr[LgImportState]) -> I32
+  pos = lg_bom_skip(d, len)
+  keybuf = StaticArray[U8, 128].zero()
+  while pos < len
+    e = pos
+    while e < len and d[e.to_usize] != '\n'
+      e += 1
+    end
+    after = e
+    if e < len after = e + 1 end
+    line_end = e
+    if line_end > pos and d[(line_end - 1).to_usize] == '\r' line_end -= 1 end
+    s = pos
+    while s < line_end and lg_is_space(d[s.to_usize])
+      s += 1
+    end
+    if s >= line_end or d[s.to_usize] == '#'
+      pos = after
+      next
+    end
+    eq = s
+    while eq < line_end and d[eq.to_usize] != '='
+      eq += 1
+    end
+    if eq >= line_end return lg_fail(st, lg_err_pairs_syntax, s) end
+    ke = eq
+    while ke > s and lg_is_space(d[(ke - 1).to_usize])
+      ke -= 1
+    end
+    if ke == s return lg_fail(st, lg_err_bad_key, eq) end
+    klen: U32 = 0
+    form: U32 = lg_form_plain
+    bad: U32 = 0
+    rk = lg_prepare_key(&d[s.to_usize], ke - s, lg_codec_raw, &keybuf[0], &klen, &form, &bad)
+    if rk < 0 return lg_fail(st, rk, s + bad) end
+    vs = eq + 1
+    while vs < line_end and lg_is_space(d[vs.to_usize])
+      vs += 1
+    end
+    ve = line_end
+    while ve > vs and lg_is_space(d[(ve - 1).to_usize])
+      ve -= 1
+    end
+    bad_u = lg_utf8_check(&d[vs.to_usize], ve - vs)
+    if bad_u >= 0 return lg_fail(st, lg_err_invalid_utf8, vs + bad_u.to_u32) end
+    k = vs
+    while k < ve
+      if d[k.to_usize] == '\\'
+        if k + 1 >= ve return lg_fail(st, lg_err_escape, k) end
+        esc = d[(k + 1).to_usize]
+        if esc != 'n' and esc != 't' and esc != 'r' and esc != 's' and esc != '\\'
+          return lg_fail(st, lg_err_escape, k)
+        end
+        k += 2
+      else
+        k += 1
+      end
+    end
+    if store
+      ur = lg_upsert(c, slot, form, &keybuf[0], klen, &d[vs.to_usize], ve - vs, lg_codec_pairs)
+      if ur < 0 return lg_fail(st, ur, s) end
+      st.added += 1
+    else
+      tl = lg_codec_copy(lg_codec_pairs, &d[vs.to_usize], ve - vs, nil)
+      st.need_entries += 1
+      st.need_bytes += klen.to_u64 + tl.to_u64 + 1
+    end
+    st.rows += 1
+    pos = after
+  end
+  lg_ok
+end
+
+# Imports `key = value` lines into one locale. Blank lines and lines starting with
+# `#` are ignored; keys may carry plural suffixes (`apples#one = ...`); values
+# support \n \t \r \s (space) and \\ escapes; surrounding spaces are trimmed.
+# Validated in full before writing; `replace` clears the Phrasebook first.
+@[nogc]
+def osm_lingua_import_pairs(ctx_opt: Ptr[OsmLinguaContext]?, tag_opt: Ptr[U8]?, tag_len: I32, data_opt: Ptr[U8]?, len: U32, replace: Bool, rep_opt: Ptr[OsmLinguaImportReport]?) -> I32
+  if rep_opt != nil
+    rp: Ptr[OsmLinguaImportReport] = rep_opt
+    rp.* = OsmLinguaImportReport.zero()
+  end
+  r = lg_ready(ctx_opt)
+  rc = r
+  if rc == 0 and (tag_opt == nil or data_opt == nil) rc = lg_err_null end
+  if rc < 0
+    if rep_opt != nil
+      rq: Ptr[OsmLinguaImportReport] = rep_opt
+      rq.status = rc
+    end
+    return rc
+  end
+  if ctx_opt == nil return lg_err_null end
+  c: Ptr[OsmLinguaContext] = ctx_opt
+  if tag_opt == nil return lg_err_null end
+  tsrc: Ptr[U8] = tag_opt
+  if data_opt == nil return lg_err_null end
+  d: Ptr[U8] = data_opt
+  st = LgImportState.zero()
+  st.err_off = lg_no_pos
+  st.ncols = 2
+  n = lg_normalize_tag(tsrc, lg_measure(tsrc, tag_len, lg_tag_cap), &st.tags[0])
+  if n < 0
+    lg_fill_report(rep_opt, d, len, &st, n)
+    return n
+  end
+  st.tag_lens[0] = n.to_u8
+  rc = lg_pairs_run(c, d, len, 0, false, &st)
+  if rc == 0
+    rc = lg_capacity_check(c, &st, replace, 1)
+  end
+  if rc == 0
+    slot = lg_book_open_norm(c, &st.tags[0], n.to_u32)
+    if slot < 0
+      rc = slot
+    else
+      if replace lg_book_clear_slot(c, slot.to_u32) end
+      st.rows = 0
+      st.added = 0
+      rc = lg_pairs_run(c, d, len, slot.to_u32, true, &st)
+    end
+  end
+  lg_fill_report(rep_opt, d, len, &st, rc)
+  rc
+end

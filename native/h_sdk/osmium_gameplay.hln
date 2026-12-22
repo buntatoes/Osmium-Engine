@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Gameplay Layer Bridge (ABI v13 compatible, @[nogc])
+# Connects OsmiumEngineApi input/UI callbacks to input_intents and ui_panes
+# without changing the v13 vtable layout.
+
+import "osmium_sdk" as osm
+import "input_intents" as oin
+import "ui_panes" as opn
+
+@[nogc]
+priv def ogp_rgba_from_packed(c: U32) -> osm.OsmiumColorRgba8
+  osm.OsmiumColorRgba8 {
+    r: ((c >> 24) & 0xFF).to_u8,
+    g: ((c >> 16) & 0xFF).to_u8,
+    b: ((c >> 8) & 0xFF).to_u8,
+    a: (c & 0xFF).to_u8
+  }
+end
+
+@[nogc]
+priv def ogp_maxf(a: F32, b: F32) -> F32
+  if a > b return a end
+  b
+end
+
+@[nogc]
+priv def ogp_minf(a: F32, b: F32) -> F32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+priv def ogp_clip_rect(r: opn.OsmPaneRect, clip: opn.OsmPaneRect) -> opn.OsmPaneRect
+  x0 = ogp_maxf(r.x, clip.x)
+  y0 = ogp_maxf(r.y, clip.y)
+  x1 = ogp_minf(r.x + r.w, clip.x + clip.w)
+  y1 = ogp_minf(r.y + r.h, clip.y + clip.h)
+  w = ogp_maxf(0.0.to_f32, x1 - x0)
+  h = ogp_maxf(0.0.to_f32, y1 - y0)
+  opn.OsmPaneRect { x: x0, y: y0, w: w, h: h }
+end
+
+@[nogc]
+priv def ogp_point_in_rect(x: F32, y: F32, r: opn.OsmPaneRect) -> Bool
+  x >= r.x and y >= r.y and x < r.x + r.w and y < r.y + r.h
+end
+
+@[nogc]
+priv def ogp_read_mouse(eng: Ptr[Void], api: Ptr[osm.OsmiumEngineApi], out_x: Ptr[F32], out_y: Ptr[F32], out_buttons: Ptr[U8], out_wheel: Ptr[F32]) -> Void
+  out_x.* = 0.0.to_f32
+  out_y.* = 0.0.to_f32
+  out_buttons.* = 0
+  out_wheel.* = 0.0.to_f32
+  mp_opt = api.get_mouse_pos
+  if mp_opt != nil
+    mp = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[F32]?, Ptr[F32]?) -> Void](mp_opt)
+    mp(eng, out_x, out_y)
+  end
+  mb_opt = api.get_mouse_buttons
+  if mb_opt != nil
+    mb = bitcast[@[nogc] Fn(Ptr[Void]?) -> U8](mb_opt)
+    out_buttons.* = mb(eng)
+  end
+  mw_opt = api.get_mouse_delta_wheel
+  if mw_opt != nil
+    mw = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[F32]?, Ptr[F32]?, Ptr[F32]?) -> Void](mw_opt)
+    dx = 0.0.to_f32
+    dy = 0.0.to_f32
+    mw(eng, &dx, &dy, out_wheel)
+  end
+end
+
+# Fills an OsmIntentSnapshot from the live ABI v13 engine callbacks.
+# Returns 0 on success or -1 when a required pointer is nil.
+@[nogc]
+def osm_gameplay_poll_snapshot(eng_opt: Ptr[Void]?, api_opt: Ptr[osm.OsmiumEngineApi]?, snap_opt: Ptr[oin.OsmIntentSnapshot]?) -> I32
+  if eng_opt == nil or api_opt == nil or snap_opt == nil return -1 end
+  eng: Ptr[Void] = eng_opt
+  api: Ptr[osm.OsmiumEngineApi] = api_opt
+  snap: Ptr[oin.OsmIntentSnapshot] = snap_opt
+
+  keys = StaticArray[U8, 256].zero()
+  k: I32 = 0
+  while k < 256
+    if osm.sdk_is_key_down(eng, api, k)
+      keys[k.to_usize] = 1
+    end
+    k += 1
+  end
+
+  mx = 0.0.to_f32
+  my = 0.0.to_f32
+  mbtns: U8 = 0
+  wheel = 0.0.to_f32
+  ogp_read_mouse(eng, api, &mx, &my, &mbtns, &wheel)
+
+  pad_btns = StaticArray[U32, 4].zero()
+  pad_axes = StaticArray[F32, 24].zero()
+  pad_conn = StaticArray[U8, 4].zero()
+  gp = osm.OsmiumGamepadState.zero()
+  p: U32 = 0
+  while p < 4
+    gp = osm.OsmiumGamepadState.zero()
+    if osm.sdk_get_gamepad(eng, api, p, &gp) and gp.connected != 0
+      pad_conn[p.to_usize] = 1
+      pad_btns[p.to_usize] = gp.buttons
+      base = (p * 6).to_usize
+      pad_axes[base + 0] = gp.left_x
+      pad_axes[base + 1] = gp.left_y
+      pad_axes[base + 2] = gp.right_x
+      pad_axes[base + 3] = gp.right_y
+      pad_axes[base + 4] = gp.left_trigger
+      pad_axes[base + 5] = gp.right_trigger
+    end
+    p += 1
+  end
+
+  oin.osm_intent_snapshot_fill(
+    snap,
+    &keys[0],
+    mbtns.to_u32,
+    wheel,
+    &pad_btns[0],
+    &pad_axes[0],
+    &pad_conn[0],
+    4
+  )
+end
+
+# Fills an OsmPaneInput from the live ABI v13 engine mouse state.
+# Navigation/accept/back fields are left for caller intent bindings.
+@[nogc]
+def osm_gameplay_poll_pane_input(eng_opt: Ptr[Void]?, api_opt: Ptr[osm.OsmiumEngineApi]?, out_opt: Ptr[opn.OsmPaneInput]?) -> I32
+  if eng_opt == nil or api_opt == nil or out_opt == nil return -1 end
+  eng: Ptr[Void] = eng_opt
+  api: Ptr[osm.OsmiumEngineApi] = api_opt
+  out: Ptr[opn.OsmPaneInput] = out_opt
+
+  mx = 0.0.to_f32
+  my = 0.0.to_f32
+  mbtns: U8 = 0
+  wheel = 0.0.to_f32
+  ogp_read_mouse(eng, api, &mx, &my, &mbtns, &wheel)
+
+  in_val = opn.OsmPaneInput.zero()
+  in_val.pointer_x = mx
+  in_val.pointer_y = my
+  in_val.wheel_y = wheel
+  in_val.pointer_present = 1
+  if (mbtns & 1) != 0 in_val.pointer_down = 1 end
+  out.* = in_val
+  0
+end
+
+# Submits the current OsmPaneUi draw list to the ABI v13 immediate 2D UI API.
+# Maintains a 16-level software clip stack for rects and text run origins.
+# Image quads are skipped because ABI v13 has no textured UI quad callback.
+# Returns the number of commands submitted, or -1 on nil inputs.
+@[nogc]
+def osm_gameplay_render_panes(eng_opt: Ptr[Void]?, api_opt: Ptr[osm.OsmiumEngineApi]?, ui_opt: Ptr[opn.OsmPaneUi]?) -> I32
+  if eng_opt == nil or api_opt == nil or ui_opt == nil return -1 end
+  eng: Ptr[Void] = eng_opt
+  api: Ptr[osm.OsmiumEngineApi] = api_opt
+  ui: Ptr[opn.OsmPaneUi] = ui_opt
+
+  cmd_fill = opn.osm_pane_cmd_fill_rect()
+  cmd_outline = opn.osm_pane_cmd_outline_rect()
+  cmd_text = opn.osm_pane_cmd_text_run()
+  cmd_push = opn.osm_pane_cmd_push_clip()
+  cmd_pop = opn.osm_pane_cmd_pop_clip()
+
+  clips = StaticArray[opn.OsmPaneRect, 16].zero()
+  clip_depth: U32 = 0
+  submitted: I32 = 0
+  txt_buf = StaticArray[U8, 256].zero()
+  cmd = opn.OsmPaneDrawCmd.zero()
+
+  count = opn.osm_pane_draw_count(ui)
+  i: U32 = 0
+  while i < count
+    if opn.osm_pane_draw_get(ui, i, &cmd) == 0
+      if cmd.kind == cmd_push
+        next_clip = cmd.rect
+        if clip_depth > 0
+          next_clip = ogp_clip_rect(next_clip, clips[(clip_depth - 1).to_usize])
+        end
+        if clip_depth < 16
+          clips[clip_depth.to_usize] = next_clip
+        end
+        clip_depth += 1
+      elsif cmd.kind == cmd_pop
+        if clip_depth > 0 clip_depth -= 1 end
+      elsif cmd.kind == cmd_fill
+        r = cmd.rect
+        if clip_depth > 0
+          idx = clip_depth - 1
+          if idx >= 16 idx = 15 end
+          r = ogp_clip_rect(r, clips[idx.to_usize])
+        end
+        if r.w > 0.0.to_f32 and r.h > 0.0.to_f32
+          osm.sdk_ui_rect(eng, api, r.x, r.y, r.w, r.h, ogp_rgba_from_packed(cmd.color))
+          submitted += 1
+        end
+      elsif cmd.kind == cmd_outline
+        bw = cmd.param
+        if bw <= 0.0.to_f32 bw = 1.0.to_f32 end
+        col = ogp_rgba_from_packed(cmd.color)
+        r = cmd.rect
+        top = opn.OsmPaneRect { x: r.x, y: r.y, w: r.w, h: bw }
+        bot = opn.OsmPaneRect { x: r.x, y: r.y + r.h - bw, w: r.w, h: bw }
+        lft = opn.OsmPaneRect { x: r.x, y: r.y + bw, w: bw, h: ogp_maxf(0.0.to_f32, r.h - 2.0.to_f32 * bw) }
+        rgt = opn.OsmPaneRect { x: r.x + r.w - bw, y: r.y + bw, w: bw, h: ogp_maxf(0.0.to_f32, r.h - 2.0.to_f32 * bw) }
+        if clip_depth > 0
+          idx = clip_depth - 1
+          if idx >= 16 idx = 15 end
+          c = clips[idx.to_usize]
+          top = ogp_clip_rect(top, c)
+          bot = ogp_clip_rect(bot, c)
+          lft = ogp_clip_rect(lft, c)
+          rgt = ogp_clip_rect(rgt, c)
+        end
+        if top.w > 0.0.to_f32 and top.h > 0.0.to_f32 osm.sdk_ui_rect(eng, api, top.x, top.y, top.w, top.h, col) end
+        if bot.w > 0.0.to_f32 and bot.h > 0.0.to_f32 osm.sdk_ui_rect(eng, api, bot.x, bot.y, bot.w, bot.h, col) end
+        if lft.w > 0.0.to_f32 and lft.h > 0.0.to_f32 osm.sdk_ui_rect(eng, api, lft.x, lft.y, lft.w, lft.h, col) end
+        if rgt.w > 0.0.to_f32 and rgt.h > 0.0.to_f32 osm.sdk_ui_rect(eng, api, rgt.x, rgt.y, rgt.w, rgt.h, col) end
+        submitted += 1
+      elsif cmd.kind == cmd_text
+        visible = true
+        if clip_depth > 0
+          idx = clip_depth - 1
+          if idx >= 16 idx = 15 end
+          visible = ogp_point_in_rect(cmd.rect.x, cmd.rect.y, clips[idx.to_usize])
+        end
+        src_opt = opn.osm_pane_text_at(ui, cmd.ref_id)
+        if visible and src_opt != nil and cmd.ref_len > 0
+          src: Ptr[U8] = src_opt
+          n = cmd.ref_len
+          if n > 255 n = 255 end
+          j: U32 = 0
+          while j < n
+            txt_buf[j.to_usize] = src[j.to_usize]
+            j += 1
+          end
+          txt_buf[n.to_usize] = 0
+          scale = cmd.param / 16.0.to_f32
+          if scale <= 0.0.to_f32 scale = 1.0.to_f32 end
+          osm.sdk_ui_text(eng, api, cmd.rect.x, cmd.rect.y, scale, ogp_rgba_from_packed(cmd.color), &txt_buf[0])
+          submitted += 1
+        end
+      end
+    end
+    i += 1
+  end
+  submitted
+end

@@ -1,0 +1,1409 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Tests for native/h_engine/ai_minds.hln: Thought node composites and
+# modifiers, running resume and abort-on-interrupt, cooldown/time-limit/wait
+# timing, deterministic weighted picks, blueprint validation, shared
+# blueprints across many agents, Memory board typing, and the Moods layered
+# state machine (enter/exit ordering, shift priority, default children,
+# history, time in state, hosted Minds, invalid input and capacity limits).
+
+import "std/test" as t
+import "math_3d"
+import "ai_minds"
+
+g_bp: OsmMindBlueprint = OsmMindBlueprint.zero()
+g_bp2: OsmMindBlueprint = OsmMindBlueprint.zero()
+g_agent: OsmMindAgent = OsmMindAgent.zero()
+g_agent2: OsmMindAgent = OsmMindAgent.zero()
+g_crowd: StaticArray[OsmMindAgent, 64] = StaticArray[OsmMindAgent, 64].zero()
+g_mm: OsmMoodMachine = OsmMoodMachine.zero()
+g_ma: OsmMoodAgent = OsmMoodAgent.zero()
+g_mem: OsmMindMemory = OsmMindMemory.zero()
+
+g_result: StaticArray[I32, 256] = StaticArray[I32, 256].zero()
+g_calls: StaticArray[I32, 256] = StaticArray[I32, 256].zero()
+g_aborts: StaticArray[I32, 256] = StaticArray[I32, 256].zero()
+g_cond: StaticArray[I32, 256] = StaticArray[I32, 256].zero()
+g_ccalls: StaticArray[I32, 256] = StaticArray[I32, 256].zero()
+g_log: StaticArray[I32, 256] = StaticArray[I32, 256].zero()
+g_log_n: U32 = 0
+g_mood_ticks: StaticArray[I32, 64] = StaticArray[I32, 64].zero()
+g_guard_a_calls: I32 = 0
+g_guard_b_calls: I32 = 0
+g_flag: I32 = 0
+g_key_n: U32 = 0
+g_key_target: U32 = 0
+
+# ---------------------------------------------------------------------------
+# Callbacks
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def log_push(v: I32) -> Void
+  if g_log_n < 256
+    g_log[g_log_n] = v
+    g_log_n += 1
+  end
+end
+
+@[nogc]
+def act_table(user: Ptr[Void]?, agent: U32, node: U32, mem: Ptr[OsmMindMemory], dt: F32) -> I32
+  g_calls[node] += 1
+  g_result[node]
+end
+
+@[nogc]
+def abort_table(user: Ptr[Void]?, agent: U32, node: U32, mem: Ptr[OsmMindMemory]) -> Void
+  g_aborts[node] += 1
+  log_push(1000 + node.to_i32)
+end
+
+@[nogc]
+def cond_table(user: Ptr[Void]?, agent: U32, node: U32, mem: Ptr[OsmMindMemory]) -> Bool
+  g_ccalls[node] += 1
+  g_cond[node] != 0
+end
+
+@[nogc]
+def act_counter(user: Ptr[Void]?, agent: U32, node: U32, mem: Ptr[OsmMindMemory], dt: F32) -> I32
+  n: I64 = 0
+  _ = osm_mind_mem_get_i64(mem, g_key_n, &n)
+  n += 1
+  _ = osm_mind_mem_set_i64(mem, g_key_n, n)
+  target: I64 = 0
+  _ = osm_mind_mem_get_i64(mem, g_key_target, &target)
+  if n >= target return 1 end
+  3
+end
+
+@[nogc]
+def act_user_bump(user: Ptr[Void]?, agent: U32, node: U32, mem: Ptr[OsmMindMemory], dt: F32) -> I32
+  if user == nil return 2 end
+  p = bitcast[Ptr[I32]](user)
+  p[0] = p[0] + 1
+  1
+end
+
+@[nogc]
+def act_bad_status(user: Ptr[Void]?, agent: U32, node: U32, mem: Ptr[OsmMindMemory], dt: F32) -> I32
+  77
+end
+
+@[nogc]
+def mood_enter(user: Ptr[Void]?, agent: U32, state: U32, mem: Ptr[OsmMindMemory]) -> Void
+  log_push(100 + state.to_i32)
+end
+
+@[nogc]
+def mood_exit(user: Ptr[Void]?, agent: U32, state: U32, mem: Ptr[OsmMindMemory]) -> Void
+  log_push(200 + state.to_i32)
+end
+
+@[nogc]
+def mood_tick(user: Ptr[Void]?, agent: U32, state: U32, mem: Ptr[OsmMindMemory], dt: F32) -> Void
+  g_mood_ticks[state] += 1
+end
+
+@[nogc]
+def guard_a(user: Ptr[Void]?, agent: U32, cur: U32, mem: Ptr[OsmMindMemory]) -> Bool
+  g_guard_a_calls += 1
+  true
+end
+
+@[nogc]
+def guard_b(user: Ptr[Void]?, agent: U32, cur: U32, mem: Ptr[OsmMindMemory]) -> Bool
+  g_guard_b_calls += 1
+  true
+end
+
+@[nogc]
+def guard_flag(user: Ptr[Void]?, agent: U32, cur: U32, mem: Ptr[OsmMindMemory]) -> Bool
+  g_flag != 0
+end
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def reset_tables() -> Void
+  i: U32 = 0
+  while i < 256
+    g_result[i] = 1
+    g_calls[i] = 0
+    g_aborts[i] = 0
+    g_cond[i] = 0
+    g_ccalls[i] = 0
+    g_log[i] = 0
+    i += 1
+  end
+  i = 0
+  while i < 64
+    g_mood_ticks[i] = 0
+    i += 1
+  end
+  g_log_n = 0
+  g_guard_a_calls = 0
+  g_guard_b_calls = 0
+  g_flag = 0
+end
+
+def fresh() -> Void
+  reset_tables()
+  _ = osm_mind_bp_init(&g_bp)
+  _ = osm_mind_agent_init(&g_agent, 7, 42)
+end
+
+def act(r: I32) -> I32
+  id = osm_mind_bp_add_action(&g_bp, &act_table)
+  if id >= 0 g_result[id] = r end
+  id
+end
+
+def act_abortable(r: I32) -> I32
+  id = act(r)
+  _ = osm_mind_bp_set_abort(&g_bp, id, &abort_table)
+  id
+end
+
+def cond(v: I32) -> I32
+  id = osm_mind_bp_add_condition(&g_bp, &cond_table)
+  g_cond[id] = v
+  id
+end
+
+def link(p: I32, c: I32) -> Void
+  _ = osm_mind_bp_attach(&g_bp, p, c)
+end
+
+def ready(root: I32) -> I32
+  _ = osm_mind_bp_set_root(&g_bp, root)
+  osm_mind_bp_finalize(&g_bp)
+end
+
+def tick(dt: F32) -> I32
+  osm_mind_tick(&g_bp, &g_agent, nil, dt)
+end
+
+def q() -> F32
+  0.25.to_f32
+end
+
+def ok() -> I32
+  osm_mind_ok()
+end
+
+def v3(x: F32, y: F32, z: F32) -> OsmiumVec3
+  OsmiumVec3 { x: x, y: y, z: z }
+end
+
+# ---------------------------------------------------------------------------
+# Composites
+# ---------------------------------------------------------------------------
+
+def test_in_order_semantics() -> Void
+  fresh()
+  root = osm_mind_bp_add_in_order(&g_bp)
+  a = act(osm_mind_success())
+  b = act(osm_mind_success())
+  link(root, a)
+  link(root, b)
+  t.assert(ready(root) == ok(), "in-order blueprint finalizes")
+  t.assert(tick(q()) == osm_mind_success(), "all children succeed -> success")
+  t.assert(g_calls[a] == 1 and g_calls[b] == 1, "both children ran once")
+  g_result[b] = osm_mind_failure()
+  t.assert(tick(q()) == osm_mind_failure(), "second child fails -> failure")
+  g_result[a] = osm_mind_failure()
+  t.assert(tick(q()) == osm_mind_failure(), "first child fails -> failure")
+  t.assert(g_calls[a] == 3 and g_calls[b] == 2, "second child skipped after first failure")
+end
+
+def test_first_success_semantics() -> Void
+  fresh()
+  root = osm_mind_bp_add_first_success(&g_bp)
+  a = act(osm_mind_failure())
+  b = act(osm_mind_success())
+  c = act(osm_mind_success())
+  link(root, a)
+  link(root, b)
+  link(root, c)
+  t.assert(ready(root) == ok(), "first-success finalizes")
+  t.assert(tick(q()) == osm_mind_success(), "second child succeeds -> success")
+  t.assert(g_calls[a] == 1 and g_calls[b] == 1 and g_calls[c] == 0, "stops at the first success")
+  g_result[b] = osm_mind_failure()
+  g_result[c] = osm_mind_failure()
+  t.assert(tick(q()) == osm_mind_failure(), "all fail -> failure")
+  t.assert(g_calls[c] == 1, "last child tried")
+end
+
+def test_running_resumes_where_it_left_off() -> Void
+  fresh()
+  root = osm_mind_bp_add_in_order(&g_bp)
+  a = act(osm_mind_success())
+  b = act(osm_mind_running())
+  c = act(osm_mind_success())
+  link(root, a)
+  link(root, b)
+  link(root, c)
+  t.assert(ready(root) == ok(), "finalizes")
+  t.assert(tick(q()) == osm_mind_running(), "running child makes the node run")
+  t.assert(tick(q()) == osm_mind_running(), "still running")
+  t.assert(g_calls[a] == 1, "earlier child is not re-run while resuming")
+  t.assert(g_calls[b] == 2 and g_calls[c] == 0, "running child resumed, later child untouched")
+  t.assert(osm_mind_agent_is_running(&g_agent, b), "running child is open")
+  g_result[b] = osm_mind_success()
+  t.assert(tick(q()) == osm_mind_success(), "completes once the running child succeeds")
+  t.assert(g_calls[a] == 1 and g_calls[b] == 3 and g_calls[c] == 1, "continues after the resumed child")
+  t.assert(!osm_mind_agent_is_running(&g_agent, root), "root closed after completion")
+  t.assert(tick(q()) == osm_mind_success(), "fresh activation restarts from the first child")
+  t.assert(g_calls[a] == 2, "first child ran again on a fresh activation")
+end
+
+def test_all_at_once_default_thresholds() -> Void
+  fresh()
+  root = osm_mind_bp_add_all_at_once(&g_bp, 0, 0)
+  a = act(osm_mind_success())
+  b = act(osm_mind_running())
+  link(root, a)
+  link(root, b)
+  t.assert(ready(root) == ok(), "finalizes")
+  t.assert(tick(q()) == osm_mind_running(), "one running child keeps the node running")
+  t.assert(tick(q()) == osm_mind_running(), "still running")
+  t.assert(g_calls[a] == 1, "finished child is latched and not re-ticked")
+  t.assert(g_calls[b] == 2, "unfinished child ticked every tick")
+  g_result[b] = osm_mind_success()
+  t.assert(tick(q()) == osm_mind_success(), "all succeed -> success")
+  t.assert(tick(q()) == osm_mind_success(), "latches cleared for the next activation")
+  t.assert(g_calls[a] == 2, "latched child re-runs on the next activation")
+  g_result[a] = osm_mind_failure()
+  t.assert(tick(q()) == osm_mind_failure(), "need_failure=0 means all; mixed results fail once all finish")
+end
+
+def test_all_at_once_custom_thresholds_abort_rest() -> Void
+  fresh()
+  root = osm_mind_bp_add_all_at_once(&g_bp, 1, 0)
+  a = act_abortable(osm_mind_running())
+  b = act(osm_mind_success())
+  link(root, a)
+  link(root, b)
+  t.assert(ready(root) == ok(), "finalizes")
+  t.assert(tick(q()) == osm_mind_success(), "one success meets need_success=1")
+  t.assert(g_aborts[a] == 1, "still-running sibling receives an abort")
+  t.assert(osm_mind_agent_trace(&g_agent, a) == osm_mind_trace_aborted(), "aborted child traced as aborted")
+  t.assert(!osm_mind_agent_is_running(&g_agent, a), "aborted child closed")
+
+  fresh()
+  root2 = osm_mind_bp_add_all_at_once(&g_bp, 0, 1)
+  c = act_abortable(osm_mind_running())
+  d = act(osm_mind_failure())
+  link(root2, c)
+  link(root2, d)
+  t.assert(ready(root2) == ok(), "finalizes")
+  t.assert(tick(q()) == osm_mind_failure(), "one failure meets need_failure=1")
+  t.assert(g_aborts[c] == 1, "running sibling aborted on failure")
+
+  fresh()
+  t.assert(osm_mind_bp_add_all_at_once(&g_bp, -1, 0) == osm_mind_err_arg(), "negative threshold rejected")
+  root3 = osm_mind_bp_add_all_at_once(&g_bp, 3, 0)
+  link(root3, act(osm_mind_success()))
+  link(root3, act(osm_mind_success()))
+  t.assert(ready(root3) == osm_mind_err_arg(), "threshold above child count rejected at finalize")
+  t.assert(osm_mind_bp_error_node(&g_bp) == root3, "error names the all-at-once node")
+end
+
+def run_pick_sequence(agent: Ptr[OsmMindAgent], a: I32, out: Ptr[U8], n: U32) -> Void
+  i: U32 = 0
+  while i < n
+    _ = osm_mind_tick(&g_bp, agent, nil, q())
+    if osm_mind_agent_trace(agent, a) == osm_mind_success()
+      out[i.to_usize] = 0
+    else
+      out[i.to_usize] = 1
+    end
+    i += 1
+  end
+end
+
+def test_weighted_pick_is_deterministic_per_seed() -> Void
+  fresh()
+  root = osm_mind_bp_add_weighted_pick(&g_bp)
+  a = act(osm_mind_success())
+  b = act(osm_mind_success())
+  t.assert(osm_mind_bp_attach_weighted(&g_bp, root, a, 3.0.to_f32) == 0, "weighted attach slot 0")
+  t.assert(osm_mind_bp_attach_weighted(&g_bp, root, b, 1.0.to_f32) == 1, "weighted attach slot 1")
+  t.assert(osm_mind_bp_attach_weighted(&g_bp, root, b, 0.0.to_f32) == osm_mind_err_arg(), "zero weight rejected")
+  nan = 0.0.to_f32 / 0.0.to_f32
+  t.assert(osm_mind_bp_attach_weighted(&g_bp, root, b, nan) == osm_mind_err_arg(), "NaN weight rejected")
+  t.assert(ready(root) == ok(), "finalizes")
+
+  seq1: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  seq2: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  seq3: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  _ = osm_mind_agent_init(&g_agent, 1, 1234)
+  _ = osm_mind_agent_init(&g_agent2, 2, 1234)
+  run_pick_sequence(&g_agent, a, &seq1[0], 64)
+  run_pick_sequence(&g_agent2, a, &seq2[0], 64)
+  same = true
+  i: U32 = 0
+  while i < 64
+    if seq1[i] != seq2[i] same = false end
+    i += 1
+  end
+  t.assert(same, "same seed -> identical pick sequence")
+
+  _ = osm_mind_agent_init(&g_agent2, 2, 99991)
+  run_pick_sequence(&g_agent2, a, &seq3[0], 64)
+  differs = false
+  i = 0
+  while i < 64
+    if seq1[i] != seq3[i] differs = true end
+    i += 1
+  end
+  t.assert(differs, "different seed -> different pick sequence")
+
+  _ = osm_mind_agent_reset(&g_bp, &g_agent, nil, false)
+  run_pick_sequence(&g_agent, a, &seq3[0], 64)
+  same = true
+  i = 0
+  while i < 64
+    if seq1[i] != seq3[i] same = false end
+    i += 1
+  end
+  t.assert(same, "reset rewinds the random stream to its seed")
+
+  _ = osm_mind_agent_init(&g_agent, 3, 777)
+  g_calls[a] = 0
+  g_calls[b] = 0
+  k: U32 = 0
+  while k < 4000
+    _ = tick(q())
+    k += 1
+  end
+  frac = g_calls[a].to_f64 / 4000.0
+  t.assert(g_calls[a] + g_calls[b] == 4000, "exactly one child per activation")
+  t.assert(frac > 0.70 and frac < 0.80, "3:1 weights give roughly 75% picks")
+end
+
+def test_weighted_pick_keeps_running_choice() -> Void
+  fresh()
+  root = osm_mind_bp_add_weighted_pick(&g_bp)
+  a = act(osm_mind_running())
+  b = act(osm_mind_running())
+  link(root, a)
+  link(root, b)
+  t.assert(ready(root) == ok(), "finalizes")
+  _ = tick(q())
+  first_a = g_calls[a] == 1
+  i: U32 = 0
+  while i < 10
+    _ = tick(q())
+    i += 1
+  end
+  if first_a
+    t.assert(g_calls[a] == 11 and g_calls[b] == 0, "running pick is kept across ticks")
+  else
+    t.assert(g_calls[b] == 11 and g_calls[a] == 0, "running pick is kept across ticks")
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Modifiers
+# ---------------------------------------------------------------------------
+
+def test_invert_and_force_modifiers() -> Void
+  fresh()
+  inv = osm_mind_bp_add_invert(&g_bp)
+  a = act(osm_mind_success())
+  link(inv, a)
+  t.assert(ready(inv) == ok(), "invert finalizes")
+  t.assert(tick(q()) == osm_mind_failure(), "invert success -> failure")
+  g_result[a] = osm_mind_failure()
+  t.assert(tick(q()) == osm_mind_success(), "invert failure -> success")
+  g_result[a] = osm_mind_running()
+  t.assert(tick(q()) == osm_mind_running(), "invert passes running through")
+
+  fresh()
+  fs = osm_mind_bp_add_force_success(&g_bp)
+  b = act(osm_mind_failure())
+  link(fs, b)
+  t.assert(ready(fs) == ok(), "force-success finalizes")
+  t.assert(tick(q()) == osm_mind_success(), "force-success turns failure into success")
+  g_result[b] = osm_mind_running()
+  t.assert(tick(q()) == osm_mind_running(), "force-success passes running through")
+
+  fresh()
+  ff = osm_mind_bp_add_force_failure(&g_bp)
+  c = act(osm_mind_success())
+  link(ff, c)
+  t.assert(ready(ff) == ok(), "force-failure finalizes")
+  t.assert(tick(q()) == osm_mind_failure(), "force-failure turns success into failure")
+end
+
+def test_repeat_n_times() -> Void
+  fresh()
+  rep = osm_mind_bp_add_repeat(&g_bp, 3)
+  a = act(osm_mind_success())
+  link(rep, a)
+  t.assert(ready(rep) == ok(), "repeat finalizes")
+  t.assert(tick(q()) == osm_mind_running(), "iteration 1")
+  t.assert(tick(q()) == osm_mind_running(), "iteration 2")
+  t.assert(tick(q()) == osm_mind_success(), "iteration 3 completes")
+  t.assert(g_calls[a] == 3, "child ran three times")
+  t.assert(tick(q()) == osm_mind_running(), "counter resets on the next activation")
+  g_result[a] = osm_mind_failure()
+  t.assert(tick(q()) == osm_mind_failure(), "child failure fails a counted repeat")
+  t.assert(osm_mind_bp_add_repeat(&g_bp, -2) == osm_mind_err_arg(), "negative repeat rejected")
+end
+
+def test_repeat_until_failure() -> Void
+  fresh()
+  rep = osm_mind_bp_add_repeat(&g_bp, 0)
+  a = act(osm_mind_success())
+  link(rep, a)
+  t.assert(ready(rep) == ok(), "finalizes")
+  i: U32 = 0
+  while i < 4
+    t.assert(tick(q()) == osm_mind_running(), "keeps looping while the child succeeds")
+    i += 1
+  end
+  g_result[a] = osm_mind_failure()
+  t.assert(tick(q()) == osm_mind_success(), "child failure ends the loop with success")
+  t.assert(g_calls[a] == 5, "five iterations")
+end
+
+def test_retry_until_success() -> Void
+  fresh()
+  rt = osm_mind_bp_add_retry(&g_bp, 3)
+  a = act(osm_mind_failure())
+  link(rt, a)
+  t.assert(ready(rt) == ok(), "finalizes")
+  t.assert(tick(q()) == osm_mind_running(), "attempt 1 failed, retrying")
+  t.assert(tick(q()) == osm_mind_running(), "attempt 2 failed, retrying")
+  t.assert(tick(q()) == osm_mind_failure(), "attempt 3 failed, giving up")
+  t.assert(g_calls[a] == 3, "three attempts")
+  t.assert(tick(q()) == osm_mind_running(), "fresh activation retries again")
+  g_result[a] = osm_mind_success()
+  t.assert(tick(q()) == osm_mind_success(), "success on the second attempt")
+  t.assert(osm_mind_bp_add_retry(&g_bp, 0) == osm_mind_err_arg(), "zero attempts rejected")
+end
+
+def test_cooldown_timing_per_agent() -> Void
+  fresh()
+  cd = osm_mind_bp_add_cooldown(&g_bp, 1.0.to_f32)
+  a = act(osm_mind_success())
+  link(cd, a)
+  t.assert(ready(cd) == ok(), "finalizes")
+  _ = osm_mind_agent_init(&g_agent2, 8, 5)
+  t.assert(tick(q()) == osm_mind_success(), "first activation runs the child")
+  t.assert(tick(q()) == osm_mind_failure(), "cooling 0.25")
+  t.assert(tick(q()) == osm_mind_failure(), "cooling 0.50")
+  t.assert(osm_mind_tick(&g_bp, &g_agent2, nil, q()) == osm_mind_success(), "other agent has its own cooldown")
+  t.assert(tick(q()) == osm_mind_failure(), "cooling 0.75")
+  t.assert(g_calls[a] == 2, "child not ticked while cooling (one call per agent)")
+  t.assert(tick(q()) == osm_mind_success(), "available again after 1.0 s")
+  t.assert(g_calls[a] == 3, "child ran again")
+  t.assert(osm_mind_bp_add_cooldown(&g_bp, -1.0.to_f32) == osm_mind_err_arg(), "negative cooldown rejected")
+end
+
+def test_time_limit_aborts_running_child() -> Void
+  fresh()
+  tl = osm_mind_bp_add_time_limit(&g_bp, 1.0.to_f32)
+  a = act_abortable(osm_mind_running())
+  link(tl, a)
+  t.assert(ready(tl) == ok(), "finalizes")
+  i: U32 = 0
+  while i < 4
+    t.assert(tick(q()) == osm_mind_running(), "within the limit")
+    i += 1
+  end
+  t.assert(g_aborts[a] == 0, "no abort within the limit")
+  t.assert(tick(q()) == osm_mind_failure(), "limit exceeded -> failure")
+  t.assert(g_aborts[a] == 1, "running child aborted when the limit expires")
+  t.assert(g_calls[a] == 4, "child not ticked after expiry")
+  t.assert(osm_mind_agent_trace(&g_agent, a) == osm_mind_trace_aborted(), "child traced as aborted")
+  t.assert(tick(q()) == osm_mind_running(), "new activation restarts the timer")
+end
+
+def test_wait_leaf_timing() -> Void
+  fresh()
+  w = osm_mind_bp_add_wait(&g_bp, 0.5.to_f32)
+  t.assert(ready(w) == ok(), "finalizes")
+  t.assert(tick(q()) == osm_mind_running(), "0.25 of 0.5")
+  t.assert(tick(q()) == osm_mind_success(), "0.5 reached")
+  nan = 0.0.to_f32 / 0.0.to_f32
+  t.assert(tick(nan) == osm_mind_running(), "NaN dt counts as zero")
+  t.assert(tick(-5.0.to_f32) == osm_mind_running(), "negative dt counts as zero")
+  t.assert(tick(0.5.to_f32) == osm_mind_success(), "completes after real time passes")
+
+  fresh()
+  w0 = osm_mind_bp_add_wait(&g_bp, 0.0.to_f32)
+  t.assert(ready(w0) == ok(), "zero wait finalizes")
+  t.assert(tick(q()) == osm_mind_success(), "zero wait succeeds immediately")
+  t.assert(osm_mind_bp_add_wait(&g_bp, nan) == osm_mind_err_arg(), "NaN wait rejected")
+end
+
+def test_memory_gate_and_set_memory() -> Void
+  fresh()
+  key = osm_mind_key_id("armed")
+  root = osm_mind_bp_add_in_order(&g_bp)
+  setk = osm_mind_bp_add_set_memory(&g_bp, key, osm_mind_value_i64(5))
+  gate = osm_mind_bp_add_memory_gate(&g_bp, key, osm_mind_cmp_greater(), osm_mind_value_i64(3))
+  a = act(osm_mind_success())
+  link(root, setk)
+  link(root, gate)
+  link(gate, a)
+  t.assert(ready(root) == ok(), "finalizes")
+  t.assert(tick(q()) == osm_mind_success(), "set 5 then gate 5 > 3 passes")
+  v: I64 = 0
+  t.assert(osm_mind_mem_get_i64(&g_agent.memory, key, &v) == ok() and v == 5, "set-memory leaf wrote the value")
+  t.assert(g_calls[a] == 1, "gated child ran")
+
+  fresh()
+  gate2 = osm_mind_bp_add_memory_gate(&g_bp, key, osm_mind_cmp_is_set(), osm_mind_value_none())
+  b = act_abortable(osm_mind_running())
+  link(gate2, b)
+  t.assert(ready(gate2) == ok(), "is-set gate finalizes")
+  t.assert(tick(q()) == osm_mind_failure(), "missing key blocks the child")
+  t.assert(g_calls[b] == 0, "blocked child not ticked")
+  _ = osm_mind_mem_set_bool(&g_agent.memory, key, true)
+  t.assert(tick(q()) == osm_mind_running(), "key set -> child runs")
+  _ = osm_mind_mem_clear(&g_agent.memory, key)
+  t.assert(tick(q()) == osm_mind_failure(), "key cleared -> gate fails")
+  t.assert(g_aborts[b] == 1, "running child aborted when the gate closes")
+
+  fresh()
+  gate3 = osm_mind_bp_add_memory_gate(&g_bp, key, osm_mind_cmp_less(), osm_mind_value_f64(2.5))
+  c = act(osm_mind_success())
+  link(gate3, c)
+  t.assert(ready(gate3) == ok(), "less gate finalizes")
+  _ = osm_mind_mem_set_i64(&g_agent.memory, key, 2)
+  t.assert(tick(q()) == osm_mind_success(), "I64 2 < F64 2.5")
+  _ = osm_mind_mem_clear(&g_agent.memory, key)
+  _ = osm_mind_mem_set_i64(&g_agent.memory, key, 3)
+  t.assert(tick(q()) == osm_mind_failure(), "3 < 2.5 is false")
+
+  fresh()
+  root4 = osm_mind_bp_add_in_order(&g_bp)
+  set_bad = osm_mind_bp_add_set_memory(&g_bp, key, osm_mind_value_bool(true))
+  clr = osm_mind_bp_add_set_memory(&g_bp, key, osm_mind_value_none())
+  link(root4, set_bad)
+  link(root4, clr)
+  t.assert(ready(root4) == ok(), "finalizes")
+  _ = osm_mind_mem_set_i64(&g_agent.memory, key, 9)
+  t.assert(tick(q()) == osm_mind_failure(), "set-memory fails on a type clash")
+  t.assert(osm_mind_mem_has(&g_agent.memory, key), "key untouched after the clash")
+  _ = osm_mind_mem_clear(&g_agent.memory, key)
+  t.assert(tick(q()) == osm_mind_success(), "set then clear succeeds")
+  t.assert(!osm_mind_mem_has(&g_agent.memory, key), "none value cleared the key")
+  t.assert(osm_mind_bp_add_memory_gate(&g_bp, key, 99, osm_mind_value_i64(0)) == osm_mind_err_arg(), "bad comparison op rejected")
+  t.assert(osm_mind_bp_add_memory_gate(&g_bp, 0, osm_mind_cmp_is_set(), osm_mind_value_none()) == osm_mind_err_arg(), "key 0 rejected")
+end
+
+def test_condition_and_action_status_sanitizing() -> Void
+  fresh()
+  root = osm_mind_bp_add_in_order(&g_bp)
+  c = cond(1)
+  a = osm_mind_bp_add_action(&g_bp, &act_bad_status)
+  link(root, c)
+  link(root, a)
+  t.assert(ready(root) == ok(), "finalizes")
+  t.assert(tick(q()) == osm_mind_failure(), "unknown action status treated as failure")
+  t.assert(osm_mind_agent_trace(&g_agent, c) == osm_mind_success(), "condition traced success")
+  g_cond[c] = 0
+  t.assert(tick(q()) == osm_mind_failure(), "false condition fails")
+  t.assert(g_ccalls[c] == 2, "condition evaluated each tick")
+  t.assert(osm_mind_agent_trace(&g_agent, a) == osm_mind_trace_idle(), "skipped node traced idle")
+end
+
+def test_user_pointer_reaches_actions() -> Void
+  fresh()
+  a = osm_mind_bp_add_action(&g_bp, &act_user_bump)
+  t.assert(ready(a) == ok(), "single-leaf blueprint finalizes")
+  counter: I32 = 0
+  up = bitcast[Ptr[Void]](&counter)
+  t.assert(osm_mind_tick(&g_bp, &g_agent, up, q()) == osm_mind_success(), "action sees the user pointer")
+  t.assert(osm_mind_tick(&g_bp, &g_agent, up, q()) == osm_mind_success(), "second tick")
+  t.assert(counter == 2, "user data updated by the action")
+  t.assert(osm_mind_tick(&g_bp, &g_agent, nil, q()) == osm_mind_failure(), "nil user handled by the action")
+end
+
+# ---------------------------------------------------------------------------
+# Interrupts, reset, trace
+# ---------------------------------------------------------------------------
+
+def test_reactive_interrupt_aborts_lower_priority() -> Void
+  fresh()
+  root = osm_mind_bp_add_first_success(&g_bp)
+  high = osm_mind_bp_add_in_order(&g_bp)
+  c = cond(0)
+  ha = act_abortable(osm_mind_running())
+  low = act_abortable(osm_mind_running())
+  link(root, high)
+  link(high, c)
+  link(high, ha)
+  link(root, low)
+  t.assert(osm_mind_bp_set_reactive(&g_bp, root, true) == ok(), "reactive flag set")
+  t.assert(osm_mind_bp_set_reactive(&g_bp, high, true) == ok(), "reactive flag set on high sequence")
+  t.assert(osm_mind_bp_set_reactive(&g_bp, low, true) == osm_mind_err_arg(), "reactive only on in-order / first-success")
+  t.assert(ready(root) == ok(), "finalizes")
+  t.assert(tick(q()) == osm_mind_running(), "low-priority branch runs")
+  t.assert(tick(q()) == osm_mind_running(), "still running")
+  t.assert(g_calls[low] == 2 and g_ccalls[c] == 2, "condition re-checked each tick")
+  g_cond[c] = 1
+  t.assert(tick(q()) == osm_mind_running(), "high-priority branch takes over")
+  t.assert(g_aborts[low] == 1, "interrupted leaf got its abort notification")
+  t.assert(g_calls[ha] == 1, "high-priority action started")
+  t.assert(osm_mind_agent_trace(&g_agent, low) == osm_mind_trace_aborted(), "interrupted leaf traced aborted")
+  t.assert(osm_mind_agent_trace(&g_agent, ha) == osm_mind_running(), "new leaf traced running")
+  g_cond[c] = 0
+  t.assert(tick(q()) == osm_mind_running(), "falls back to the low branch")
+  t.assert(g_aborts[ha] == 1, "high action aborted when its condition drops")
+  t.assert(g_calls[low] == 3, "low branch restarted")
+end
+
+def test_non_reactive_does_not_preempt() -> Void
+  fresh()
+  root = osm_mind_bp_add_first_success(&g_bp)
+  c = cond(0)
+  low = act_abortable(osm_mind_running())
+  link(root, c)
+  link(root, low)
+  t.assert(ready(root) == ok(), "finalizes")
+  _ = tick(q())
+  g_cond[c] = 1
+  _ = tick(q())
+  t.assert(g_ccalls[c] == 1, "resuming node skips earlier children")
+  t.assert(g_aborts[low] == 0 and g_calls[low] == 2, "running child keeps running")
+end
+
+def test_agent_reset_aborts_and_clears() -> Void
+  fresh()
+  root = osm_mind_bp_add_in_order(&g_bp)
+  a = act_abortable(osm_mind_running())
+  link(root, a)
+  t.assert(ready(root) == ok(), "finalizes")
+  key = osm_mind_key_id("hp")
+  _ = osm_mind_mem_set_i64(&g_agent.memory, key, 10)
+  _ = tick(q())
+  t.assert(osm_mind_agent_is_running(&g_agent, a), "leaf running before reset")
+  t.assert(osm_mind_agent_reset(&g_bp, &g_agent, nil, false) == ok(), "reset ok")
+  t.assert(g_aborts[a] == 1, "reset aborts running leaves exactly once")
+  t.assert(!osm_mind_agent_is_running(&g_agent, a), "leaf closed")
+  t.assert(osm_mind_agent_trace(&g_agent, a) == osm_mind_trace_idle(), "trace cleared")
+  t.assert(osm_mind_agent_time(&g_agent) == 0.0, "clock cleared")
+  t.assert(osm_mind_mem_has(&g_agent.memory, key), "memory kept when not requested")
+  t.assert(osm_mind_agent_reset(&g_bp, &g_agent, nil, true) == ok(), "reset with memory wipe")
+  t.assert(!osm_mind_mem_has(&g_agent.memory, key), "memory wiped")
+  t.assert(g_aborts[a] == 1, "no abort when nothing is running")
+  t.assert(osm_mind_agent_reset(nil, &g_agent, nil, false) == ok(), "reset without blueprint clears silently")
+  t.assert(osm_mind_agent_reset(&g_bp, nil, nil, false) == osm_mind_err_null(), "nil agent rejected")
+end
+
+def test_debug_trace_reports_last_tick() -> Void
+  fresh()
+  root = osm_mind_bp_add_first_success(&g_bp)
+  a = act(osm_mind_failure())
+  b = act(osm_mind_running())
+  c = act(osm_mind_success())
+  link(root, a)
+  link(root, b)
+  link(root, c)
+  t.assert(ready(root) == ok(), "finalizes")
+  _ = tick(q())
+  buf: StaticArray[U8, 8] = StaticArray[U8, 8].zero()
+  t.assert(osm_mind_agent_copy_trace(&g_agent, &buf[0], 8) == 8, "copied 8 trace bytes")
+  t.assert(buf[root.to_u32] == 3 and buf[a.to_u32] == 2 and buf[b.to_u32] == 3 and buf[c.to_u32] == 0, "trace: running / failure / running / idle")
+  t.assert(osm_mind_agent_trace(&g_agent, 999) == osm_mind_err_range(), "trace id out of range")
+  t.assert(osm_mind_agent_trace(nil, 0) == osm_mind_err_null(), "trace nil agent")
+  t.assert(osm_mind_agent_copy_trace(&g_agent, nil, 8) == osm_mind_err_null(), "copy trace nil buffer")
+end
+
+# ---------------------------------------------------------------------------
+# Blueprint validation and capacity
+# ---------------------------------------------------------------------------
+
+def test_blueprint_rejects_cycles() -> Void
+  fresh()
+  a = osm_mind_bp_add_in_order(&g_bp)
+  b = osm_mind_bp_add_first_success(&g_bp)
+  c = act(osm_mind_success())
+  link(a, b)
+  link(b, c)
+  t.assert(osm_mind_bp_attach(&g_bp, b, a) >= 0, "back edge accepted by the builder")
+  t.assert(ready(a) == osm_mind_err_cycle(), "cycle detected at finalize")
+  t.assert(osm_mind_bp_error_node(&g_bp) == a, "error names the node closing the cycle")
+  t.assert(osm_mind_bp_last_error(&g_bp) == osm_mind_err_cycle(), "last error recorded")
+  t.assert(!osm_mind_bp_is_valid(&g_bp), "blueprint not valid")
+  t.assert(tick(q()) == osm_mind_err_not_ready(), "invalid blueprint cannot tick")
+  t.assert(osm_mind_bp_attach(&g_bp, a, a) == osm_mind_err_cycle(), "self attach rejected")
+
+  fresh()
+  x = osm_mind_bp_add_invert(&g_bp)
+  y = osm_mind_bp_add_invert(&g_bp)
+  z = osm_mind_bp_add_in_order(&g_bp)
+  w = act(osm_mind_success())
+  link(z, x)
+  link(z, w)
+  link(x, y)
+  link(y, x)
+  t.assert(ready(z) == osm_mind_err_cycle(), "cycle below the root detected")
+end
+
+def test_blueprint_child_count_and_shape_errors() -> Void
+  fresh()
+  root = osm_mind_bp_add_in_order(&g_bp)
+  empty = osm_mind_bp_add_first_success(&g_bp)
+  link(root, empty)
+  t.assert(ready(root) == osm_mind_err_child_count(), "composite without children rejected")
+  t.assert(osm_mind_bp_error_node(&g_bp) == empty, "error names the empty composite")
+
+  fresh()
+  inv = osm_mind_bp_add_invert(&g_bp)
+  a = act(osm_mind_success())
+  b = act(osm_mind_success())
+  link(inv, a)
+  link(inv, b)
+  t.assert(ready(inv) == osm_mind_err_child_count(), "modifier with two children rejected")
+  t.assert(osm_mind_bp_error_node(&g_bp) == inv, "error names the modifier")
+
+  fresh()
+  inv2 = osm_mind_bp_add_invert(&g_bp)
+  t.assert(ready(inv2) == osm_mind_err_child_count(), "modifier without a child rejected")
+
+  fresh()
+  leaf = act(osm_mind_success())
+  other = act(osm_mind_success())
+  t.assert(osm_mind_bp_attach(&g_bp, leaf, other) == osm_mind_err_leaf(), "leaves cannot take children")
+
+  fresh()
+  r = osm_mind_bp_add_in_order(&g_bp)
+  p1 = osm_mind_bp_add_invert(&g_bp)
+  p2 = osm_mind_bp_add_invert(&g_bp)
+  shared = act(osm_mind_success())
+  link(r, p1)
+  link(r, p2)
+  link(p1, shared)
+  link(p2, shared)
+  t.assert(ready(r) == osm_mind_err_shared(), "node with two parents rejected")
+  t.assert(osm_mind_bp_error_node(&g_bp) == shared, "error names the shared node")
+
+  fresh()
+  r2 = osm_mind_bp_add_in_order(&g_bp)
+  link(r2, act(osm_mind_success()))
+  orphan = act(osm_mind_success())
+  t.assert(ready(r2) == osm_mind_err_unreachable(), "unreachable node rejected")
+  t.assert(osm_mind_bp_error_node(&g_bp) == orphan, "error names the orphan")
+
+  fresh()
+  t.assert(osm_mind_bp_finalize(&g_bp) == osm_mind_err_no_root(), "empty blueprint has no root")
+  _ = act(osm_mind_success())
+  t.assert(osm_mind_bp_finalize(&g_bp) == osm_mind_err_no_root(), "root must be set")
+  t.assert(osm_mind_bp_set_root(&g_bp, 5) == osm_mind_err_range(), "root out of range")
+
+  fresh()
+  top = osm_mind_bp_add_invert(&g_bp)
+  prev = top
+  i: U32 = 0
+  while i < 31
+    nx = osm_mind_bp_add_invert(&g_bp)
+    link(prev, nx)
+    prev = nx
+    i += 1
+  end
+  link(prev, act(osm_mind_success()))
+  t.assert(ready(top) == osm_mind_err_depth(), "33 levels exceed the depth limit")
+  fresh()
+  top2 = osm_mind_bp_add_invert(&g_bp)
+  prev2 = top2
+  i = 0
+  while i < 30
+    nx2 = osm_mind_bp_add_invert(&g_bp)
+    link(prev2, nx2)
+    prev2 = nx2
+    i += 1
+  end
+  link(prev2, act(osm_mind_success()))
+  t.assert(ready(top2) == ok(), "32 levels allowed")
+  t.assert(tick(q()) == osm_mind_failure(), "32 levels tick (31 inverts = odd -> failure)")
+end
+
+def test_builder_edits_invalidate_blueprint() -> Void
+  fresh()
+  root = osm_mind_bp_add_in_order(&g_bp)
+  link(root, act(osm_mind_success()))
+  t.assert(ready(root) == ok(), "finalizes")
+  t.assert(tick(q()) == osm_mind_success(), "ticks")
+  _ = act(osm_mind_success())
+  t.assert(!osm_mind_bp_is_valid(&g_bp), "adding a node invalidates")
+  t.assert(tick(q()) == osm_mind_err_not_ready(), "must re-finalize")
+  link(root, 2)
+  t.assert(osm_mind_bp_finalize(&g_bp) == ok(), "re-finalized")
+  t.assert(tick(q()) == osm_mind_success(), "agent rebinds to the new generation")
+end
+
+def test_blueprint_capacity_limits() -> Void
+  fresh()
+  root = osm_mind_bp_add_in_order(&g_bp)
+  i: U32 = 0
+  while i < 8
+    t.assert(osm_mind_bp_attach(&g_bp, root, act(osm_mind_success())) == i.to_i32, "child slot")
+    i += 1
+  end
+  t.assert(osm_mind_bp_attach(&g_bp, root, act(osm_mind_success())) == osm_mind_err_full(), "ninth child rejected")
+
+  fresh()
+  i = 0
+  while i < osm_mind_max_nodes()
+    _ = osm_mind_bp_add_wait(&g_bp, 0.0.to_f32)
+    i += 1
+  end
+  t.assert(g_bp.node_count == 256, "256 nodes stored")
+  t.assert(osm_mind_bp_add_wait(&g_bp, 0.0.to_f32) == osm_mind_err_full(), "257th node rejected")
+  t.assert(osm_mind_bp_attach(&g_bp, 0, 300) == osm_mind_err_range(), "child id out of range")
+  t.assert(osm_mind_bp_attach(&g_bp, -1, 1) == osm_mind_err_range(), "negative parent")
+end
+
+def test_wide_tree_with_256_nodes() -> Void
+  fresh()
+  root = osm_mind_bp_add_in_order(&g_bp)
+  # 8 in-order groups x up to 8 leaves, nested under 4 more levels of groups.
+  level1: StaticArray[I32, 8] = StaticArray[I32, 8].zero()
+  i: U32 = 0
+  while i < 8
+    level1[i] = osm_mind_bp_add_in_order(&g_bp)
+    link(root, level1[i])
+    i += 1
+  end
+  total: U32 = 9
+  i = 0
+  while i < 8
+    j: U32 = 0
+    while j < 8
+      g = osm_mind_bp_add_in_order(&g_bp)
+      link(level1[i], g)
+      total += 1
+      k: U32 = 0
+      while k < 3
+        link(g, act(osm_mind_success()))
+        total += 1
+        k += 1
+      end
+      j += 1
+    end
+    i += 1
+  end
+  # 9 + 64 + 192 = 265 would exceed; the builder stops at 256 so finalize
+  # sees composites without enough leaves only if adds failed.
+  t.assert(g_bp.node_count == 256, "blueprint filled to capacity")
+  t.assert(total > 256, "more adds were attempted than fit")
+end
+
+# ---------------------------------------------------------------------------
+# Many agents
+# ---------------------------------------------------------------------------
+
+def test_many_agents_share_one_blueprint() -> Void
+  fresh()
+  g_key_n = osm_mind_key_id("n")
+  g_key_target = osm_mind_key_id("target")
+  root = osm_mind_bp_add_action(&g_bp, &act_counter)
+  t.assert(ready(root) == ok(), "finalizes")
+  i: U32 = 0
+  while i < 64
+    _ = osm_mind_agent_init(&g_crowd[i], i, i.to_u64)
+    _ = osm_mind_mem_set_i64(&g_crowd[i].memory, g_key_target, (i % 5 + 1).to_i64)
+    i += 1
+  end
+  done_at: StaticArray[I32, 64] = StaticArray[I32, 64].zero()
+  step: I32 = 1
+  while step <= 5
+    t.assert(osm_mind_tick_many(&g_bp, &g_crowd[0], 64, nil, q()) == 64, "ticked 64 agents")
+    i = 0
+    while i < 64
+      if done_at[i] == 0 and g_crowd[i].last_status == osm_mind_success()
+        done_at[i] = step
+      end
+      i += 1
+    end
+    step += 1
+  end
+  all_ok = true
+  i = 0
+  while i < 64
+    if done_at[i] != (i % 5 + 1).to_i32 all_ok = false end
+    n: I64 = 0
+    _ = osm_mind_mem_get_i64(&g_crowd[i].memory, g_key_n, &n)
+    if n != 5 all_ok = false end
+    if g_crowd[i].tick_count != 5 all_ok = false end
+    i += 1
+  end
+  t.assert(all_ok, "each agent progressed independently on the shared blueprint")
+  t.assert(osm_mind_tick_many(&g_bp, nil, 3, nil, q()) == osm_mind_err_null(), "nil agent array rejected")
+end
+
+def test_agent_rebinds_between_blueprints() -> Void
+  fresh()
+  r1 = osm_mind_bp_add_wait(&g_bp, 10.0.to_f32)
+  t.assert(ready(r1) == ok(), "first blueprint")
+  _ = osm_mind_bp_init(&g_bp2)
+  r2 = osm_mind_bp_add_wait(&g_bp2, 0.5.to_f32)
+  _ = osm_mind_bp_set_root(&g_bp2, r2)
+  t.assert(osm_mind_bp_finalize(&g_bp2) == ok(), "second blueprint")
+  t.assert(tick(q()) == osm_mind_running(), "long wait on first blueprint")
+  t.assert(osm_mind_tick(&g_bp2, &g_agent, nil, q()) == osm_mind_running(), "switching starts a clean record")
+  t.assert(osm_mind_tick(&g_bp2, &g_agent, nil, q()) == osm_mind_success(), "second blueprint completes its own wait")
+end
+
+# ---------------------------------------------------------------------------
+# Memory board
+# ---------------------------------------------------------------------------
+
+def test_memory_typed_values_and_type_checks() -> Void
+  _ = osm_mind_mem_init(&g_mem)
+  ki = osm_mind_key_id("ammo")
+  kf = osm_mind_key_id("range")
+  kb = osm_mind_key_id("alert")
+  kv = osm_mind_key_id("last_seen")
+  ke = osm_mind_key_id("target")
+  t.assert(ki != 0 and ki != kf and kf != kb and kb != kv and kv != ke, "distinct key ids")
+  t.assert(osm_mind_key_id("ammo") == ki, "key ids are stable")
+  t.assert(osm_mind_key_id("") == 0, "empty name has no key")
+  t.assert(osm_mind_key_id(nil) == 0, "nil name has no key")
+  t.assert(osm_mind_mem_set_i64(&g_mem, ki, -42) == ok(), "set i64")
+  t.assert(osm_mind_mem_set_f64(&g_mem, kf, 12.5) == ok(), "set f64")
+  t.assert(osm_mind_mem_set_bool(&g_mem, kb, true) == ok(), "set bool")
+  t.assert(osm_mind_mem_set_vec3(&g_mem, kv, v3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32)) == ok(), "set vec3")
+  t.assert(osm_mind_mem_set_entity(&g_mem, ke, 0xDEADBEEF00000001) == ok(), "set entity")
+  t.assert(osm_mind_mem_count(&g_mem) == 5, "five entries")
+
+  iv: I64 = 0
+  fv: F64 = 0.0
+  bv = false
+  vv = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  ev: U64 = 0
+  t.assert(osm_mind_mem_get_i64(&g_mem, ki, &iv) == ok() and iv == -42, "get i64")
+  t.assert(osm_mind_mem_get_f64(&g_mem, kf, &fv) == ok() and fv == 12.5, "get f64")
+  t.assert(osm_mind_mem_get_bool(&g_mem, kb, &bv) == ok() and bv, "get bool")
+  t.assert(osm_mind_mem_get_vec3(&g_mem, kv, &vv) == ok() and vv.y == 2.0.to_f32, "get vec3")
+  t.assert(osm_mind_mem_get_entity(&g_mem, ke, &ev) == ok() and ev == 0xDEADBEEF00000001, "get entity")
+
+  t.assert(osm_mind_mem_get_f64(&g_mem, ki, &fv) == osm_mind_err_type(), "wrong getter type rejected")
+  t.assert(osm_mind_mem_set_bool(&g_mem, ki, false) == osm_mind_err_type(), "retyping a key rejected")
+  t.assert(osm_mind_mem_type_of(&g_mem, kv) == osm_mind_type_vec3(), "type_of vec3")
+  t.assert(osm_mind_mem_type_of(&g_mem, 12345) == osm_mind_type_none(), "type_of missing")
+  t.assert(osm_mind_mem_get_i64(&g_mem, 12345, &iv) == osm_mind_err_missing(), "missing key")
+  t.assert(osm_mind_mem_get_i64(&g_mem, ki, nil) == osm_mind_err_null(), "nil out pointer")
+  t.assert(osm_mind_mem_set_i64(nil, ki, 1) == osm_mind_err_null(), "nil board")
+  t.assert(osm_mind_mem_set_i64(&g_mem, 0, 1) == osm_mind_err_arg(), "key 0 rejected")
+  nan = 0.0 / 0.0
+  t.assert(osm_mind_mem_set_f64(&g_mem, kf, nan) == osm_mind_err_arg(), "NaN F64 rejected")
+  inf = 1.0.to_f32 / 0.0.to_f32
+  t.assert(osm_mind_mem_set_vec3(&g_mem, kv, v3(inf, 0.0.to_f32, 0.0.to_f32)) == osm_mind_err_arg(), "infinite Vec3 rejected")
+  t.assert(osm_mind_mem_get_f64(&g_mem, kf, &fv) == ok() and fv == 12.5, "rejected write left the value intact")
+
+  t.assert(osm_mind_mem_clear(&g_mem, kb) == ok(), "clear")
+  t.assert(!osm_mind_mem_has(&g_mem, kb), "cleared key gone")
+  t.assert(osm_mind_mem_clear(&g_mem, kb) == osm_mind_err_missing(), "double clear reports missing")
+  t.assert(osm_mind_mem_set_i64(&g_mem, kb, 3) == ok(), "cleared key can take a new type")
+  t.assert(osm_mind_mem_get_entity(&g_mem, ke, &ev) == ok() and ev == 0xDEADBEEF00000001, "swap-remove kept other entries")
+end
+
+def test_memory_named_access_and_capacity() -> Void
+  _ = osm_mind_mem_init(&g_mem)
+  t.assert(osm_mind_mem_put_named(&g_mem, "speed", osm_mind_value_f64(3.5)) == ok(), "named put")
+  out = OsmMindValue.zero()
+  t.assert(osm_mind_mem_fetch_named(&g_mem, "speed", &out) == ok(), "named fetch")
+  t.assert(out.vtype.to_i32 == osm_mind_type_f64(), "named fetch type")
+  t.assert(osm_mind_mem_has_named(&g_mem, "speed"), "named has")
+  t.assert(osm_mind_mem_has(&g_mem, osm_mind_key_id("speed")), "named and id access agree")
+  name: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+  t.assert(osm_mind_mem_name_of(&g_mem, osm_mind_key_id("speed"), &name[0], 32) == 5, "recorded name length")
+  t.assert(name[0] == 's' and name[4] == 'd' and name[5] == 0, "recorded name bytes")
+  t.assert(osm_mind_mem_put_named(&g_mem, "a_very_long_key_name_beyond", osm_mind_value_i64(1)) == ok(), "long names truncate")
+  t.assert(osm_mind_mem_name_of(&g_mem, osm_mind_key_id("a_very_long_key_name_beyond"), &name[0], 32) == 16, "16 significant bytes")
+  t.assert(osm_mind_mem_clear_named(&g_mem, "speed") == ok(), "named clear")
+  t.assert(osm_mind_mem_put_named(&g_mem, nil, osm_mind_value_i64(1)) == osm_mind_err_null(), "nil name")
+  t.assert(osm_mind_mem_put(&g_mem, 77, osm_mind_value_none()) == osm_mind_err_arg(), "none value cannot be stored")
+
+  _ = osm_mind_mem_init(&g_mem)
+  i: U32 = 0
+  while i < 32
+    _ = osm_mind_mem_set_i64(&g_mem, 1000 + i, i.to_i64)
+    i += 1
+  end
+  t.assert(osm_mind_mem_count(&g_mem) == osm_mind_max_memory(), "board holds 32 entries")
+  t.assert(osm_mind_mem_set_i64(&g_mem, 5000, 1) == osm_mind_err_full(), "33rd entry rejected")
+  t.assert(osm_mind_mem_set_i64(&g_mem, 1003, 99) == ok(), "existing key still writable when full")
+end
+
+def test_value_comparisons() -> Void
+  a = osm_mind_value_i64(4)
+  b = osm_mind_value_f64(4.0)
+  t.assert(osm_mind_value_compare(a, osm_mind_cmp_equals(), b), "I64 4 == F64 4.0")
+  t.assert(osm_mind_value_compare(osm_mind_value_i64(-3), osm_mind_cmp_less(), a), "-3 < 4")
+  t.assert(osm_mind_value_compare(osm_mind_value_f64(4.5), osm_mind_cmp_greater(), a), "4.5 > 4")
+  t.assert(!osm_mind_value_compare(osm_mind_value_bool(true), osm_mind_cmp_less(), osm_mind_value_bool(false)), "bools have no ordering")
+  t.assert(osm_mind_value_compare(osm_mind_value_bool(true), osm_mind_cmp_equals(), osm_mind_value_bool(true)), "bool equality")
+  t.assert(!osm_mind_value_compare(osm_mind_value_bool(true), osm_mind_cmp_equals(), osm_mind_value_i64(1)), "bool vs int not equal")
+  p = osm_mind_value_vec3(v3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32))
+  t.assert(osm_mind_value_compare(p, osm_mind_cmp_equals(), osm_mind_value_vec3(v3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32))), "vec3 equality")
+  t.assert(!osm_mind_value_compare(p, osm_mind_cmp_equals(), osm_mind_value_vec3(v3(1.0.to_f32, 2.0.to_f32, 3.5.to_f32))), "vec3 inequality")
+  t.assert(osm_mind_value_compare(osm_mind_value_entity(9), osm_mind_cmp_equals(), osm_mind_value_entity(9)), "entity equality")
+  _ = osm_mind_mem_init(&g_mem)
+  t.assert(osm_mind_mem_test(&g_mem, 55, osm_mind_cmp_not_set(), osm_mind_value_none()), "not-set on missing key")
+  t.assert(!osm_mind_mem_test(&g_mem, 55, osm_mind_cmp_equals(), osm_mind_value_i64(0)), "missing key never equals")
+  t.assert(!osm_mind_mem_test(nil, 55, osm_mind_cmp_not_set(), osm_mind_value_none()), "nil board tests false")
+end
+
+# ---------------------------------------------------------------------------
+# Invalid input
+# ---------------------------------------------------------------------------
+
+def test_mind_nil_and_invalid_inputs() -> Void
+  fresh()
+  t.assert(osm_mind_bp_init(nil) == osm_mind_err_null(), "init nil")
+  t.assert(osm_mind_bp_add_in_order(nil) == osm_mind_err_null(), "add nil")
+  t.assert(osm_mind_bp_add_action(nil, &act_table) == osm_mind_err_null(), "add action nil")
+  t.assert(osm_mind_bp_attach(nil, 0, 1) == osm_mind_err_null(), "attach nil")
+  t.assert(osm_mind_bp_finalize(nil) == osm_mind_err_null(), "finalize nil")
+  t.assert(osm_mind_tick(nil, &g_agent, nil, q()) == osm_mind_err_null(), "tick nil blueprint")
+  t.assert(osm_mind_tick(&g_bp, nil, nil, q()) == osm_mind_err_null(), "tick nil agent")
+  t.assert(osm_mind_tick(&g_bp, &g_agent, nil, q()) == osm_mind_err_not_ready(), "tick before finalize")
+  t.assert(osm_mind_agent_init(nil, 0, 0) == osm_mind_err_null(), "agent init nil")
+  t.assert(osm_mind_bp_set_abort(&g_bp, 0, &abort_table) == osm_mind_err_range(), "abort on missing node")
+  w = osm_mind_bp_add_wait(&g_bp, 1.0.to_f32)
+  t.assert(osm_mind_bp_set_abort(&g_bp, w, &abort_table) == osm_mind_err_arg(), "abort only on actions")
+  t.assert(osm_mind_bp_add_time_limit(&g_bp, 1.0.to_f32 / 0.0.to_f32) == osm_mind_err_arg(), "infinite time limit rejected")
+  t.assert(osm_mind_agent_memory(nil) == nil, "memory of nil agent")
+  t.assert(osm_mind_agent_memory(&g_agent) != nil, "memory of agent")
+  t.assert(osm_mind_agent_next_random(nil) == 0, "random of nil agent")
+end
+
+# ---------------------------------------------------------------------------
+# Moods
+# ---------------------------------------------------------------------------
+
+# States: 0 A, 1 A1 (under A), 2 A1a (under A1), 3 A1b (under A1), 4 A2
+# (under A), 5 B, 6 B1 (under B).
+def build_mood_tree() -> Void
+  reset_tables()
+  _ = osm_mood_init(&g_mm)
+  sa = osm_mood_add_state(&g_mm, -1)
+  sa1 = osm_mood_add_state(&g_mm, sa)
+  _ = osm_mood_add_state(&g_mm, sa1)
+  _ = osm_mood_add_state(&g_mm, sa1)
+  _ = osm_mood_add_state(&g_mm, sa)
+  sb = osm_mood_add_state(&g_mm, -1)
+  _ = osm_mood_add_state(&g_mm, sb)
+  i: I32 = 0
+  while i < 7
+    _ = osm_mood_set_on_enter(&g_mm, i, &mood_enter)
+    _ = osm_mood_set_on_exit(&g_mm, i, &mood_exit)
+    _ = osm_mood_set_on_tick(&g_mm, i, &mood_tick)
+    i += 1
+  end
+  _ = osm_mood_set_initial(&g_mm, sa)
+  _ = osm_mood_agent_init(&g_ma, 3, 11)
+end
+
+def log_is(expect: Ptr[I32], n: U32) -> Bool
+  if g_log_n != n return false end
+  i: U32 = 0
+  while i < n
+    if g_log[i] != expect[i.to_usize] return false end
+    i += 1
+  end
+  true
+end
+
+def clear_log() -> Void
+  g_log_n = 0
+end
+
+def test_mood_enter_exit_order_across_hierarchy() -> Void
+  build_mood_tree()
+  t.assert(osm_mood_finalize(&g_mm) == ok(), "mood tree finalizes")
+  t.assert(osm_mood_agent_start(&g_mm, &g_ma, nil) == ok(), "start")
+  e1: StaticArray[I32, 3] = [100, 101, 102]
+  t.assert(log_is(&e1[0], 3), "start enters A, A1, A1a top-down (default children)")
+  t.assert(osm_mood_current(&g_ma) == 2, "leaf is A1a")
+  t.assert(osm_mood_is_active(&g_ma, 0) and osm_mood_is_active(&g_ma, 1), "ancestors active")
+
+  clear_log()
+  t.assert(osm_mood_change(&g_mm, &g_ma, nil, 6) == ok(), "change to B1")
+  e2: StaticArray[I32, 5] = [202, 201, 200, 105, 106]
+  t.assert(log_is(&e2[0], 5), "exits A1a, A1, A then enters B, B1")
+  t.assert(osm_mood_current(&g_ma) == 6 and !osm_mood_is_active(&g_ma, 0), "now in B1")
+
+  clear_log()
+  _ = osm_mood_change(&g_mm, &g_ma, nil, 3)
+  e3: StaticArray[I32, 5] = [206, 205, 100, 101, 103]
+  t.assert(log_is(&e3[0], 5), "into a nested sibling: exits B1, B; enters A, A1, A1b")
+
+  clear_log()
+  _ = osm_mood_change(&g_mm, &g_ma, nil, 2)
+  e4: StaticArray[I32, 2] = [203, 102]
+  t.assert(log_is(&e4[0], 2), "sibling change only exits/enters below the common parent")
+
+  clear_log()
+  _ = osm_mood_change(&g_mm, &g_ma, nil, 4)
+  e5: StaticArray[I32, 3] = [202, 201, 104]
+  t.assert(log_is(&e5[0], 3), "change to A2 exits A1a, A1 and keeps A")
+
+  clear_log()
+  _ = osm_mood_change(&g_mm, &g_ma, nil, 0)
+  e6: StaticArray[I32, 5] = [204, 200, 100, 101, 102]
+  t.assert(log_is(&e6[0], 5), "changing to an active ancestor re-enters it through defaults")
+
+  chain: StaticArray[I32, 8] = StaticArray[I32, 8].zero()
+  t.assert(osm_mood_active_chain(&g_ma, &chain[0], 8) == 3, "chain length 3")
+  t.assert(chain[0] == 0 and chain[1] == 1 and chain[2] == 2, "chain outermost first")
+
+  clear_log()
+  t.assert(osm_mood_agent_stop(&g_mm, &g_ma, nil) == ok(), "stop")
+  e7: StaticArray[I32, 3] = [202, 201, 200]
+  t.assert(log_is(&e7[0], 3), "stop exits leaf to root")
+  t.assert(osm_mood_current(&g_ma) == -1, "no current state after stop")
+end
+
+def test_mood_tick_hooks_run_root_to_leaf() -> Void
+  build_mood_tree()
+  _ = osm_mood_finalize(&g_mm)
+  _ = osm_mood_agent_start(&g_mm, &g_ma, nil)
+  t.assert(osm_mood_tick(&g_mm, &g_ma, nil, q()) == 0, "no shift")
+  t.assert(g_mood_ticks[0] == 1 and g_mood_ticks[1] == 1 and g_mood_ticks[2] == 1, "every active state ticked")
+  t.assert(g_mood_ticks[3] == 0 and g_mood_ticks[5] == 0, "inactive states not ticked")
+end
+
+def test_mood_guard_priority_and_order() -> Void
+  build_mood_tree()
+  hi = osm_mood_add_guard_shift(&g_mm, 2, 4, 5, &guard_a)
+  lo = osm_mood_add_guard_shift(&g_mm, 2, 6, 1, &guard_b)
+  t.assert(hi == 0 and lo == 1, "shift indices")
+  t.assert(osm_mood_finalize(&g_mm) == ok(), "finalizes")
+  _ = osm_mood_agent_start(&g_mm, &g_ma, nil)
+  t.assert(osm_mood_tick(&g_mm, &g_ma, nil, q()) == 1, "shift taken")
+  t.assert(osm_mood_current(&g_ma) == 4, "higher priority wins")
+  t.assert(g_guard_b_calls == 0, "lower-priority guard not evaluated once a better rule passed")
+
+  build_mood_tree()
+  _ = osm_mood_add_guard_shift(&g_mm, 2, 6, 1, &guard_b)
+  _ = osm_mood_add_guard_shift(&g_mm, 2, 4, 5, &guard_a)
+  _ = osm_mood_finalize(&g_mm)
+  _ = osm_mood_agent_start(&g_mm, &g_ma, nil)
+  _ = osm_mood_tick(&g_mm, &g_ma, nil, q())
+  t.assert(osm_mood_current(&g_ma) == 4, "priority beats insertion order")
+  t.assert(g_guard_b_calls == 1 and g_guard_a_calls == 1, "both guards evaluated when the better rule is later")
+
+  build_mood_tree()
+  _ = osm_mood_add_guard_shift(&g_mm, 0, 6, 3, &guard_a)
+  _ = osm_mood_add_guard_shift(&g_mm, 2, 4, 3, &guard_b)
+  _ = osm_mood_finalize(&g_mm)
+  _ = osm_mood_agent_start(&g_mm, &g_ma, nil)
+  _ = osm_mood_tick(&g_mm, &g_ma, nil, q())
+  t.assert(osm_mood_current(&g_ma) == 6, "equal priority: first inserted wins; ancestor rules apply to descendants")
+
+  build_mood_tree()
+  key = osm_mind_key_id("fear")
+  _ = osm_mood_add_memory_shift(&g_mm, -1, 5, 2, key, osm_mind_cmp_greater(), osm_mind_value_f64(0.5))
+  _ = osm_mood_add_guard_shift(&g_mm, 2, 3, 1, &guard_flag)
+  t.assert(osm_mood_finalize(&g_mm) == ok(), "finalizes")
+  _ = osm_mood_agent_start(&g_mm, &g_ma, nil)
+  t.assert(osm_mood_tick(&g_mm, &g_ma, nil, q()) == 0, "nothing passes")
+  g_flag = 1
+  t.assert(osm_mood_tick(&g_mm, &g_ma, nil, q()) == 1, "guard shift")
+  t.assert(osm_mood_current(&g_ma) == 3, "moved to A1b")
+  mem = osm_mood_agent_memory(&g_ma)
+  _ = osm_mind_mem_set_f64(mem, key, 0.9)
+  t.assert(osm_mood_tick(&g_mm, &g_ma, nil, q()) == 1, "memory shift from any state")
+  t.assert(osm_mood_current(&g_ma) == 6, "B entered through its default child")
+  t.assert(osm_mood_tick(&g_mm, &g_ma, nil, q()) == 0, "any-state rule does not refire into an active state")
+end
+
+def test_mood_default_child_and_validation() -> Void
+  build_mood_tree()
+  t.assert(osm_mood_set_default(&g_mm, 1, 3) == ok(), "default override")
+  t.assert(osm_mood_set_default(&g_mm, 1, 4) == osm_mind_err_arg(), "default must be a direct child")
+  t.assert(osm_mood_finalize(&g_mm) == ok(), "finalizes")
+  _ = osm_mood_agent_start(&g_mm, &g_ma, nil)
+  t.assert(osm_mood_current(&g_ma) == 3, "start follows the overridden default")
+  _ = osm_mood_change(&g_mm, &g_ma, nil, 5)
+  t.assert(osm_mood_current(&g_ma) == 6, "auto default is the first child")
+
+  build_mood_tree()
+  g_mm.states[1].default_child = 4
+  t.assert(osm_mood_finalize(&g_mm) == osm_mood_err_default(), "default that is not a child rejected")
+  t.assert(osm_mood_error_index(&g_mm) == 1, "error names the composite")
+
+  build_mood_tree()
+  g_mm.states[0].parent = 2
+  t.assert(osm_mood_finalize(&g_mm) == osm_mind_err_cycle(), "parent cycle rejected")
+
+  build_mood_tree()
+  g_mm.initial = -1
+  t.assert(osm_mood_finalize(&g_mm) == osm_mind_err_no_root(), "missing initial rejected")
+
+  build_mood_tree()
+  _ = osm_mood_add_guard_shift(&g_mm, 0, 5, 1, &guard_a)
+  g_mm.shifts[0].to = 40
+  t.assert(osm_mood_finalize(&g_mm) == osm_mood_err_bad_shift(), "bad shift target rejected")
+  t.assert(osm_mood_error_index(&g_mm) == 0, "error names the shift")
+
+  build_mood_tree()
+  _ = osm_mind_bp_init(&g_bp2)
+  _ = osm_mood_set_mind(&g_mm, 4, &g_bp2)
+  t.assert(osm_mood_finalize(&g_mm) == osm_mind_err_not_ready(), "hosted Mind must be finalized")
+end
+
+def test_mood_history_ring() -> Void
+  build_mood_tree()
+  _ = osm_mood_add_guard_shift(&g_mm, 2, 3, 1, &guard_flag)
+  _ = osm_mood_finalize(&g_mm)
+  _ = osm_mood_agent_start(&g_mm, &g_ma, nil)
+  t.assert(osm_mood_history_count(&g_ma) == 1, "start recorded")
+  rec = OsmMoodShiftRecord.zero()
+  t.assert(osm_mood_history_at(&g_ma, 0, &rec) == ok(), "read start record")
+  t.assert(rec.from_state == -1 and rec.to_state == 2 and rec.via_shift == -1, "start record contents")
+  g_flag = 1
+  _ = osm_mood_tick(&g_mm, &g_ma, nil, q())
+  t.assert(osm_mood_history_at(&g_ma, 0, &rec) == ok(), "read shift record")
+  t.assert(rec.from_state == 2 and rec.to_state == 3 and rec.via_shift == 0, "shift record names the rule")
+  t.assert(rec.time_s == 0.25, "shift record time stamp")
+  g_flag = 0
+  i: U32 = 0
+  while i < 20
+    if i % 2 == 0
+      _ = osm_mood_change(&g_mm, &g_ma, nil, 6)
+    else
+      _ = osm_mood_change(&g_mm, &g_ma, nil, 4)
+    end
+    i += 1
+  end
+  t.assert(osm_mood_history_count(&g_ma) == osm_mood_max_history().to_i32, "ring holds the last 16")
+  t.assert(osm_mood_change_count(&g_ma) == 22, "total change count kept")
+  t.assert(osm_mood_history_at(&g_ma, 0, &rec) == ok() and rec.to_state == 4 and rec.from_state == 6, "most recent first")
+  t.assert(osm_mood_history_at(&g_ma, 1, &rec) == ok() and rec.to_state == 6, "previous record")
+  t.assert(osm_mood_history_at(&g_ma, 16, &rec) == osm_mind_err_range(), "beyond the ring")
+  t.assert(osm_mood_history_at(&g_ma, 0, nil) == osm_mind_err_null(), "nil output")
+end
+
+def test_mood_time_in_state_and_min_time() -> Void
+  build_mood_tree()
+  sh = osm_mood_add_guard_shift(&g_mm, 1, 3, 1, &guard_a)
+  t.assert(osm_mood_set_shift_min_time(&g_mm, sh, 1.0.to_f32) == ok(), "min time set")
+  t.assert(osm_mood_set_shift_min_time(&g_mm, sh, -1.0.to_f32) == osm_mind_err_arg(), "negative min time rejected")
+  t.assert(osm_mood_set_shift_min_time(&g_mm, 9, 1.0.to_f32) == osm_mind_err_range(), "missing shift")
+  _ = osm_mood_finalize(&g_mm)
+  _ = osm_mood_agent_start(&g_mm, &g_ma, nil)
+  _ = osm_mood_tick(&g_mm, &g_ma, nil, 0.5.to_f32)
+  t.assert(osm_mood_time_in_state(&g_ma, 1) == 0.5.to_f32, "time accumulates")
+  t.assert(osm_mood_current(&g_ma) == 2, "min time not yet reached")
+  _ = osm_mood_tick(&g_mm, &g_ma, nil, 0.5.to_f32)
+  t.assert(osm_mood_current(&g_ma) == 3, "shift after 1.0 s in A1")
+  t.assert(osm_mood_time_in_state(&g_ma, 3) == 0.0.to_f32, "new leaf starts at zero")
+  t.assert(osm_mood_time_in_state(&g_ma, 0) == 1.0.to_f32, "parent keeps its time across child changes")
+  t.assert(osm_mood_time_in_state(&g_ma, 1) == 1.0.to_f32, "A1 was not exited")
+  t.assert(osm_mood_time_in_state(&g_ma, 5) == 0.0.to_f32, "inactive state reports zero")
+  t.assert(osm_mood_time_in_state(&g_ma, 500) == 0.0.to_f32, "out-of-range state reports zero")
+  nan = 0.0.to_f32 / 0.0.to_f32
+  _ = osm_mood_tick(&g_mm, &g_ma, nil, nan)
+  t.assert(osm_mood_time_in_state(&g_ma, 0) == 1.0.to_f32, "NaN dt ignored")
+end
+
+def test_mood_self_shift_reenters() -> Void
+  build_mood_tree()
+  _ = osm_mood_add_guard_shift(&g_mm, 1, 1, 1, &guard_flag)
+  _ = osm_mood_finalize(&g_mm)
+  _ = osm_mood_agent_start(&g_mm, &g_ma, nil)
+  _ = osm_mood_change(&g_mm, &g_ma, nil, 3)
+  clear_log()
+  g_flag = 1
+  t.assert(osm_mood_tick(&g_mm, &g_ma, nil, q()) == 1, "self shift fires")
+  e: StaticArray[I32, 4] = [203, 201, 101, 102]
+  t.assert(log_is(&e[0], 4), "self shift exits and re-enters through the default child")
+end
+
+def test_mood_hosts_a_mind() -> Void
+  fresh()
+  root = osm_mind_bp_add_in_order(&g_bp)
+  a = act_abortable(osm_mind_running())
+  link(root, a)
+  t.assert(ready(root) == ok(), "hosted Mind finalizes")
+  build_mood_tree()
+  g_result[a] = osm_mind_running()
+  _ = osm_mood_set_mind(&g_mm, 1, &g_bp)
+  _ = osm_mood_add_guard_shift(&g_mm, 2, 3, 1, &guard_flag)
+  t.assert(osm_mood_finalize(&g_mm) == ok(), "machine with hosted Mind finalizes")
+  _ = osm_mood_agent_start(&g_mm, &g_ma, nil)
+  _ = osm_mood_tick(&g_mm, &g_ma, nil, q())
+  _ = osm_mood_tick(&g_mm, &g_ma, nil, q())
+  t.assert(g_calls[a] == 2, "hosted Mind ticks with the state")
+  mind = osm_mood_agent_mind(&g_ma)
+  t.assert(osm_mind_agent_is_running(mind, a), "hosted action running")
+  g_flag = 1
+  _ = osm_mood_tick(&g_mm, &g_ma, nil, q())
+  t.assert(g_aborts[a] == 0, "child change under the host keeps the Mind running")
+  t.assert(g_calls[a] == 3, "Mind kept ticking")
+  g_flag = 0
+  _ = osm_mood_change(&g_mm, &g_ma, nil, 5)
+  t.assert(g_aborts[a] == 1, "leaving the host aborts the running leaf")
+  _ = osm_mood_tick(&g_mm, &g_ma, nil, q())
+  t.assert(g_calls[a] == 3, "Mind stops ticking outside its host state")
+  _ = osm_mood_change(&g_mm, &g_ma, nil, 2)
+  _ = osm_mood_tick(&g_mm, &g_ma, nil, q())
+  t.assert(g_calls[a] == 4, "Mind resumes on re-entry")
+  _ = osm_mood_agent_stop(&g_mm, &g_ma, nil)
+  t.assert(g_aborts[a] == 2, "stop aborts the hosted Mind")
+end
+
+def test_mood_invalid_inputs_and_capacity() -> Void
+  build_mood_tree()
+  t.assert(osm_mood_tick(&g_mm, &g_ma, nil, q()) == osm_mind_err_not_ready(), "tick before finalize")
+  _ = osm_mood_finalize(&g_mm)
+  t.assert(osm_mood_tick(&g_mm, &g_ma, nil, q()) == osm_mood_err_not_started(), "tick before start")
+  t.assert(osm_mood_change(&g_mm, &g_ma, nil, 1) == osm_mood_err_not_started(), "change before start")
+  t.assert(osm_mood_agent_stop(&g_mm, &g_ma, nil) == osm_mood_err_not_started(), "stop before start")
+  _ = osm_mood_agent_start(&g_mm, &g_ma, nil)
+  t.assert(osm_mood_change(&g_mm, &g_ma, nil, 99) == osm_mind_err_range(), "change out of range")
+  t.assert(osm_mood_tick(nil, &g_ma, nil, q()) == osm_mind_err_null(), "nil machine")
+  t.assert(osm_mood_tick(&g_mm, nil, nil, q()) == osm_mind_err_null(), "nil agent")
+  t.assert(osm_mood_init(nil) == osm_mind_err_null(), "init nil")
+  t.assert(osm_mood_add_state(nil, -1) == osm_mind_err_null(), "add state nil")
+  t.assert(osm_mood_add_state(&g_mm, 50) == osm_mind_err_range(), "parent out of range")
+  t.assert(osm_mood_add_guard_shift(&g_mm, 0, 77, 1, &guard_a) == osm_mind_err_range(), "shift target out of range")
+  t.assert(osm_mood_add_memory_shift(&g_mm, 0, 1, 1, 0, osm_mind_cmp_is_set(), osm_mind_value_none()) == osm_mind_err_arg(), "memory shift key 0")
+  t.assert(osm_mood_current(nil) == -1, "current of nil")
+  t.assert(!osm_mood_is_active(nil, 0), "active of nil")
+  t.assert(osm_mood_agent_memory(nil) == nil, "memory of nil")
+
+  _ = osm_mood_init(&g_mm)
+  prev: I32 = -1
+  depth: U32 = 0
+  while depth < 8
+    prev = osm_mood_add_state(&g_mm, prev)
+    depth += 1
+  end
+  t.assert(prev == 7, "eight nested levels allowed")
+  t.assert(osm_mood_add_state(&g_mm, prev) == osm_mind_err_depth(), "ninth level rejected")
+  _ = osm_mood_set_initial(&g_mm, 0)
+  t.assert(osm_mood_finalize(&g_mm) == ok(), "deep machine finalizes")
+  _ = osm_mood_agent_init(&g_ma, 1, 1)
+  _ = osm_mood_agent_start(&g_mm, &g_ma, nil)
+  t.assert(osm_mood_current(&g_ma) == 7, "start descends eight levels")
+  t.assert(osm_mood_change(&g_mm, &g_ma, nil, 7) == ok(), "re-enter the deepest leaf")
+
+  _ = osm_mood_init(&g_mm)
+  i: U32 = 0
+  while i < 64
+    _ = osm_mood_add_state(&g_mm, -1)
+    i += 1
+  end
+  t.assert(g_mm.state_count == osm_mood_max_states(), "64 states")
+  t.assert(osm_mood_add_state(&g_mm, -1) == osm_mind_err_full(), "65th state rejected")
+  i = 0
+  while i < 128
+    _ = osm_mood_add_guard_shift(&g_mm, 0, 1, 0, &guard_a)
+    i += 1
+  end
+  t.assert(g_mm.shift_count == osm_mood_max_shifts(), "128 shifts")
+  t.assert(osm_mood_add_guard_shift(&g_mm, 0, 1, 0, &guard_a) == osm_mind_err_full(), "129th shift rejected")
+end

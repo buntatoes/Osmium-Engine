@@ -1,0 +1,3070 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - retained pane UI in @[nogc] H.
+#
+# Panes are retained UI elements kept in a fixed-capacity tree inside one
+# caller-owned OsmPaneUi context. Each pane is attached to its parent by Pins
+# (per-edge parent fraction plus pixel inset) or arranged by its parent's Stack
+# (row, column, or N-column grid with spacing, cross-axis alignment, and
+# stretch weights). Layout is two-pass: preferred sizes are measured bottom-up,
+# then rectangles and clip rects are assigned top-down. A UI scale factor is
+# applied to every design-unit quantity (insets, padding, spacing, sizes, style
+# metrics, font sizes) and rectangles can be snapped to whole pixels.
+#
+# Interaction consumes an OsmPaneInput record per frame: pointer hit testing
+# honours clip rects and sibling z order (later siblings on top), press and
+# release on the same control reports a click, sliders follow the pointer while
+# held, the wheel scrolls the nearest scrollable clipping ancestor, and
+# directional navigation moves focus to the best-scoring focusable pane.
+# Results are queued as OsmPaneEvent records for the game to poll.
+#
+# Rendering output is a back-to-front draw list of OsmPaneDrawCmd records
+# (filled rect, rect outline, text run into the shared text pool, image quad,
+# push clip, pop clip) whose clip pushes and pops are always balanced.
+#
+# Handles are 32-bit generational references: bits 0..15 hold slot + 1 and
+# bits 16..31 hold the slot generation. Handle 0 never refers to a pane.
+
+const opn_max_panes: U32 = 512
+const opn_text_cap: U32 = 16384
+const opn_draw_cap: U32 = 2048
+const opn_event_cap: U32 = 64
+const opn_max_depth: U32 = 64
+
+const opn_err_none: I32 = 0
+const opn_err_null: I32 = -1
+const opn_err_handle: I32 = -2
+const opn_err_full: I32 = -3
+const opn_err_arg: I32 = -4
+const opn_err_text_full: I32 = -5
+const opn_err_depth: I32 = -6
+const opn_err_root: I32 = -7
+const opn_err_kind: I32 = -8
+
+const opn_kind_panel: U32 = 0
+const opn_kind_label: U32 = 1
+const opn_kind_button: U32 = 2
+const opn_kind_toggle: U32 = 3
+const opn_kind_slider: U32 = 4
+const opn_kind_meter: U32 = 5
+const opn_kind_image: U32 = 6
+const opn_kind_count: U32 = 7
+
+const opn_state_normal: U32 = 0
+const opn_state_hovered: U32 = 1
+const opn_state_pressed: U32 = 2
+const opn_state_focused: U32 = 3
+const opn_state_disabled: U32 = 4
+
+const opn_stack_none: U32 = 0
+const opn_stack_row: U32 = 1
+const opn_stack_column: U32 = 2
+const opn_stack_grid: U32 = 3
+
+const opn_al_start: U32 = 0
+const opn_al_center: U32 = 1
+const opn_al_end: U32 = 2
+const opn_al_fill: U32 = 3
+
+const opn_nav_none: U32 = 0
+const opn_nav_up: U32 = 1
+const opn_nav_down: U32 = 2
+const opn_nav_left: U32 = 3
+const opn_nav_right: U32 = 4
+
+const opn_ev_none: U32 = 0
+const opn_ev_clicked: U32 = 1
+const opn_ev_toggled: U32 = 2
+const opn_ev_value: U32 = 3
+const opn_ev_focus: U32 = 4
+const opn_ev_back: U32 = 5
+
+const opn_cmd_fill: U32 = 1
+const opn_cmd_outline: U32 = 2
+const opn_cmd_text: U32 = 3
+const opn_cmd_image: U32 = 4
+const opn_cmd_push_clip: U32 = 5
+const opn_cmd_pop_clip: U32 = 6
+
+const opn_f_alive: U32 = 1
+const opn_f_visible: U32 = 2
+const opn_f_enabled: U32 = 4
+const opn_f_focusable: U32 = 8
+const opn_f_clip: U32 = 16
+const opn_f_scroll: U32 = 32
+const opn_f_wrap: U32 = 64
+const opn_f_fit_w: U32 = 128
+const opn_f_fit_h: U32 = 256
+const opn_f_pass: U32 = 512
+const opn_f_focus_wrap: U32 = 1024
+const opn_f_eff_visible: U32 = 2048
+const opn_f_eff_enabled: U32 = 4096
+
+const opn_ready_magic: U32 = 0x4F504E31
+
+# Axis-aligned rectangle in pixels (x, y is the top-left corner).
+@[repr(C)]
+struct OsmPaneRect
+  x: F32
+  y: F32
+  w: F32
+  h: F32
+end
+static_assert(sizeof[OsmPaneRect]() == 16, "OsmPaneRect must be 16 bytes")
+
+# Pins: each edge sits at parent_origin + frac * parent_extent + inset * scale.
+# frac_l == frac_r gives a fixed width of (inset_r - inset_l); frac_l = 0 and
+# frac_r = 1 stretches with the parent; matching mid fractions center the pane.
+@[repr(C)]
+struct OsmPanePins
+  frac_l: F32
+  frac_t: F32
+  frac_r: F32
+  frac_b: F32
+  inset_l: F32
+  inset_t: F32
+  inset_r: F32
+  inset_b: F32
+end
+static_assert(sizeof[OsmPanePins]() == 32, "OsmPanePins must be 32 bytes")
+
+# Per-frame input snapshot. wheel_y > 0 moves the view toward the start of the
+# content (scroll offset decreases). nav uses the osm_pane_nav_* codes.
+@[repr(C)]
+struct OsmPaneInput
+  pointer_x: F32
+  pointer_y: F32
+  wheel_x: F32
+  wheel_y: F32
+  pointer_down: U8
+  pointer_present: U8
+  nav: U8
+  accept: U8
+  back: U8
+  pad0: StaticArray[U8, 3]
+end
+static_assert(sizeof[OsmPaneInput]() == 24, "OsmPaneInput must be 24 bytes")
+
+# Queued UI event. For focus events, pane is the newly focused pane (0 when
+# focus was cleared) and other is the previously focused pane.
+@[repr(C)]
+struct OsmPaneEvent
+  kind: U32
+  pane: U32
+  other: U32
+  pad0: U32
+  value: F32
+  prev_value: F32
+end
+static_assert(sizeof[OsmPaneEvent]() == 24, "OsmPaneEvent must be 24 bytes")
+
+# One draw-list command. param is the corner radius for fills, the line width
+# for outlines, and the font size in pixels for text runs. ref_id is the text
+# pool byte offset for text runs or the texture id for image quads; ref_len is
+# the text run byte length. Clip commands carry the scissor rect in rect.
+@[repr(C)]
+struct OsmPaneDrawCmd
+  kind: U32
+  color: U32
+  rect: OsmPaneRect
+  param: F32
+  ref_id: U32
+  ref_len: U32
+  pane: U32
+  u0: F32
+  v0: F32
+  u1: F32
+  v1: F32
+end
+static_assert(sizeof[OsmPaneDrawCmd]() == 56, "OsmPaneDrawCmd must be 56 bytes")
+
+# Shared visual parameters. Colors are packed 0xRRGGBBAA; per-state arrays are
+# indexed by the osm_pane_state_* codes. Metrics are in design units and are
+# multiplied by the UI scale at layout and draw time.
+@[repr(C)]
+struct OsmPaneStyleSheet
+  fill: StaticArray[U32, 5]
+  text: StaticArray[U32, 5]
+  border: StaticArray[U32, 5]
+  accent: StaticArray[U32, 5]
+  panel_fill: U32
+  panel_border: U32
+  track: U32
+  focus_ring: U32
+  corner_radius: F32
+  border_width: F32
+  focus_width: F32
+  font_body: F32
+  font_title: F32
+  line_height: F32
+  spacing: F32
+  knob_size: F32
+  slider_width: F32
+  meter_height: F32
+end
+static_assert(sizeof[OsmPaneStyleSheet]() == 136, "OsmPaneStyleSheet must be 136 bytes")
+
+# One retained pane slot. Fields after state are computed by layout.
+@[repr(C)]
+struct OsmPane
+  gen: U32
+  flags: U32
+  kind: U32
+  depth: U32
+  parent: I32
+  first_child: I32
+  last_child: I32
+  next_sib: I32
+  prev_sib: I32
+  child_count: U32
+  stack: U32
+  cross_align: U32
+  grid_cols: U32
+  text_align: U32
+  font_role: U32
+  focus_group: U32
+  nav: StaticArray[U32, 4]
+  pins: OsmPanePins
+  min_w: F32
+  min_h: F32
+  max_w: F32
+  max_h: F32
+  pad_l: F32
+  pad_t: F32
+  pad_r: F32
+  pad_b: F32
+  pref_w: F32
+  pref_h: F32
+  spacing: F32
+  weight: F32
+  scroll_x: F32
+  scroll_y: F32
+  value: F32
+  vmin: F32
+  vmax: F32
+  vstep: F32
+  texture: U32
+  tint: U32
+  u0: F32
+  v0: F32
+  u1: F32
+  v1: F32
+  text_off: U32
+  text_len: U32
+  text_cap: U32
+  state: U32
+  rect: OsmPaneRect
+  clip: OsmPaneRect
+  child_clip: OsmPaneRect
+  meas_w: F32
+  meas_h: F32
+  extent_w: F32
+  extent_h: F32
+end
+static_assert(sizeof[OsmPane]() == 288, "OsmPane must be 288 bytes")
+
+# Caller-owned UI context: pane slots, text pool, draw list, event ring, style.
+@[repr(C)]
+struct OsmPaneUi
+  panes: StaticArray[OsmPane, 512]
+  text: StaticArray[U8, 16384]
+  draw: StaticArray[OsmPaneDrawCmd, 2048]
+  events: StaticArray[OsmPaneEvent, 64]
+  style: OsmPaneStyleSheet
+  measure_fn: Ptr[Void]?
+  measure_user: Ptr[Void]?
+  viewport: OsmPaneRect
+  scale: F32
+  snap: U32
+  live_count: U32
+  free_head: I32
+  text_used: U32
+  draw_count: U32
+  draw_dropped: U32
+  pending_pops: U32
+  event_head: U32
+  event_count: U32
+  event_dropped: U32
+  hot: I32
+  pressed: I32
+  focus: I32
+  prev_down: U32
+  layout_dirty: U32
+  last_error: I32
+  ready: U32
+  frame: U32
+  pad0: U32
+end
+static_assert(sizeof[OsmPaneUi]() == 280312, "OsmPaneUi must be 280312 bytes")
+
+# ---------------------------------------------------------------------------
+# Public constant getters
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_pane_max_panes() -> U32
+  opn_max_panes
+end
+
+@[nogc]
+def osm_pane_text_capacity() -> U32
+  opn_text_cap
+end
+
+@[nogc]
+def osm_pane_draw_capacity() -> U32
+  opn_draw_cap
+end
+
+@[nogc]
+def osm_pane_event_capacity() -> U32
+  opn_event_cap
+end
+
+@[nogc]
+def osm_pane_max_depth() -> U32
+  opn_max_depth
+end
+
+@[nogc]
+def osm_pane_ok() -> I32
+  opn_err_none
+end
+
+@[nogc]
+def osm_pane_err_null() -> I32
+  opn_err_null
+end
+
+@[nogc]
+def osm_pane_err_handle() -> I32
+  opn_err_handle
+end
+
+@[nogc]
+def osm_pane_err_full() -> I32
+  opn_err_full
+end
+
+@[nogc]
+def osm_pane_err_arg() -> I32
+  opn_err_arg
+end
+
+@[nogc]
+def osm_pane_err_text_full() -> I32
+  opn_err_text_full
+end
+
+@[nogc]
+def osm_pane_err_depth() -> I32
+  opn_err_depth
+end
+
+@[nogc]
+def osm_pane_err_root() -> I32
+  opn_err_root
+end
+
+@[nogc]
+def osm_pane_err_kind() -> I32
+  opn_err_kind
+end
+
+@[nogc]
+def osm_pane_kind_panel() -> U32
+  opn_kind_panel
+end
+
+@[nogc]
+def osm_pane_kind_label() -> U32
+  opn_kind_label
+end
+
+@[nogc]
+def osm_pane_kind_button() -> U32
+  opn_kind_button
+end
+
+@[nogc]
+def osm_pane_kind_toggle() -> U32
+  opn_kind_toggle
+end
+
+@[nogc]
+def osm_pane_kind_slider() -> U32
+  opn_kind_slider
+end
+
+@[nogc]
+def osm_pane_kind_meter() -> U32
+  opn_kind_meter
+end
+
+@[nogc]
+def osm_pane_kind_image() -> U32
+  opn_kind_image
+end
+
+@[nogc]
+def osm_pane_state_normal() -> U32
+  opn_state_normal
+end
+
+@[nogc]
+def osm_pane_state_hovered() -> U32
+  opn_state_hovered
+end
+
+@[nogc]
+def osm_pane_state_pressed() -> U32
+  opn_state_pressed
+end
+
+@[nogc]
+def osm_pane_state_focused() -> U32
+  opn_state_focused
+end
+
+@[nogc]
+def osm_pane_state_disabled() -> U32
+  opn_state_disabled
+end
+
+@[nogc]
+def osm_pane_stack_none() -> U32
+  opn_stack_none
+end
+
+@[nogc]
+def osm_pane_stack_row() -> U32
+  opn_stack_row
+end
+
+@[nogc]
+def osm_pane_stack_column() -> U32
+  opn_stack_column
+end
+
+@[nogc]
+def osm_pane_stack_grid() -> U32
+  opn_stack_grid
+end
+
+@[nogc]
+def osm_pane_align_start() -> U32
+  opn_al_start
+end
+
+@[nogc]
+def osm_pane_align_center() -> U32
+  opn_al_center
+end
+
+@[nogc]
+def osm_pane_align_end() -> U32
+  opn_al_end
+end
+
+@[nogc]
+def osm_pane_align_fill() -> U32
+  opn_al_fill
+end
+
+@[nogc]
+def osm_pane_nav_none() -> U32
+  opn_nav_none
+end
+
+@[nogc]
+def osm_pane_nav_up() -> U32
+  opn_nav_up
+end
+
+@[nogc]
+def osm_pane_nav_down() -> U32
+  opn_nav_down
+end
+
+@[nogc]
+def osm_pane_nav_left() -> U32
+  opn_nav_left
+end
+
+@[nogc]
+def osm_pane_nav_right() -> U32
+  opn_nav_right
+end
+
+@[nogc]
+def osm_pane_event_none() -> U32
+  opn_ev_none
+end
+
+@[nogc]
+def osm_pane_event_clicked() -> U32
+  opn_ev_clicked
+end
+
+@[nogc]
+def osm_pane_event_toggled() -> U32
+  opn_ev_toggled
+end
+
+@[nogc]
+def osm_pane_event_value_changed() -> U32
+  opn_ev_value
+end
+
+@[nogc]
+def osm_pane_event_focus_changed() -> U32
+  opn_ev_focus
+end
+
+@[nogc]
+def osm_pane_event_back() -> U32
+  opn_ev_back
+end
+
+@[nogc]
+def osm_pane_cmd_fill_rect() -> U32
+  opn_cmd_fill
+end
+
+@[nogc]
+def osm_pane_cmd_outline_rect() -> U32
+  opn_cmd_outline
+end
+
+@[nogc]
+def osm_pane_cmd_text_run() -> U32
+  opn_cmd_text
+end
+
+@[nogc]
+def osm_pane_cmd_image_quad() -> U32
+  opn_cmd_image
+end
+
+@[nogc]
+def osm_pane_cmd_push_clip() -> U32
+  opn_cmd_push_clip
+end
+
+@[nogc]
+def osm_pane_cmd_pop_clip() -> U32
+  opn_cmd_pop_clip
+end
+
+# ---------------------------------------------------------------------------
+# Scalar and rect helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def opn_finite(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+@[nogc]
+priv def opn_san(x: F32, fallback: F32) -> F32
+  if !opn_finite(x) return fallback end
+  x
+end
+
+@[nogc]
+priv def opn_minf(a: F32, b: F32) -> F32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+priv def opn_maxf(a: F32, b: F32) -> F32
+  if a > b return a end
+  b
+end
+
+@[nogc]
+priv def opn_absf(a: F32) -> F32
+  if a < 0.0.to_f32 return -a end
+  a
+end
+
+@[nogc]
+priv def opn_clampf(x: F32, lo: F32, hi: F32) -> F32
+  if x < lo return lo end
+  if x > hi return hi end
+  x
+end
+
+# Round half away from zero; magnitudes beyond 2^23 are already integral.
+@[nogc]
+priv def opn_round(x: F32) -> F32
+  if !opn_finite(x) return 0.0.to_f32 end
+  if opn_absf(x) >= 8388608.0.to_f32 return x end
+  if x >= 0.0.to_f32
+    return (x + 0.5.to_f32).to_i32.to_f32
+  end
+  -((-x + 0.5.to_f32).to_i32.to_f32)
+end
+
+# Applies a scaled minimum and an optional scaled maximum (max <= 0 = none).
+@[nogc]
+priv def opn_clamp_dim(v: F32, lo: F32, hi: F32) -> F32
+  r = v
+  if hi > 0.0.to_f32 and r > hi r = hi end
+  if r < lo r = lo end
+  if r < 0.0.to_f32 r = 0.0.to_f32 end
+  r
+end
+
+@[nogc]
+priv def opn_rect(x: F32, y: F32, w: F32, h: F32) -> OsmPaneRect
+  OsmPaneRect { x: x, y: y, w: w, h: h }
+end
+
+@[nogc]
+priv def opn_rect_intersect(a: OsmPaneRect, b: OsmPaneRect) -> OsmPaneRect
+  x0 = opn_maxf(a.x, b.x)
+  y0 = opn_maxf(a.y, b.y)
+  x1 = opn_minf(a.x + a.w, b.x + b.w)
+  y1 = opn_minf(a.y + a.h, b.y + b.h)
+  OsmPaneRect { x: x0, y: y0, w: opn_maxf(x1 - x0, 0.0.to_f32), h: opn_maxf(y1 - y0, 0.0.to_f32) }
+end
+
+@[nogc]
+priv def opn_rect_empty(r: OsmPaneRect) -> Bool
+  r.w <= 0.0.to_f32 or r.h <= 0.0.to_f32
+end
+
+@[nogc]
+priv def opn_rect_contains(r: OsmPaneRect, x: F32, y: F32) -> Bool
+  x >= r.x and y >= r.y and x < r.x + r.w and y < r.y + r.h
+end
+
+@[nogc]
+priv def opn_rect_snap(r: OsmPaneRect) -> OsmPaneRect
+  x0 = opn_round(r.x)
+  y0 = opn_round(r.y)
+  x1 = opn_round(r.x + r.w)
+  y1 = opn_round(r.y + r.h)
+  OsmPaneRect { x: x0, y: y0, w: opn_maxf(x1 - x0, 0.0.to_f32), h: opn_maxf(y1 - y0, 0.0.to_f32) }
+end
+
+@[nogc]
+priv def opn_align_frac(a: U32) -> F32
+  if a == opn_al_center return 0.5.to_f32 end
+  if a == opn_al_end return 1.0.to_f32 end
+  0.0.to_f32
+end
+
+# ---------------------------------------------------------------------------
+# Slot and handle helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def opn_p(ui: Ptr[OsmPaneUi], i: I32) -> Ptr[OsmPane]
+  &ui.panes[i.to_usize]
+end
+
+@[nogc]
+priv def opn_has(p: Ptr[OsmPane], f: U32) -> Bool
+  (p.flags & f) != 0
+end
+
+@[nogc]
+priv def opn_set_flag(p: Ptr[OsmPane], f: U32, on: Bool) -> Void
+  if on
+    p.flags = p.flags | f
+  else
+    p.flags = p.flags & ~f
+  end
+end
+
+@[nogc]
+priv def opn_handle_of(ui: Ptr[OsmPaneUi], i: I32) -> U32
+  if i < 0 or i.to_u32 >= opn_max_panes return 0 end
+  p = opn_p(ui, i)
+  if !opn_has(p, opn_f_alive) return 0 end
+  (p.gen << 16) | (i.to_u32 + 1)
+end
+
+@[nogc]
+priv def opn_resolve(ui: Ptr[OsmPaneUi], h: U32) -> I32
+  if ui.ready != opn_ready_magic return -1 end
+  lo = h & 0xFFFF
+  if lo == 0 or lo > opn_max_panes return -1 end
+  i = (lo - 1).to_i32
+  p = opn_p(ui, i)
+  if !opn_has(p, opn_f_alive) return -1 end
+  if p.gen != (h >> 16) return -1 end
+  i
+end
+
+@[nogc]
+priv def opn_is_control(kind: U32) -> Bool
+  kind == opn_kind_button or kind == opn_kind_toggle or kind == opn_kind_slider
+end
+
+@[nogc]
+priv def opn_interactive(ui: Ptr[OsmPaneUi], i: I32) -> Bool
+  if i < 0 return false end
+  p = opn_p(ui, i)
+  opn_has(p, opn_f_alive) and opn_has(p, opn_f_eff_visible) and opn_has(p, opn_f_eff_enabled) and opn_is_control(p.kind)
+end
+
+@[nogc]
+priv def opn_focus_candidate(ui: Ptr[OsmPaneUi], i: I32) -> Bool
+  if i < 0 return false end
+  p = opn_p(ui, i)
+  if !opn_has(p, opn_f_alive) or !opn_has(p, opn_f_focusable) return false end
+  if !opn_has(p, opn_f_eff_visible) or !opn_has(p, opn_f_eff_enabled) return false end
+  if opn_rect_empty(p.rect) return false end
+  !opn_rect_empty(opn_rect_intersect(p.rect, p.clip))
+end
+
+# ---------------------------------------------------------------------------
+# Events
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def opn_emit(ui: Ptr[OsmPaneUi], kind: U32, i: I32, other: I32, value: F32, prev_value: F32) -> Void
+  if ui.event_count >= opn_event_cap
+    ui.event_dropped += 1
+    return
+  end
+  slot = (ui.event_head + ui.event_count) % opn_event_cap
+  ev = OsmPaneEvent.zero()
+  ev.kind = kind
+  ev.pane = opn_handle_of(ui, i)
+  ev.other = opn_handle_of(ui, other)
+  ev.value = value
+  ev.prev_value = prev_value
+  ui.events[slot.to_usize] = ev
+  ui.event_count += 1
+end
+
+@[nogc]
+priv def opn_set_focus(ui: Ptr[OsmPaneUi], i: I32) -> Void
+  if ui.focus == i return end
+  old = ui.focus
+  ui.focus = i
+  opn_emit(ui, opn_ev_focus, i, old, 0.0.to_f32, 0.0.to_f32)
+end
+
+# ---------------------------------------------------------------------------
+# Style defaults
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def opn_style_fill_default(s: Ptr[OsmPaneStyleSheet]) -> Void
+  s.fill[0] = 0x3A3F4AFF
+  s.fill[1] = 0x4A5160FF
+  s.fill[2] = 0x2A2E36FF
+  s.fill[3] = 0x445066FF
+  s.fill[4] = 0x2A2C30FF
+  s.text[0] = 0xE8EAEEFF
+  s.text[1] = 0xFFFFFFFF
+  s.text[2] = 0xD0D4DCFF
+  s.text[3] = 0xFFFFFFFF
+  s.text[4] = 0x7A7E86FF
+  s.border[0] = 0x5A6070FF
+  s.border[1] = 0x7A8296FF
+  s.border[2] = 0x4A5060FF
+  s.border[3] = 0x8FB4FFFF
+  s.border[4] = 0x3A3C40FF
+  s.accent[0] = 0x4F8CFFFF
+  s.accent[1] = 0x6FA0FFFF
+  s.accent[2] = 0x3F70D0FF
+  s.accent[3] = 0x6FA0FFFF
+  s.accent[4] = 0x50607AFF
+  s.panel_fill = 0x1E2128E6
+  s.panel_border = 0x00000000
+  s.track = 0x15171CFF
+  s.focus_ring = 0x8FB4FFFF
+  s.corner_radius = 4.0.to_f32
+  s.border_width = 1.0.to_f32
+  s.focus_width = 2.0.to_f32
+  s.font_body = 16.0.to_f32
+  s.font_title = 22.0.to_f32
+  s.line_height = 1.25.to_f32
+  s.spacing = 6.0.to_f32
+  s.knob_size = 18.0.to_f32
+  s.slider_width = 160.0.to_f32
+  s.meter_height = 10.0.to_f32
+end
+
+# Fills out with the built-in style sheet.
+@[nogc]
+def osm_pane_style_default(out_opt: Ptr[OsmPaneStyleSheet]?) -> I32
+  if out_opt == nil return opn_err_null end
+  out: Ptr[OsmPaneStyleSheet] = out_opt
+  out.* = OsmPaneStyleSheet.zero()
+  opn_style_fill_default(out)
+  opn_err_none
+end
+
+@[nogc]
+priv def opn_style_metric(v: F32, fallback: F32, lo: F32, hi: F32) -> F32
+  if !opn_finite(v) return fallback end
+  opn_clampf(v, lo, hi)
+end
+
+# ---------------------------------------------------------------------------
+# Context setup
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def opn_slot_reset(p: Ptr[OsmPane], gen: U32) -> Void
+  p.* = OsmPane.zero()
+  p.gen = gen
+  p.parent = -1
+  p.first_child = -1
+  p.last_child = -1
+  p.next_sib = -1
+  p.prev_sib = -1
+end
+
+# Initializes a UI context with a root panel covering width x height pixels.
+@[nogc]
+def osm_pane_ui_init(ui_opt: Ptr[OsmPaneUi]?, width: F32, height: F32) -> I32
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i: U32 = 0
+  while i < opn_max_panes
+    p = opn_p(ui, i.to_i32)
+    opn_slot_reset(p, 1)
+    if i + 1 < opn_max_panes
+      p.next_sib = (i + 1).to_i32
+    end
+    i += 1
+  end
+  ui.style = OsmPaneStyleSheet.zero()
+  opn_style_fill_default(&ui.style)
+  ui.measure_fn = nil
+  ui.measure_user = nil
+  ui.viewport = opn_rect(0.0.to_f32, 0.0.to_f32, opn_maxf(opn_san(width, 0.0.to_f32), 0.0.to_f32), opn_maxf(opn_san(height, 0.0.to_f32), 0.0.to_f32))
+  ui.scale = 1.0.to_f32
+  ui.snap = 0
+  ui.text_used = 0
+  ui.draw_count = 0
+  ui.draw_dropped = 0
+  ui.pending_pops = 0
+  ui.event_head = 0
+  ui.event_count = 0
+  ui.event_dropped = 0
+  ui.hot = -1
+  ui.pressed = -1
+  ui.focus = -1
+  ui.prev_down = 0
+  ui.layout_dirty = 1
+  ui.last_error = opn_err_none
+  ui.frame = 0
+  ui.pad0 = 0
+  # Slot 0 is the permanent root panel.
+  root = opn_p(ui, 0)
+  ui.free_head = root.next_sib
+  root.next_sib = -1
+  root.flags = opn_f_alive | opn_f_visible | opn_f_enabled | opn_f_pass
+  root.kind = opn_kind_panel
+  root.pins = OsmPanePins { frac_l: 0.0.to_f32, frac_t: 0.0.to_f32, frac_r: 1.0.to_f32, frac_b: 1.0.to_f32 }
+  root.grid_cols = 1
+  root.cross_align = opn_al_start
+  ui.live_count = 1
+  ui.ready = opn_ready_magic
+  opn_err_none
+end
+
+@[nogc]
+priv def opn_ui(ui_opt: Ptr[OsmPaneUi]?) -> Bool
+  if ui_opt == nil return false end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  ui.ready == opn_ready_magic
+end
+
+# Sets the viewport size in pixels (the root pane rect).
+@[nogc]
+def osm_pane_set_viewport(ui_opt: Ptr[OsmPaneUi]?, width: F32, height: F32) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if !opn_finite(width) or !opn_finite(height) or width < 0.0.to_f32 or height < 0.0.to_f32
+    return opn_err_arg
+  end
+  ui.viewport = opn_rect(0.0.to_f32, 0.0.to_f32, width, height)
+  ui.layout_dirty = 1
+  opn_err_none
+end
+
+# Sets the UI scale factor (DPI scale). Clamped to [0.25, 8].
+@[nogc]
+def osm_pane_set_scale(ui_opt: Ptr[OsmPaneUi]?, scale: F32) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if !opn_finite(scale) or scale <= 0.0.to_f32 return opn_err_arg end
+  ui.scale = opn_clampf(scale, 0.25.to_f32, 8.0.to_f32)
+  ui.layout_dirty = 1
+  opn_err_none
+end
+
+@[nogc]
+def osm_pane_get_scale(ui_opt: Ptr[OsmPaneUi]?) -> F32
+  if !opn_ui(ui_opt) return 1.0.to_f32 end
+  if ui_opt == nil return 1.0.to_f32 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  ui.scale
+end
+
+# Enables rounding of pane rects and text origins to whole pixels.
+@[nogc]
+def osm_pane_set_pixel_snap(ui_opt: Ptr[OsmPaneUi]?, on: Bool) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  ui.snap = 0
+  if on ui.snap = 1 end
+  ui.layout_dirty = 1
+  opn_err_none
+end
+
+# Installs a text width callback: (user, text, byte_len, size_px) -> width_px.
+@[nogc]
+def osm_pane_set_measure(ui_opt: Ptr[OsmPaneUi]?, measure: @[nogc] Fn(Ptr[Void]?, Ptr[U8], U32, F32) -> F32, user: Ptr[Void]?) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  ui.measure_fn = bitcast[Ptr[Void]](measure)
+  ui.measure_user = user
+  ui.layout_dirty = 1
+  opn_err_none
+end
+
+# Removes the text width callback; widths fall back to size_px * 0.55 per byte.
+@[nogc]
+def osm_pane_clear_measure(ui_opt: Ptr[OsmPaneUi]?) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  ui.measure_fn = nil
+  ui.measure_user = nil
+  ui.layout_dirty = 1
+  opn_err_none
+end
+
+@[nogc]
+def osm_pane_get_style(ui_opt: Ptr[OsmPaneUi]?, out_opt: Ptr[OsmPaneStyleSheet]?) -> I32
+  if !opn_ui(ui_opt) or out_opt == nil return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if out_opt == nil return opn_err_null end
+  out: Ptr[OsmPaneStyleSheet] = out_opt
+  out.* = ui.style
+  opn_err_none
+end
+
+# Copies a style sheet into the context, replacing non-finite metrics with defaults.
+@[nogc]
+def osm_pane_set_style(ui_opt: Ptr[OsmPaneUi]?, style_opt: Ptr[OsmPaneStyleSheet]?) -> I32
+  if !opn_ui(ui_opt) or style_opt == nil return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if style_opt == nil return opn_err_null end
+  src: Ptr[OsmPaneStyleSheet] = style_opt
+  st = src.*
+  st.corner_radius = opn_style_metric(st.corner_radius, 4.0.to_f32, 0.0.to_f32, 1000.0.to_f32)
+  st.border_width = opn_style_metric(st.border_width, 1.0.to_f32, 0.0.to_f32, 100.0.to_f32)
+  st.focus_width = opn_style_metric(st.focus_width, 2.0.to_f32, 0.0.to_f32, 100.0.to_f32)
+  st.font_body = opn_style_metric(st.font_body, 16.0.to_f32, 1.0.to_f32, 1000.0.to_f32)
+  st.font_title = opn_style_metric(st.font_title, 22.0.to_f32, 1.0.to_f32, 1000.0.to_f32)
+  st.line_height = opn_style_metric(st.line_height, 1.25.to_f32, 0.5.to_f32, 10.0.to_f32)
+  st.spacing = opn_style_metric(st.spacing, 6.0.to_f32, 0.0.to_f32, 1000.0.to_f32)
+  st.knob_size = opn_style_metric(st.knob_size, 18.0.to_f32, 1.0.to_f32, 1000.0.to_f32)
+  st.slider_width = opn_style_metric(st.slider_width, 160.0.to_f32, 1.0.to_f32, 100000.0.to_f32)
+  st.meter_height = opn_style_metric(st.meter_height, 10.0.to_f32, 1.0.to_f32, 1000.0.to_f32)
+  ui.style = st
+  ui.layout_dirty = 1
+  opn_err_none
+end
+
+@[nogc]
+def osm_pane_last_error(ui_opt: Ptr[OsmPaneUi]?) -> I32
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  ui.last_error
+end
+
+# Forces the next input or draw pass to recompute layout.
+@[nogc]
+def osm_pane_invalidate(ui_opt: Ptr[OsmPaneUi]?) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  ui.layout_dirty = 1
+  opn_err_none
+end
+
+# ---------------------------------------------------------------------------
+# Tree management
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_pane_root(ui_opt: Ptr[OsmPaneUi]?) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  opn_handle_of(ui, 0)
+end
+
+@[nogc]
+priv def opn_unlink(ui: Ptr[OsmPaneUi], i: I32) -> Void
+  p = opn_p(ui, i)
+  par = p.parent
+  if par < 0 return end
+  pp = opn_p(ui, par)
+  if p.prev_sib >= 0
+    opn_p(ui, p.prev_sib).next_sib = p.next_sib
+  else
+    pp.first_child = p.next_sib
+  end
+  if p.next_sib >= 0
+    opn_p(ui, p.next_sib).prev_sib = p.prev_sib
+  else
+    pp.last_child = p.prev_sib
+  end
+  if pp.child_count > 0 pp.child_count -= 1 end
+  p.prev_sib = -1
+  p.next_sib = -1
+end
+
+# Inserts i into parent's sibling list before the child at position pos
+# (pos >= child_count appends, placing i on top in z order).
+@[nogc]
+priv def opn_link_at(ui: Ptr[OsmPaneUi], par: I32, i: I32, pos: U32) -> Void
+  pp = opn_p(ui, par)
+  p = opn_p(ui, i)
+  p.parent = par
+  before = pp.first_child
+  k: U32 = 0
+  while before >= 0 and k < pos
+    before = opn_p(ui, before).next_sib
+    k += 1
+  end
+  if before < 0
+    p.prev_sib = pp.last_child
+    p.next_sib = -1
+    if pp.last_child >= 0
+      opn_p(ui, pp.last_child).next_sib = i
+    else
+      pp.first_child = i
+    end
+    pp.last_child = i
+  else
+    bp = opn_p(ui, before)
+    p.next_sib = before
+    p.prev_sib = bp.prev_sib
+    if bp.prev_sib >= 0
+      opn_p(ui, bp.prev_sib).next_sib = i
+    else
+      pp.first_child = i
+    end
+    bp.prev_sib = i
+  end
+  pp.child_count += 1
+end
+
+@[nogc]
+priv def opn_apply_kind_defaults(p: Ptr[OsmPane], kind: U32) -> Void
+  p.kind = kind
+  p.flags = opn_f_alive | opn_f_visible | opn_f_enabled
+  p.grid_cols = 1
+  p.cross_align = opn_al_start
+  p.text_align = opn_al_start
+  p.u0 = 0.0.to_f32
+  p.v0 = 0.0.to_f32
+  p.u1 = 1.0.to_f32
+  p.v1 = 1.0.to_f32
+  p.vmin = 0.0.to_f32
+  p.vmax = 1.0.to_f32
+  if kind == opn_kind_panel
+    p.pins = OsmPanePins { frac_l: 0.0.to_f32, frac_t: 0.0.to_f32, frac_r: 1.0.to_f32, frac_b: 1.0.to_f32 }
+  else
+    p.flags = p.flags | opn_f_fit_w | opn_f_fit_h
+  end
+  if kind == opn_kind_label or kind == opn_kind_image
+    p.flags = p.flags | opn_f_pass
+  end
+  if opn_is_control(kind)
+    p.flags = p.flags | opn_f_focusable
+  end
+  if kind == opn_kind_button
+    p.text_align = opn_al_center
+    p.pad_l = 10.0.to_f32
+    p.pad_r = 10.0.to_f32
+    p.pad_t = 4.0.to_f32
+    p.pad_b = 4.0.to_f32
+  end
+  if kind == opn_kind_meter
+    p.text_align = opn_al_center
+  end
+end
+
+# Creates a pane of the given kind as the topmost child of parent.
+# Returns the new handle, or 0 on failure (see osm_pane_last_error).
+@[nogc]
+def osm_pane_create(ui_opt: Ptr[OsmPaneUi]?, parent: U32, kind: U32) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  par = opn_resolve(ui, parent)
+  if par < 0
+    ui.last_error = opn_err_handle
+    return 0
+  end
+  if kind >= opn_kind_count
+    ui.last_error = opn_err_kind
+    return 0
+  end
+  pp = opn_p(ui, par)
+  if pp.depth + 1 >= opn_max_depth
+    ui.last_error = opn_err_depth
+    return 0
+  end
+  i = ui.free_head
+  if i < 0
+    ui.last_error = opn_err_full
+    return 0
+  end
+  p = opn_p(ui, i)
+  ui.free_head = p.next_sib
+  opn_slot_reset(p, p.gen)
+  opn_apply_kind_defaults(p, kind)
+  p.depth = pp.depth + 1
+  opn_link_at(ui, par, i, opn_max_panes)
+  ui.live_count += 1
+  ui.layout_dirty = 1
+  ui.last_error = opn_err_none
+  opn_handle_of(ui, i)
+end
+
+@[nogc]
+priv def opn_free_subtree(ui: Ptr[OsmPaneUi], i: I32) -> Void
+  p = opn_p(ui, i)
+  c = p.first_child
+  while c >= 0
+    nx = opn_p(ui, c).next_sib
+    opn_free_subtree(ui, c)
+    c = nx
+  end
+  if ui.focus == i opn_set_focus(ui, -1) end
+  if ui.pressed == i ui.pressed = -1 end
+  if ui.hot == i ui.hot = -1 end
+  if p.text_cap > 0 and p.text_off + p.text_cap == ui.text_used
+    ui.text_used = p.text_off
+  end
+  g = p.gen + 1
+  if g > 0xFFFF g = 1 end
+  opn_slot_reset(p, g)
+  p.next_sib = ui.free_head
+  ui.free_head = i
+  if ui.live_count > 0 ui.live_count -= 1 end
+end
+
+# Destroys a pane and its entire subtree. The root cannot be destroyed.
+@[nogc]
+def osm_pane_destroy(ui_opt: Ptr[OsmPaneUi]?, pane: U32) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return opn_err_handle end
+  if i == 0 return opn_err_root end
+  opn_unlink(ui, i)
+  opn_free_subtree(ui, i)
+  ui.layout_dirty = 1
+  opn_err_none
+end
+
+@[nogc]
+def osm_pane_is_alive(ui_opt: Ptr[OsmPaneUi]?, pane: U32) -> Bool
+  if !opn_ui(ui_opt) return false end
+  if ui_opt == nil return false end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  opn_resolve(ui, pane) >= 0
+end
+
+# Number of live panes including the root.
+@[nogc]
+def osm_pane_count(ui_opt: Ptr[OsmPaneUi]?) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  ui.live_count
+end
+
+@[nogc]
+def osm_pane_parent(ui_opt: Ptr[OsmPaneUi]?, pane: U32) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return 0 end
+  opn_handle_of(ui, opn_p(ui, i).parent)
+end
+
+@[nogc]
+def osm_pane_first_child(ui_opt: Ptr[OsmPaneUi]?, pane: U32) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return 0 end
+  opn_handle_of(ui, opn_p(ui, i).first_child)
+end
+
+@[nogc]
+def osm_pane_next_sibling(ui_opt: Ptr[OsmPaneUi]?, pane: U32) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return 0 end
+  opn_handle_of(ui, opn_p(ui, i).next_sib)
+end
+
+@[nogc]
+def osm_pane_child_count(ui_opt: Ptr[OsmPaneUi]?, pane: U32) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return 0 end
+  opn_p(ui, i).child_count
+end
+
+# Moves a pane to sibling position pos (0 = bottom-most / first laid out;
+# pos >= sibling count = top-most / last).
+@[nogc]
+def osm_pane_reorder(ui_opt: Ptr[OsmPaneUi]?, pane: U32, pos: U32) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return opn_err_handle end
+  if i == 0 return opn_err_root end
+  par = opn_p(ui, i).parent
+  opn_unlink(ui, i)
+  opn_link_at(ui, par, i, pos)
+  ui.layout_dirty = 1
+  opn_err_none
+end
+
+# ---------------------------------------------------------------------------
+# Pane property setters
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def opn_pane_for(ui_opt: Ptr[OsmPaneUi]?, pane: U32) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return opn_err_handle end
+  ui.layout_dirty = 1
+  i
+end
+
+@[nogc]
+def osm_pane_set_visible(ui_opt: Ptr[OsmPaneUi]?, pane: U32, on: Bool) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  opn_set_flag(opn_p(ui, i), opn_f_visible, on)
+  opn_err_none
+end
+
+@[nogc]
+def osm_pane_is_visible(ui_opt: Ptr[OsmPaneUi]?, pane: U32) -> Bool
+  if !opn_ui(ui_opt) return false end
+  if ui_opt == nil return false end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return false end
+  opn_has(opn_p(ui, i), opn_f_visible)
+end
+
+@[nogc]
+def osm_pane_set_enabled(ui_opt: Ptr[OsmPaneUi]?, pane: U32, on: Bool) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  opn_set_flag(opn_p(ui, i), opn_f_enabled, on)
+  opn_err_none
+end
+
+@[nogc]
+priv def opn_pins_valid(pn: OsmPanePins) -> Bool
+  if !opn_finite(pn.frac_l) or !opn_finite(pn.frac_t) or !opn_finite(pn.frac_r) or !opn_finite(pn.frac_b) return false end
+  opn_finite(pn.inset_l) and opn_finite(pn.inset_t) and opn_finite(pn.inset_r) and opn_finite(pn.inset_b)
+end
+
+# Sets pins (fractions clamped to [0, 1]) and clears content fitting so the
+# pinned edges fully define the rect; call osm_pane_set_fit afterwards to
+# size an axis from content instead.
+@[nogc]
+def osm_pane_set_pins(ui_opt: Ptr[OsmPaneUi]?, pane: U32, pins: OsmPanePins) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if !opn_pins_valid(pins) return opn_err_arg end
+  p = opn_p(ui, i)
+  p.pins = OsmPanePins {
+    frac_l: opn_clampf(pins.frac_l, 0.0.to_f32, 1.0.to_f32),
+    frac_t: opn_clampf(pins.frac_t, 0.0.to_f32, 1.0.to_f32),
+    frac_r: opn_clampf(pins.frac_r, 0.0.to_f32, 1.0.to_f32),
+    frac_b: opn_clampf(pins.frac_b, 0.0.to_f32, 1.0.to_f32),
+    inset_l: pins.inset_l,
+    inset_t: pins.inset_t,
+    inset_r: pins.inset_r,
+    inset_b: pins.inset_b
+  }
+  opn_set_flag(p, opn_f_fit_w, false)
+  opn_set_flag(p, opn_f_fit_h, false)
+  opn_err_none
+end
+
+@[nogc]
+def osm_pane_get_pins(ui_opt: Ptr[OsmPaneUi]?, pane: U32, out_opt: Ptr[OsmPanePins]?) -> I32
+  if !opn_ui(ui_opt) or out_opt == nil return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if out_opt == nil return opn_err_null end
+  out: Ptr[OsmPanePins] = out_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return opn_err_handle end
+  out.* = opn_p(ui, i).pins
+  opn_err_none
+end
+
+# General pins from four edge fractions and four design-unit insets.
+@[nogc]
+def osm_pane_pins_edges(fl: F32, ft: F32, fr: F32, fb: F32, il: F32, it: F32, ir: F32, ib: F32) -> OsmPanePins
+  OsmPanePins { frac_l: fl, frac_t: ft, frac_r: fr, frac_b: fb, inset_l: il, inset_t: it, inset_r: ir, inset_b: ib }
+end
+
+# Fixed rect at (x, y) with size (w, h) relative to the parent's top-left.
+@[nogc]
+def osm_pane_pins_fixed(x: F32, y: F32, w: F32, h: F32) -> OsmPanePins
+  OsmPanePins { frac_l: 0.0.to_f32, frac_t: 0.0.to_f32, frac_r: 0.0.to_f32, frac_b: 0.0.to_f32, inset_l: x, inset_t: y, inset_r: x + w, inset_b: y + h }
+end
+
+# Stretches with the parent keeping the given margins on each side.
+@[nogc]
+def osm_pane_pins_stretch(left: F32, top: F32, right: F32, bottom: F32) -> OsmPanePins
+  OsmPanePins { frac_l: 0.0.to_f32, frac_t: 0.0.to_f32, frac_r: 1.0.to_f32, frac_b: 1.0.to_f32, inset_l: left, inset_t: top, inset_r: -right, inset_b: -bottom }
+end
+
+# Places a w x h box so that its own (fx, fy) point sits on the parent's
+# (fx, fy) point plus (off_x, off_y). (0.5, 0.5) centers; (1, 1) is the
+# bottom-right corner; (0, 1) the bottom-left, and so on.
+@[nogc]
+def osm_pane_pins_placed(fx: F32, fy: F32, w: F32, h: F32, off_x: F32, off_y: F32) -> OsmPanePins
+  l = off_x - fx * w
+  t = off_y - fy * h
+  OsmPanePins { frac_l: fx, frac_t: fy, frac_r: fx, frac_b: fy, inset_l: l, inset_t: t, inset_r: l + w, inset_b: t + h }
+end
+
+# Sizes an axis from measured content instead of the pinned span. The fitted
+# box is positioned inside the pinned span at the left / top edge fraction.
+@[nogc]
+def osm_pane_set_fit(ui_opt: Ptr[OsmPaneUi]?, pane: U32, fit_w: Bool, fit_h: Bool) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  p = opn_p(ui, i)
+  opn_set_flag(p, opn_f_fit_w, fit_w)
+  opn_set_flag(p, opn_f_fit_h, fit_h)
+  opn_err_none
+end
+
+# Minimum and maximum size in design units (max <= 0 means unlimited).
+@[nogc]
+def osm_pane_set_size_limits(ui_opt: Ptr[OsmPaneUi]?, pane: U32, min_w: F32, min_h: F32, max_w: F32, max_h: F32) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if !opn_finite(min_w) or !opn_finite(min_h) or !opn_finite(max_w) or !opn_finite(max_h) return opn_err_arg end
+  if min_w < 0.0.to_f32 or min_h < 0.0.to_f32 return opn_err_arg end
+  p = opn_p(ui, i)
+  p.min_w = min_w
+  p.min_h = min_h
+  p.max_w = max_w
+  p.max_h = max_h
+  if p.max_w > 0.0.to_f32 and p.max_w < p.min_w p.max_w = p.min_w end
+  if p.max_h > 0.0.to_f32 and p.max_h < p.min_h p.max_h = p.min_h end
+  opn_err_none
+end
+
+# Preferred size in design units overriding measured content (0 = measure).
+@[nogc]
+def osm_pane_set_preferred_size(ui_opt: Ptr[OsmPaneUi]?, pane: U32, w: F32, h: F32) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if !opn_finite(w) or !opn_finite(h) or w < 0.0.to_f32 or h < 0.0.to_f32 return opn_err_arg end
+  p = opn_p(ui, i)
+  p.pref_w = w
+  p.pref_h = h
+  opn_err_none
+end
+
+@[nogc]
+def osm_pane_set_padding(ui_opt: Ptr[OsmPaneUi]?, pane: U32, left: F32, top: F32, right: F32, bottom: F32) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if !opn_finite(left) or !opn_finite(top) or !opn_finite(right) or !opn_finite(bottom) return opn_err_arg end
+  p = opn_p(ui, i)
+  p.pad_l = opn_maxf(left, 0.0.to_f32)
+  p.pad_t = opn_maxf(top, 0.0.to_f32)
+  p.pad_r = opn_maxf(right, 0.0.to_f32)
+  p.pad_b = opn_maxf(bottom, 0.0.to_f32)
+  opn_err_none
+end
+
+# Arranges children as a row or column (osm_pane_stack_*) with spacing in
+# design units and a cross-axis alignment (osm_pane_align_*).
+@[nogc]
+def osm_pane_set_stack(ui_opt: Ptr[OsmPaneUi]?, pane: U32, mode: U32, spacing: F32, cross_align: U32) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if mode > opn_stack_grid or cross_align > opn_al_fill return opn_err_arg end
+  if !opn_finite(spacing) or spacing < 0.0.to_f32 return opn_err_arg end
+  p = opn_p(ui, i)
+  p.stack = mode
+  p.spacing = spacing
+  p.cross_align = cross_align
+  if p.grid_cols == 0 p.grid_cols = 1 end
+  opn_err_none
+end
+
+# Arranges children in a grid of `columns` equal-width cells per row.
+@[nogc]
+def osm_pane_set_grid(ui_opt: Ptr[OsmPaneUi]?, pane: U32, columns: U32, spacing: F32, cell_align: U32) -> I32
+  if columns == 0 or columns > opn_max_panes
+    if !opn_ui(ui_opt) return opn_err_null end
+    return opn_err_arg
+  end
+  r = osm_pane_set_stack(ui_opt, pane, opn_stack_grid, spacing, cell_align)
+  if r < 0 return r end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i = opn_resolve(ui, pane)
+  opn_p(ui, i).grid_cols = columns
+  opn_err_none
+end
+
+# Stretch weight: share of leftover main-axis space inside a row or column.
+@[nogc]
+def osm_pane_set_weight(ui_opt: Ptr[OsmPaneUi]?, pane: U32, weight: F32) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if !opn_finite(weight) or weight < 0.0.to_f32 return opn_err_arg end
+  opn_p(ui, i).weight = weight
+  opn_err_none
+end
+
+# Enables clipping of children to this pane's rect; scrollable clip panes
+# offset their children by the scroll offset and accept wheel input.
+@[nogc]
+def osm_pane_set_clip(ui_opt: Ptr[OsmPaneUi]?, pane: U32, clip: Bool, scrollable: Bool) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  p = opn_p(ui, i)
+  opn_set_flag(p, opn_f_clip, clip)
+  opn_set_flag(p, opn_f_scroll, clip and scrollable)
+  if !(clip and scrollable)
+    p.scroll_x = 0.0.to_f32
+    p.scroll_y = 0.0.to_f32
+  end
+  opn_err_none
+end
+
+# Scroll offset in pixels; clamped to the content extent at the next layout.
+@[nogc]
+def osm_pane_set_scroll(ui_opt: Ptr[OsmPaneUi]?, pane: U32, x: F32, y: F32) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if !opn_finite(x) or !opn_finite(y) return opn_err_arg end
+  p = opn_p(ui, i)
+  if !opn_has(p, opn_f_scroll) return opn_err_kind end
+  p.scroll_x = opn_maxf(x, 0.0.to_f32)
+  p.scroll_y = opn_maxf(y, 0.0.to_f32)
+  opn_err_none
+end
+
+@[nogc]
+def osm_pane_get_scroll(ui_opt: Ptr[OsmPaneUi]?, pane: U32, out_x: Ptr[F32]?, out_y: Ptr[F32]?) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return opn_err_handle end
+  p = opn_p(ui, i)
+  if out_x != nil
+    if out_x == nil return opn_err_null end
+    ox: Ptr[F32] = out_x
+    ox.* = p.scroll_x
+  end
+  if out_y != nil
+    if out_y == nil return opn_err_null end
+    oy: Ptr[F32] = out_y
+    oy.* = p.scroll_y
+  end
+  opn_err_none
+end
+
+# Moves every live text run down to the start of the pool, reclaiming gaps.
+@[nogc]
+priv def opn_text_compact(ui: Ptr[OsmPaneUi]) -> Void
+  cursor: U32 = 0
+  while true
+    best: I32 = -1
+    best_off: U32 = 0
+    j: U32 = 0
+    while j < opn_max_panes
+      q = opn_p(ui, j.to_i32)
+      if opn_has(q, opn_f_alive) and q.text_cap > 0 and q.text_off >= cursor
+        if best < 0 or q.text_off < best_off
+          best = j.to_i32
+          best_off = q.text_off
+        end
+      end
+      j += 1
+    end
+    if best < 0 break end
+    bp = opn_p(ui, best)
+    if bp.text_off != cursor
+      k: U32 = 0
+      while k < bp.text_len
+        ui.text[(cursor + k).to_usize] = ui.text[(bp.text_off + k).to_usize]
+        k += 1
+      end
+      bp.text_off = cursor
+    end
+    cursor += bp.text_cap
+  end
+  ui.text_used = cursor
+end
+
+# Copies len bytes of text into the shared pool for this pane. The source must
+# not point into the pane text pool itself.
+@[nogc]
+def osm_pane_set_text(ui_opt: Ptr[OsmPaneUi]?, pane: U32, text: Ptr[U8]?, len: U32) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if len > 0 and text == nil return opn_err_null end
+  if len > opn_text_cap return opn_err_text_full end
+  p = opn_p(ui, i)
+  if len > p.text_cap
+    if ui.text_used + len > opn_text_cap
+      opn_text_compact(ui)
+    end
+    if ui.text_used + len > opn_text_cap return opn_err_text_full end
+    p.text_off = ui.text_used
+    p.text_cap = len
+    ui.text_used += len
+  end
+  if len > 0
+    if text == nil return opn_err_null end
+    src: Ptr[U8] = text
+    k: U32 = 0
+    while k < len
+      ui.text[(p.text_off + k).to_usize] = src[k.to_usize]
+      k += 1
+    end
+  end
+  p.text_len = len
+  opn_err_none
+end
+
+# Sets text from a NUL-terminated string (at most the pool capacity is read).
+@[nogc]
+def osm_pane_set_text_cstr(ui_opt: Ptr[OsmPaneUi]?, pane: U32, text: Ptr[U8]?) -> I32
+  if text == nil return osm_pane_set_text(ui_opt, pane, nil, 0) end
+  if text == nil return opn_err_null end
+  s: Ptr[U8] = text
+  n: U32 = 0
+  while n < opn_text_cap and s[n.to_usize] != 0
+    n += 1
+  end
+  osm_pane_set_text(ui_opt, pane, s, n)
+end
+
+@[nogc]
+def osm_pane_text_len(ui_opt: Ptr[OsmPaneUi]?, pane: U32) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return 0 end
+  opn_p(ui, i).text_len
+end
+
+# Bytes of the text pool currently reserved (including reclaimable gaps).
+@[nogc]
+def osm_pane_text_used(ui_opt: Ptr[OsmPaneUi]?) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  ui.text_used
+end
+
+# Pointer into the text pool at a byte offset (as used by text run commands).
+@[nogc]
+def osm_pane_text_at(ui_opt: Ptr[OsmPaneUi]?, offset: U32) -> Ptr[U8]?
+  if !opn_ui(ui_opt) return nil end
+  if ui_opt == nil return nil end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if offset >= opn_text_cap return nil end
+  &ui.text[offset.to_usize]
+end
+
+# Horizontal text alignment (start/center/end) and word wrapping by width.
+@[nogc]
+def osm_pane_set_text_align(ui_opt: Ptr[OsmPaneUi]?, pane: U32, text_align: U32, wrap: Bool) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if text_align > opn_al_end return opn_err_arg end
+  p = opn_p(ui, i)
+  p.text_align = text_align
+  opn_set_flag(p, opn_f_wrap, wrap)
+  opn_err_none
+end
+
+# Font role: 0 = body size, 1 = title size from the style sheet.
+@[nogc]
+def osm_pane_set_font_role(ui_opt: Ptr[OsmPaneUi]?, pane: U32, role: U32) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if role > 1 return opn_err_arg end
+  opn_p(ui, i).font_role = role
+  opn_err_none
+end
+
+# Color override (0xRRGGBBAA, 0 = use style): panel fill, label text, button
+# normal fill, meter fill, or image modulation color.
+@[nogc]
+def osm_pane_set_tint(ui_opt: Ptr[OsmPaneUi]?, pane: U32, color: U32) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  opn_p(ui, i).tint = color
+  opn_err_none
+end
+
+# Pointer hit testing skips pass-through panes (labels, images, and the root by default).
+@[nogc]
+def osm_pane_set_pass_through(ui_opt: Ptr[OsmPaneUi]?, pane: U32, on: Bool) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  opn_set_flag(opn_p(ui, i), opn_f_pass, on)
+  opn_err_none
+end
+
+@[nogc]
+priv def opn_snap_value(p: Ptr[OsmPane], v: F32) -> F32
+  r = v
+  if p.vstep > 0.0.to_f32
+    k = opn_round((r - p.vmin) / p.vstep)
+    r = p.vmin + k * p.vstep
+  end
+  opn_clampf(r, p.vmin, p.vmax)
+end
+
+# Value range and step for sliders and meters (step 0 = continuous).
+@[nogc]
+def osm_pane_set_range(ui_opt: Ptr[OsmPaneUi]?, pane: U32, vmin: F32, vmax: F32, step: F32) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if !opn_finite(vmin) or !opn_finite(vmax) or !opn_finite(step) return opn_err_arg end
+  p = opn_p(ui, i)
+  lo = opn_minf(vmin, vmax)
+  hi = opn_maxf(vmin, vmax)
+  p.vmin = lo
+  p.vmax = hi
+  p.vstep = opn_maxf(step, 0.0.to_f32)
+  p.value = opn_snap_value(p, p.value)
+  opn_err_none
+end
+
+# Sets a control value without queuing an event. Toggles store 0 or 1;
+# sliders and meters are clamped (sliders also snapped to their step).
+@[nogc]
+def osm_pane_set_value(ui_opt: Ptr[OsmPaneUi]?, pane: U32, value: F32) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if !opn_finite(value) return opn_err_arg end
+  p = opn_p(ui, i)
+  if p.kind == opn_kind_toggle
+    p.value = 0.0.to_f32
+    if value >= 0.5.to_f32 p.value = 1.0.to_f32 end
+  elsif p.kind == opn_kind_slider
+    p.value = opn_snap_value(p, value)
+  elsif p.kind == opn_kind_meter
+    p.value = opn_clampf(value, p.vmin, p.vmax)
+  else
+    p.value = value
+  end
+  opn_err_none
+end
+
+@[nogc]
+def osm_pane_get_value(ui_opt: Ptr[OsmPaneUi]?, pane: U32) -> F32
+  if !opn_ui(ui_opt) return 0.0.to_f32 end
+  if ui_opt == nil return 0.0.to_f32 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return 0.0.to_f32 end
+  opn_p(ui, i).value
+end
+
+# Texture id and UV rect (u0, v0)..(u1, v1) for image panes.
+@[nogc]
+def osm_pane_set_image(ui_opt: Ptr[OsmPaneUi]?, pane: U32, texture: U32, u0: F32, v0: F32, u1: F32, v1: F32) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if !opn_finite(u0) or !opn_finite(v0) or !opn_finite(u1) or !opn_finite(v1) return opn_err_arg end
+  p = opn_p(ui, i)
+  p.texture = texture
+  p.u0 = u0
+  p.v0 = v0
+  p.u1 = u1
+  p.v1 = v1
+  opn_err_none
+end
+
+@[nogc]
+def osm_pane_set_focusable(ui_opt: Ptr[OsmPaneUi]?, pane: U32, on: Bool) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  opn_set_flag(opn_p(ui, i), opn_f_focusable, on)
+  opn_err_none
+end
+
+# Directional navigation only considers panes sharing the focused pane's group
+# id; with wrap enabled, moving past the last pane in a direction wraps to the
+# farthest pane on the opposite side of the same group.
+@[nogc]
+def osm_pane_set_focus_group(ui_opt: Ptr[OsmPaneUi]?, pane: U32, group: U32, wrap: Bool) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  p = opn_p(ui, i)
+  p.focus_group = group
+  opn_set_flag(p, opn_f_focus_wrap, wrap)
+  opn_err_none
+end
+
+# Explicit neighbor for a navigation direction (target 0 clears the override).
+@[nogc]
+def osm_pane_set_neighbor(ui_opt: Ptr[OsmPaneUi]?, pane: U32, dir: U32, target: U32) -> I32
+  i = opn_pane_for(ui_opt, pane)
+  if i < 0 return i end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if dir < opn_nav_up or dir > opn_nav_right return opn_err_arg end
+  if target != 0 and opn_resolve(ui, target) < 0 return opn_err_handle end
+  opn_p(ui, i).nav[(dir - 1).to_usize] = target
+  opn_err_none
+end
+
+# ---------------------------------------------------------------------------
+# Text measuring
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def opn_font_px(ui: Ptr[OsmPaneUi], p: Ptr[OsmPane]) -> F32
+  base = ui.style.font_body
+  if p.font_role == 1 base = ui.style.font_title end
+  opn_maxf(opn_san(base * ui.scale, 16.0.to_f32), 1.0.to_f32)
+end
+
+@[nogc]
+priv def opn_line_px(ui: Ptr[OsmPaneUi], size: F32) -> F32
+  size * opn_clampf(opn_san(ui.style.line_height, 1.25.to_f32), 0.5.to_f32, 10.0.to_f32)
+end
+
+@[nogc]
+priv def opn_text_width(ui: Ptr[OsmPaneUi], off: U32, len: U32, size: F32) -> F32
+  if len == 0 or off >= opn_text_cap return 0.0.to_f32 end
+  fopt = ui.measure_fn
+  if fopt != nil
+    if fopt == nil return 0.0.to_f32 end
+    fp: Ptr[Void] = fopt
+    f = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8], U32, F32) -> F32](fp)
+    w = f(ui.measure_user, &ui.text[off.to_usize], len, size)
+    if opn_finite(w) and w >= 0.0.to_f32 return w end
+  end
+  len.to_f32 * size * 0.55.to_f32
+end
+
+# Finds the next line of [start, stop) that fits max_w using greedy word
+# wrapping: breaks at the last space that fits, splits words wider than a
+# line, and always breaks at '\n'. Writes the line byte length and the next
+# line start (spaces/newline at the break are consumed).
+@[nogc]
+priv def opn_wrap_line(ui: Ptr[OsmPaneUi], start: U32, stop: U32, size: F32, max_w: F32, out_len: Ptr[U32], out_next: Ptr[U32]) -> Void
+  i = start
+  last_space: U32 = 0
+  have_space = false
+  while i < stop
+    ch = ui.text[i.to_usize]
+    if ch == 10
+      out_len.* = i - start
+      out_next.* = i + 1
+      return
+    end
+    if i > start
+      w = opn_text_width(ui, start, i + 1 - start, size)
+      if w > max_w and ch != 32
+        if have_space
+          out_len.* = last_space - start
+          out_next.* = last_space + 1
+        else
+          out_len.* = i - start
+          out_next.* = i
+        end
+        return
+      end
+    end
+    if ch == 32
+      last_space = i
+      have_space = true
+    end
+    i += 1
+  end
+  out_len.* = stop - start
+  out_next.* = stop
+end
+
+# Measures a pane's text laid out at max_w: widest line and line count.
+@[nogc]
+priv def opn_text_block(ui: Ptr[OsmPaneUi], p: Ptr[OsmPane], size: F32, max_w: F32, out_w: Ptr[F32], out_lines: Ptr[U32]) -> Void
+  out_w.* = 0.0.to_f32
+  out_lines.* = 0
+  if p.text_len == 0 return end
+  start = p.text_off
+  stop = p.text_off + p.text_len
+  widest = 0.0.to_f32
+  lines: U32 = 0
+  while start < stop
+    ln: U32 = 0
+    nx: U32 = 0
+    opn_wrap_line(ui, start, stop, size, max_w, &ln, &nx)
+    if nx <= start nx = start + 1 end
+    widest = opn_maxf(widest, opn_text_width(ui, start, ln, size))
+    lines += 1
+    start = nx
+  end
+  out_w.* = widest
+  out_lines.* = lines
+end
+
+@[nogc]
+priv def opn_wrap_width(p: Ptr[OsmPane]) -> F32
+  if opn_has(p, opn_f_wrap) return 0.0.to_f32 end
+  1000000000.0.to_f32
+end
+
+# ---------------------------------------------------------------------------
+# Layout: bottom-up measure
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def opn_is_text_kind(kind: U32) -> Bool
+  kind == opn_kind_label or kind == opn_kind_button or kind == opn_kind_toggle or kind == opn_kind_meter
+end
+
+# Content size (inside padding) contributed by the control itself given a
+# text wrap width.
+@[nogc]
+priv def opn_kind_content(ui: Ptr[OsmPaneUi], p: Ptr[OsmPane], wrap_w: F32, out_w: Ptr[F32], out_h: Ptr[F32]) -> Void
+  s = ui.scale
+  kw = 0.0.to_f32
+  kh = 0.0.to_f32
+  tw = 0.0.to_f32
+  lines: U32 = 0
+  size = opn_font_px(ui, p)
+  lh = opn_line_px(ui, size)
+  knob = ui.style.knob_size * s
+  if opn_is_text_kind(p.kind)
+    opn_text_block(ui, p, size, wrap_w, &tw, &lines)
+  end
+  th = lines.to_f32 * lh
+  if p.kind == opn_kind_label
+    kw = tw
+    kh = th
+  elsif p.kind == opn_kind_button
+    kw = tw
+    kh = opn_maxf(th, lh)
+  elsif p.kind == opn_kind_toggle
+    kw = knob
+    if tw > 0.0.to_f32 kw = knob + ui.style.spacing * s + tw end
+    kh = opn_maxf(knob, th)
+  elsif p.kind == opn_kind_slider
+    kw = ui.style.slider_width * s
+    kh = knob
+  elsif p.kind == opn_kind_meter
+    kw = opn_maxf(ui.style.slider_width * s, tw)
+    kh = opn_maxf(ui.style.meter_height * s, th)
+  end
+  out_w.* = kw
+  out_h.* = kh
+end
+
+# Height a pane takes when given width w; only wrapped text depends on width.
+@[nogc]
+priv def opn_height_for_width(ui: Ptr[OsmPaneUi], i: I32, w: F32) -> F32
+  p = opn_p(ui, i)
+  if !opn_has(p, opn_f_wrap) or p.pref_h > 0.0.to_f32 or !opn_is_text_kind(p.kind)
+    return p.meas_h
+  end
+  s = ui.scale
+  avail = w - (p.pad_l + p.pad_r) * s
+  if p.kind == opn_kind_toggle
+    avail = avail - (ui.style.knob_size + ui.style.spacing) * s
+  end
+  if avail < 1.0.to_f32 avail = 1.0.to_f32 end
+  kw = 0.0.to_f32
+  kh = 0.0.to_f32
+  opn_kind_content(ui, p, avail, &kw, &kh)
+  opn_clamp_dim(kh + (p.pad_t + p.pad_b) * s, p.min_h * s, p.max_h * s)
+end
+
+# Natural extent of a pinned child along one axis, including fixed margins.
+@[nogc]
+priv def opn_pin_need(ui: Ptr[OsmPaneUi], cp: Ptr[OsmPane], vertical: Bool) -> F32
+  s = ui.scale
+  fa = cp.pins.frac_l
+  fb = cp.pins.frac_r
+  ia = cp.pins.inset_l * s
+  ib = cp.pins.inset_r * s
+  meas = cp.meas_w
+  fit = opn_has(cp, opn_f_fit_w)
+  if vertical
+    fa = cp.pins.frac_t
+    fb = cp.pins.frac_b
+    ia = cp.pins.inset_t * s
+    ib = cp.pins.inset_b * s
+    meas = cp.meas_h
+    fit = opn_has(cp, opn_f_fit_h)
+  end
+  core = meas
+  if fa == fb and !fit
+    core = opn_maxf(ib - ia, 0.0.to_f32)
+  end
+  lead = 0.0.to_f32
+  trail = 0.0.to_f32
+  if fa <= 0.0.to_f32 lead = opn_maxf(ia, 0.0.to_f32) end
+  if fb >= 1.0.to_f32 trail = opn_maxf(-ib, 0.0.to_f32) end
+  core + lead + trail
+end
+
+# Content size contributed by visible children according to the stack mode.
+@[nogc]
+priv def opn_children_content(ui: Ptr[OsmPaneUi], i: I32, out_w: Ptr[F32], out_h: Ptr[F32]) -> Void
+  p = opn_p(ui, i)
+  s = ui.scale
+  sp = p.spacing * s
+  cw = 0.0.to_f32
+  ch = 0.0.to_f32
+  n: U32 = 0
+  cols = p.grid_cols
+  if cols == 0 cols = 1 end
+  row_h = 0.0.to_f32
+  in_row: U32 = 0
+  rows_h = 0.0.to_f32
+  rows: U32 = 0
+  c = p.first_child
+  while c >= 0
+    cp = opn_p(ui, c)
+    if opn_has(cp, opn_f_visible)
+      if p.stack == opn_stack_row
+        cw += cp.meas_w
+        ch = opn_maxf(ch, cp.meas_h)
+      elsif p.stack == opn_stack_column
+        ch += cp.meas_h
+        cw = opn_maxf(cw, cp.meas_w)
+      elsif p.stack == opn_stack_grid
+        cw = opn_maxf(cw, cp.meas_w)
+        row_h = opn_maxf(row_h, cp.meas_h)
+        in_row += 1
+        if in_row >= cols
+          rows_h += row_h
+          rows += 1
+          row_h = 0.0.to_f32
+          in_row = 0
+        end
+      else
+        cw = opn_maxf(cw, opn_pin_need(ui, cp, false))
+        ch = opn_maxf(ch, opn_pin_need(ui, cp, true))
+      end
+      n += 1
+    end
+    c = cp.next_sib
+  end
+  if n > 0
+    gaps = (n - 1).to_f32 * sp
+    if p.stack == opn_stack_row
+      cw += gaps
+    elsif p.stack == opn_stack_column
+      ch += gaps
+    elsif p.stack == opn_stack_grid
+      if in_row > 0
+        rows_h += row_h
+        rows += 1
+      end
+      used_cols = cols
+      if n < cols used_cols = n end
+      cw = cw * used_cols.to_f32 + (used_cols - 1).to_f32 * sp
+      ch = rows_h + (rows - 1).to_f32 * sp
+    end
+  end
+  out_w.* = cw
+  out_h.* = ch
+end
+
+@[nogc]
+priv def opn_measure(ui: Ptr[OsmPaneUi], i: I32) -> Void
+  p = opn_p(ui, i)
+  s = ui.scale
+  c = p.first_child
+  while c >= 0
+    cp = opn_p(ui, c)
+    if opn_has(cp, opn_f_visible)
+      opn_measure(ui, c)
+    else
+      cp.meas_w = 0.0.to_f32
+      cp.meas_h = 0.0.to_f32
+    end
+    c = cp.next_sib
+  end
+  cw = 0.0.to_f32
+  ch = 0.0.to_f32
+  opn_children_content(ui, i, &cw, &ch)
+  kw = 0.0.to_f32
+  kh = 0.0.to_f32
+  opn_kind_content(ui, p, 1000000000.0.to_f32, &kw, &kh)
+  padw = (p.pad_l + p.pad_r) * s
+  padh = (p.pad_t + p.pad_b) * s
+  w = opn_maxf(cw, kw) + padw
+  h = opn_maxf(ch, kh) + padh
+  if p.pref_w > 0.0.to_f32 w = p.pref_w * s end
+  if p.pref_h > 0.0.to_f32 h = p.pref_h * s end
+  p.meas_w = opn_clamp_dim(w, p.min_w * s, p.max_w * s)
+  p.meas_h = opn_clamp_dim(h, p.min_h * s, p.max_h * s)
+  if opn_has(p, opn_f_wrap) and p.pref_w > 0.0.to_f32
+    p.meas_h = opn_height_for_width(ui, i, p.meas_w)
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Layout: top-down arrange
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def opn_hide_subtree(ui: Ptr[OsmPaneUi], i: I32) -> Void
+  p = opn_p(ui, i)
+  p.flags = p.flags & ~(opn_f_eff_visible | opn_f_eff_enabled)
+  p.rect = OsmPaneRect.zero()
+  p.clip = OsmPaneRect.zero()
+  p.child_clip = OsmPaneRect.zero()
+  c = p.first_child
+  while c >= 0
+    opn_hide_subtree(ui, c)
+    c = opn_p(ui, c).next_sib
+  end
+end
+
+@[nogc]
+priv def opn_content_rect(ui: Ptr[OsmPaneUi], p: Ptr[OsmPane]) -> OsmPaneRect
+  s = ui.scale
+  x = p.rect.x + p.pad_l * s
+  y = p.rect.y + p.pad_t * s
+  w = opn_maxf(p.rect.w - (p.pad_l + p.pad_r) * s, 0.0.to_f32)
+  h = opn_maxf(p.rect.h - (p.pad_t + p.pad_b) * s, 0.0.to_f32)
+  opn_rect(x, y, w, h)
+end
+
+@[nogc]
+priv def opn_pin_rect(ui: Ptr[OsmPaneUi], c: I32, area: OsmPaneRect) -> OsmPaneRect
+  cp = opn_p(ui, c)
+  s = ui.scale
+  pn = cp.pins
+  l = area.x + pn.frac_l * area.w + pn.inset_l * s
+  r = area.x + pn.frac_r * area.w + pn.inset_r * s
+  t = area.y + pn.frac_t * area.h + pn.inset_t * s
+  b = area.y + pn.frac_b * area.h + pn.inset_b * s
+  w = opn_maxf(r - l, 0.0.to_f32)
+  h = opn_maxf(b - t, 0.0.to_f32)
+  if opn_has(cp, opn_f_fit_w)
+    nw = cp.meas_w
+    l = l + (w - nw) * pn.frac_l
+    w = nw
+  end
+  nw2 = opn_clamp_dim(w, cp.min_w * s, cp.max_w * s)
+  l = l + (w - nw2) * pn.frac_l
+  w = nw2
+  if opn_has(cp, opn_f_fit_h)
+    nh = opn_height_for_width(ui, c, w)
+    t = t + (h - nh) * pn.frac_t
+    h = nh
+  end
+  nh2 = opn_clamp_dim(h, cp.min_h * s, cp.max_h * s)
+  t = t + (h - nh2) * pn.frac_t
+  h = nh2
+  opn_rect(l, t, w, h)
+end
+
+@[nogc]
+priv def opn_col_cross_w(ui: Ptr[OsmPaneUi], c: I32, avail: F32, cross_align: U32) -> F32
+  cp = opn_p(ui, c)
+  s = ui.scale
+  w = cp.meas_w
+  if cross_align == opn_al_fill
+    w = avail
+  elsif opn_has(cp, opn_f_wrap) and w > avail
+    w = avail
+  end
+  opn_clamp_dim(w, cp.min_w * s, cp.max_w * s)
+end
+
+@[nogc]
+priv def opn_arrange_line(ui: Ptr[OsmPaneUi], i: I32, area: OsmPaneRect, cc: OsmPaneRect, en: Bool, vertical: Bool) -> Void
+  p = opn_p(ui, i)
+  s = ui.scale
+  sp = opn_maxf(p.spacing * s, 0.0.to_f32)
+  al = p.cross_align
+  fr = opn_align_frac(al)
+  n: U32 = 0
+  base_sum = 0.0.to_f32
+  wsum = 0.0.to_f32
+  c = p.first_child
+  while c >= 0
+    cp = opn_p(ui, c)
+    if opn_has(cp, opn_f_visible)
+      n += 1
+      if vertical
+        base_sum += opn_height_for_width(ui, c, opn_col_cross_w(ui, c, area.w, al))
+      else
+        base_sum += cp.meas_w
+      end
+      if cp.weight > 0.0.to_f32 wsum += cp.weight end
+    end
+    c = cp.next_sib
+  end
+  if n == 0 return end
+  main_len = area.w
+  if vertical main_len = area.h end
+  leftover = main_len - base_sum - (n - 1).to_f32 * sp
+  cursor = area.x
+  if vertical cursor = area.y end
+  c = p.first_child
+  while c >= 0
+    cp = opn_p(ui, c)
+    nx = cp.next_sib
+    if opn_has(cp, opn_f_visible)
+      share = 0.0.to_f32
+      if leftover > 0.0.to_f32 and wsum > 0.0.to_f32 and cp.weight > 0.0.to_f32
+        share = leftover * cp.weight / wsum
+      end
+      if vertical
+        cw = opn_col_cross_w(ui, c, area.w, al)
+        mh = opn_clamp_dim(opn_height_for_width(ui, c, cw) + share, cp.min_h * s, cp.max_h * s)
+        x = area.x
+        if al != opn_al_fill x = area.x + (area.w - cw) * fr end
+        opn_arrange(ui, c, opn_rect(x, cursor, cw, mh), cc, en)
+        cursor += mh + sp
+      else
+        mw = opn_clamp_dim(cp.meas_w + share, cp.min_w * s, cp.max_w * s)
+        ch = 0.0.to_f32
+        y = area.y
+        if al == opn_al_fill
+          ch = opn_clamp_dim(area.h, cp.min_h * s, cp.max_h * s)
+        else
+          ch = opn_height_for_width(ui, c, mw)
+          y = area.y + (area.h - ch) * fr
+        end
+        opn_arrange(ui, c, opn_rect(cursor, y, mw, ch), cc, en)
+        cursor += mw + sp
+      end
+    end
+    c = nx
+  end
+end
+
+@[nogc]
+priv def opn_grid_child_w(ui: Ptr[OsmPaneUi], c: I32, cell_w: F32, cell_align: U32) -> F32
+  cp = opn_p(ui, c)
+  s = ui.scale
+  w = opn_minf(cp.meas_w, cell_w)
+  if cell_align == opn_al_fill w = cell_w end
+  opn_clamp_dim(w, cp.min_w * s, cp.max_w * s)
+end
+
+@[nogc]
+priv def opn_arrange_grid(ui: Ptr[OsmPaneUi], i: I32, area: OsmPaneRect, cc: OsmPaneRect, en: Bool) -> Void
+  p = opn_p(ui, i)
+  s = ui.scale
+  sp = opn_maxf(p.spacing * s, 0.0.to_f32)
+  al = p.cross_align
+  fr = opn_align_frac(al)
+  cols = p.grid_cols
+  if cols == 0 cols = 1 end
+  cell_w = opn_maxf((area.w - (cols - 1).to_f32 * sp) / cols.to_f32, 0.0.to_f32)
+  y = area.y
+  c = p.first_child
+  while c >= 0
+    row_h = 0.0.to_f32
+    k: U32 = 0
+    scan = c
+    while scan >= 0 and k < cols
+      sp_c = opn_p(ui, scan)
+      if opn_has(sp_c, opn_f_visible)
+        row_h = opn_maxf(row_h, opn_height_for_width(ui, scan, opn_grid_child_w(ui, scan, cell_w, al)))
+        k += 1
+      end
+      scan = sp_c.next_sib
+    end
+    if k == 0 break end
+    col: U32 = 0
+    while c >= 0 and col < cols
+      cp = opn_p(ui, c)
+      nx = cp.next_sib
+      if opn_has(cp, opn_f_visible)
+        cw = opn_grid_child_w(ui, c, cell_w, al)
+        ch = row_h
+        if al != opn_al_fill
+          ch = opn_height_for_width(ui, c, cw)
+        end
+        ch = opn_clamp_dim(ch, cp.min_h * s, cp.max_h * s)
+        cell_x = area.x + col.to_f32 * (cell_w + sp)
+        x = cell_x
+        yy = y
+        if al != opn_al_fill
+          x = cell_x + (cell_w - cw) * fr
+          yy = y + (row_h - ch) * fr
+        end
+        opn_arrange(ui, c, opn_rect(x, yy, cw, ch), cc, en)
+        col += 1
+      end
+      c = nx
+    end
+    y += row_h + sp
+  end
+end
+
+@[nogc]
+priv def opn_arrange(ui: Ptr[OsmPaneUi], i: I32, rect_in: OsmPaneRect, clip: OsmPaneRect, enabled: Bool) -> Void
+  p = opn_p(ui, i)
+  r = opn_rect(opn_san(rect_in.x, 0.0.to_f32), opn_san(rect_in.y, 0.0.to_f32), opn_maxf(opn_san(rect_in.w, 0.0.to_f32), 0.0.to_f32), opn_maxf(opn_san(rect_in.h, 0.0.to_f32), 0.0.to_f32))
+  if ui.snap != 0 r = opn_rect_snap(r) end
+  p.rect = r
+  p.clip = clip
+  p.flags = p.flags | opn_f_eff_visible
+  en = enabled and opn_has(p, opn_f_enabled)
+  opn_set_flag(p, opn_f_eff_enabled, en)
+  cc = clip
+  if opn_has(p, opn_f_clip) cc = opn_rect_intersect(clip, r) end
+  p.child_clip = cc
+  content = opn_content_rect(ui, p)
+  area = content
+  if opn_has(p, opn_f_scroll)
+    max_x = opn_maxf(p.extent_w - content.w, 0.0.to_f32)
+    max_y = opn_maxf(p.extent_h - content.h, 0.0.to_f32)
+    p.scroll_x = opn_clampf(opn_san(p.scroll_x, 0.0.to_f32), 0.0.to_f32, max_x)
+    p.scroll_y = opn_clampf(opn_san(p.scroll_y, 0.0.to_f32), 0.0.to_f32, max_y)
+    area.x = content.x - p.scroll_x
+    area.y = content.y - p.scroll_y
+  end
+  c = p.first_child
+  while c >= 0
+    cp = opn_p(ui, c)
+    if !opn_has(cp, opn_f_visible) opn_hide_subtree(ui, c) end
+    c = cp.next_sib
+  end
+  if p.stack == opn_stack_row
+    opn_arrange_line(ui, i, area, cc, en, false)
+  elsif p.stack == opn_stack_column
+    opn_arrange_line(ui, i, area, cc, en, true)
+  elsif p.stack == opn_stack_grid
+    opn_arrange_grid(ui, i, area, cc, en)
+  else
+    c = p.first_child
+    while c >= 0
+      cp = opn_p(ui, c)
+      if opn_has(cp, opn_f_visible)
+        opn_arrange(ui, c, opn_pin_rect(ui, c, area), cc, en)
+      end
+      c = cp.next_sib
+    end
+  end
+  ex = 0.0.to_f32
+  ey = 0.0.to_f32
+  c = p.first_child
+  while c >= 0
+    cp = opn_p(ui, c)
+    if opn_has(cp, opn_f_visible)
+      ex = opn_maxf(ex, cp.rect.x + cp.rect.w - area.x)
+      ey = opn_maxf(ey, cp.rect.y + cp.rect.h - area.y)
+    end
+    c = cp.next_sib
+  end
+  p.extent_w = ex
+  p.extent_h = ey
+end
+
+# Recomputes every pane rect and clip rect (measure bottom-up, arrange top-down).
+@[nogc]
+def osm_pane_layout(ui_opt: Ptr[OsmPaneUi]?) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if !opn_finite(ui.scale) or ui.scale <= 0.0.to_f32 ui.scale = 1.0.to_f32 end
+  opn_measure(ui, 0)
+  opn_arrange(ui, 0, ui.viewport, ui.viewport, true)
+  ui.layout_dirty = 0
+  if ui.focus >= 0 and !opn_focus_candidate(ui, ui.focus)
+    opn_set_focus(ui, -1)
+  end
+  if ui.pressed >= 0 and !opn_interactive(ui, ui.pressed) ui.pressed = -1 end
+  if ui.hot >= 0 and !opn_has(opn_p(ui, ui.hot), opn_f_eff_visible) ui.hot = -1 end
+  opn_err_none
+end
+
+@[nogc]
+priv def opn_layout_if_dirty(ui: Ptr[OsmPaneUi]) -> Void
+  if ui.layout_dirty != 0
+    _ = osm_pane_layout(ui)
+  end
+end
+
+# Pane rect in pixels from the most recent layout (laid out first if needed).
+@[nogc]
+def osm_pane_rect(ui_opt: Ptr[OsmPaneUi]?, pane: U32, out_opt: Ptr[OsmPaneRect]?) -> I32
+  if !opn_ui(ui_opt) or out_opt == nil return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if out_opt == nil return opn_err_null end
+  out: Ptr[OsmPaneRect] = out_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return opn_err_handle end
+  opn_layout_if_dirty(ui)
+  out.* = opn_p(ui, i).rect
+  opn_err_none
+end
+
+# Clip rect inherited by the pane (the region its own visuals are limited to).
+@[nogc]
+def osm_pane_clip_rect(ui_opt: Ptr[OsmPaneUi]?, pane: U32, out_opt: Ptr[OsmPaneRect]?) -> I32
+  if !opn_ui(ui_opt) or out_opt == nil return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if out_opt == nil return opn_err_null end
+  out: Ptr[OsmPaneRect] = out_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return opn_err_handle end
+  opn_layout_if_dirty(ui)
+  out.* = opn_p(ui, i).clip
+  opn_err_none
+end
+
+# Measured preferred size in pixels from the most recent layout.
+@[nogc]
+def osm_pane_measured_size(ui_opt: Ptr[OsmPaneUi]?, pane: U32, out_w: Ptr[F32]?, out_h: Ptr[F32]?) -> I32
+  if !opn_ui(ui_opt) or out_w == nil or out_h == nil return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if out_w == nil return opn_err_null end
+  ow: Ptr[F32] = out_w
+  if out_h == nil return opn_err_null end
+  oh: Ptr[F32] = out_h
+  i = opn_resolve(ui, pane)
+  if i < 0 return opn_err_handle end
+  opn_layout_if_dirty(ui)
+  ow.* = opn_p(ui, i).meas_w
+  oh.* = opn_p(ui, i).meas_h
+  opn_err_none
+end
+
+# ---------------------------------------------------------------------------
+# Hit testing and interaction
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def opn_hit(ui: Ptr[OsmPaneUi], i: I32, x: F32, y: F32) -> I32
+  p = opn_p(ui, i)
+  if !opn_has(p, opn_f_eff_visible) return -1 end
+  if opn_rect_contains(p.child_clip, x, y)
+    c = p.last_child
+    while c >= 0
+      r = opn_hit(ui, c, x, y)
+      if r >= 0 return r end
+      c = opn_p(ui, c).prev_sib
+    end
+  end
+  if !opn_has(p, opn_f_pass) and opn_rect_contains(p.clip, x, y) and opn_rect_contains(p.rect, x, y)
+    return i
+  end
+  -1
+end
+
+# Topmost non-pass-through pane under (x, y), honouring clips; 0 if none.
+@[nogc]
+def osm_pane_hit_test(ui_opt: Ptr[OsmPaneUi]?, x: F32, y: F32) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if !opn_finite(x) or !opn_finite(y) return 0 end
+  opn_layout_if_dirty(ui)
+  opn_handle_of(ui, opn_hit(ui, 0, x, y))
+end
+
+@[nogc]
+priv def opn_state_of(ui: Ptr[OsmPaneUi], i: I32) -> U32
+  p = opn_p(ui, i)
+  if !opn_has(p, opn_f_eff_enabled) return opn_state_disabled end
+  if ui.pressed == i and ui.hot == i return opn_state_pressed end
+  if ui.hot == i and opn_is_control(p.kind) return opn_state_hovered end
+  if ui.focus == i return opn_state_focused end
+  opn_state_normal
+end
+
+# Current visual state of a pane (osm_pane_state_*), or the disabled state
+# for invalid handles.
+@[nogc]
+def osm_pane_state(ui_opt: Ptr[OsmPaneUi]?, pane: U32) -> U32
+  if !opn_ui(ui_opt) return opn_state_disabled end
+  if ui_opt == nil return opn_state_disabled end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  i = opn_resolve(ui, pane)
+  if i < 0 return opn_state_disabled end
+  opn_layout_if_dirty(ui)
+  opn_state_of(ui, i)
+end
+
+@[nogc]
+def osm_pane_focused(ui_opt: Ptr[OsmPaneUi]?) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  opn_handle_of(ui, ui.focus)
+end
+
+@[nogc]
+def osm_pane_hovered(ui_opt: Ptr[OsmPaneUi]?) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  opn_handle_of(ui, ui.hot)
+end
+
+# Moves focus to a focusable, visible, enabled pane (0 clears focus).
+@[nogc]
+def osm_pane_focus(ui_opt: Ptr[OsmPaneUi]?, pane: U32) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if pane == 0
+    opn_set_focus(ui, -1)
+    return opn_err_none
+  end
+  i = opn_resolve(ui, pane)
+  if i < 0 return opn_err_handle end
+  opn_layout_if_dirty(ui)
+  if !opn_focus_candidate(ui, i) return opn_err_arg end
+  opn_set_focus(ui, i)
+  opn_err_none
+end
+
+@[nogc]
+priv def opn_change_value(ui: Ptr[OsmPaneUi], i: I32, v: F32) -> Void
+  p = opn_p(ui, i)
+  nv = opn_snap_value(p, v)
+  if nv != p.value
+    old = p.value
+    p.value = nv
+    opn_emit(ui, opn_ev_value, i, -1, nv, old)
+  end
+end
+
+@[nogc]
+priv def opn_slider_drag(ui: Ptr[OsmPaneUi], i: I32, x: F32) -> Void
+  p = opn_p(ui, i)
+  knob = ui.style.knob_size * ui.scale
+  x0 = p.rect.x + knob * 0.5.to_f32
+  x1 = p.rect.x + p.rect.w - knob * 0.5.to_f32
+  t = 0.0.to_f32
+  if x1 > x0 t = opn_clampf((x - x0) / (x1 - x0), 0.0.to_f32, 1.0.to_f32) end
+  opn_change_value(ui, i, p.vmin + t * (p.vmax - p.vmin))
+end
+
+@[nogc]
+priv def opn_flip_toggle(ui: Ptr[OsmPaneUi], i: I32) -> Void
+  p = opn_p(ui, i)
+  old = p.value
+  p.value = 1.0.to_f32
+  if old >= 0.5.to_f32 p.value = 0.0.to_f32 end
+  opn_emit(ui, opn_ev_toggled, i, -1, p.value, old)
+end
+
+@[nogc]
+priv def opn_activate(ui: Ptr[OsmPaneUi], i: I32) -> Void
+  p = opn_p(ui, i)
+  if p.kind == opn_kind_button
+    opn_emit(ui, opn_ev_clicked, i, -1, p.value, p.value)
+  elsif p.kind == opn_kind_toggle
+    opn_flip_toggle(ui, i)
+  end
+end
+
+@[nogc]
+priv def opn_center_x(r: OsmPaneRect) -> F32
+  r.x + r.w * 0.5.to_f32
+end
+
+@[nogc]
+priv def opn_center_y(r: OsmPaneRect) -> F32
+  r.y + r.h * 0.5.to_f32
+end
+
+# Gap between the spans [a0, a1] and [b0, b1] (0 when they overlap).
+@[nogc]
+priv def opn_span_gap(a0: F32, a1: F32, b0: F32, b1: F32) -> F32
+  opn_maxf(opn_maxf(a0, b0) - opn_minf(a1, b1), 0.0.to_f32)
+end
+
+# Navigation score (lower is better). along is the signed center distance in
+# the travel direction; the perpendicular penalty is three times the gap
+# between perpendicular spans plus half the perpendicular center offset.
+# Normal moves need along > 0.5; wrap moves need along < -0.5 and therefore
+# prefer the farthest pane on the opposite side.
+@[nogc]
+priv def opn_nav_score(a: OsmPaneRect, b: OsmPaneRect, dir: U32, wrap: Bool, out_score: Ptr[F32]) -> Bool
+  dx = opn_center_x(b) - opn_center_x(a)
+  dy = opn_center_y(b) - opn_center_y(a)
+  along = 0.0.to_f32
+  gap = 0.0.to_f32
+  off = 0.0.to_f32
+  if dir == opn_nav_left or dir == opn_nav_right
+    along = dx
+    if dir == opn_nav_left along = -dx end
+    gap = opn_span_gap(a.y, a.y + a.h, b.y, b.y + b.h)
+    off = opn_absf(dy)
+  else
+    along = dy
+    if dir == opn_nav_up along = -dy end
+    gap = opn_span_gap(a.x, a.x + a.w, b.x, b.x + b.w)
+    off = opn_absf(dx)
+  end
+  if wrap
+    if along >= -0.5.to_f32 return false end
+  else
+    if along <= 0.5.to_f32 return false end
+  end
+  out_score.* = along + 3.0.to_f32 * gap + 0.5.to_f32 * off
+  true
+end
+
+@[nogc]
+priv def opn_nav_first(ui: Ptr[OsmPaneUi]) -> I32
+  best: I32 = -1
+  by = 0.0.to_f32
+  bx = 0.0.to_f32
+  j: U32 = 0
+  while j < opn_max_panes
+    ji = j.to_i32
+    if opn_focus_candidate(ui, ji)
+      r = opn_p(ui, ji).rect
+      cy = opn_center_y(r)
+      cx = opn_center_x(r)
+      if best < 0 or cy < by - 0.5.to_f32 or (opn_absf(cy - by) <= 0.5.to_f32 and cx < bx)
+        best = ji
+        by = cy
+        bx = cx
+      end
+    end
+    j += 1
+  end
+  best
+end
+
+@[nogc]
+priv def opn_nav_search(ui: Ptr[OsmPaneUi], cur: I32, dir: U32, wrap: Bool) -> I32
+  cp = opn_p(ui, cur)
+  group = cp.focus_group
+  a = cp.rect
+  best: I32 = -1
+  best_score = 0.0.to_f32
+  j: U32 = 0
+  while j < opn_max_panes
+    ji = j.to_i32
+    if ji != cur and opn_focus_candidate(ui, ji)
+      q = opn_p(ui, ji)
+      if q.focus_group == group
+        sc = 0.0.to_f32
+        if opn_nav_score(a, q.rect, dir, wrap, &sc)
+          if best < 0 or sc < best_score
+            best = ji
+            best_score = sc
+          end
+        end
+      end
+    end
+    j += 1
+  end
+  best
+end
+
+@[nogc]
+priv def opn_nav_move(ui: Ptr[OsmPaneUi], dir: U32) -> Void
+  cur = ui.focus
+  if cur < 0 or !opn_focus_candidate(ui, cur)
+    first = opn_nav_first(ui)
+    if first >= 0 opn_set_focus(ui, first) end
+    return
+  end
+  cp = opn_p(ui, cur)
+  over = cp.nav[(dir - 1).to_usize]
+  if over != 0
+    oi = opn_resolve(ui, over)
+    if oi >= 0 and opn_focus_candidate(ui, oi)
+      opn_set_focus(ui, oi)
+      return
+    end
+  end
+  best = opn_nav_search(ui, cur, dir, false)
+  if best < 0 and opn_has(cp, opn_f_focus_wrap)
+    best = opn_nav_search(ui, cur, dir, true)
+  end
+  if best >= 0 opn_set_focus(ui, best) end
+end
+
+@[nogc]
+priv def opn_scroll_target(ui: Ptr[OsmPaneUi], i: I32) -> I32
+  j = i
+  while j >= 0
+    if opn_has(opn_p(ui, j), opn_f_scroll) return j end
+    j = opn_p(ui, j).parent
+  end
+  -1
+end
+
+# Applies one frame of input: hover, press/release clicks, slider dragging,
+# wheel scrolling, directional focus, accept and back. Returns 0 or an error.
+@[nogc]
+def osm_pane_process_input(ui_opt: Ptr[OsmPaneUi]?, input_opt: Ptr[OsmPaneInput]?) -> I32
+  if !opn_ui(ui_opt) or input_opt == nil return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if input_opt == nil return opn_err_null end
+  inp: Ptr[OsmPaneInput] = input_opt
+  opn_layout_if_dirty(ui)
+  px = inp.pointer_x
+  py = inp.pointer_y
+  present = inp.pointer_present != 0 and opn_finite(px) and opn_finite(py)
+  down = inp.pointer_down != 0 and present
+  hit: I32 = -1
+  if present hit = opn_hit(ui, 0, px, py) end
+  ui.hot = hit
+  was_down = ui.prev_down != 0
+  if down and !was_down
+    ui.pressed = -1
+    if opn_interactive(ui, hit)
+      ui.pressed = hit
+      if opn_focus_candidate(ui, hit) opn_set_focus(ui, hit) end
+      if opn_p(ui, hit).kind == opn_kind_slider opn_slider_drag(ui, hit, px) end
+    end
+  elsif down and was_down
+    if ui.pressed >= 0 and opn_interactive(ui, ui.pressed)
+      if opn_p(ui, ui.pressed).kind == opn_kind_slider opn_slider_drag(ui, ui.pressed, px) end
+    end
+  elsif !down and was_down
+    pr = ui.pressed
+    if pr >= 0 and pr == hit and opn_interactive(ui, pr)
+      opn_activate(ui, pr)
+    end
+    ui.pressed = -1
+  end
+  ui.prev_down = 0
+  if down ui.prev_down = 1 end
+  wx = opn_san(inp.wheel_x, 0.0.to_f32)
+  wy = opn_san(inp.wheel_y, 0.0.to_f32)
+  if hit >= 0 and (wx != 0.0.to_f32 or wy != 0.0.to_f32)
+    st = opn_scroll_target(ui, hit)
+    if st >= 0
+      sp = opn_p(ui, st)
+      step = 40.0.to_f32 * ui.scale
+      content = opn_content_rect(ui, sp)
+      max_x = opn_maxf(sp.extent_w - content.w, 0.0.to_f32)
+      max_y = opn_maxf(sp.extent_h - content.h, 0.0.to_f32)
+      sp.scroll_x = opn_clampf(sp.scroll_x - wx * step, 0.0.to_f32, max_x)
+      sp.scroll_y = opn_clampf(sp.scroll_y - wy * step, 0.0.to_f32, max_y)
+      ui.layout_dirty = 1
+    end
+  end
+  dir = inp.nav.to_u32
+  if dir >= opn_nav_up and dir <= opn_nav_right
+    f = ui.focus
+    if f >= 0 and opn_p(ui, f).kind == opn_kind_slider and opn_interactive(ui, f) and (dir == opn_nav_left or dir == opn_nav_right)
+      fp = opn_p(ui, f)
+      delta = fp.vstep
+      if delta <= 0.0.to_f32 delta = (fp.vmax - fp.vmin) * 0.05.to_f32 end
+      if dir == opn_nav_left delta = -delta end
+      opn_change_value(ui, f, fp.value + delta)
+    else
+      opn_nav_move(ui, dir)
+    end
+  end
+  if inp.accept != 0 and ui.focus >= 0 and opn_interactive(ui, ui.focus)
+    opn_activate(ui, ui.focus)
+  end
+  if inp.back != 0
+    opn_emit(ui, opn_ev_back, ui.focus, -1, 0.0.to_f32, 0.0.to_f32)
+  end
+  opn_layout_if_dirty(ui)
+  ui.frame += 1
+  opn_err_none
+end
+
+# Pops the oldest queued event into out. Returns 1 when an event was written,
+# 0 when the queue is empty, or a negative error.
+@[nogc]
+def osm_pane_poll_event(ui_opt: Ptr[OsmPaneUi]?, out_opt: Ptr[OsmPaneEvent]?) -> I32
+  if !opn_ui(ui_opt) or out_opt == nil return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if out_opt == nil return opn_err_null end
+  out: Ptr[OsmPaneEvent] = out_opt
+  if ui.event_count == 0 return 0 end
+  out.* = ui.events[ui.event_head.to_usize]
+  ui.event_head = (ui.event_head + 1) % opn_event_cap
+  ui.event_count -= 1
+  1
+end
+
+@[nogc]
+def osm_pane_event_count(ui_opt: Ptr[OsmPaneUi]?) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  ui.event_count
+end
+
+# Events discarded because the queue was full.
+@[nogc]
+def osm_pane_events_dropped(ui_opt: Ptr[OsmPaneUi]?) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  ui.event_dropped
+end
+
+# ---------------------------------------------------------------------------
+# Draw list
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def opn_emit_cmd(ui: Ptr[OsmPaneUi], cmd: Ptr[OsmPaneDrawCmd]) -> Bool
+  if ui.draw_count + ui.pending_pops >= opn_draw_cap
+    ui.draw_dropped += 1
+    return false
+  end
+  ui.draw[ui.draw_count.to_usize] = cmd.*
+  ui.draw_count += 1
+  true
+end
+
+@[nogc]
+priv def opn_cmd_rect(ui: Ptr[OsmPaneUi], kind: U32, i: I32, r: OsmPaneRect, color: U32, param: F32) -> Void
+  if (color & 0xFF) == 0 return end
+  if opn_rect_empty(r) return end
+  cmd = OsmPaneDrawCmd.zero()
+  cmd.kind = kind
+  cmd.color = color
+  cmd.rect = r
+  cmd.param = param
+  cmd.pane = opn_handle_of(ui, i)
+  _ = opn_emit_cmd(ui, &cmd)
+end
+
+# Emits the pane's text into area, one text run per wrapped line, vertically
+# centered and horizontally aligned by the pane's text alignment.
+@[nogc]
+priv def opn_cmd_text_block(ui: Ptr[OsmPaneUi], i: I32, area: OsmPaneRect, color: U32, text_align: U32) -> Void
+  p = opn_p(ui, i)
+  if p.text_len == 0 or (color & 0xFF) == 0 return end
+  size = opn_font_px(ui, p)
+  lh = opn_line_px(ui, size)
+  max_w = 1000000000.0.to_f32
+  if opn_has(p, opn_f_wrap) max_w = opn_maxf(area.w, 1.0.to_f32) end
+  tw = 0.0.to_f32
+  lines: U32 = 0
+  opn_text_block(ui, p, size, max_w, &tw, &lines)
+  y = area.y + (area.h - lines.to_f32 * lh) * 0.5.to_f32
+  fr = opn_align_frac(text_align)
+  handle = opn_handle_of(ui, i)
+  start = p.text_off
+  stop = p.text_off + p.text_len
+  while start < stop
+    ln: U32 = 0
+    nx: U32 = 0
+    opn_wrap_line(ui, start, stop, size, max_w, &ln, &nx)
+    if nx <= start nx = start + 1 end
+    if ln > 0
+      lw = opn_text_width(ui, start, ln, size)
+      x = area.x + (area.w - lw) * fr
+      yy = y
+      if ui.snap != 0
+        x = opn_round(x)
+        yy = opn_round(yy)
+      end
+      cmd = OsmPaneDrawCmd.zero()
+      cmd.kind = opn_cmd_text
+      cmd.color = color
+      cmd.rect = opn_rect(x, yy, lw, lh)
+      cmd.param = size
+      cmd.ref_id = start
+      cmd.ref_len = ln
+      cmd.pane = handle
+      _ = opn_emit_cmd(ui, &cmd)
+    end
+    y += lh
+    start = nx
+  end
+end
+
+@[nogc]
+priv def opn_draw_visual(ui: Ptr[OsmPaneUi], i: I32) -> Void
+  p = opn_p(ui, i)
+  st = opn_state_of(ui, i)
+  p.state = st
+  si = st.to_usize
+  s = ui.scale
+  radius = ui.style.corner_radius * s
+  bw = ui.style.border_width * s
+  r = p.rect
+  content = opn_content_rect(ui, p)
+  knob = ui.style.knob_size * s
+  if p.kind == opn_kind_panel
+    if i != 0
+      col = ui.style.panel_fill
+      if p.tint != 0 col = p.tint end
+      opn_cmd_rect(ui, opn_cmd_fill, i, r, col, radius)
+      if bw > 0.0.to_f32 opn_cmd_rect(ui, opn_cmd_outline, i, r, ui.style.panel_border, bw) end
+    end
+  elsif p.kind == opn_kind_label
+    col = ui.style.text[si]
+    if p.tint != 0 col = p.tint end
+    opn_cmd_text_block(ui, i, content, col, p.text_align)
+  elsif p.kind == opn_kind_button
+    col = ui.style.fill[si]
+    if p.tint != 0 and st == opn_state_normal col = p.tint end
+    opn_cmd_rect(ui, opn_cmd_fill, i, r, col, radius)
+    if bw > 0.0.to_f32 opn_cmd_rect(ui, opn_cmd_outline, i, r, ui.style.border[si], bw) end
+    opn_cmd_text_block(ui, i, content, ui.style.text[si], p.text_align)
+  elsif p.kind == opn_kind_toggle
+    box = opn_rect(content.x, content.y + (content.h - knob) * 0.5.to_f32, knob, knob)
+    opn_cmd_rect(ui, opn_cmd_fill, i, box, ui.style.fill[si], radius)
+    if bw > 0.0.to_f32 opn_cmd_rect(ui, opn_cmd_outline, i, box, ui.style.border[si], bw) end
+    if p.value >= 0.5.to_f32
+      inset = knob * 0.25.to_f32
+      opn_cmd_rect(ui, opn_cmd_fill, i, opn_rect(box.x + inset, box.y + inset, knob - 2.0.to_f32 * inset, knob - 2.0.to_f32 * inset), ui.style.accent[si], radius * 0.5.to_f32)
+    end
+    gap = knob + ui.style.spacing * s
+    opn_cmd_text_block(ui, i, opn_rect(content.x + gap, content.y, opn_maxf(content.w - gap, 0.0.to_f32), content.h), ui.style.text[si], p.text_align)
+  elsif p.kind == opn_kind_slider
+    th = knob * 0.3.to_f32
+    cy = r.y + r.h * 0.5.to_f32
+    x0 = r.x + knob * 0.5.to_f32
+    x1 = opn_maxf(r.x + r.w - knob * 0.5.to_f32, x0)
+    frac = 0.0.to_f32
+    if p.vmax > p.vmin frac = opn_clampf((p.value - p.vmin) / (p.vmax - p.vmin), 0.0.to_f32, 1.0.to_f32) end
+    kx = x0 + (x1 - x0) * frac
+    opn_cmd_rect(ui, opn_cmd_fill, i, opn_rect(x0, cy - th * 0.5.to_f32, x1 - x0, th), ui.style.track, th * 0.5.to_f32)
+    opn_cmd_rect(ui, opn_cmd_fill, i, opn_rect(x0, cy - th * 0.5.to_f32, kx - x0, th), ui.style.accent[si], th * 0.5.to_f32)
+    knob_r = opn_rect(kx - knob * 0.5.to_f32, cy - knob * 0.5.to_f32, knob, knob)
+    opn_cmd_rect(ui, opn_cmd_fill, i, knob_r, ui.style.fill[si], knob * 0.5.to_f32)
+    if bw > 0.0.to_f32 opn_cmd_rect(ui, opn_cmd_outline, i, knob_r, ui.style.border[si], bw) end
+  elsif p.kind == opn_kind_meter
+    frac = 0.0.to_f32
+    if p.vmax > p.vmin frac = opn_clampf((p.value - p.vmin) / (p.vmax - p.vmin), 0.0.to_f32, 1.0.to_f32) end
+    col = ui.style.accent[si]
+    if p.tint != 0 col = p.tint end
+    opn_cmd_rect(ui, opn_cmd_fill, i, r, ui.style.track, radius)
+    opn_cmd_rect(ui, opn_cmd_fill, i, opn_rect(r.x, r.y, r.w * frac, r.h), col, radius)
+    opn_cmd_text_block(ui, i, content, ui.style.text[si], p.text_align)
+  elsif p.kind == opn_kind_image
+    col: U32 = 0xFFFFFFFF
+    if p.tint != 0 col = p.tint end
+    if !opn_rect_empty(r)
+      cmd = OsmPaneDrawCmd.zero()
+      cmd.kind = opn_cmd_image
+      cmd.color = col
+      cmd.rect = r
+      cmd.ref_id = p.texture
+      cmd.pane = opn_handle_of(ui, i)
+      cmd.u0 = p.u0
+      cmd.v0 = p.v0
+      cmd.u1 = p.u1
+      cmd.v1 = p.v1
+      _ = opn_emit_cmd(ui, &cmd)
+    end
+  end
+  if ui.focus == i
+    fw = ui.style.focus_width * s
+    if fw > 0.0.to_f32
+      opn_cmd_rect(ui, opn_cmd_outline, i, opn_rect(r.x - fw, r.y - fw, r.w + 2.0.to_f32 * fw, r.h + 2.0.to_f32 * fw), ui.style.focus_ring, fw)
+    end
+  end
+end
+
+@[nogc]
+priv def opn_draw_pane(ui: Ptr[OsmPaneUi], i: I32) -> Void
+  p = opn_p(ui, i)
+  if !opn_has(p, opn_f_eff_visible) return end
+  if !opn_rect_empty(opn_rect_intersect(p.rect, p.clip))
+    opn_draw_visual(ui, i)
+  end
+  if p.first_child < 0 return end
+  clipping = opn_has(p, opn_f_clip)
+  if clipping
+    if opn_rect_empty(p.child_clip) return end
+    if ui.draw_count + ui.pending_pops + 2 > opn_draw_cap
+      ui.draw_dropped += 1
+      return
+    end
+    cmd = OsmPaneDrawCmd.zero()
+    cmd.kind = opn_cmd_push_clip
+    cmd.rect = p.child_clip
+    cmd.pane = opn_handle_of(ui, i)
+    ui.draw[ui.draw_count.to_usize] = cmd
+    ui.draw_count += 1
+    ui.pending_pops += 1
+  end
+  c = p.first_child
+  while c >= 0
+    opn_draw_pane(ui, c)
+    c = opn_p(ui, c).next_sib
+  end
+  if clipping
+    ui.pending_pops -= 1
+    cmd2 = OsmPaneDrawCmd.zero()
+    cmd2.kind = opn_cmd_pop_clip
+    cmd2.rect = p.child_clip
+    cmd2.pane = opn_handle_of(ui, i)
+    ui.draw[ui.draw_count.to_usize] = cmd2
+    ui.draw_count += 1
+  end
+end
+
+# Rebuilds the draw list back-to-front (parents before children, earlier
+# siblings before later ones). Returns the command count or a negative error.
+@[nogc]
+def osm_pane_build_draw_list(ui_opt: Ptr[OsmPaneUi]?) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  opn_layout_if_dirty(ui)
+  ui.draw_count = 0
+  ui.draw_dropped = 0
+  ui.pending_pops = 0
+  opn_draw_pane(ui, 0)
+  ui.draw_count.to_i32
+end
+
+@[nogc]
+def osm_pane_draw_count(ui_opt: Ptr[OsmPaneUi]?) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  ui.draw_count
+end
+
+# Commands that did not fit in the draw list during the last build.
+@[nogc]
+def osm_pane_draw_dropped(ui_opt: Ptr[OsmPaneUi]?) -> U32
+  if !opn_ui(ui_opt) return 0 end
+  if ui_opt == nil return 0 end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  ui.draw_dropped
+end
+
+@[nogc]
+def osm_pane_draw_get(ui_opt: Ptr[OsmPaneUi]?, index: U32, out_opt: Ptr[OsmPaneDrawCmd]?) -> I32
+  if !opn_ui(ui_opt) or out_opt == nil return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  if out_opt == nil return opn_err_null end
+  out: Ptr[OsmPaneDrawCmd] = out_opt
+  if index >= ui.draw_count return opn_err_arg end
+  out.* = ui.draw[index.to_usize]
+  opn_err_none
+end
+
+# Pointer to the first draw command (draw_count contiguous records).
+@[nogc]
+def osm_pane_draw_data(ui_opt: Ptr[OsmPaneUi]?) -> Ptr[OsmPaneDrawCmd]?
+  if !opn_ui(ui_opt) return nil end
+  if ui_opt == nil return nil end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  &ui.draw[0]
+end
+
+# Convenience frame step: layout, input (when provided), draw list rebuild.
+# Returns the draw command count or a negative error.
+@[nogc]
+def osm_pane_frame(ui_opt: Ptr[OsmPaneUi]?, input_opt: Ptr[OsmPaneInput]?) -> I32
+  if !opn_ui(ui_opt) return opn_err_null end
+  if ui_opt == nil return opn_err_null end
+  ui: Ptr[OsmPaneUi] = ui_opt
+  _ = osm_pane_layout(ui)
+  if input_opt != nil
+    r = osm_pane_process_input(ui, input_opt)
+    if r < 0 return r end
+  end
+  osm_pane_build_draw_list(ui)
+end

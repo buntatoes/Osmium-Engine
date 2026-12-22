@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Regression tests for native/h_sdk/osmium_gameplay.hln: ABI v13 input polling
+# into input_intents and ui_panes draw list submission with software clipping.
+
+import "std/test" as t
+import "osmium_sdk" as osm
+import "input_intents" as oin
+import "ui_panes" as opn
+import "osmium_gameplay" as ogp
+
+struct FakeEngine
+  keys: StaticArray[U8, 256]
+  mouse_x: F32
+  mouse_y: F32
+  mouse_buttons: U8
+  wheel: F32
+  pad0: osm.OsmiumGamepadState
+  rect_calls: I32
+  text_calls: I32
+  last_rect: osm.OsmiumRect
+  last_col: osm.OsmiumColorRgba8
+  last_text: StaticArray[U8, 64]
+end
+
+g_fake_eng: FakeEngine = FakeEngine.zero()
+g_fake_api: osm.OsmiumEngineApi = osm.OsmiumEngineApi.zero()
+g_snap: oin.OsmIntentSnapshot = oin.OsmIntentSnapshot.zero()
+g_prof: oin.OsmIntentProfile = oin.OsmIntentProfile.zero()
+g_ui: opn.OsmPaneUi = opn.OsmPaneUi.zero()
+
+@[nogc]
+def fake_key_down(eng_opt: Ptr[Void]?, code: I32) -> I32
+  if eng_opt == nil or code < 0 or code >= 256 return 0 end
+  e: Ptr[FakeEngine] = bitcast[Ptr[FakeEngine]](eng_opt)
+  e.keys[code.to_usize].to_i32
+end
+
+@[nogc]
+def fake_mouse_pos(eng_opt: Ptr[Void]?, ox: Ptr[F32]?, oy: Ptr[F32]?) -> Void
+  if eng_opt == nil return end
+  e: Ptr[FakeEngine] = bitcast[Ptr[FakeEngine]](eng_opt)
+  if ox != nil ox.* = e.mouse_x end
+  if oy != nil oy.* = e.mouse_y end
+end
+
+@[nogc]
+def fake_mouse_btns(eng_opt: Ptr[Void]?) -> U8
+  if eng_opt == nil return 0 end
+  e: Ptr[FakeEngine] = bitcast[Ptr[FakeEngine]](eng_opt)
+  e.mouse_buttons
+end
+
+@[nogc]
+def fake_mouse_wheel(eng_opt: Ptr[Void]?, odx: Ptr[F32]?, ody: Ptr[F32]?, ow: Ptr[F32]?) -> Void
+  if eng_opt == nil return end
+  e: Ptr[FakeEngine] = bitcast[Ptr[FakeEngine]](eng_opt)
+  if odx != nil odx.* = 0.0.to_f32 end
+  if ody != nil ody.* = 0.0.to_f32 end
+  if ow != nil ow.* = e.wheel end
+end
+
+@[nogc]
+def fake_gamepad(eng_opt: Ptr[Void]?, idx: U32, out_opt: Ptr[osm.OsmiumGamepadState]?) -> I32
+  if eng_opt == nil or out_opt == nil or idx != 0 return 0 end
+  e: Ptr[FakeEngine] = bitcast[Ptr[FakeEngine]](eng_opt)
+  out: Ptr[osm.OsmiumGamepadState] = out_opt
+  out.* = e.pad0
+  if e.pad0.connected != 0 return 1 end
+  0
+end
+
+@[nogc]
+def fake_ui_rect(eng_opt: Ptr[Void]?, r: osm.OsmiumRect, col: osm.OsmiumColorRgba8) -> I32
+  if eng_opt == nil return 0 end
+  e: Ptr[FakeEngine] = bitcast[Ptr[FakeEngine]](eng_opt)
+  e.rect_calls += 1
+  e.last_rect = r
+  e.last_col = col
+  1
+end
+
+@[nogc]
+def fake_ui_text(eng_opt: Ptr[Void]?, x: F32, y: F32, scale: F32, col: osm.OsmiumColorRgba8, txt_opt: Ptr[U8]?) -> I32
+  if eng_opt == nil or txt_opt == nil return 0 end
+  e: Ptr[FakeEngine] = bitcast[Ptr[FakeEngine]](eng_opt)
+  e.text_calls += 1
+  e.last_col = col
+  txt: Ptr[U8] = txt_opt
+  i: Usize = 0
+  while i < 63 and txt[i] != 0
+    e.last_text[i] = txt[i]
+    i += 1
+  end
+  e.last_text[i] = 0
+  1
+end
+
+def reset_fakes() -> Void
+  g_fake_eng = FakeEngine.zero()
+  g_fake_api = osm.OsmiumEngineApi.zero()
+  g_fake_api.is_key_down = &fake_key_down
+  g_fake_api.get_mouse_pos = &fake_mouse_pos
+  g_fake_api.get_mouse_buttons = &fake_mouse_btns
+  g_fake_api.get_mouse_delta_wheel = &fake_mouse_wheel
+  g_fake_api.get_gamepad = &fake_gamepad
+  g_fake_api.ui_draw_rect = &fake_ui_rect
+  g_fake_api.ui_draw_text = &fake_ui_text
+end
+
+def test_poll_snapshot_and_intents() -> Void
+  reset_fakes()
+  g_fake_eng.keys[32] = 1
+  g_fake_eng.mouse_buttons = 1
+  g_fake_eng.wheel = 2.0.to_f32
+  g_fake_eng.pad0.connected = 1
+  g_fake_eng.pad0.left_x = 0.75.to_f32
+  g_fake_eng.pad0.buttons = 4
+
+  rc = ogp.osm_gameplay_poll_snapshot(bitcast[Ptr[Void]](&g_fake_eng), &g_fake_api, &g_snap)
+  t.assert_eq_i64(rc.to_i64, 0, "poll snapshot ok")
+
+  _ = oin.osm_intent_profile_init(&g_prof)
+  jump = oin.osm_intent_add(&g_prof, "jump", oin.osm_intent_kind_button())
+  trig = oin.osm_intent_trigger_key(32, oin.osm_intent_role_value(), 1.0.to_f32)
+  _ = oin.osm_intent_bind(&g_prof, jump, &trig)
+  _ = oin.osm_intent_update(&g_prof, &g_snap, 0.016.to_f32)
+  t.assert(oin.osm_intent_began(&g_prof, jump), "jump began via bridged snapshot")
+  t.assert(g_snap.mouse_buttons == 1, "mouse buttons bridged")
+  t.assert(g_snap.pads[0].connected == 1, "gamepad 0 bridged")
+end
+
+def test_poll_pane_input() -> Void
+  reset_fakes()
+  g_fake_eng.mouse_x = 123.5.to_f32
+  g_fake_eng.mouse_y = 45.25.to_f32
+  g_fake_eng.mouse_buttons = 1
+  g_fake_eng.wheel = -1.0.to_f32
+  pin = opn.OsmPaneInput.zero()
+  rc = ogp.osm_gameplay_poll_pane_input(bitcast[Ptr[Void]](&g_fake_eng), &g_fake_api, &pin)
+  t.assert_eq_i64(rc.to_i64, 0, "poll pane input ok")
+  t.assert(pin.pointer_x == 123.5.to_f32 and pin.pointer_y == 45.25.to_f32, "pointer coords copied")
+  t.assert(pin.pointer_down == 1 and pin.pointer_present == 1, "primary mouse button mapped")
+  t.assert(pin.wheel_y == -1.0.to_f32, "wheel copied")
+end
+
+def test_render_panes_and_clipping() -> Void
+  reset_fakes()
+  _ = opn.osm_pane_ui_init(&g_ui, 640.0.to_f32, 480.0.to_f32)
+  root = opn.osm_pane_root(&g_ui)
+  panel = opn.osm_pane_create(&g_ui, root, opn.osm_pane_kind_panel())
+  _ = opn.osm_pane_set_pins(&g_ui, panel, opn.osm_pane_pins_fixed(10.0.to_f32, 10.0.to_f32, 100.0.to_f32, 40.0.to_f32))
+  _ = opn.osm_pane_set_clip(&g_ui, panel, true, false)
+
+  btn = opn.osm_pane_create(&g_ui, panel, opn.osm_pane_kind_button())
+  _ = opn.osm_pane_set_pins(&g_ui, btn, opn.osm_pane_pins_fixed(5.0.to_f32, 5.0.to_f32, 140.0.to_f32, 24.0.to_f32))
+  _ = opn.osm_pane_set_text_cstr(&g_ui, btn, "Go")
+
+  _ = opn.osm_pane_layout(&g_ui)
+  _ = opn.osm_pane_build_draw_list(&g_ui)
+  n = ogp.osm_gameplay_render_panes(bitcast[Ptr[Void]](&g_fake_eng), &g_fake_api, &g_ui)
+  t.assert(n > 0, "draw commands submitted")
+  t.assert(g_fake_eng.rect_calls > 0, "rects drawn")
+  t.assert(g_fake_eng.text_calls == 1, "text drawn")
+  t.assert(g_fake_eng.last_text[0] == 'G'.to_u8 and g_fake_eng.last_text[1] == 'o'.to_u8 and g_fake_eng.last_text[2] == 0, "text NUL-terminated and copied")
+end
+
+def test_bridge_nil_guards() -> Void
+  reset_fakes()
+  eng_ptr = bitcast[Ptr[Void]](&g_fake_eng)
+  t.assert_eq_i64(ogp.osm_gameplay_poll_snapshot(nil, &g_fake_api, &g_snap).to_i64, -1, "nil eng")
+  t.assert_eq_i64(ogp.osm_gameplay_poll_snapshot(eng_ptr, nil, &g_snap).to_i64, -1, "nil api")
+  t.assert_eq_i64(ogp.osm_gameplay_poll_snapshot(eng_ptr, &g_fake_api, nil).to_i64, -1, "nil snap")
+  t.assert_eq_i64(ogp.osm_gameplay_poll_pane_input(nil, &g_fake_api, nil).to_i64, -1, "nil pane input")
+  t.assert_eq_i64(ogp.osm_gameplay_render_panes(nil, &g_fake_api, &g_ui).to_i64, -1, "nil render eng")
+end

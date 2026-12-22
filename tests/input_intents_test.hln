@@ -1,0 +1,1074 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Tests for native/h_engine/input_intents.hln: snapshot filling, trigger
+# validation, per-frame edges and press buffering, dead-zone shaping, diagonal
+# clamping, gamepad selection, rebinding capture, conflict queries, and the
+# text profile format.
+
+import "std/test" as t
+import "input_intents"
+
+g_prof: OsmIntentProfile = OsmIntentProfile.zero()
+g_prof2: OsmIntentProfile = OsmIntentProfile.zero()
+g_snap: OsmIntentSnapshot = OsmIntentSnapshot.zero()
+g_cap: OsmIntentCapture = OsmIntentCapture.zero()
+g_text: StaticArray[U8, 40000] = StaticArray[U8, 40000].zero()
+g_text2: StaticArray[U8, 40000] = StaticArray[U8, 40000].zero()
+
+def f(x: F64) -> F32
+  x.to_f32
+end
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+def is_finite_f32(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+def approx(a: F32, b: F32, eps: F32) -> Bool
+  is_finite_f32(a) and is_finite_f32(b) and abs_f32(a - b) <= eps
+end
+
+def len2(x: F32, y: F32) -> F32
+  osm_intent_test_sqrt(x * x + y * y)
+end
+
+extern "C" def osm_intent_test_sqrt(x: F32) -> F32 = "sqrtf"
+
+def fresh() -> Void
+  _ = osm_intent_profile_init(&g_prof)
+  _ = osm_intent_snapshot_clear(&g_snap)
+end
+
+def frame(dt: F32) -> Void
+  _ = osm_intent_update(&g_prof, &g_snap, dt)
+end
+
+def key_trig(k: U32) -> OsmIntentTrigger
+  osm_intent_trigger_key(k, osm_intent_role_value(), f(1.0))
+end
+
+def vkey_trig(k: U32, role: U32) -> OsmIntentTrigger
+  osm_intent_trigger_key(k, role, f(1.0))
+end
+
+def bind(id: I32, tr: OsmIntentTrigger) -> I32
+  tt = tr
+  osm_intent_bind(&g_prof, id, &tt)
+end
+
+def connect_pad(pad: U32) -> Void
+  _ = osm_intent_snapshot_set_pad(&g_snap, pad, 1, 0, nil)
+end
+
+def set_axis(pad: U32, axis: U32, v: F32) -> Void
+  g_snap.pads[pad.to_usize].axes[axis.to_usize] = v
+end
+
+def texts_equal(a: Ptr[U8], b: Ptr[U8], n: I32) -> Bool
+  i: I32 = 0
+  while i < n
+    if a[i.to_usize] != b[i.to_usize] return false end
+    i += 1
+  end
+  true
+end
+
+def triggers_equal(a: OsmIntentTrigger, b: OsmIntentTrigger) -> Bool
+  a.source == b.source and a.role == b.role and a.sign == b.sign and a.code == b.code and bitcast[U32](a.scale) == bitcast[U32](b.scale) and bitcast[U32](a.limit) == bitcast[U32](b.limit)
+end
+
+def defs_equal(a: Ptr[OsmIntentDef], b: Ptr[OsmIntentDef]) -> Bool
+  if a.kind != b.kind or a.name_len != b.name_len or a.zone_mode != b.zone_mode return false end
+  if a.pad_index != b.pad_index or a.trigger_count != b.trigger_count return false end
+  if bitcast[U32](a.zone_inner) != bitcast[U32](b.zone_inner) return false end
+  if bitcast[U32](a.zone_outer) != bitcast[U32](b.zone_outer) return false end
+  if bitcast[U32](a.press_threshold) != bitcast[U32](b.press_threshold) return false end
+  if bitcast[U32](a.buffer_window) != bitcast[U32](b.buffer_window) return false end
+  i: U32 = 0
+  while i < a.name_len.to_u32
+    if a.name[i.to_usize] != b.name[i.to_usize] return false end
+    i += 1
+  end
+  j: U32 = 0
+  while j < a.trigger_count.to_u32
+    if !triggers_equal(a.triggers[j.to_usize], b.triggers[j.to_usize]) return false end
+    j += 1
+  end
+  true
+end
+
+# ---------------------------------------------------------------------------
+
+def test_struct_sizes_and_constants() -> Void
+  t.assert(sizeof[OsmIntentPad]() == 32, "pad 32 bytes")
+  t.assert(sizeof[OsmIntentSnapshot]() == 392, "snapshot 392 bytes")
+  t.assert(sizeof[OsmIntentTrigger]() == 16, "trigger 16 bytes")
+  t.assert(sizeof[OsmIntentDef]() == 112, "def 112 bytes")
+  t.assert(sizeof[OsmIntentState]() == 24, "state 24 bytes")
+  t.assert(sizeof[OsmIntentProfile]() == 8712, "profile 8712 bytes")
+  t.assert(sizeof[OsmIntentCapture]() == 420, "capture 420 bytes")
+  t.assert(osm_intent_max_intents() == 64, "64 intents")
+  t.assert(osm_intent_max_triggers() == 4, "4 triggers")
+  t.assert(osm_intent_name_cap() == 24, "24 byte names")
+  t.assert(osm_intent_max_pads() == 4, "4 pads")
+  t.assert(osm_intent_ok() == 0, "ok is 0")
+  t.assert(osm_intent_err_null() < 0 and osm_intent_err_idle() < 0, "errors negative")
+end
+
+def test_nil_pointers() -> Void
+  fresh()
+  tr = key_trig(32)
+  t.assert(osm_intent_profile_init(nil) == osm_intent_err_null(), "init nil")
+  t.assert(osm_intent_add(nil, "a", osm_intent_kind_button()) == osm_intent_err_null(), "add nil profile")
+  t.assert(osm_intent_add(&g_prof, nil, osm_intent_kind_button()) == osm_intent_err_null(), "add nil name")
+  t.assert(osm_intent_find(nil, "a") == osm_intent_err_null(), "find nil")
+  t.assert(osm_intent_find(&g_prof, nil) == osm_intent_err_null(), "find nil name")
+  t.assert(osm_intent_bind(nil, 0, &tr) == osm_intent_err_null(), "bind nil")
+  t.assert(osm_intent_bind(&g_prof, 0, nil) == osm_intent_err_null(), "bind nil trigger")
+  t.assert(osm_intent_update(nil, &g_snap, f(0.016)) == osm_intent_err_null(), "update nil profile")
+  t.assert(osm_intent_update(&g_prof, nil, f(0.016)) == osm_intent_err_null(), "update nil snapshot")
+  t.assert(osm_intent_snapshot_clear(nil) == osm_intent_err_null(), "clear nil")
+  t.assert(osm_intent_snapshot_fill(nil, nil, 0, f(0.0), nil, nil, nil, 0) == osm_intent_err_null(), "fill nil")
+  t.assert(osm_intent_snapshot_set_pad(nil, 0, 1, 0, nil) == osm_intent_err_null(), "set pad nil")
+  t.assert(osm_intent_profile_write(nil, &g_text[0], 100) == osm_intent_err_null(), "write nil")
+  line: U32 = 99
+  t.assert(osm_intent_profile_read(nil, "osmintents 1\n", 100, &line) == osm_intent_err_null(), "read nil profile")
+  t.assert(osm_intent_profile_read(&g_prof, nil, 100, nil) == osm_intent_err_null(), "read nil text")
+  t.assert(line == 0, "error line reset on nil")
+  t.assert(osm_intent_capture_arm(nil, &g_snap, f(0.5)) == osm_intent_err_null(), "arm nil")
+  t.assert(osm_intent_capture_poll(&g_cap, nil) == osm_intent_err_null(), "poll nil")
+  t.assert(osm_intent_find_conflicts(nil, &tr, -1, -1, nil, 0) == osm_intent_err_null(), "conflicts nil")
+  t.assert(osm_intent_value(nil, 0) == 0.0.to_f32, "value nil")
+  t.assert(!osm_intent_held(nil, 0), "held nil")
+  t.assert(!osm_intent_consume(nil, 0), "consume nil")
+  t.assert(osm_intent_count(nil) == 0, "count nil")
+  t.assert(osm_intent_get_state(&g_prof, 0, nil) == osm_intent_err_null(), "get_state nil out")
+end
+
+def test_add_find_and_names() -> Void
+  fresh()
+  jump = osm_intent_add(&g_prof, "jump", osm_intent_kind_button())
+  move = osm_intent_add(&g_prof, "move", osm_intent_kind_vector())
+  t.assert(jump == 0 and move == 1, "sequential ids")
+  t.assert(osm_intent_count(&g_prof) == 2, "count 2")
+  t.assert(osm_intent_find(&g_prof, "move") == move, "find move")
+  t.assert(osm_intent_find(&g_prof, "jum") == osm_intent_err_not_found(), "prefix not matched")
+  t.assert(osm_intent_find(&g_prof, "jumpx") == osm_intent_err_not_found(), "longer not matched")
+  t.assert(osm_intent_add(&g_prof, "jump", osm_intent_kind_axis()) == osm_intent_err_duplicate(), "duplicate rejected")
+  t.assert(osm_intent_add(&g_prof, "", osm_intent_kind_axis()) == osm_intent_err_name(), "empty name rejected")
+  t.assert(osm_intent_add(&g_prof, "has space", osm_intent_kind_axis()) == osm_intent_err_name(), "space rejected")
+  t.assert(osm_intent_add(&g_prof, "abcdefghijklmnopqrstuvw", osm_intent_kind_axis()) >= 0, "23 chars accepted")
+  t.assert(osm_intent_add(&g_prof, "abcdefghijklmnopqrstuvwx", osm_intent_kind_axis()) == osm_intent_err_name(), "24 chars rejected")
+  t.assert(osm_intent_add(&g_prof, "ok", 0) == osm_intent_err_kind(), "kind 0 rejected")
+  t.assert(osm_intent_add(&g_prof, "ok", 4) == osm_intent_err_kind(), "kind 4 rejected")
+  t.assert(osm_intent_add(&g_prof, "Walk_Fast-2.b", osm_intent_kind_axis()) >= 0, "allowed punctuation")
+  nm = StaticArray[U8, 32].zero()
+  t.assert(osm_intent_get_name(&g_prof, move, &nm[0], 32) == 4, "name length")
+  t.assert(nm[0] == 'm' and nm[3] == 'e' and nm[4] == 0, "name bytes")
+  t.assert(osm_intent_get_name(&g_prof, move, &nm[0], 4) == osm_intent_err_buffer(), "name buffer too small")
+  t.assert(osm_intent_kind(&g_prof, move) == osm_intent_kind_vector(), "kind query")
+  t.assert(osm_intent_kind(&g_prof, 63) == 0, "free slot kind 0")
+  t.assert(osm_intent_kind(&g_prof, -1) == 0, "negative id kind 0")
+end
+
+def test_intent_capacity_and_slot_reuse() -> Void
+  fresh()
+  nm = StaticArray[U8, 8].zero()
+  i: U32 = 0
+  ok = true
+  while i < 64
+    nm[0] = 'i'
+    nm[1] = '0' + (i / 10).to_u8
+    nm[2] = '0' + (i % 10).to_u8
+    nm[3] = 0
+    if osm_intent_add(&g_prof, &nm[0], osm_intent_kind_button()) != i.to_i32 ok = false end
+    i += 1
+  end
+  t.assert(ok, "64 intents added with ids 0..63")
+  t.assert(osm_intent_add(&g_prof, "extra", osm_intent_kind_button()) == osm_intent_err_full(), "65th rejected")
+  t.assert(osm_intent_remove(&g_prof, 17) == 0, "remove 17")
+  t.assert(osm_intent_remove(&g_prof, 17) == osm_intent_err_range(), "double remove rejected")
+  t.assert(osm_intent_remove(&g_prof, 64) == osm_intent_err_range(), "remove out of range")
+  t.assert(osm_intent_find(&g_prof, "i17") == osm_intent_err_not_found(), "removed not found")
+  t.assert(osm_intent_find(&g_prof, "i18") == 18, "neighbour id stable")
+  t.assert(osm_intent_add(&g_prof, "extra", osm_intent_kind_button()) == 17, "free slot reused")
+  t.assert(osm_intent_count(&g_prof) == 64, "count back to 64")
+end
+
+def test_trigger_capacity_and_rebinding() -> Void
+  fresh()
+  id = osm_intent_add(&g_prof, "fire", osm_intent_kind_button())
+  t.assert(bind(id, key_trig(10)) == 0, "slot 0")
+  t.assert(bind(id, key_trig(11)) == 1, "slot 1")
+  t.assert(bind(id, key_trig(12)) == 2, "slot 2")
+  t.assert(bind(id, key_trig(13)) == 3, "slot 3")
+  t.assert(bind(id, key_trig(14)) == osm_intent_err_full(), "5th trigger rejected")
+  t.assert(osm_intent_trigger_count(&g_prof, id) == 4, "4 triggers")
+  t.assert(osm_intent_unbind(&g_prof, id, 1) == 0, "unbind slot 1")
+  got = OsmIntentTrigger.zero()
+  _ = osm_intent_get_trigger(&g_prof, id, 1, &got)
+  t.assert(got.code == 12, "later slots shift down")
+  _ = osm_intent_get_trigger(&g_prof, id, 2, &got)
+  t.assert(got.code == 13, "last slot shifted")
+  t.assert(osm_intent_get_trigger(&g_prof, id, 3, &got) == osm_intent_err_range(), "slot 3 now empty")
+  nt = key_trig(99)
+  t.assert(osm_intent_rebind(&g_prof, id, 0, &nt) == 0, "rebind slot 0")
+  _ = osm_intent_get_trigger(&g_prof, id, 0, &got)
+  t.assert(got.code == 99, "rebind replaced code")
+  t.assert(osm_intent_rebind(&g_prof, id, 3, &nt) == osm_intent_err_range(), "rebind empty slot rejected")
+  t.assert(osm_intent_unbind(&g_prof, id, 7) == osm_intent_err_range(), "unbind out of range")
+  # The rebound key drives the intent, the old one no longer does.
+  g_snap.keys[10] = 1
+  frame(f(0.016))
+  t.assert(!osm_intent_held(&g_prof, id), "old key unbound")
+  g_snap.keys[10] = 0
+  g_snap.keys[99] = 1
+  frame(f(0.016))
+  t.assert(osm_intent_held(&g_prof, id), "rebound key active")
+  t.assert(osm_intent_unbind_all(&g_prof, id) == 0, "unbind all")
+  t.assert(osm_intent_trigger_count(&g_prof, id) == 0, "no triggers")
+  frame(f(0.016))
+  t.assert(!osm_intent_held(&g_prof, id) and osm_intent_ended(&g_prof, id), "release after unbind all")
+end
+
+def test_trigger_validation() -> Void
+  fresh()
+  b = osm_intent_add(&g_prof, "b", osm_intent_kind_button())
+  v = osm_intent_add(&g_prof, "v", osm_intent_kind_vector())
+  vr = osm_intent_role_value()
+  t.assert(bind(b, key_trig(256)) == osm_intent_err_range(), "key 256")
+  t.assert(bind(b, osm_intent_trigger_mouse(8, vr, f(1.0))) == osm_intent_err_range(), "mouse 8")
+  t.assert(bind(b, osm_intent_trigger_pad_button(32, vr, f(1.0))) == osm_intent_err_range(), "pad button 32")
+  t.assert(bind(b, osm_intent_trigger_pad_axis(6, 1, vr, f(1.0), f(0.5))) == osm_intent_err_range(), "axis 6")
+  t.assert(bind(v, osm_intent_trigger_stick(2, f(1.0))) == osm_intent_err_range(), "stick 2")
+  t.assert(bind(b, osm_intent_trigger_make(osm_intent_src_wheel(), 1, 1, vr, f(1.0), f(0.5))) == osm_intent_err_range(), "wheel code 1")
+  t.assert(bind(b, osm_intent_trigger_make(0, 0, 0, vr, f(1.0), f(0.5))) == osm_intent_err_source(), "source 0")
+  t.assert(bind(b, osm_intent_trigger_make(7, 0, 0, vr, f(1.0), f(0.5))) == osm_intent_err_source(), "source 7")
+  nan = 0.0.to_f32 / 0.0.to_f32
+  t.assert(bind(b, osm_intent_trigger_key(1, vr, nan)) == osm_intent_err_value(), "NaN scale")
+  t.assert(bind(b, osm_intent_trigger_key(1, vr, f(5000.0))) == osm_intent_err_value(), "huge scale")
+  t.assert(bind(b, osm_intent_trigger_pad_axis(0, 1, vr, f(1.0), f(0.0))) == osm_intent_err_value(), "zero limit")
+  t.assert(bind(b, osm_intent_trigger_pad_axis(0, 1, vr, f(1.0), nan)) == osm_intent_err_value(), "NaN limit")
+  t.assert(bind(b, vkey_trig(1, osm_intent_role_up())) == osm_intent_err_role(), "button with up role")
+  t.assert(bind(v, key_trig(1)) == osm_intent_err_role(), "vector with value role")
+  t.assert(bind(v, vkey_trig(1, 9)) == osm_intent_err_role(), "role 9")
+  t.assert(bind(b, osm_intent_trigger_stick(0, f(1.0))) == osm_intent_err_source(), "stick on button")
+  t.assert(bind(b, key_trig(1)) == 0, "valid key")
+  t.assert(bind(v, osm_intent_trigger_stick(1, f(1.0))) == 0, "valid stick")
+  t.assert(bind(77, key_trig(1)) == osm_intent_err_range(), "bad intent id")
+  # Binary sources drop the direction sign; scale -0 folds to +0.
+  t.assert(bind(b, osm_intent_trigger_make(osm_intent_src_key(), 5, -1, vr, -0.0.to_f32, f(0.5))) == 1, "signed key accepted")
+  got = OsmIntentTrigger.zero()
+  _ = osm_intent_get_trigger(&g_prof, b, 1, &got)
+  t.assert(got.sign == 0, "key sign canonicalized")
+  t.assert(bitcast[U32](got.scale) == 0, "negative zero scale canonicalized")
+end
+
+def test_parameter_setters() -> Void
+  fresh()
+  id = osm_intent_add(&g_prof, "aim", osm_intent_kind_vector())
+  nan = 0.0.to_f32 / 0.0.to_f32
+  t.assert(osm_intent_set_deadzone(&g_prof, id, f(0.2), f(0.9), osm_intent_zone_radial()) == 0, "deadzone ok")
+  t.assert(osm_intent_set_deadzone(&g_prof, id, f(0.5), f(0.5), 0) == osm_intent_err_value(), "inner == outer")
+  t.assert(osm_intent_set_deadzone(&g_prof, id, f(-0.1), f(0.5), 0) == osm_intent_err_value(), "negative inner")
+  t.assert(osm_intent_set_deadzone(&g_prof, id, f(0.1), f(1.5), 0) == osm_intent_err_value(), "outer > 1")
+  t.assert(osm_intent_set_deadzone(&g_prof, id, nan, f(0.5), 0) == osm_intent_err_value(), "NaN inner")
+  t.assert(osm_intent_set_deadzone(&g_prof, id, f(0.1), f(0.5), 2) == osm_intent_err_value(), "bad mode")
+  t.assert(osm_intent_set_press_threshold(&g_prof, id, f(0.0)) == osm_intent_err_value(), "threshold 0")
+  t.assert(osm_intent_set_press_threshold(&g_prof, id, f(1.0)) == 0, "threshold 1")
+  t.assert(osm_intent_set_buffer_window(&g_prof, id, f(-1.0)) == osm_intent_err_value(), "negative window")
+  t.assert(osm_intent_set_buffer_window(&g_prof, id, f(11.0)) == osm_intent_err_value(), "window > 10")
+  t.assert(osm_intent_set_buffer_window(&g_prof, id, f(0.0)) == 0, "window 0")
+  t.assert(osm_intent_set_pad(&g_prof, id, 4) == osm_intent_err_value(), "pad 4")
+  t.assert(osm_intent_set_pad(&g_prof, id, -2) == osm_intent_err_value(), "pad -2")
+  t.assert(osm_intent_set_pad(&g_prof, id, 3) == 0, "pad 3")
+  t.assert(osm_intent_get_pad(&g_prof, id) == 3, "pad readback")
+  t.assert(osm_intent_set_pad(&g_prof, id, osm_intent_pad_any()) == 0, "pad any")
+  t.assert(osm_intent_get_pad(&g_prof, id) == -1, "any readback")
+  t.assert(osm_intent_set_pad(&g_prof, 40, 0) == osm_intent_err_range(), "bad id")
+end
+
+def test_button_edges_and_held_time() -> Void
+  fresh()
+  id = osm_intent_add(&g_prof, "jump", osm_intent_kind_button())
+  _ = bind(id, key_trig(32))
+  _ = bind(id, osm_intent_trigger_pad_button(0, osm_intent_role_value(), f(1.0)))
+  dt = f(0.125)
+  frame(dt)
+  t.assert(!osm_intent_held(&g_prof, id) and !osm_intent_began(&g_prof, id), "idle")
+  g_snap.keys[32] = 1
+  frame(dt)
+  t.assert(osm_intent_held(&g_prof, id) and osm_intent_began(&g_prof, id), "began on press")
+  t.assert(osm_intent_value(&g_prof, id) == 1.0.to_f32, "button value 1")
+  t.assert(osm_intent_held_time(&g_prof, id) == 0.0.to_f32, "held time 0 on began frame")
+  frame(dt)
+  t.assert(osm_intent_held(&g_prof, id) and !osm_intent_began(&g_prof, id), "began only one frame")
+  t.assert(osm_intent_held_time(&g_prof, id) == f(0.125), "held time accumulates")
+  frame(dt)
+  t.assert(osm_intent_held_time(&g_prof, id) == f(0.25), "held time 0.25")
+  # A second trigger pressed while held does not create a new edge.
+  connect_pad(0)
+  g_snap.pads[0].buttons = 1
+  frame(dt)
+  t.assert(!osm_intent_began(&g_prof, id), "no edge from second trigger")
+  g_snap.keys[32] = 0
+  frame(dt)
+  t.assert(osm_intent_held(&g_prof, id), "still held through pad")
+  g_snap.pads[0].buttons = 0
+  frame(dt)
+  t.assert(osm_intent_ended(&g_prof, id) and !osm_intent_held(&g_prof, id), "ended on release")
+  t.assert(osm_intent_held_time(&g_prof, id) == f(0.5), "final duration reported on ended frame")
+  t.assert(osm_intent_value(&g_prof, id) == 0.0.to_f32, "value 0 after release")
+  frame(dt)
+  t.assert(!osm_intent_ended(&g_prof, id), "ended only one frame")
+  t.assert(osm_intent_held_time(&g_prof, id) == 0.0.to_f32, "held time cleared")
+  st = OsmIntentState.zero()
+  t.assert(osm_intent_get_state(&g_prof, id, &st) == 0, "state copy")
+  t.assert(st.held == 0 and st.began == 0 and st.ended == 0, "state flags")
+  t.assert(osm_intent_get_state(&g_prof, 5, &st) == osm_intent_err_range(), "state for free slot")
+end
+
+def test_press_buffer_timing() -> Void
+  fresh()
+  id = osm_intent_add(&g_prof, "jump", osm_intent_kind_button())
+  _ = bind(id, key_trig(32))
+  _ = osm_intent_set_buffer_window(&g_prof, id, f(0.25))
+  dt = f(0.125)
+  g_snap.keys[32] = 1
+  frame(dt)
+  t.assert(osm_intent_buffered(&g_prof, id), "buffered on began frame")
+  g_snap.keys[32] = 0
+  frame(dt)
+  t.assert(osm_intent_buffered(&g_prof, id), "still buffered at 0.125s")
+  frame(dt)
+  t.assert(osm_intent_buffered(&g_prof, id), "still buffered at window edge 0.25s")
+  frame(dt)
+  t.assert(!osm_intent_buffered(&g_prof, id), "expired after window")
+  t.assert(!osm_intent_consume(&g_prof, id), "nothing to consume after expiry")
+  # Press, consume once, second consume fails.
+  g_snap.keys[32] = 1
+  frame(dt)
+  t.assert(osm_intent_consume(&g_prof, id), "consume pending press")
+  t.assert(!osm_intent_consume(&g_prof, id), "consumed press not reported twice")
+  t.assert(!osm_intent_buffered(&g_prof, id), "not buffered after consume")
+  t.assert(osm_intent_began(&g_prof, id), "raw edge still visible this frame")
+  # Holding does not re-buffer; only a new edge does.
+  frame(dt)
+  frame(dt)
+  t.assert(!osm_intent_buffered(&g_prof, id), "hold does not re-buffer")
+  g_snap.keys[32] = 0
+  frame(dt)
+  g_snap.keys[32] = 1
+  frame(dt)
+  t.assert(osm_intent_buffered(&g_prof, id), "re-press buffers again")
+  # A new press inside the window restarts the window.
+  g_snap.keys[32] = 0
+  frame(dt)
+  frame(dt)
+  g_snap.keys[32] = 1
+  frame(dt)
+  g_snap.keys[32] = 0
+  frame(dt)
+  frame(dt)
+  t.assert(osm_intent_buffered(&g_prof, id), "window restarted by new press")
+  frame(dt)
+  t.assert(!osm_intent_buffered(&g_prof, id), "restarted window expires")
+end
+
+def test_zero_buffer_window() -> Void
+  fresh()
+  id = osm_intent_add(&g_prof, "use", osm_intent_kind_button())
+  _ = bind(id, key_trig(69))
+  _ = osm_intent_set_buffer_window(&g_prof, id, f(0.0))
+  g_snap.keys[69] = 1
+  frame(f(0.016))
+  t.assert(osm_intent_buffered(&g_prof, id), "buffered on the began frame only")
+  frame(f(0.016))
+  t.assert(!osm_intent_buffered(&g_prof, id), "zero window expires next frame")
+  # A zero dt frame does not age the buffer.
+  g_snap.keys[69] = 0
+  frame(f(0.016))
+  g_snap.keys[69] = 1
+  frame(f(0.016))
+  frame(f(0.0))
+  t.assert(osm_intent_buffered(&g_prof, id), "zero dt keeps buffer")
+end
+
+def test_mouse_and_wheel_triggers() -> Void
+  fresh()
+  fire = osm_intent_add(&g_prof, "fire", osm_intent_kind_button())
+  next_w = osm_intent_add(&g_prof, "next", osm_intent_kind_button())
+  prev_w = osm_intent_add(&g_prof, "prev", osm_intent_kind_button())
+  zoom = osm_intent_add(&g_prof, "zoom", osm_intent_kind_axis())
+  vr = osm_intent_role_value()
+  _ = bind(fire, osm_intent_trigger_mouse(2, vr, f(1.0)))
+  _ = bind(next_w, osm_intent_trigger_wheel(1, vr, f(1.0), f(0.5)))
+  _ = bind(prev_w, osm_intent_trigger_wheel(-1, vr, f(1.0), f(0.5)))
+  _ = bind(zoom, osm_intent_trigger_wheel(0, vr, f(0.25), f(0.5)))
+  g_snap.mouse_buttons = 2
+  frame(f(0.016))
+  t.assert(!osm_intent_held(&g_prof, fire), "button 1 does not fire button 2")
+  g_snap.mouse_buttons = 4
+  g_snap.wheel = f(1.0)
+  frame(f(0.016))
+  t.assert(osm_intent_held(&g_prof, fire), "mouse button 2")
+  t.assert(osm_intent_began(&g_prof, next_w) and !osm_intent_held(&g_prof, prev_w), "wheel up")
+  t.assert(approx(osm_intent_value(&g_prof, zoom), f(0.25), f(0.0001)), "signed wheel scaled")
+  g_snap.wheel = f(-2.0)
+  frame(f(0.016))
+  t.assert(osm_intent_ended(&g_prof, next_w) and osm_intent_began(&g_prof, prev_w), "wheel down")
+  t.assert(approx(osm_intent_value(&g_prof, zoom), f(-0.5), f(0.0001)), "negative wheel")
+  g_snap.wheel = f(0.25)
+  frame(f(0.016))
+  t.assert(!osm_intent_held(&g_prof, next_w), "below wheel limit")
+end
+
+def test_axis_intent_from_keys_and_trigger() -> Void
+  fresh()
+  steer = osm_intent_add(&g_prof, "steer", osm_intent_kind_axis())
+  gas = osm_intent_add(&g_prof, "gas", osm_intent_kind_axis())
+  _ = bind(steer, osm_intent_trigger_key(65, osm_intent_role_value(), f(-1.0)))
+  _ = bind(steer, osm_intent_trigger_key(68, osm_intent_role_value(), f(1.0)))
+  _ = bind(gas, osm_intent_trigger_pad_axis(osm_intent_axis_rt(), 1, osm_intent_role_value(), f(1.0), f(0.5)))
+  connect_pad(0)
+  g_snap.keys[65] = 1
+  frame(f(0.016))
+  t.assert(osm_intent_value(&g_prof, steer) == -1.0.to_f32, "left key -1")
+  t.assert(osm_intent_held(&g_prof, steer), "full axis counts as held")
+  g_snap.keys[68] = 1
+  frame(f(0.016))
+  t.assert(osm_intent_value(&g_prof, steer) == 0.0.to_f32, "opposing keys cancel")
+  t.assert(osm_intent_ended(&g_prof, steer), "cancelled axis ends")
+  set_axis(0, osm_intent_axis_rt(), f(0.3))
+  frame(f(0.016))
+  t.assert(approx(osm_intent_value(&g_prof, gas), f(0.3), f(0.0001)), "analog trigger passes through")
+  t.assert(!osm_intent_held(&g_prof, gas), "0.3 below press threshold")
+  set_axis(0, osm_intent_axis_rt(), f(0.75))
+  frame(f(0.016))
+  t.assert(osm_intent_began(&g_prof, gas), "crossing press threshold begins")
+  t.assert(approx(osm_intent_vector_x(&g_prof, gas), f(0.75), f(0.0001)), "axis mirrored into vec_x")
+  t.assert(osm_intent_vector_y(&g_prof, gas) == 0.0.to_f32, "axis vec_y 0")
+end
+
+def test_axis_deadzone_continuity() -> Void
+  fresh()
+  id = osm_intent_add(&g_prof, "throttle", osm_intent_kind_axis())
+  _ = bind(id, osm_intent_trigger_pad_axis(osm_intent_axis_ly(), 0, osm_intent_role_value(), f(1.0), f(0.5)))
+  _ = osm_intent_set_deadzone(&g_prof, id, f(0.2), f(0.9), osm_intent_zone_split())
+  connect_pad(0)
+  set_axis(0, 1, f(0.2))
+  frame(f(0.016))
+  t.assert(osm_intent_value(&g_prof, id) == 0.0.to_f32, "0 at inner edge")
+  set_axis(0, 1, f(0.21))
+  frame(f(0.016))
+  v = osm_intent_value(&g_prof, id)
+  t.assert(v > 0.0.to_f32 and v < f(0.02), "small just past inner")
+  set_axis(0, 1, f(0.55))
+  frame(f(0.016))
+  t.assert(approx(osm_intent_value(&g_prof, id), f(0.5), f(0.0001)), "midpoint maps to 0.5")
+  set_axis(0, 1, f(-0.55))
+  frame(f(0.016))
+  t.assert(approx(osm_intent_value(&g_prof, id), f(-0.5), f(0.0001)), "symmetric negative")
+  set_axis(0, 1, f(0.9))
+  frame(f(0.016))
+  t.assert(osm_intent_value(&g_prof, id) == 1.0.to_f32, "1 at outer edge")
+  set_axis(0, 1, f(1.0))
+  frame(f(0.016))
+  t.assert(osm_intent_value(&g_prof, id) == 1.0.to_f32, "clamped beyond outer")
+  # Sweep: monotonic, no jumps larger than the linear slope allows.
+  prev = 0.0.to_f32
+  ok = true
+  k: I32 = 0
+  while k <= 200
+    set_axis(0, 1, k.to_f32 / 200.0.to_f32)
+    frame(f(0.016))
+    cur = osm_intent_value(&g_prof, id)
+    if cur < prev ok = false end
+    if cur - prev > f(0.0075) ok = false end
+    prev = cur
+    k += 1
+  end
+  t.assert(ok, "axis shaping monotonic and continuous")
+end
+
+def test_radial_deadzone_vector() -> Void
+  fresh()
+  id = osm_intent_add(&g_prof, "look", osm_intent_kind_vector())
+  _ = bind(id, osm_intent_trigger_stick(0, f(1.0)))
+  _ = osm_intent_set_deadzone(&g_prof, id, f(0.2), f(0.9), osm_intent_zone_radial())
+  connect_pad(0)
+  set_axis(0, 0, f(0.1))
+  set_axis(0, 1, f(0.1))
+  frame(f(0.016))
+  t.assert(osm_intent_vector_x(&g_prof, id) == 0.0.to_f32 and osm_intent_vector_y(&g_prof, id) == 0.0.to_f32, "inside inner zone")
+  # Magnitude 0.55 at 3-4-5 direction -> length 0.5, direction kept.
+  set_axis(0, 0, f(0.33))
+  set_axis(0, 1, f(0.44))
+  frame(f(0.016))
+  x = osm_intent_vector_x(&g_prof, id)
+  y = osm_intent_vector_y(&g_prof, id)
+  t.assert(approx(len2(x, y), f(0.5), f(0.0005)), "radial rescale to 0.5")
+  t.assert(approx(x / y, f(0.75), f(0.0005)), "direction preserved")
+  t.assert(approx(osm_intent_value(&g_prof, id), f(0.5), f(0.0005)), "value is length")
+  t.assert(osm_intent_held(&g_prof, id), "0.5 reaches default threshold")
+  # Full diagonal deflection clamps to unit length.
+  set_axis(0, 0, f(1.0))
+  set_axis(0, 1, f(1.0))
+  frame(f(0.016))
+  t.assert(approx(len2(osm_intent_vector_x(&g_prof, id), osm_intent_vector_y(&g_prof, id)), f(1.0), f(0.0001)), "corner clamps to 1")
+  # Radial sweep continuity along a fixed direction.
+  prev = 0.0.to_f32
+  ok = true
+  k: I32 = 0
+  while k <= 100
+    m = k.to_f32 / 100.0.to_f32
+    set_axis(0, 0, m * f(0.6))
+    set_axis(0, 1, m * f(-0.8))
+    frame(f(0.016))
+    cur = osm_intent_value(&g_prof, id)
+    if cur < prev or cur - prev > f(0.015) ok = false end
+    if osm_intent_vector_y(&g_prof, id) > 0.0.to_f32 ok = false end
+    prev = cur
+    k += 1
+  end
+  t.assert(ok, "radial magnitude monotonic and continuous")
+  t.assert(prev == 1.0.to_f32, "reaches 1 at full deflection")
+end
+
+def test_split_deadzone_vector() -> Void
+  fresh()
+  id = osm_intent_add(&g_prof, "drive", osm_intent_kind_vector())
+  _ = bind(id, osm_intent_trigger_pad_axis(0, 0, osm_intent_role_x(), f(1.0), f(0.5)))
+  _ = bind(id, osm_intent_trigger_pad_axis(1, 0, osm_intent_role_y(), f(1.0), f(0.5)))
+  _ = osm_intent_set_deadzone(&g_prof, id, f(0.2), f(0.9), osm_intent_zone_split())
+  connect_pad(0)
+  set_axis(0, 0, f(0.15))
+  set_axis(0, 1, f(0.55))
+  frame(f(0.016))
+  t.assert(osm_intent_vector_x(&g_prof, id) == 0.0.to_f32, "x inside its own dead zone")
+  t.assert(approx(osm_intent_vector_y(&g_prof, id), f(0.5), f(0.0001)), "y shaped independently")
+  set_axis(0, 0, f(1.0))
+  set_axis(0, 1, f(-1.0))
+  frame(f(0.016))
+  x = osm_intent_vector_x(&g_prof, id)
+  y = osm_intent_vector_y(&g_prof, id)
+  t.assert(approx(len2(x, y), f(1.0), f(0.0001)), "split corner clamped to 1")
+  t.assert(approx(x, f(0.70710678), f(0.0001)) and approx(y, f(-0.70710678), f(0.0001)), "split diagonal normalized")
+end
+
+def test_digital_diagonal_clamp() -> Void
+  fresh()
+  id = osm_intent_add(&g_prof, "move", osm_intent_kind_vector())
+  _ = bind(id, vkey_trig(87, osm_intent_role_up()))
+  _ = bind(id, vkey_trig(83, osm_intent_role_down()))
+  _ = bind(id, vkey_trig(65, osm_intent_role_left()))
+  _ = bind(id, vkey_trig(68, osm_intent_role_right()))
+  g_snap.keys[87] = 1
+  frame(f(0.016))
+  t.assert(osm_intent_vector_x(&g_prof, id) == 0.0.to_f32 and osm_intent_vector_y(&g_prof, id) == 1.0.to_f32, "up only")
+  g_snap.keys[68] = 1
+  frame(f(0.016))
+  x = osm_intent_vector_x(&g_prof, id)
+  y = osm_intent_vector_y(&g_prof, id)
+  t.assert(approx(x, f(0.70710678), f(0.0001)) and approx(y, f(0.70710678), f(0.0001)), "up-right normalized")
+  t.assert(len2(x, y) <= f(1.00001), "diagonal never exceeds 1")
+  g_snap.keys[87] = 0
+  g_snap.keys[65] = 1
+  frame(f(0.016))
+  t.assert(osm_intent_vector_x(&g_prof, id) == 0.0.to_f32, "left+right cancel")
+  t.assert(!osm_intent_held(&g_prof, id), "zero vector not held")
+  g_snap.keys[68] = 0
+  g_snap.keys[83] = 1
+  frame(f(0.016))
+  x = osm_intent_vector_x(&g_prof, id)
+  y = osm_intent_vector_y(&g_prof, id)
+  t.assert(approx(x, f(-0.70710678), f(0.0001)) and approx(y, f(-0.70710678), f(0.0001)), "down-left normalized")
+  # Split mode clamps digital diagonals the same way.
+  _ = osm_intent_set_deadzone(&g_prof, id, f(0.0), f(1.0), osm_intent_zone_split())
+  frame(f(0.016))
+  t.assert(approx(len2(osm_intent_vector_x(&g_prof, id), osm_intent_vector_y(&g_prof, id)), f(1.0), f(0.0001)), "split mode diagonal clamp")
+end
+
+def test_snapshot_fill_and_nan_axes() -> Void
+  fresh()
+  keys = StaticArray[U8, 256].zero()
+  keys[32] = 7
+  btns = StaticArray[U32, 2].zero()
+  btns[1] = 5
+  axes = StaticArray[F32, 12].zero()
+  nan = 0.0.to_f32 / 0.0.to_f32
+  inf = 1.0.to_f32 / 0.0.to_f32
+  axes[0] = nan
+  axes[1] = f(2.5)
+  axes[6] = f(-0.5)
+  axes[7] = inf
+  con = StaticArray[U8, 2].zero()
+  con[0] = 1
+  con[1] = 1
+  t.assert(osm_intent_snapshot_fill(&g_snap, &keys[0], 0x1FF, nan, &btns[0], &axes[0], &con[0], 2) == 0, "fill ok")
+  t.assert(g_snap.keys[32] == 1, "key normalized to 1")
+  t.assert(g_snap.mouse_buttons == 255, "mouse mask low 8 bits")
+  t.assert(g_snap.wheel == 0.0.to_f32, "NaN wheel zeroed")
+  t.assert(g_snap.pads[0].axes[0] == 0.0.to_f32, "NaN axis zeroed")
+  t.assert(g_snap.pads[0].axes[1] == 1.0.to_f32, "axis clamped to 1")
+  t.assert(g_snap.pads[1].axes[0] == f(-0.5), "pad 1 axis copied")
+  t.assert(g_snap.pads[1].axes[1] == 0.0.to_f32, "Inf axis zeroed")
+  t.assert(g_snap.pads[1].buttons == 5, "pad buttons copied")
+  t.assert(g_snap.pads[2].connected == 0, "pads beyond count disconnected")
+  t.assert(osm_intent_snapshot_fill(&g_snap, nil, 0, f(0.0), nil, nil, nil, 9) == 0, "fill with nil arrays")
+  t.assert(g_snap.pads[3].connected == 1 and g_snap.keys[32] == 0, "nil connected array means connected")
+  t.assert(osm_intent_snapshot_set_pad(&g_snap, 4, 1, 0, nil) == osm_intent_err_range(), "pad 4 rejected")
+  # NaN written straight into the snapshot is sanitized during update.
+  id = osm_intent_add(&g_prof, "look", osm_intent_kind_vector())
+  ax = osm_intent_add(&g_prof, "roll", osm_intent_kind_axis())
+  _ = bind(id, osm_intent_trigger_stick(1, f(1.0)))
+  _ = bind(ax, osm_intent_trigger_pad_axis(2, 0, osm_intent_role_value(), f(1.0), f(0.5)))
+  _ = osm_intent_snapshot_clear(&g_snap)
+  connect_pad(0)
+  set_axis(0, 2, nan)
+  set_axis(0, 3, inf)
+  g_snap.wheel = nan
+  frame(f(0.016))
+  t.assert(osm_intent_vector_x(&g_prof, id) == 0.0.to_f32 and osm_intent_vector_y(&g_prof, id) == 0.0.to_f32, "NaN stick reads 0")
+  t.assert(osm_intent_value(&g_prof, ax) == 0.0.to_f32, "NaN axis reads 0")
+  t.assert(is_finite_f32(osm_intent_value(&g_prof, id)), "value finite")
+  # Non-finite dt does not poison timers.
+  ky = osm_intent_add(&g_prof, "key", osm_intent_kind_button())
+  _ = bind(ky, key_trig(1))
+  g_snap.keys[1] = 1
+  frame(f(0.016))
+  frame(nan)
+  frame(f(-1.0))
+  t.assert(osm_intent_held_time(&g_prof, ky) == 0.0.to_f32, "NaN and negative dt treated as 0")
+  frame(f(0.5))
+  t.assert(osm_intent_held_time(&g_prof, ky) == f(0.5), "timer continues normally")
+end
+
+def test_gamepad_selection() -> Void
+  fresh()
+  any = osm_intent_add(&g_prof, "any", osm_intent_kind_button())
+  p1 = osm_intent_add(&g_prof, "p1", osm_intent_kind_button())
+  stick_any = osm_intent_add(&g_prof, "sa", osm_intent_kind_vector())
+  axis_any = osm_intent_add(&g_prof, "ax", osm_intent_kind_axis())
+  vr = osm_intent_role_value()
+  _ = bind(any, osm_intent_trigger_pad_button(3, vr, f(1.0)))
+  _ = bind(p1, osm_intent_trigger_pad_button(3, vr, f(1.0)))
+  _ = osm_intent_set_pad(&g_prof, p1, 1)
+  _ = bind(stick_any, osm_intent_trigger_stick(0, f(1.0)))
+  _ = bind(axis_any, osm_intent_trigger_pad_axis(0, 1, vr, f(1.0), f(0.5)))
+  connect_pad(0)
+  connect_pad(1)
+  g_snap.pads[0].buttons = 8
+  frame(f(0.016))
+  t.assert(osm_intent_held(&g_prof, any), "any pad sees pad 0")
+  t.assert(!osm_intent_held(&g_prof, p1), "pad-1 intent ignores pad 0")
+  g_snap.pads[0].buttons = 0
+  g_snap.pads[1].buttons = 8
+  frame(f(0.016))
+  t.assert(osm_intent_held(&g_prof, any) and osm_intent_held(&g_prof, p1), "pad 1 press seen by both")
+  g_snap.pads[1].connected = 0
+  frame(f(0.016))
+  t.assert(!osm_intent_held(&g_prof, any) and !osm_intent_held(&g_prof, p1), "disconnected pad ignored")
+  g_snap.pads[1].connected = 1
+  # Any-pad stick picks the longest stick; any-pad directional axis picks the strongest match.
+  set_axis(0, 0, f(-0.9))
+  set_axis(1, 0, f(0.4))
+  set_axis(1, 1, f(0.3))
+  frame(f(0.016))
+  t.assert(approx(osm_intent_vector_x(&g_prof, stick_any), f(-0.9), f(0.0001)), "longest stick wins")
+  t.assert(approx(osm_intent_value(&g_prof, axis_any), f(0.4), f(0.0001)), "positive direction ignores pad 0 negative")
+  _ = osm_intent_set_pad(&g_prof, stick_any, 1)
+  frame(f(0.016))
+  t.assert(approx(osm_intent_vector_x(&g_prof, stick_any), f(0.4), f(0.0001)) and approx(osm_intent_vector_y(&g_prof, stick_any), f(0.3), f(0.0001)), "specific pad stick")
+end
+
+def test_axis_as_digital_threshold() -> Void
+  fresh()
+  id = osm_intent_add(&g_prof, "shoot", osm_intent_kind_button())
+  _ = bind(id, osm_intent_trigger_pad_axis(osm_intent_axis_rt(), 1, osm_intent_role_value(), f(1.0), f(0.6)))
+  _ = bind(id, osm_intent_trigger_pad_axis(osm_intent_axis_ly(), -1, osm_intent_role_value(), f(1.0), f(0.5)))
+  connect_pad(2)
+  set_axis(2, 5, f(0.59))
+  frame(f(0.016))
+  t.assert(!osm_intent_held(&g_prof, id), "below limit")
+  set_axis(2, 5, f(0.6))
+  frame(f(0.016))
+  t.assert(osm_intent_began(&g_prof, id), "limit reached")
+  set_axis(2, 5, f(0.0))
+  set_axis(2, 1, f(0.8))
+  frame(f(0.016))
+  t.assert(!osm_intent_held(&g_prof, id), "wrong direction ignored")
+  set_axis(2, 1, f(-0.8))
+  frame(f(0.016))
+  t.assert(osm_intent_held(&g_prof, id), "negative direction pressed")
+end
+
+def test_capture_keys_and_rebind() -> Void
+  fresh()
+  jump = osm_intent_add(&g_prof, "jump", osm_intent_kind_button())
+  _ = bind(jump, key_trig(32))
+  g_snap.keys[50] = 1
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == osm_intent_err_idle() or g_cap.armed == 0, "idle before arm")
+  t.assert(osm_intent_capture_arm(&g_cap, &g_snap, f(0.5)) == 0, "arm")
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == 0, "already-held key ignored")
+  g_snap.keys[90] = 1
+  g_snap.keys[70] = 1
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == 1, "new key captured")
+  got = OsmIntentTrigger.zero()
+  t.assert(osm_intent_capture_result(&g_cap, &got) == -1, "keyboard has no pad")
+  t.assert(got.source.to_u32 == osm_intent_src_key() and got.code == 70, "lowest new key wins")
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == osm_intent_err_idle(), "disarmed after capture")
+  t.assert(osm_intent_rebind(&g_prof, jump, 0, &got) == 0, "rebind with captured trigger")
+  _ = osm_intent_snapshot_clear(&g_snap)
+  frame(f(0.016))
+  g_snap.keys[70] = 1
+  frame(f(0.016))
+  t.assert(osm_intent_began(&g_prof, jump), "captured key drives intent")
+  # Release then re-press is detected as new.
+  _ = osm_intent_capture_arm(&g_cap, &g_snap, f(0.5))
+  g_snap.keys[70] = 0
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == 0, "release is not a press")
+  g_snap.keys[70] = 1
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == 1, "re-press captured")
+  t.assert(osm_intent_capture_cancel(&g_cap) == 0, "cancel")
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == osm_intent_err_idle(), "cancelled")
+end
+
+def test_capture_mouse_wheel_and_pad() -> Void
+  fresh()
+  _ = osm_intent_capture_arm(&g_cap, &g_snap, f(0.0))
+  t.assert(g_cap.axis_limit == f(0.5), "invalid limit falls back to 0.5")
+  g_snap.mouse_buttons = 8
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == 1, "mouse captured")
+  t.assert(g_cap.result.source.to_u32 == osm_intent_src_mouse() and g_cap.result.code == 3, "mouse button 3")
+  _ = osm_intent_capture_arm(&g_cap, &g_snap, f(0.5))
+  g_snap.wheel = f(-1.0)
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == 1, "wheel captured")
+  t.assert(g_cap.result.source.to_u32 == osm_intent_src_wheel() and g_cap.result.sign == -1, "wheel down")
+  g_snap.wheel = f(0.0)
+  connect_pad(1)
+  set_axis(1, 0, f(-0.3))
+  _ = osm_intent_capture_arm(&g_cap, &g_snap, f(0.5))
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == 0, "small deflection ignored")
+  set_axis(1, 0, f(-0.7))
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == 1, "axis crossing captured")
+  got = OsmIntentTrigger.zero()
+  t.assert(osm_intent_capture_result(&g_cap, &got) == 1, "pad 1 reported")
+  t.assert(got.source.to_u32 == osm_intent_src_pad_axis() and got.code == 0 and got.sign == -1, "LX negative")
+  t.assert(got.limit == f(0.5), "limit carried into trigger")
+  _ = osm_intent_capture_arm(&g_cap, &g_snap, f(0.5))
+  set_axis(1, 0, f(-0.9))
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == 0, "axis already past limit ignored")
+  g_snap.pads[1].buttons = 0x100
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == 1, "pad button captured")
+  t.assert(g_cap.result.source.to_u32 == osm_intent_src_pad_button() and g_cap.result.code == 8 and g_cap.result_pad == 1, "pad 1 button 8")
+  # A pad connecting while a button is already down counts as a new press.
+  _ = osm_intent_capture_arm(&g_cap, &g_snap, f(0.5))
+  _ = osm_intent_snapshot_set_pad(&g_snap, 3, 1, 1, nil)
+  t.assert(osm_intent_capture_poll(&g_cap, &g_snap) == 1 and g_cap.result_pad == 3, "newly connected pad")
+end
+
+def test_conflict_queries() -> Void
+  fresh()
+  jump = osm_intent_add(&g_prof, "jump", osm_intent_kind_button())
+  menu = osm_intent_add(&g_prof, "menu", osm_intent_kind_button())
+  fire0 = osm_intent_add(&g_prof, "fire0", osm_intent_kind_button())
+  fire1 = osm_intent_add(&g_prof, "fire1", osm_intent_kind_button())
+  look = osm_intent_add(&g_prof, "look", osm_intent_kind_vector())
+  lean = osm_intent_add(&g_prof, "lean", osm_intent_kind_axis())
+  vr = osm_intent_role_value()
+  _ = bind(jump, key_trig(32))
+  _ = bind(menu, key_trig(27))
+  _ = bind(menu, key_trig(32))
+  _ = bind(fire0, osm_intent_trigger_pad_button(0, vr, f(1.0)))
+  _ = osm_intent_set_pad(&g_prof, fire0, 0)
+  _ = bind(fire1, osm_intent_trigger_pad_button(0, vr, f(1.0)))
+  _ = osm_intent_set_pad(&g_prof, fire1, 1)
+  _ = bind(look, osm_intent_trigger_stick(1, f(1.0)))
+  _ = bind(lean, osm_intent_trigger_pad_axis(2, 1, vr, f(1.0), f(0.5)))
+  ids = StaticArray[I32, 8].zero()
+  n = osm_intent_conflicts_of(&g_prof, jump, 0, &ids[0], 8)
+  t.assert(n == 1 and ids[0] == menu, "space shared with menu")
+  n = osm_intent_conflicts_of(&g_prof, menu, 0, &ids[0], 8)
+  t.assert(n == 0, "escape unique")
+  n = osm_intent_conflicts_of(&g_prof, fire0, 0, &ids[0], 8)
+  t.assert(n == 0, "different specific pads do not conflict")
+  anyb = osm_intent_trigger_pad_button(0, vr, f(1.0))
+  n = osm_intent_find_conflicts(&g_prof, &anyb, -1, -1, &ids[0], 8)
+  t.assert(n == 2 and ids[0] == fire0 and ids[1] == fire1, "any-pad button overlaps both pads")
+  n = osm_intent_conflicts_of(&g_prof, look, 0, &ids[0], 8)
+  t.assert(n == 1 and ids[0] == lean, "right stick overlaps RX axis")
+  opp = osm_intent_trigger_pad_axis(2, -1, vr, f(1.0), f(0.5))
+  n = osm_intent_find_conflicts(&g_prof, &opp, -1, look, &ids[0], 8)
+  t.assert(n == 0, "opposite axis direction does not conflict")
+  both = osm_intent_trigger_pad_axis(2, 0, vr, f(1.0), f(0.5))
+  n = osm_intent_find_conflicts(&g_prof, &both, -1, look, &ids[0], 8)
+  t.assert(n == 1, "signed axis overlaps directional one")
+  n = osm_intent_find_conflicts(&g_prof, &anyb, -1, -1, &ids[0], 1)
+  t.assert(n == 2 and ids[0] == fire0, "count reported beyond cap")
+  n = osm_intent_find_conflicts(&g_prof, &anyb, -1, -1, nil, 0)
+  t.assert(n == 2, "count-only query")
+  t.assert(osm_intent_conflicts_of(&g_prof, jump, 3, &ids[0], 8) == osm_intent_err_range(), "bad slot")
+end
+
+def build_sample_profile(p: Ptr[OsmIntentProfile]) -> Void
+  _ = osm_intent_profile_init(p)
+  jump = osm_intent_add(p, "jump", osm_intent_kind_button())
+  move = osm_intent_add(p, "move", osm_intent_kind_vector())
+  gas = osm_intent_add(p, "gas", osm_intent_kind_axis())
+  look = osm_intent_add(p, "look", osm_intent_kind_vector())
+  vr = osm_intent_role_value()
+  _ = osm_intent_set_buffer_window(p, jump, f(0.15))
+  _ = osm_intent_set_pad(p, jump, 2)
+  t1 = osm_intent_trigger_key(32, vr, f(1.0))
+  t2 = osm_intent_trigger_pad_button(0, vr, f(0.333))
+  t3 = osm_intent_trigger_wheel(-1, vr, f(1.0), f(0.123456789))
+  _ = osm_intent_bind(p, jump, &t1)
+  _ = osm_intent_bind(p, jump, &t2)
+  _ = osm_intent_bind(p, jump, &t3)
+  _ = osm_intent_set_deadzone(p, move, f(0.17), f(0.93), osm_intent_zone_split())
+  m1 = osm_intent_trigger_key(87, osm_intent_role_up(), f(1.0))
+  m2 = osm_intent_trigger_key(83, osm_intent_role_down(), f(1.0))
+  m3 = osm_intent_trigger_pad_axis(0, 0, osm_intent_role_x(), f(-2.5), f(0.5))
+  m4 = osm_intent_trigger_pad_axis(1, 0, osm_intent_role_y(), f(0.0000001), f(0.0000002))
+  _ = osm_intent_bind(p, move, &m1)
+  _ = osm_intent_bind(p, move, &m2)
+  _ = osm_intent_bind(p, move, &m3)
+  _ = osm_intent_bind(p, move, &m4)
+  _ = osm_intent_set_press_threshold(p, gas, f(0.7071068))
+  _ = osm_intent_set_deadzone(p, gas, f(0.0999999), f(1.0), osm_intent_zone_radial())
+  g1 = osm_intent_trigger_pad_axis(5, 1, vr, f(999.75), f(0.3))
+  g2 = osm_intent_trigger_mouse(7, vr, f(-0.001))
+  _ = osm_intent_bind(p, gas, &g1)
+  _ = osm_intent_bind(p, gas, &g2)
+  l1 = osm_intent_trigger_stick(1, f(1.2345678))
+  _ = osm_intent_bind(p, look, &l1)
+  _ = osm_intent_set_buffer_window(p, look, f(9.876543))
+end
+
+def test_serialization_roundtrip() -> Void
+  build_sample_profile(&g_prof)
+  n = osm_intent_profile_write(&g_prof, &g_text[0], 40000)
+  t.assert(n > 0, "write ok")
+  t.assert(g_text[n.to_usize] == 0, "NUL terminated")
+  t.assert(g_text[0] == 'o' and g_text[11] == '1' and g_text[12] == '\n', "header line")
+  line: U32 = 77
+  rc = osm_intent_profile_read(&g_prof2, &g_text[0], n.to_u32, &line)
+  t.assert(rc == 0, "read back ok")
+  t.assert(line == 0, "no error line")
+  t.assert(osm_intent_count(&g_prof2) == 4, "4 intents restored")
+  ok = true
+  i: U32 = 0
+  while i < 64
+    if !defs_equal(&g_prof.defs[i.to_usize], &g_prof2.defs[i.to_usize]) ok = false end
+    i += 1
+  end
+  t.assert(ok, "every definition bit-identical after round trip")
+  n2 = osm_intent_profile_write(&g_prof2, &g_text2[0], 40000)
+  t.assert(n2 == n and texts_equal(&g_text[0], &g_text2[0], n), "second write identical")
+  t.assert(osm_intent_find(&g_prof2, "look") == 3, "ids preserved without holes")
+end
+
+def test_serialization_float_text_is_short() -> Void
+  _ = osm_intent_profile_init(&g_prof)
+  id = osm_intent_add(&g_prof, "a", osm_intent_kind_axis())
+  _ = osm_intent_set_deadzone(&g_prof, id, f(0.15), f(0.95), osm_intent_zone_radial())
+  tr = osm_intent_trigger_key(1, osm_intent_role_value(), f(-0.5))
+  _ = osm_intent_bind(&g_prof, id, &tr)
+  n = osm_intent_profile_write(&g_prof, &g_text[0], 40000)
+  expect: Ptr[U8] = "osmintents 1\nintent a axis zone radial 0.15 0.95 press 0.5 buffer 0.1 pad any\nbind a key 1 dir ~ role value scale -0.5 limit 0.5\n"
+  en: I32 = 0
+  while expect[en.to_usize] != 0
+    en += 1
+  end
+  t.assert(n == en, "expected text length")
+  t.assert(texts_equal(&g_text[0], expect, en), "exact expected text")
+end
+
+def test_serialization_buffer_limits() -> Void
+  build_sample_profile(&g_prof)
+  need = osm_intent_profile_write(&g_prof, nil, 0)
+  t.assert(need > 0, "measure mode")
+  t.assert(osm_intent_profile_write(&g_prof, &g_text[0], need.to_u32) == osm_intent_err_buffer(), "no room for NUL")
+  t.assert(osm_intent_profile_write(&g_prof, &g_text[0], 10) == osm_intent_err_buffer(), "tiny buffer")
+  t.assert(osm_intent_profile_write(&g_prof, &g_text[0], need.to_u32 + 1) == need, "exact fit")
+  _ = osm_intent_profile_init(&g_prof)
+  t.assert(osm_intent_profile_write(&g_prof, &g_text[0], 100) == 13, "empty profile is header only")
+  line: U32 = 5
+  t.assert(osm_intent_profile_read(&g_prof2, &g_text[0], 13, &line) == 0, "empty profile reads")
+  t.assert(osm_intent_count(&g_prof2) == 0, "no intents")
+end
+
+def test_parse_comments_whitespace_crlf() -> Void
+  line: U32 = 0
+  txt: Ptr[U8] = "# profile\r\n\r\n   osmintents   1\r\n\tintent  fly button zone radial 0 1 press 0.5 buffer 0.25 pad 1\r\n# bind comment\r\nbind fly key 70 dir ~ role value scale 1 limit 0.5\r\n"
+  rc = osm_intent_profile_read(&g_prof, txt, 100000, &line)
+  t.assert(rc == 0, "comments, blanks, tabs, CRLF accepted")
+  id = osm_intent_find(&g_prof, "fly")
+  t.assert(id == 0, "intent parsed")
+  t.assert(osm_intent_get_pad(&g_prof, id) == 1, "pad parsed")
+  t.assert(osm_intent_trigger_count(&g_prof, id) == 1, "bind parsed")
+  t.assert(g_prof.defs[0].buffer_window == f(0.25), "buffer parsed")
+  # Length limit stops parsing before the bind line.
+  rc = osm_intent_profile_read(&g_prof, "osmintents 1\nintent q button zone radial 0 1 press 0.5 buffer 0 pad any\nbind q key 1 dir", 72, &line)
+  t.assert(rc == 0 and osm_intent_trigger_count(&g_prof, 0) == 0, "len bounds the parse")
+end
+
+def expect_read_error(txt: Ptr[U8], err: I32, at_line: U32, msg: String) -> Void
+  line: U32 = 999
+  rc = osm_intent_profile_read(&g_prof, txt, 100000, &line)
+  t.assert(rc == err, msg)
+  t.assert(line == at_line, msg)
+  t.assert(osm_intent_count(&g_prof) == 0, "profile reset after error")
+end
+
+def test_parse_malformed() -> Void
+  expect_read_error("", osm_intent_err_header(), 0, "empty text")
+  expect_read_error("# only comment\n", osm_intent_err_header(), 0, "comment only")
+  expect_read_error("osmintents 2\n", osm_intent_err_header(), 1, "wrong version")
+  expect_read_error("intent a button zone radial 0 1 press 0.5 buffer 0 pad any\n", osm_intent_err_header(), 1, "missing header")
+  expect_read_error("osmintents 1\nintent a button zone radial 0 1 press 0.5 buffer 0 pad any\nfoo bar\n", osm_intent_err_syntax(), 3, "unknown directive")
+  expect_read_error("osmintents 1\nintent a button zone radial 0 1 press 0.5 buffer 0\n", osm_intent_err_syntax(), 2, "missing fields")
+  expect_read_error("osmintents 1\nintent a button area radial 0 1 press 0.5 buffer 0 pad any\n", osm_intent_err_syntax(), 2, "bad keyword")
+  expect_read_error("osmintents 1\nintent a jumpy zone radial 0 1 press 0.5 buffer 0 pad any\n", osm_intent_err_kind(), 2, "bad kind")
+  expect_read_error("osmintents 1\nintent a button zone round 0 1 press 0.5 buffer 0 pad any\n", osm_intent_err_syntax(), 2, "bad zone mode")
+  expect_read_error("osmintents 1\nintent a button zone radial abc 1 press 0.5 buffer 0 pad any\n", osm_intent_err_value(), 2, "bad float")
+  expect_read_error("osmintents 1\nintent a button zone radial nan 1 press 0.5 buffer 0 pad any\n", osm_intent_err_value(), 2, "nan token")
+  expect_read_error("osmintents 1\nintent a button zone radial 0 1e99 press 0.5 buffer 0 pad any\n", osm_intent_err_value(), 2, "overflowing float")
+  expect_read_error("osmintents 1\nintent a button zone radial 0.9 0.1 press 0.5 buffer 0 pad any\n", osm_intent_err_value(), 2, "inverted dead zone")
+  expect_read_error("osmintents 1\nintent a button zone radial 0 1 press 0.5 buffer 0 pad 4\n", osm_intent_err_value(), 2, "pad out of range")
+  expect_read_error("osmintents 1\nintent a button zone radial 0 1 press 0.5 buffer 0 pad any\n\nintent a axis zone radial 0 1 press 0.5 buffer 0 pad any\n", osm_intent_err_duplicate(), 4, "duplicate intent")
+  expect_read_error("osmintents 1\nintent bad!name button zone radial 0 1 press 0.5 buffer 0 pad any\n", osm_intent_err_name(), 2, "bad name")
+  expect_read_error("osmintents 1\nbind ghost key 1 dir ~ role value scale 1 limit 0.5\n", osm_intent_err_not_found(), 2, "bind before intent")
+  expect_read_error("osmintents 1\nintent a button zone radial 0 1 press 0.5 buffer 0 pad any\nbind a laser 1 dir ~ role value scale 1 limit 0.5\n", osm_intent_err_source(), 3, "bad source")
+  expect_read_error("osmintents 1\nintent a button zone radial 0 1 press 0.5 buffer 0 pad any\nbind a key 300 dir ~ role value scale 1 limit 0.5\n", osm_intent_err_range(), 3, "key out of range")
+  expect_read_error("osmintents 1\nintent a button zone radial 0 1 press 0.5 buffer 0 pad any\nbind a key 1 dir * role value scale 1 limit 0.5\n", osm_intent_err_syntax(), 3, "bad direction")
+  expect_read_error("osmintents 1\nintent a button zone radial 0 1 press 0.5 buffer 0 pad any\nbind a key 1 dir ~ role sideways scale 1 limit 0.5\n", osm_intent_err_role(), 3, "bad role")
+  expect_read_error("osmintents 1\nintent a button zone radial 0 1 press 0.5 buffer 0 pad any\nbind a key 1 dir ~ role up scale 1 limit 0.5\n", osm_intent_err_role(), 3, "role mismatched with kind")
+  expect_read_error("osmintents 1\nintent a button zone radial 0 1 press 0.5 buffer 0 pad any\nbind a key -1 dir ~ role value scale 1 limit 0.5\n", osm_intent_err_value(), 3, "negative code")
+  expect_read_error("osmintents 1\nintent a button zone radial 0 1 press 0.5 buffer 0 pad any\nbind a key 1 dir ~ role value scale 1.5.2 limit 0.5\n", osm_intent_err_value(), 3, "double dot float")
+  expect_read_error("osmintents 1\na b c d e f g h i j k l m n o p q\n", osm_intent_err_syntax(), 2, "too many tokens")
+end
+
+def test_parse_trigger_overflow() -> Void
+  txt: Ptr[U8] = "osmintents 1\nintent a button zone radial 0 1 press 0.5 buffer 0 pad any\nbind a key 1 dir ~ role value scale 1 limit 0.5\nbind a key 2 dir ~ role value scale 1 limit 0.5\nbind a key 3 dir ~ role value scale 1 limit 0.5\nbind a key 4 dir ~ role value scale 1 limit 0.5\nbind a key 5 dir ~ role value scale 1 limit 0.5\n"
+  expect_read_error(txt, osm_intent_err_full(), 7, "fifth bind overflows")
+end
+
+def test_float_forms_accepted() -> Void
+  line: U32 = 0
+  txt: Ptr[U8] = "osmintents 1\nintent a axis zone split 2.5e-1 +0.75 press 1E0 buffer .5 pad 0\nbind a padaxis 3 dir - role value scale -12.5e1 limit 5e-1\n"
+  rc = osm_intent_profile_read(&g_prof, txt, 100000, &line)
+  t.assert(rc == 0, "exponent and signed forms parse")
+  d = &g_prof.defs[0]
+  t.assert(d.zone_inner == f(0.25) and d.zone_outer == f(0.75), "zone values")
+  t.assert(d.press_threshold == f(1.0) and d.buffer_window == f(0.5), "press and buffer")
+  t.assert(d.zone_mode.to_u32 == osm_intent_zone_split(), "split mode")
+  t.assert(d.triggers[0].scale == f(-125.0) and d.triggers[0].limit == f(0.5) and d.triggers[0].sign == -1, "trigger values")
+end
+
+def test_full_capacity_roundtrip() -> Void
+  _ = osm_intent_profile_init(&g_prof)
+  nm = StaticArray[U8, 8].zero()
+  i: U32 = 0
+  while i < 64
+    nm[0] = 'n'
+    nm[1] = '0' + (i / 10).to_u8
+    nm[2] = '0' + (i % 10).to_u8
+    nm[3] = 0
+    id = osm_intent_add(&g_prof, &nm[0], osm_intent_kind_vector())
+    _ = osm_intent_set_deadzone(&g_prof, id, i.to_f32 / 128.0.to_f32, f(0.6) + i.to_f32 / 200.0.to_f32, (i % 2))
+    _ = osm_intent_set_press_threshold(&g_prof, id, f(0.1) + i.to_f32 / 100.0.to_f32)
+    _ = osm_intent_set_pad(&g_prof, id, (i % 5).to_i32 - 1)
+    j: U32 = 0
+    while j < 4
+      tr = osm_intent_trigger_pad_axis(j, (j.to_i32 % 3) - 1, osm_intent_role_up() + j, f(1.0) / (i + j + 1).to_f32, f(0.05) + j.to_f32 / 7.0.to_f32)
+      _ = osm_intent_bind(&g_prof, id, &tr)
+      j += 1
+    end
+    i += 1
+  end
+  t.assert(osm_intent_count(&g_prof) == 64, "full profile")
+  n = osm_intent_profile_write(&g_prof, &g_text[0], 40000)
+  t.assert(n > 0, "full profile fits 40000 bytes")
+  line: U32 = 0
+  t.assert(osm_intent_profile_read(&g_prof2, &g_text[0], n.to_u32, &line) == 0, "full profile reads")
+  ok = true
+  k: U32 = 0
+  while k < 64
+    if !defs_equal(&g_prof.defs[k.to_usize], &g_prof2.defs[k.to_usize]) ok = false end
+    if g_prof2.defs[k.to_usize].trigger_count != 4 ok = false end
+    k += 1
+  end
+  t.assert(ok, "full profile bit-identical")
+end
+
+def test_roundtrip_with_holes_compacts_ids() -> Void
+  build_sample_profile(&g_prof)
+  _ = osm_intent_remove(&g_prof, 1)
+  n = osm_intent_profile_write(&g_prof, &g_text[0], 40000)
+  line: U32 = 0
+  t.assert(osm_intent_profile_read(&g_prof2, &g_text[0], n.to_u32, &line) == 0, "read with hole")
+  t.assert(osm_intent_count(&g_prof2) == 3, "3 intents")
+  t.assert(osm_intent_find(&g_prof2, "gas") == 1, "ids compact after reload")
+  t.assert(defs_equal(&g_prof.defs[2], &g_prof2.defs[1]), "content preserved")
+end
+
+def test_determinism() -> Void
+  build_sample_profile(&g_prof)
+  build_sample_profile(&g_prof2)
+  _ = osm_intent_snapshot_clear(&g_snap)
+  connect_pad(2)
+  ok = true
+  k: I32 = 0
+  while k < 50
+    g_snap.keys[87] = 0
+    if k % 3 == 0 g_snap.keys[87] = 1 end
+    g_snap.keys[32] = 0
+    if k % 4 < 2 g_snap.keys[32] = 1 end
+    set_axis(2, 0, (k.to_f32 - 25.0.to_f32) / 25.0.to_f32)
+    set_axis(2, 1, ((k * 7) % 11).to_f32 / 11.0.to_f32)
+    set_axis(2, 5, (k % 5).to_f32 / 4.0.to_f32)
+    _ = osm_intent_update(&g_prof, &g_snap, f(0.016))
+    _ = osm_intent_update(&g_prof2, &g_snap, f(0.016))
+    i: U32 = 0
+    while i < 4
+      a = g_prof.states[i.to_usize]
+      b = g_prof2.states[i.to_usize]
+      if bitcast[U32](a.value) != bitcast[U32](b.value) ok = false end
+      if bitcast[U32](a.vec_x) != bitcast[U32](b.vec_x) or bitcast[U32](a.vec_y) != bitcast[U32](b.vec_y) ok = false end
+      if bitcast[U32](a.held_time) != bitcast[U32](b.held_time) ok = false end
+      if a.held != b.held or a.began != b.began or a.buffered != b.buffered ok = false end
+      if !is_finite_f32(a.value) or a.value > 1.0.to_f32 or a.value < -1.0.to_f32 ok = false end
+      if len2(a.vec_x, a.vec_y) > f(1.00001) ok = false end
+      i += 1
+    end
+    k += 1
+  end
+  t.assert(ok, "identical inputs give bit-identical outputs, all bounded")
+end
+
+def test_remove_and_reset_state() -> Void
+  fresh()
+  a = osm_intent_add(&g_prof, "a", osm_intent_kind_button())
+  _ = bind(a, key_trig(5))
+  g_snap.keys[5] = 1
+  frame(f(0.1))
+  frame(f(0.1))
+  t.assert(osm_intent_held(&g_prof, a) and osm_intent_buffered(&g_prof, a), "held and buffered")
+  t.assert(osm_intent_reset_state(&g_prof) == 0, "reset state")
+  t.assert(!osm_intent_held(&g_prof, a) and !osm_intent_buffered(&g_prof, a), "state cleared")
+  t.assert(osm_intent_trigger_count(&g_prof, a) == 1, "bindings kept")
+  frame(f(0.1))
+  t.assert(osm_intent_began(&g_prof, a), "held key begins again after reset")
+  _ = osm_intent_remove(&g_prof, a)
+  t.assert(!osm_intent_held(&g_prof, a), "removed intent reads idle")
+  t.assert(osm_intent_value(&g_prof, a) == 0.0.to_f32, "removed value 0")
+  b = osm_intent_add(&g_prof, "b", osm_intent_kind_button())
+  t.assert(b == a and osm_intent_trigger_count(&g_prof, b) == 0, "reused slot starts clean")
+  t.assert(!osm_intent_held(&g_prof, b), "reused slot state clean")
+end

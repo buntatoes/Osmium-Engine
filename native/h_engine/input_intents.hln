@@ -1,0 +1,2253 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - player intent mapping in @[nogc] H.
+#
+# An Intent Profile holds up to 64 named Intents. Each Intent has a kind
+# (button, axis, or vector) and up to 4 Triggers, the physical sources bound to
+# it: keyboard keys, mouse buttons, mouse wheel direction, gamepad buttons,
+# single gamepad axes, or whole gamepad sticks.
+#
+# Once per frame the caller fills an OsmIntentSnapshot with raw device state and
+# calls osm_intent_update(). Every Intent then reports a shaped value, a 2D
+# vector, held / began / ended edge flags, the held duration in seconds, and a
+# press buffer: a began edge stays pending for a configurable window until the
+# gameplay code consumes it.
+#
+# Dead-zone shaping maps |input| in [inner, outer] linearly onto [0, 1], so the
+# output is continuous: 0 at the inner edge and 1 at the outer edge. Vector
+# Intents shape either radially (on the vector length) or per component
+# ("split"); in both modes the final vector length never exceeds 1, which also
+# normalizes diagonals composed from four digital Triggers.
+#
+# Profiles serialize to a line-based text form:
+#   osmintents 1
+#   intent <name> <button|axis|vector> zone <radial|split> <inner> <outer> press <t> buffer <sec> pad <any|0..3>
+#   bind <name> <key|mouse|wheel|padbutton|padaxis|stick> <code> dir <+|-|~> role <role> scale <s> limit <l>
+# Roles: value, up, down, left, right, xaxis, yaxis. Lines starting with '#' and
+# blank lines are ignored. Floats are written with the fewest digits that parse
+# back to the identical F32 bit pattern, so write -> read is lossless.
+#
+# Every function is allocation-free and operates on caller-owned repr(C) state.
+
+extern "C" def oin_sqrtf(x: F32) -> F32 = "sqrtf"
+
+const oin_max_intents: U32 = 64
+const oin_max_triggers: U32 = 4
+const oin_name_cap: U32 = 24
+const oin_max_pads: U32 = 4
+const oin_pad_axes: U32 = 6
+const oin_key_count: U32 = 256
+const oin_max_tokens: U32 = 16
+
+const oin_ok: I32 = 0
+const oin_err_null: I32 = -1
+const oin_err_range: I32 = -2
+const oin_err_full: I32 = -3
+const oin_err_duplicate: I32 = -4
+const oin_err_name: I32 = -5
+const oin_err_kind: I32 = -6
+const oin_err_value: I32 = -7
+const oin_err_not_found: I32 = -8
+const oin_err_role: I32 = -9
+const oin_err_buffer: I32 = -10
+const oin_err_syntax: I32 = -11
+const oin_err_header: I32 = -12
+const oin_err_source: I32 = -13
+const oin_err_idle: I32 = -14
+
+const oin_kind_button: U8 = 1
+const oin_kind_axis: U8 = 2
+const oin_kind_vector: U8 = 3
+
+const oin_src_key: U8 = 1
+const oin_src_mouse: U8 = 2
+const oin_src_wheel: U8 = 3
+const oin_src_pad_button: U8 = 4
+const oin_src_pad_axis: U8 = 5
+const oin_src_stick: U8 = 6
+
+const oin_role_value: U8 = 0
+const oin_role_up: U8 = 1
+const oin_role_down: U8 = 2
+const oin_role_left: U8 = 3
+const oin_role_right: U8 = 4
+const oin_role_x: U8 = 5
+const oin_role_y: U8 = 6
+
+const oin_zone_radial: U8 = 0
+const oin_zone_split: U8 = 1
+
+# ---------------------------------------------------------------------------
+# Public data layout
+# ---------------------------------------------------------------------------
+
+# One gamepad inside a snapshot. Axes: 0 LX, 1 LY, 2 RX, 3 RY, 4 LT, 5 RT.
+# Sticks use +Y = up; analog triggers rest at 0 and reach 1 when fully pulled.
+@[repr(C)]
+struct OsmIntentPad
+  buttons: U32
+  axes: StaticArray[F32, 6]
+  connected: U8
+  pad0: StaticArray[U8, 3]
+end
+static_assert(sizeof[OsmIntentPad]() == 32, "OsmIntentPad must be 32 bytes")
+
+# Raw device state for one frame. keys[k] != 0 means key code k is down.
+# Bit b of mouse_buttons means mouse button b is down. wheel is the scroll
+# delta accumulated this frame in notches (+ = away from the user).
+@[repr(C)]
+struct OsmIntentSnapshot
+  keys: StaticArray[U8, 256]
+  mouse_buttons: U8
+  pad0: StaticArray[U8, 3]
+  wheel: F32
+  pads: StaticArray[OsmIntentPad, 4]
+end
+static_assert(sizeof[OsmIntentSnapshot]() == 392, "OsmIntentSnapshot must be 392 bytes")
+
+# One physical source bound to an Intent.
+# source: osm_intent_src_* value. code: key code, mouse button, axis index,
+# pad button bit, or stick index (0 left, 1 right); wheel uses code 0.
+# sign: direction filter for wheel and axis sources (+1, -1, or 0 = signed).
+# role: how the Trigger feeds a vector Intent (osm_intent_role_*); button and
+# axis Intents use role value. scale multiplies the analog contribution.
+# limit is the activation level at which a wheel or axis source counts as
+# pressed for button Intents and for rebinding capture.
+@[repr(C)]
+struct OsmIntentTrigger
+  source: U8
+  role: U8
+  sign: I8
+  pad0: U8
+  code: U32
+  scale: F32
+  limit: F32
+end
+static_assert(sizeof[OsmIntentTrigger]() == 16, "OsmIntentTrigger must be 16 bytes")
+
+# Static description of one Intent. kind == 0 marks a free slot.
+@[repr(C)]
+struct OsmIntentDef
+  name: StaticArray[U8, 24]
+  name_len: U8
+  kind: U8
+  zone_mode: U8
+  pad_index: I8
+  trigger_count: U8
+  pad0: StaticArray[U8, 3]
+  zone_inner: F32
+  zone_outer: F32
+  press_threshold: F32
+  buffer_window: F32
+  triggers: StaticArray[OsmIntentTrigger, 4]
+end
+static_assert(sizeof[OsmIntentDef]() == 112, "OsmIntentDef must be 112 bytes")
+
+# Per-frame evaluated state of one Intent.
+@[repr(C)]
+struct OsmIntentState
+  value: F32
+  vec_x: F32
+  vec_y: F32
+  held_time: F32
+  buffer_age: F32
+  held: U8
+  began: U8
+  ended: U8
+  buffered: U8
+end
+static_assert(sizeof[OsmIntentState]() == 24, "OsmIntentState must be 24 bytes")
+
+# The whole Intent Profile: definitions plus their evaluated state.
+@[repr(C)]
+struct OsmIntentProfile
+  count: U32
+  pad0: U32
+  defs: StaticArray[OsmIntentDef, 64]
+  states: StaticArray[OsmIntentState, 64]
+end
+static_assert(sizeof[OsmIntentProfile]() == 8712, "OsmIntentProfile must be 8712 bytes")
+
+# Rebinding helper: remembers the previous snapshot so it can report the first
+# source that became pressed since the last poll.
+@[repr(C)]
+struct OsmIntentCapture
+  baseline: OsmIntentSnapshot
+  armed: U8
+  pad0: StaticArray[U8, 3]
+  result_pad: I32
+  result: OsmIntentTrigger
+  axis_limit: F32
+end
+static_assert(sizeof[OsmIntentCapture]() == 420, "OsmIntentCapture must be 420 bytes")
+
+# ---------------------------------------------------------------------------
+# Constant getters
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_intent_max_intents() -> U32
+  oin_max_intents
+end
+
+@[nogc]
+def osm_intent_max_triggers() -> U32
+  oin_max_triggers
+end
+
+@[nogc]
+def osm_intent_name_cap() -> U32
+  oin_name_cap
+end
+
+@[nogc]
+def osm_intent_max_pads() -> U32
+  oin_max_pads
+end
+
+@[nogc]
+def osm_intent_pad_any() -> I32
+  -1
+end
+
+@[nogc]
+def osm_intent_ok() -> I32
+  oin_ok
+end
+
+@[nogc]
+def osm_intent_err_null() -> I32
+  oin_err_null
+end
+
+@[nogc]
+def osm_intent_err_range() -> I32
+  oin_err_range
+end
+
+@[nogc]
+def osm_intent_err_full() -> I32
+  oin_err_full
+end
+
+@[nogc]
+def osm_intent_err_duplicate() -> I32
+  oin_err_duplicate
+end
+
+@[nogc]
+def osm_intent_err_name() -> I32
+  oin_err_name
+end
+
+@[nogc]
+def osm_intent_err_kind() -> I32
+  oin_err_kind
+end
+
+@[nogc]
+def osm_intent_err_value() -> I32
+  oin_err_value
+end
+
+@[nogc]
+def osm_intent_err_not_found() -> I32
+  oin_err_not_found
+end
+
+@[nogc]
+def osm_intent_err_role() -> I32
+  oin_err_role
+end
+
+@[nogc]
+def osm_intent_err_buffer() -> I32
+  oin_err_buffer
+end
+
+@[nogc]
+def osm_intent_err_syntax() -> I32
+  oin_err_syntax
+end
+
+@[nogc]
+def osm_intent_err_header() -> I32
+  oin_err_header
+end
+
+@[nogc]
+def osm_intent_err_source() -> I32
+  oin_err_source
+end
+
+@[nogc]
+def osm_intent_err_idle() -> I32
+  oin_err_idle
+end
+
+@[nogc]
+def osm_intent_kind_button() -> U32
+  oin_kind_button.to_u32
+end
+
+@[nogc]
+def osm_intent_kind_axis() -> U32
+  oin_kind_axis.to_u32
+end
+
+@[nogc]
+def osm_intent_kind_vector() -> U32
+  oin_kind_vector.to_u32
+end
+
+@[nogc]
+def osm_intent_src_key() -> U32
+  oin_src_key.to_u32
+end
+
+@[nogc]
+def osm_intent_src_mouse() -> U32
+  oin_src_mouse.to_u32
+end
+
+@[nogc]
+def osm_intent_src_wheel() -> U32
+  oin_src_wheel.to_u32
+end
+
+@[nogc]
+def osm_intent_src_pad_button() -> U32
+  oin_src_pad_button.to_u32
+end
+
+@[nogc]
+def osm_intent_src_pad_axis() -> U32
+  oin_src_pad_axis.to_u32
+end
+
+@[nogc]
+def osm_intent_src_stick() -> U32
+  oin_src_stick.to_u32
+end
+
+@[nogc]
+def osm_intent_role_value() -> U32
+  oin_role_value.to_u32
+end
+
+@[nogc]
+def osm_intent_role_up() -> U32
+  oin_role_up.to_u32
+end
+
+@[nogc]
+def osm_intent_role_down() -> U32
+  oin_role_down.to_u32
+end
+
+@[nogc]
+def osm_intent_role_left() -> U32
+  oin_role_left.to_u32
+end
+
+@[nogc]
+def osm_intent_role_right() -> U32
+  oin_role_right.to_u32
+end
+
+@[nogc]
+def osm_intent_role_x() -> U32
+  oin_role_x.to_u32
+end
+
+@[nogc]
+def osm_intent_role_y() -> U32
+  oin_role_y.to_u32
+end
+
+@[nogc]
+def osm_intent_zone_radial() -> U32
+  oin_zone_radial.to_u32
+end
+
+@[nogc]
+def osm_intent_zone_split() -> U32
+  oin_zone_split.to_u32
+end
+
+@[nogc]
+def osm_intent_axis_lx() -> U32
+  0
+end
+
+@[nogc]
+def osm_intent_axis_ly() -> U32
+  1
+end
+
+@[nogc]
+def osm_intent_axis_rx() -> U32
+  2
+end
+
+@[nogc]
+def osm_intent_axis_ry() -> U32
+  3
+end
+
+@[nogc]
+def osm_intent_axis_lt() -> U32
+  4
+end
+
+@[nogc]
+def osm_intent_axis_rt() -> U32
+  5
+end
+
+# ---------------------------------------------------------------------------
+# Scalar helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def oin_is_finite(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+@[nogc]
+priv def oin_abs(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+@[nogc]
+priv def oin_clamp(x: F32, lo: F32, hi: F32) -> F32
+  if x < lo return lo end
+  if x > hi return hi end
+  x
+end
+
+# Replaces NaN/Inf with 0, clamps to [lo, hi], and folds -0 into +0.
+@[nogc]
+priv def oin_sane(x: F32, lo: F32, hi: F32) -> F32
+  if !oin_is_finite(x) return 0.0.to_f32 end
+  oin_clamp(x, lo, hi) + 0.0.to_f32
+end
+
+@[nogc]
+priv def oin_axis_read(v: F32) -> F32
+  oin_sane(v, -1.0.to_f32, 1.0.to_f32)
+end
+
+# Dead-zone shaping of a magnitude m >= 0: 0 up to inner, 1 from outer, linear between.
+@[nogc]
+priv def oin_shape_mag(m: F32, inner: F32, outer: F32) -> F32
+  if m <= inner return 0.0.to_f32 end
+  if m >= outer return 1.0.to_f32 end
+  span = outer - inner
+  if span <= 0.0.to_f32 return 1.0.to_f32 end
+  oin_clamp((m - inner) / span, 0.0.to_f32, 1.0.to_f32)
+end
+
+@[nogc]
+priv def oin_shape_signed(v: F32, inner: F32, outer: F32) -> F32
+  if v < 0.0.to_f32
+    return -oin_shape_mag(-v, inner, outer)
+  end
+  oin_shape_mag(v, inner, outer)
+end
+
+# ---------------------------------------------------------------------------
+# Name helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def oin_name_char_ok(c: U8) -> Bool
+  if c >= 'a' and c <= 'z' return true end
+  if c >= 'A' and c <= 'Z' return true end
+  if c >= '0' and c <= '9' return true end
+  c == '_' or c == '-' or c == '.'
+end
+
+# Length of a NUL-terminated name, or name_cap when no NUL appears within it.
+@[nogc]
+priv def oin_cstr_len(s: Ptr[U8]) -> U32
+  i: U32 = 0
+  while i < oin_name_cap
+    if s[i.to_usize] == 0 return i end
+    i += 1
+  end
+  oin_name_cap
+end
+
+@[nogc]
+priv def oin_name_valid(s: Ptr[U8], len: U32) -> Bool
+  if len == 0 or len >= oin_name_cap return false end
+  i: U32 = 0
+  while i < len
+    if !oin_name_char_ok(s[i.to_usize]) return false end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+priv def oin_def_name_eq(d: Ptr[OsmIntentDef], s: Ptr[U8], len: U32) -> Bool
+  if d.name_len.to_u32 != len return false end
+  i: U32 = 0
+  while i < len
+    if d.name[i.to_usize] != s[i.to_usize] return false end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+priv def oin_find_n(p: Ptr[OsmIntentProfile], s: Ptr[U8], len: U32) -> I32
+  i: U32 = 0
+  while i < oin_max_intents
+    d = &p.defs[i.to_usize]
+    if d.kind != 0 and oin_def_name_eq(d, s, len)
+      return i.to_i32
+    end
+    i += 1
+  end
+  oin_err_not_found
+end
+
+@[nogc]
+priv def oin_def_at(p: Ptr[OsmIntentProfile], id: I32) -> Ptr[OsmIntentDef]?
+  if id < 0 or id.to_u32 >= oin_max_intents return nil end
+  d = &p.defs[id.to_usize]
+  if d.kind == 0 return nil end
+  d
+end
+
+@[nogc]
+priv def oin_reset_def(d: Ptr[OsmIntentDef]) -> Void
+  d[0] = OsmIntentDef.zero()
+  d.zone_inner = 0.0.to_f32
+  d.zone_outer = 1.0.to_f32
+  d.press_threshold = 0.5.to_f32
+  d.buffer_window = 0.1.to_f32
+  d.pad_index = -1
+end
+
+# ---------------------------------------------------------------------------
+# Snapshot
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_intent_snapshot_clear(s_opt: Ptr[OsmIntentSnapshot]?) -> I32
+  if s_opt == nil return oin_err_null end
+  s: Ptr[OsmIntentSnapshot] = s_opt
+  s[0] = OsmIntentSnapshot.zero()
+  oin_ok
+end
+
+# Writes one gamepad slot. axes points at 6 floats (LX, LY, RX, RY, LT, RT) or is nil.
+# Non-finite axes become 0; all axes are clamped to [-1, 1].
+@[nogc]
+def osm_intent_snapshot_set_pad(
+  s_opt: Ptr[OsmIntentSnapshot]?,
+  pad: U32,
+  connected: U32,
+  buttons: U32,
+  axes_opt: Ptr[F32]?
+) -> I32
+  if s_opt == nil return oin_err_null end
+  if pad >= oin_max_pads return oin_err_range end
+  s: Ptr[OsmIntentSnapshot] = s_opt
+  gp = &s.pads[pad.to_usize]
+  gp.connected = 0
+  if connected != 0 gp.connected = 1 end
+  gp.buttons = buttons
+  a: U32 = 0
+  while a < oin_pad_axes
+    v = 0.0.to_f32
+    if axes_opt != nil
+      ax: Ptr[F32] = axes_opt
+      v = oin_axis_read(ax[a.to_usize])
+    end
+    gp.axes[a.to_usize] = v
+    a += 1
+  end
+  oin_ok
+end
+
+# Fills a snapshot from raw device arrays.
+# keys: 256 bytes (nil = all up). pad_buttons: pad_count U32 masks.
+# pad_axes: pad_count * 6 floats laid out per pad. pad_connected: pad_count
+# bytes; when nil, every pad below pad_count counts as connected.
+@[nogc]
+def osm_intent_snapshot_fill(
+  s_opt: Ptr[OsmIntentSnapshot]?,
+  keys_opt: Ptr[U8]?,
+  mouse_buttons: U32,
+  wheel: F32,
+  pad_buttons_opt: Ptr[U32]?,
+  pad_axes_opt: Ptr[F32]?,
+  pad_connected_opt: Ptr[U8]?,
+  pad_count: U32
+) -> I32
+  if s_opt == nil return oin_err_null end
+  s: Ptr[OsmIntentSnapshot] = s_opt
+  s[0] = OsmIntentSnapshot.zero()
+  if keys_opt != nil
+    keys: Ptr[U8] = keys_opt
+    k: U32 = 0
+    while k < oin_key_count
+      if keys[k.to_usize] != 0 s.keys[k.to_usize] = 1 end
+      k += 1
+    end
+  end
+  s.mouse_buttons = (mouse_buttons & 255).to_u8
+  s.wheel = oin_sane(wheel, -1000.0.to_f32, 1000.0.to_f32)
+  n = pad_count
+  if n > oin_max_pads n = oin_max_pads end
+  i: U32 = 0
+  while i < n
+    con: U32 = 1
+    if pad_connected_opt != nil
+      pc: Ptr[U8] = pad_connected_opt
+      con = pc[i.to_usize].to_u32
+    end
+    btn: U32 = 0
+    if pad_buttons_opt != nil
+      pb: Ptr[U32] = pad_buttons_opt
+      btn = pb[i.to_usize]
+    end
+    if pad_axes_opt != nil
+      pa: Ptr[F32] = pad_axes_opt
+      _ = osm_intent_snapshot_set_pad(s, i, con, btn, &pa[(i * oin_pad_axes).to_usize])
+    else
+      _ = osm_intent_snapshot_set_pad(s, i, con, btn, nil)
+    end
+    i += 1
+  end
+  oin_ok
+end
+
+# ---------------------------------------------------------------------------
+# Trigger construction and validation
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_intent_trigger_make(source: U32, code: U32, sign: I32, role: U32, scale: F32, limit: F32) -> OsmIntentTrigger
+  sg: I8 = 0
+  if sign > 0 sg = 1 end
+  if sign < 0 sg = -1 end
+  OsmIntentTrigger {
+    source: (source & 255).to_u8,
+    role: (role & 255).to_u8,
+    sign: sg,
+    pad0: 0,
+    code: code,
+    scale: scale,
+    limit: limit
+  }
+end
+
+@[nogc]
+def osm_intent_trigger_key(key: U32, role: U32, scale: F32) -> OsmIntentTrigger
+  osm_intent_trigger_make(oin_src_key.to_u32, key, 0, role, scale, 0.5.to_f32)
+end
+
+@[nogc]
+def osm_intent_trigger_mouse(button: U32, role: U32, scale: F32) -> OsmIntentTrigger
+  osm_intent_trigger_make(oin_src_mouse.to_u32, button, 0, role, scale, 0.5.to_f32)
+end
+
+@[nogc]
+def osm_intent_trigger_wheel(sign: I32, role: U32, scale: F32, limit: F32) -> OsmIntentTrigger
+  osm_intent_trigger_make(oin_src_wheel.to_u32, 0, sign, role, scale, limit)
+end
+
+@[nogc]
+def osm_intent_trigger_pad_button(bit: U32, role: U32, scale: F32) -> OsmIntentTrigger
+  osm_intent_trigger_make(oin_src_pad_button.to_u32, bit, 0, role, scale, 0.5.to_f32)
+end
+
+@[nogc]
+def osm_intent_trigger_pad_axis(axis: U32, sign: I32, role: U32, scale: F32, limit: F32) -> OsmIntentTrigger
+  osm_intent_trigger_make(oin_src_pad_axis.to_u32, axis, sign, role, scale, limit)
+end
+
+@[nogc]
+def osm_intent_trigger_stick(stick: U32, scale: F32) -> OsmIntentTrigger
+  osm_intent_trigger_make(oin_src_stick.to_u32, stick, 0, oin_role_value.to_u32, scale, 0.5.to_f32)
+end
+
+@[nogc]
+priv def oin_source_is_binary(src: U8) -> Bool
+  src == oin_src_key or src == oin_src_mouse or src == oin_src_pad_button
+end
+
+@[nogc]
+priv def oin_source_is_pad(src: U8) -> Bool
+  src == oin_src_pad_button or src == oin_src_pad_axis or src == oin_src_stick
+end
+
+# Validates a Trigger for an Intent kind and writes its canonical form to out.
+@[nogc]
+priv def oin_trigger_check(kind: U8, t: Ptr[OsmIntentTrigger], out: Ptr[OsmIntentTrigger]) -> I32
+  src = t.source
+  if src < oin_src_key or src > oin_src_stick return oin_err_source end
+  code = t.code
+  if src == oin_src_key and code >= oin_key_count return oin_err_range end
+  if src == oin_src_mouse and code >= 8 return oin_err_range end
+  if src == oin_src_wheel and code != 0 return oin_err_range end
+  if src == oin_src_pad_button and code >= 32 return oin_err_range end
+  if src == oin_src_pad_axis and code >= oin_pad_axes return oin_err_range end
+  if src == oin_src_stick and code >= 2 return oin_err_range end
+  if t.sign < -1 or t.sign > 1 return oin_err_value end
+  if !oin_is_finite(t.scale) or oin_abs(t.scale) > 1000.0.to_f32 return oin_err_value end
+  if !oin_is_finite(t.limit) or t.limit <= 0.0.to_f32 or t.limit > 1000.0.to_f32 return oin_err_value end
+  role = t.role
+  if role > oin_role_y return oin_err_role end
+  if kind == oin_kind_vector
+    if src == oin_src_stick
+      if role != oin_role_value return oin_err_role end
+    else
+      if role == oin_role_value return oin_err_role end
+    end
+  else
+    if kind != oin_kind_button and kind != oin_kind_axis return oin_err_kind end
+    if role != oin_role_value return oin_err_role end
+    if src == oin_src_stick return oin_err_source end
+  end
+  sg = t.sign
+  if oin_source_is_binary(src) or src == oin_src_stick sg = 0 end
+  out.source = src
+  out.role = role
+  out.sign = sg
+  out.pad0 = 0
+  out.code = code
+  out.scale = t.scale + 0.0.to_f32
+  out.limit = t.limit
+  oin_ok
+end
+
+# ---------------------------------------------------------------------------
+# Profile management
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_intent_profile_init(p_opt: Ptr[OsmIntentProfile]?) -> I32
+  if p_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  p.count = 0
+  p.pad0 = 0
+  i: U32 = 0
+  while i < oin_max_intents
+    oin_reset_def(&p.defs[i.to_usize])
+    p.states[i.to_usize] = OsmIntentState.zero()
+    i += 1
+  end
+  oin_ok
+end
+
+@[nogc]
+priv def oin_add_n(p: Ptr[OsmIntentProfile], s: Ptr[U8], len: U32, kind: U32) -> I32
+  if kind < oin_kind_button.to_u32 or kind > oin_kind_vector.to_u32 return oin_err_kind end
+  if !oin_name_valid(s, len) return oin_err_name end
+  if oin_find_n(p, s, len) >= 0 return oin_err_duplicate end
+  i: U32 = 0
+  while i < oin_max_intents
+    d = &p.defs[i.to_usize]
+    if d.kind == 0
+      oin_reset_def(d)
+      j: U32 = 0
+      while j < len
+        d.name[j.to_usize] = s[j.to_usize]
+        j += 1
+      end
+      d.name_len = len.to_u8
+      d.kind = kind.to_u8
+      p.states[i.to_usize] = OsmIntentState.zero()
+      p.count += 1
+      return i.to_i32
+    end
+    i += 1
+  end
+  oin_err_full
+end
+
+# Adds an Intent named by a NUL-terminated string (1..23 chars of [A-Za-z0-9_.-]).
+# Returns the new id (lowest free slot) or a negative error.
+@[nogc]
+def osm_intent_add(p_opt: Ptr[OsmIntentProfile]?, name_opt: Ptr[U8]?, kind: U32) -> I32
+  if p_opt == nil or name_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  nm: Ptr[U8] = name_opt
+  oin_add_n(p, nm, oin_cstr_len(nm), kind)
+end
+
+# Frees an Intent slot. Other ids are unaffected; the slot may be reused by add.
+@[nogc]
+def osm_intent_remove(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> I32
+  if p_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  oin_reset_def(d)
+  p.states[id.to_usize] = OsmIntentState.zero()
+  if p.count > 0 p.count -= 1 end
+  oin_ok
+end
+
+@[nogc]
+def osm_intent_find(p_opt: Ptr[OsmIntentProfile]?, name_opt: Ptr[U8]?) -> I32
+  if p_opt == nil or name_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  nm: Ptr[U8] = name_opt
+  len = oin_cstr_len(nm)
+  if len == 0 or len >= oin_name_cap return oin_err_not_found end
+  oin_find_n(p, nm, len)
+end
+
+@[nogc]
+def osm_intent_count(p_opt: Ptr[OsmIntentProfile]?) -> U32
+  if p_opt == nil return 0 end
+  p: Ptr[OsmIntentProfile] = p_opt
+  p.count
+end
+
+@[nogc]
+def osm_intent_kind(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> U32
+  if p_opt == nil return 0 end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return 0 end
+  d: Ptr[OsmIntentDef] = d_opt
+  d.kind.to_u32
+end
+
+# Copies the Intent name plus a NUL into out (cap bytes). Returns the name length.
+@[nogc]
+def osm_intent_get_name(p_opt: Ptr[OsmIntentProfile]?, id: I32, out_opt: Ptr[U8]?, cap: U32) -> I32
+  if p_opt == nil or out_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  len = d.name_len.to_u32
+  if cap < len + 1 return oin_err_buffer end
+  out: Ptr[U8] = out_opt
+  i: U32 = 0
+  while i < len
+    out[i.to_usize] = d.name[i.to_usize]
+    i += 1
+  end
+  out[len.to_usize] = 0
+  len.to_i32
+end
+
+# Sets dead-zone shaping. Requires 0 <= inner < outer <= 1 and a valid zone mode.
+@[nogc]
+def osm_intent_set_deadzone(p_opt: Ptr[OsmIntentProfile]?, id: I32, inner: F32, outer: F32, mode: U32) -> I32
+  if p_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  if !oin_is_finite(inner) or !oin_is_finite(outer) return oin_err_value end
+  if inner < 0.0.to_f32 or outer > 1.0.to_f32 or inner >= outer return oin_err_value end
+  if mode > oin_zone_split.to_u32 return oin_err_value end
+  d.zone_inner = inner + 0.0.to_f32
+  d.zone_outer = outer
+  d.zone_mode = mode.to_u8
+  oin_ok
+end
+
+# Magnitude at which axis and vector Intents count as held. Range (0, 1].
+@[nogc]
+def osm_intent_set_press_threshold(p_opt: Ptr[OsmIntentProfile]?, id: I32, threshold: F32) -> I32
+  if p_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  if !oin_is_finite(threshold) or threshold <= 0.0.to_f32 or threshold > 1.0.to_f32 return oin_err_value end
+  d.press_threshold = threshold
+  oin_ok
+end
+
+# Seconds a began edge stays pending until consumed. Range [0, 10].
+@[nogc]
+def osm_intent_set_buffer_window(p_opt: Ptr[OsmIntentProfile]?, id: I32, seconds: F32) -> I32
+  if p_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  if !oin_is_finite(seconds) or seconds < 0.0.to_f32 or seconds > 10.0.to_f32 return oin_err_value end
+  d.buffer_window = seconds + 0.0.to_f32
+  oin_ok
+end
+
+# Selects which gamepad feeds the Intent: -1 = any connected pad, 0..3 = one pad.
+@[nogc]
+def osm_intent_set_pad(p_opt: Ptr[OsmIntentProfile]?, id: I32, pad: I32) -> I32
+  if p_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  if pad < -1 or pad >= oin_max_pads.to_i32 return oin_err_value end
+  d.pad_index = pad.to_i8
+  oin_ok
+end
+
+@[nogc]
+def osm_intent_get_pad(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> I32
+  if p_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  d.pad_index.to_i32
+end
+
+# Appends a Trigger. Returns its slot index or a negative error.
+@[nogc]
+def osm_intent_bind(p_opt: Ptr[OsmIntentProfile]?, id: I32, trig_opt: Ptr[OsmIntentTrigger]?) -> I32
+  if p_opt == nil or trig_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  if d.trigger_count.to_u32 >= oin_max_triggers return oin_err_full end
+  trig: Ptr[OsmIntentTrigger] = trig_opt
+  canon = OsmIntentTrigger.zero()
+  rc = oin_trigger_check(d.kind, trig, &canon)
+  if rc < 0 return rc end
+  slot = d.trigger_count.to_u32
+  d.triggers[slot.to_usize] = canon
+  d.trigger_count += 1
+  slot.to_i32
+end
+
+# Replaces the Trigger in an existing slot.
+@[nogc]
+def osm_intent_rebind(p_opt: Ptr[OsmIntentProfile]?, id: I32, slot: U32, trig_opt: Ptr[OsmIntentTrigger]?) -> I32
+  if p_opt == nil or trig_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  if slot >= d.trigger_count.to_u32 return oin_err_range end
+  trig: Ptr[OsmIntentTrigger] = trig_opt
+  canon = OsmIntentTrigger.zero()
+  rc = oin_trigger_check(d.kind, trig, &canon)
+  if rc < 0 return rc end
+  d.triggers[slot.to_usize] = canon
+  oin_ok
+end
+
+# Removes the Trigger in a slot; later slots shift down by one.
+@[nogc]
+def osm_intent_unbind(p_opt: Ptr[OsmIntentProfile]?, id: I32, slot: U32) -> I32
+  if p_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  n = d.trigger_count.to_u32
+  if slot >= n return oin_err_range end
+  i = slot
+  while i + 1 < n
+    d.triggers[i.to_usize] = d.triggers[(i + 1).to_usize]
+    i += 1
+  end
+  d.triggers[(n - 1).to_usize] = OsmIntentTrigger.zero()
+  d.trigger_count -= 1
+  oin_ok
+end
+
+@[nogc]
+def osm_intent_unbind_all(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> I32
+  if p_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  i: U32 = 0
+  while i < oin_max_triggers
+    d.triggers[i.to_usize] = OsmIntentTrigger.zero()
+    i += 1
+  end
+  d.trigger_count = 0
+  oin_ok
+end
+
+@[nogc]
+def osm_intent_trigger_count(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> I32
+  if p_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  d.trigger_count.to_i32
+end
+
+@[nogc]
+def osm_intent_get_trigger(p_opt: Ptr[OsmIntentProfile]?, id: I32, slot: U32, out_opt: Ptr[OsmIntentTrigger]?) -> I32
+  if p_opt == nil or out_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  if slot >= d.trigger_count.to_u32 return oin_err_range end
+  out: Ptr[OsmIntentTrigger] = out_opt
+  out[0] = d.triggers[slot.to_usize]
+  oin_ok
+end
+
+# ---------------------------------------------------------------------------
+# Conflict query
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def oin_signs_overlap(a: I8, b: I8) -> Bool
+  a == 0 or b == 0 or a == b
+end
+
+# True when two Triggers (with their Intents' pad selections) read the same physical input.
+@[nogc]
+priv def oin_triggers_overlap(a: Ptr[OsmIntentTrigger], pad_a: I32, b: Ptr[OsmIntentTrigger], pad_b: I32) -> Bool
+  sa = a.source
+  sb = b.source
+  if oin_source_is_pad(sa) and oin_source_is_pad(sb)
+    if pad_a >= 0 and pad_b >= 0 and pad_a != pad_b return false end
+  end
+  if sa == sb
+    if a.code != b.code return false end
+    if sa == oin_src_wheel or sa == oin_src_pad_axis
+      return oin_signs_overlap(a.sign, b.sign)
+    end
+    return true
+  end
+  if sa == oin_src_stick and sb == oin_src_pad_axis
+    return b.code / 2 == a.code and b.code < 4
+  end
+  if sb == oin_src_stick and sa == oin_src_pad_axis
+    return a.code / 2 == b.code and a.code < 4
+  end
+  false
+end
+
+# Lists Intents (other than exclude_id) that have a Trigger overlapping trig.
+# pad_index is the pad selection to assume for trig (-1 = any). Writes up to
+# cap ids into out_ids (may be nil) and returns the total number of matches.
+@[nogc]
+def osm_intent_find_conflicts(
+  p_opt: Ptr[OsmIntentProfile]?,
+  trig_opt: Ptr[OsmIntentTrigger]?,
+  pad_index: I32,
+  exclude_id: I32,
+  out_ids_opt: Ptr[I32]?,
+  cap: U32
+) -> I32
+  if p_opt == nil or trig_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  trig: Ptr[OsmIntentTrigger] = trig_opt
+  found: U32 = 0
+  i: U32 = 0
+  while i < oin_max_intents
+    d = &p.defs[i.to_usize]
+    if d.kind != 0 and i.to_i32 != exclude_id
+      hit = false
+      j: U32 = 0
+      while j < d.trigger_count.to_u32
+        if oin_triggers_overlap(trig, pad_index, &d.triggers[j.to_usize], d.pad_index.to_i32)
+          hit = true
+        end
+        j += 1
+      end
+      if hit
+        if out_ids_opt != nil and found < cap
+          out: Ptr[I32] = out_ids_opt
+          out[found.to_usize] = i.to_i32
+        end
+        found += 1
+      end
+    end
+    i += 1
+  end
+  found.to_i32
+end
+
+# Conflicts for the Trigger stored in (id, slot), excluding id itself.
+@[nogc]
+def osm_intent_conflicts_of(p_opt: Ptr[OsmIntentProfile]?, id: I32, slot: U32, out_ids_opt: Ptr[I32]?, cap: U32) -> I32
+  if p_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  d_opt = oin_def_at(p, id)
+  if d_opt == nil return oin_err_range end
+  d: Ptr[OsmIntentDef] = d_opt
+  if slot >= d.trigger_count.to_u32 return oin_err_range end
+  osm_intent_find_conflicts(p, &d.triggers[slot.to_usize], d.pad_index.to_i32, id, out_ids_opt, cap)
+end
+
+# ---------------------------------------------------------------------------
+# Per-frame evaluation
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def oin_pad_usable(s: Ptr[OsmIntentSnapshot], pad: U32) -> Bool
+  s.pads[pad.to_usize].connected != 0
+end
+
+@[nogc]
+priv def oin_dir_level(v: F32, sign: I8) -> F32
+  if sign > 0
+    if v > 0.0.to_f32 return v end
+    return 0.0.to_f32
+  end
+  if sign < 0
+    if v < 0.0.to_f32 return -v end
+    return 0.0.to_f32
+  end
+  v
+end
+
+@[nogc]
+priv def oin_pad_button_level(s: Ptr[OsmIntentSnapshot], sel: I32, bit: U32) -> F32
+  i: U32 = 0
+  while i < oin_max_pads
+    if (sel < 0 or sel.to_u32 == i) and oin_pad_usable(s, i)
+      if ((s.pads[i.to_usize].buttons >> bit) & 1) != 0 return 1.0.to_f32 end
+    end
+    i += 1
+  end
+  0.0.to_f32
+end
+
+# Directional axis level; with any-pad selection the strongest pad wins (lowest index on ties).
+@[nogc]
+priv def oin_pad_axis_level(s: Ptr[OsmIntentSnapshot], sel: I32, axis: U32, sign: I8) -> F32
+  best = 0.0.to_f32
+  i: U32 = 0
+  while i < oin_max_pads
+    if (sel < 0 or sel.to_u32 == i) and oin_pad_usable(s, i)
+      lv = oin_dir_level(oin_axis_read(s.pads[i.to_usize].axes[axis.to_usize]), sign)
+      if oin_abs(lv) > oin_abs(best) best = lv end
+    end
+    i += 1
+  end
+  best
+end
+
+# Level of a non-stick Trigger: binary sources give 0/1, wheel/axis give a filtered value.
+@[nogc]
+priv def oin_trigger_level(s: Ptr[OsmIntentSnapshot], t: Ptr[OsmIntentTrigger], sel: I32) -> F32
+  src = t.source
+  if src == oin_src_key
+    if t.code < oin_key_count and s.keys[t.code.to_usize] != 0 return 1.0.to_f32 end
+    return 0.0.to_f32
+  end
+  if src == oin_src_mouse
+    if t.code < 8 and ((s.mouse_buttons.to_u32 >> t.code) & 1) != 0 return 1.0.to_f32 end
+    return 0.0.to_f32
+  end
+  if src == oin_src_wheel
+    return oin_dir_level(oin_sane(s.wheel, -1000.0.to_f32, 1000.0.to_f32), t.sign)
+  end
+  if src == oin_src_pad_button
+    if t.code < 32 return oin_pad_button_level(s, sel, t.code) end
+    return 0.0.to_f32
+  end
+  if src == oin_src_pad_axis
+    if t.code < oin_pad_axes return oin_pad_axis_level(s, sel, t.code, t.sign) end
+  end
+  0.0.to_f32
+end
+
+@[nogc]
+priv def oin_trigger_pressed(s: Ptr[OsmIntentSnapshot], t: Ptr[OsmIntentTrigger], sel: I32) -> Bool
+  if t.source == oin_src_stick return false end
+  lv = oin_trigger_level(s, t, sel)
+  if oin_source_is_binary(t.source) return lv > 0.0.to_f32 end
+  oin_abs(lv) >= t.limit
+end
+
+# Accumulates a stick Trigger into (acc[0], acc[1]); any-pad picks the pad with the longest stick.
+@[nogc]
+priv def oin_stick_add(s: Ptr[OsmIntentSnapshot], t: Ptr[OsmIntentTrigger], sel: I32, acc: Ptr[F32]) -> Void
+  if t.code >= 2 return end
+  ax = (t.code * 2).to_usize
+  bx = 0.0.to_f32
+  by = 0.0.to_f32
+  best = -1.0.to_f32
+  i: U32 = 0
+  while i < oin_max_pads
+    if (sel < 0 or sel.to_u32 == i) and oin_pad_usable(s, i)
+      x = oin_axis_read(s.pads[i.to_usize].axes[ax])
+      y = oin_axis_read(s.pads[i.to_usize].axes[ax + 1])
+      m = x * x + y * y
+      if m > best
+        best = m
+        bx = x
+        by = y
+      end
+    end
+    i += 1
+  end
+  acc[0] = acc[0] + bx * t.scale
+  acc[1] = acc[1] + by * t.scale
+end
+
+@[nogc]
+priv def oin_eval(p: Ptr[OsmIntentProfile], idx: U32, s: Ptr[OsmIntentSnapshot], dt: F32) -> Void
+  d = &p.defs[idx.to_usize]
+  st = &p.states[idx.to_usize]
+  sel = d.pad_index.to_i32
+  n = d.trigger_count.to_u32
+  value = 0.0.to_f32
+  vx = 0.0.to_f32
+  vy = 0.0.to_f32
+  held = false
+
+  if d.kind == oin_kind_button
+    j: U32 = 0
+    while j < n
+      if oin_trigger_pressed(s, &d.triggers[j.to_usize], sel) held = true end
+      j += 1
+    end
+    if held value = 1.0.to_f32 end
+    vx = value
+  elsif d.kind == oin_kind_axis
+    raw = 0.0.to_f32
+    j: U32 = 0
+    while j < n
+      t = &d.triggers[j.to_usize]
+      raw = raw + oin_trigger_level(s, t, sel) * t.scale
+      j += 1
+    end
+    raw = oin_sane(raw, -1000.0.to_f32, 1000.0.to_f32)
+    value = oin_shape_signed(raw, d.zone_inner, d.zone_outer)
+    held = oin_abs(value) >= d.press_threshold
+    vx = value
+  else
+    acc = StaticArray[F32, 2].zero()
+    j: U32 = 0
+    while j < n
+      t = &d.triggers[j.to_usize]
+      if t.source == oin_src_stick
+        oin_stick_add(s, t, sel, &acc[0])
+      else
+        c = oin_trigger_level(s, t, sel) * t.scale
+        r = t.role
+        if r == oin_role_up
+          acc[1] = acc[1] + c
+        elsif r == oin_role_down
+          acc[1] = acc[1] - c
+        elsif r == oin_role_left
+          acc[0] = acc[0] - c
+        elsif r == oin_role_right
+          acc[0] = acc[0] + c
+        elsif r == oin_role_x
+          acc[0] = acc[0] + c
+        elsif r == oin_role_y
+          acc[1] = acc[1] + c
+        end
+      end
+      j += 1
+    end
+    x = oin_sane(acc[0], -1000.0.to_f32, 1000.0.to_f32)
+    y = oin_sane(acc[1], -1000.0.to_f32, 1000.0.to_f32)
+    mag = 0.0.to_f32
+    if d.zone_mode == oin_zone_split
+      x = oin_shape_signed(x, d.zone_inner, d.zone_outer)
+      y = oin_shape_signed(y, d.zone_inner, d.zone_outer)
+      m2 = x * x + y * y
+      if m2 > 1.0.to_f32
+        inv = 1.0.to_f32 / oin_sqrtf(m2)
+        x = x * inv
+        y = y * inv
+        m2 = 1.0.to_f32
+      end
+      mag = oin_sqrtf(m2)
+    else
+      m = oin_sqrtf(x * x + y * y)
+      k = oin_shape_mag(m, d.zone_inner, d.zone_outer)
+      mag = k
+      if m > 0.0.to_f32 and k > 0.0.to_f32
+        f = k / m
+        x = x * f
+        y = y * f
+      else
+        x = 0.0.to_f32
+        y = 0.0.to_f32
+        mag = 0.0.to_f32
+      end
+    end
+    vx = x + 0.0.to_f32
+    vy = y + 0.0.to_f32
+    value = oin_clamp(mag, 0.0.to_f32, 1.0.to_f32)
+    held = value >= d.press_threshold
+  end
+
+  was = st.held != 0
+  st.value = value
+  st.vec_x = vx
+  st.vec_y = vy
+  st.began = 0
+  st.ended = 0
+  if held and !was st.began = 1 end
+  if was and !held st.ended = 1 end
+  if held
+    if was
+      st.held_time = st.held_time + dt
+    else
+      st.held_time = 0.0.to_f32
+    end
+  elsif !was
+    st.held_time = 0.0.to_f32
+  end
+  st.held = 0
+  if held st.held = 1 end
+
+  if st.buffered != 0
+    st.buffer_age = st.buffer_age + dt
+    if st.buffer_age > d.buffer_window
+      st.buffered = 0
+      st.buffer_age = 0.0.to_f32
+    end
+  end
+  if st.began != 0
+    st.buffered = 1
+    st.buffer_age = 0.0.to_f32
+  end
+end
+
+# Evaluates every Intent against the snapshot. dt is the frame time in
+# seconds; non-finite or negative dt is treated as 0.
+@[nogc]
+def osm_intent_update(p_opt: Ptr[OsmIntentProfile]?, s_opt: Ptr[OsmIntentSnapshot]?, dt: F32) -> I32
+  if p_opt == nil or s_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  s: Ptr[OsmIntentSnapshot] = s_opt
+  step = oin_sane(dt, 0.0.to_f32, 3600.0.to_f32)
+  i: U32 = 0
+  while i < oin_max_intents
+    if p.defs[i.to_usize].kind != 0
+      oin_eval(p, i, s, step)
+    end
+    i += 1
+  end
+  oin_ok
+end
+
+# Clears all evaluated state (held flags, buffers, timers) without touching bindings.
+@[nogc]
+def osm_intent_reset_state(p_opt: Ptr[OsmIntentProfile]?) -> I32
+  if p_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  i: U32 = 0
+  while i < oin_max_intents
+    p.states[i.to_usize] = OsmIntentState.zero()
+    i += 1
+  end
+  oin_ok
+end
+
+@[nogc]
+priv def oin_state_at(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> Ptr[OsmIntentState]?
+  if p_opt == nil return nil end
+  p: Ptr[OsmIntentProfile] = p_opt
+  if oin_def_at(p, id) == nil return nil end
+  &p.states[id.to_usize]
+end
+
+@[nogc]
+def osm_intent_get_state(p_opt: Ptr[OsmIntentProfile]?, id: I32, out_opt: Ptr[OsmIntentState]?) -> I32
+  if p_opt == nil or out_opt == nil return oin_err_null end
+  st_opt = oin_state_at(p_opt, id)
+  if st_opt == nil return oin_err_range end
+  st: Ptr[OsmIntentState] = st_opt
+  out: Ptr[OsmIntentState] = out_opt
+  out[0] = st[0]
+  oin_ok
+end
+
+@[nogc]
+def osm_intent_value(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> F32
+  st_opt = oin_state_at(p_opt, id)
+  if st_opt == nil return 0.0.to_f32 end
+  st: Ptr[OsmIntentState] = st_opt
+  st.value
+end
+
+@[nogc]
+def osm_intent_vector_x(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> F32
+  st_opt = oin_state_at(p_opt, id)
+  if st_opt == nil return 0.0.to_f32 end
+  st: Ptr[OsmIntentState] = st_opt
+  st.vec_x
+end
+
+@[nogc]
+def osm_intent_vector_y(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> F32
+  st_opt = oin_state_at(p_opt, id)
+  if st_opt == nil return 0.0.to_f32 end
+  st: Ptr[OsmIntentState] = st_opt
+  st.vec_y
+end
+
+@[nogc]
+def osm_intent_held(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> Bool
+  st_opt = oin_state_at(p_opt, id)
+  if st_opt == nil return false end
+  st: Ptr[OsmIntentState] = st_opt
+  st.held != 0
+end
+
+@[nogc]
+def osm_intent_began(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> Bool
+  st_opt = oin_state_at(p_opt, id)
+  if st_opt == nil return false end
+  st: Ptr[OsmIntentState] = st_opt
+  st.began != 0
+end
+
+@[nogc]
+def osm_intent_ended(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> Bool
+  st_opt = oin_state_at(p_opt, id)
+  if st_opt == nil return false end
+  st: Ptr[OsmIntentState] = st_opt
+  st.ended != 0
+end
+
+# Seconds the Intent has been held. On the ended frame it still reports the
+# final duration; it reads 0 afterwards.
+@[nogc]
+def osm_intent_held_time(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> F32
+  st_opt = oin_state_at(p_opt, id)
+  if st_opt == nil return 0.0.to_f32 end
+  st: Ptr[OsmIntentState] = st_opt
+  st.held_time
+end
+
+# True when a began edge happened within the buffer window and was not consumed.
+@[nogc]
+def osm_intent_buffered(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> Bool
+  st_opt = oin_state_at(p_opt, id)
+  if st_opt == nil return false end
+  st: Ptr[OsmIntentState] = st_opt
+  st.buffered != 0
+end
+
+# Consumes a pending buffered press. Returns true when one was pending.
+@[nogc]
+def osm_intent_consume(p_opt: Ptr[OsmIntentProfile]?, id: I32) -> Bool
+  st_opt = oin_state_at(p_opt, id)
+  if st_opt == nil return false end
+  st: Ptr[OsmIntentState] = st_opt
+  had = st.buffered != 0
+  st.buffered = 0
+  st.buffer_age = 0.0.to_f32
+  had
+end
+
+# ---------------------------------------------------------------------------
+# Rebinding capture
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def oin_snapshot_copy(dst: Ptr[OsmIntentSnapshot], src: Ptr[OsmIntentSnapshot]) -> Void
+  k: U32 = 0
+  while k < oin_key_count
+    dst.keys[k.to_usize] = 0
+    if src.keys[k.to_usize] != 0 dst.keys[k.to_usize] = 1 end
+    k += 1
+  end
+  dst.mouse_buttons = src.mouse_buttons
+  dst.wheel = oin_sane(src.wheel, -1000.0.to_f32, 1000.0.to_f32)
+  i: U32 = 0
+  while i < oin_max_pads
+    iu = i.to_usize
+    dst.pads[iu].connected = 0
+    if src.pads[iu].connected != 0 dst.pads[iu].connected = 1 end
+    dst.pads[iu].buttons = src.pads[iu].buttons
+    a: U32 = 0
+    while a < oin_pad_axes
+      dst.pads[iu].axes[a.to_usize] = oin_axis_read(src.pads[iu].axes[a.to_usize])
+      a += 1
+    end
+    i += 1
+  end
+end
+
+# Arms capture with the current snapshot as the baseline. axis_limit is the
+# activation an axis or wheel must reach to be captured (invalid -> 0.5).
+@[nogc]
+def osm_intent_capture_arm(cap_opt: Ptr[OsmIntentCapture]?, s_opt: Ptr[OsmIntentSnapshot]?, axis_limit: F32) -> I32
+  if cap_opt == nil or s_opt == nil return oin_err_null end
+  cap: Ptr[OsmIntentCapture] = cap_opt
+  s: Ptr[OsmIntentSnapshot] = s_opt
+  oin_snapshot_copy(&cap.baseline, s)
+  lim = axis_limit
+  if !oin_is_finite(lim) or lim <= 0.0.to_f32 or lim > 1.0.to_f32 lim = 0.5.to_f32 end
+  cap.axis_limit = lim
+  cap.armed = 1
+  cap.result_pad = -1
+  cap.result = OsmIntentTrigger.zero()
+  oin_ok
+end
+
+@[nogc]
+def osm_intent_capture_cancel(cap_opt: Ptr[OsmIntentCapture]?) -> I32
+  if cap_opt == nil return oin_err_null end
+  cap: Ptr[OsmIntentCapture] = cap_opt
+  cap.armed = 0
+  oin_ok
+end
+
+@[nogc]
+priv def oin_capture_hit(cap: Ptr[OsmIntentCapture], src: U8, code: U32, sign: I32, limit: F32, pad: I32) -> I32
+  cap.result = osm_intent_trigger_make(src.to_u32, code, sign, oin_role_value.to_u32, 1.0.to_f32, limit)
+  cap.result_pad = pad
+  cap.armed = 0
+  1
+end
+
+# Scans for the first source that became pressed since the previous poll, in
+# the fixed order keys, mouse buttons, wheel, then per pad buttons and axes.
+# Returns 1 and fills cap.result / cap.result_pad (-1 for non-pad sources) on
+# success, 0 when nothing new is pressed, or osm_intent_err_idle when not armed.
+# The captured Trigger uses role value and scale 1.
+@[nogc]
+def osm_intent_capture_poll(cap_opt: Ptr[OsmIntentCapture]?, s_opt: Ptr[OsmIntentSnapshot]?) -> I32
+  if cap_opt == nil or s_opt == nil return oin_err_null end
+  cap: Ptr[OsmIntentCapture] = cap_opt
+  s: Ptr[OsmIntentSnapshot] = s_opt
+  if cap.armed == 0 return oin_err_idle end
+  base = &cap.baseline
+  lim = cap.axis_limit
+  rc: I32 = 0
+  k: U32 = 0
+  while k < oin_key_count and rc == 0
+    if s.keys[k.to_usize] != 0 and base.keys[k.to_usize] == 0
+      rc = oin_capture_hit(cap, oin_src_key, k, 0, 0.5.to_f32, -1)
+    end
+    k += 1
+  end
+  b: U32 = 0
+  while b < 8 and rc == 0
+    now = ((s.mouse_buttons.to_u32 >> b) & 1) != 0
+    prev = ((base.mouse_buttons.to_u32 >> b) & 1) != 0
+    if now and !prev
+      rc = oin_capture_hit(cap, oin_src_mouse, b, 0, 0.5.to_f32, -1)
+    end
+    b += 1
+  end
+  if rc == 0
+    w = oin_sane(s.wheel, -1000.0.to_f32, 1000.0.to_f32)
+    if w >= lim
+      rc = oin_capture_hit(cap, oin_src_wheel, 0, 1, lim, -1)
+    elsif -w >= lim
+      rc = oin_capture_hit(cap, oin_src_wheel, 0, -1, lim, -1)
+    end
+  end
+  i: U32 = 0
+  while i < oin_max_pads and rc == 0
+    iu = i.to_usize
+    if s.pads[iu].connected != 0
+      prev_btn: U32 = 0
+      prev_con = base.pads[iu].connected != 0
+      if prev_con prev_btn = base.pads[iu].buttons end
+      fresh = s.pads[iu].buttons & ~prev_btn
+      bit: U32 = 0
+      while bit < 32 and rc == 0
+        if ((fresh >> bit) & 1) != 0
+          rc = oin_capture_hit(cap, oin_src_pad_button, bit, 0, 0.5.to_f32, i.to_i32)
+        end
+        bit += 1
+      end
+      a: U32 = 0
+      while a < oin_pad_axes and rc == 0
+        v = oin_axis_read(s.pads[iu].axes[a.to_usize])
+        pv = 0.0.to_f32
+        if prev_con pv = oin_axis_read(base.pads[iu].axes[a.to_usize]) end
+        if v >= lim and pv < lim
+          rc = oin_capture_hit(cap, oin_src_pad_axis, a, 1, lim, i.to_i32)
+        elsif -v >= lim and -pv < lim
+          rc = oin_capture_hit(cap, oin_src_pad_axis, a, -1, lim, i.to_i32)
+        end
+        a += 1
+      end
+    end
+    i += 1
+  end
+  oin_snapshot_copy(base, s)
+  rc
+end
+
+@[nogc]
+def osm_intent_capture_result(cap_opt: Ptr[OsmIntentCapture]?, out_opt: Ptr[OsmIntentTrigger]?) -> I32
+  if cap_opt == nil or out_opt == nil return oin_err_null end
+  cap: Ptr[OsmIntentCapture] = cap_opt
+  out: Ptr[OsmIntentTrigger] = out_opt
+  out[0] = cap.result
+  cap.result_pad
+end
+
+# ---------------------------------------------------------------------------
+# Decimal float text conversion
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def oin_pow10(k: I32) -> F64
+  r: F64 = 1.0
+  n = k
+  if n > 400 n = 400 end
+  i: I32 = 0
+  while i < n
+    r = r * 10.0
+    i += 1
+  end
+  r
+end
+
+@[nogc]
+priv def oin_scale10(v: F64, e: I32) -> F64
+  if e >= 0 return v * oin_pow10(e) end
+  if e < -400 return 0.0 end
+  v / oin_pow10(-e)
+end
+
+# Parses [+-]digits[.digits][(e|E)[+-]digits] from text[start, start+len).
+@[nogc]
+priv def oin_parse_f32(text: Ptr[U8], start: U32, len: U32, out: Ptr[F32]) -> Bool
+  if len == 0 or len > 64 return false end
+  i = start
+  stop = start + len
+  neg = false
+  c = text[i.to_usize]
+  if c == '-' or c == '+'
+    neg = c == '-'
+    i += 1
+  end
+  mant: U64 = 0
+  sig: I32 = 0
+  exp10: I32 = 0
+  digits: I32 = 0
+  while i < stop and text[i.to_usize] >= '0' and text[i.to_usize] <= '9'
+    dv = (text[i.to_usize] - '0').to_u64
+    if sig < 18
+      if mant != 0 or dv != 0
+        sig += 1
+      end
+      mant = mant * 10 + dv
+    else
+      exp10 += 1
+    end
+    digits += 1
+    i += 1
+  end
+  if i < stop and text[i.to_usize] == '.'
+    i += 1
+    while i < stop and text[i.to_usize] >= '0' and text[i.to_usize] <= '9'
+      dv = (text[i.to_usize] - '0').to_u64
+      if sig < 18
+        if mant != 0 or dv != 0
+          sig += 1
+        end
+        mant = mant * 10 + dv
+        exp10 -= 1
+      end
+      digits += 1
+      i += 1
+    end
+  end
+  if digits == 0 return false end
+  if i < stop and (text[i.to_usize] == 'e' or text[i.to_usize] == 'E')
+    i += 1
+    eneg = false
+    if i < stop and (text[i.to_usize] == '-' or text[i.to_usize] == '+')
+      eneg = text[i.to_usize] == '-'
+      i += 1
+    end
+    ev: I32 = 0
+    edigits: I32 = 0
+    while i < stop and text[i.to_usize] >= '0' and text[i.to_usize] <= '9'
+      if ev < 1000
+        ev = ev * 10 + (text[i.to_usize] - '0').to_i32
+      end
+      edigits += 1
+      i += 1
+    end
+    if edigits == 0 return false end
+    if eneg ev = -ev end
+    exp10 += ev
+  end
+  if i != stop return false end
+  v = oin_scale10(mant.to_f64, exp10).to_f32
+  if !oin_is_finite(v) return false end
+  if neg v = -v end
+  out[0] = v + 0.0.to_f32
+  true
+end
+
+# Renders positive finite x with prec significant digits into tmp. Returns length.
+@[nogc]
+priv def oin_render_f32(x: F32, prec: I32, dec_e: I32, tmp: Ptr[U8]) -> U32
+  v = x.to_f64
+  e = dec_e
+  scaled = oin_scale10(v, prec - 1 - e)
+  m = (scaled + 0.5).to_u64
+  lim: U64 = 1
+  q: I32 = 0
+  while q < prec
+    lim = lim * 10
+    q += 1
+  end
+  if m >= lim
+    m = m / 10
+    e += 1
+  end
+  dg = StaticArray[U8, 12].zero()
+  q = prec - 1
+  while q >= 0
+    dg[q.to_usize] = '0' + (m % 10).to_u8
+    m = m / 10
+    q -= 1
+  end
+  n = prec
+  while n > 1 and dg[(n - 1).to_usize] == '0'
+    n -= 1
+  end
+  pos: U32 = 0
+  if e >= 0 and e <= 8
+    q = 0
+    while q <= e
+      if q < n
+        tmp[pos.to_usize] = dg[q.to_usize]
+      else
+        tmp[pos.to_usize] = '0'
+      end
+      pos += 1
+      q += 1
+    end
+    if n > e + 1
+      tmp[pos.to_usize] = '.'
+      pos += 1
+      q = e + 1
+      while q < n
+        tmp[pos.to_usize] = dg[q.to_usize]
+        pos += 1
+        q += 1
+      end
+    end
+  elsif e < 0 and e >= -5
+    tmp[pos.to_usize] = '0'
+    tmp[(pos + 1).to_usize] = '.'
+    pos += 2
+    q = 0
+    while q < -e - 1
+      tmp[pos.to_usize] = '0'
+      pos += 1
+      q += 1
+    end
+    q = 0
+    while q < n
+      tmp[pos.to_usize] = dg[q.to_usize]
+      pos += 1
+      q += 1
+    end
+  else
+    tmp[pos.to_usize] = dg[0]
+    pos += 1
+    if n > 1
+      tmp[pos.to_usize] = '.'
+      pos += 1
+      q = 1
+      while q < n
+        tmp[pos.to_usize] = dg[q.to_usize]
+        pos += 1
+        q += 1
+      end
+    end
+    tmp[pos.to_usize] = 'e'
+    pos += 1
+    ee = e
+    if ee < 0
+      tmp[pos.to_usize] = '-'
+      pos += 1
+      ee = -ee
+    end
+    if ee >= 10
+      tmp[pos.to_usize] = '0' + (ee / 10).to_u8
+      pos += 1
+    end
+    tmp[pos.to_usize] = '0' + (ee % 10).to_u8
+    pos += 1
+  end
+  pos
+end
+
+# Writes the shortest decimal form of x that parses back to the same bits.
+@[nogc]
+priv def oin_format_f32(x_in: F32, out: Ptr[U8]) -> U32
+  x = x_in + 0.0.to_f32
+  if !oin_is_finite(x) or x == 0.0.to_f32
+    out[0] = '0'
+    return 1
+  end
+  pos: U32 = 0
+  if x < 0.0.to_f32
+    out[0] = '-'
+    pos = 1
+    x = -x
+  end
+  v = x.to_f64
+  e: I32 = 0
+  while e < 60 and v >= oin_pow10(e + 1)
+    e += 1
+  end
+  while e > -60 and v < oin_scale10(1.0, e)
+    e -= 1
+  end
+  target = bitcast[U32](x)
+  tmp = StaticArray[U8, 40].zero()
+  prec: I32 = 1
+  len: U32 = 0
+  done = false
+  while prec <= 9 and !done
+    len = oin_render_f32(x, prec, e, &tmp[0])
+    back = 0.0.to_f32
+    if oin_parse_f32(&tmp[0], 0, len, &back)
+      if bitcast[U32](back) == target done = true end
+    end
+    if !done prec += 1 end
+  end
+  if !done
+    len = oin_render_f32(x, 9, e, &tmp[0])
+  end
+  i: U32 = 0
+  while i < len
+    out[(pos + i).to_usize] = tmp[i.to_usize]
+    i += 1
+  end
+  pos + len
+end
+
+# ---------------------------------------------------------------------------
+# Profile text writer
+# ---------------------------------------------------------------------------
+
+# Output cursor. buf == nil measures without writing.
+@[repr(C)]
+priv struct OinCursor
+  buf: Ptr[U8]?
+  cap: U32
+  pos: U32
+end
+
+@[nogc]
+priv def oin_put(c: Ptr[OinCursor], ch: U8) -> Void
+  bo = c.buf
+  if bo != nil and c.pos < c.cap
+    b: Ptr[U8] = bo
+    b[c.pos.to_usize] = ch
+  end
+  c.pos += 1
+end
+
+@[nogc]
+priv def oin_put_lit(c: Ptr[OinCursor], s: Ptr[U8]) -> Void
+  i: Usize = 0
+  while s[i] != 0
+    oin_put(c, s[i])
+    i += 1
+  end
+end
+
+@[nogc]
+priv def oin_put_u32(c: Ptr[OinCursor], v: U32) -> Void
+  dg = StaticArray[U8, 12].zero()
+  n: U32 = 0
+  x = v
+  if x == 0
+    oin_put(c, '0')
+    return
+  end
+  while x > 0
+    dg[n.to_usize] = '0' + (x % 10).to_u8
+    x = x / 10
+    n += 1
+  end
+  while n > 0
+    n -= 1
+    oin_put(c, dg[n.to_usize])
+  end
+end
+
+@[nogc]
+priv def oin_put_f32(c: Ptr[OinCursor], v: F32) -> Void
+  tmp = StaticArray[U8, 48].zero()
+  n = oin_format_f32(v, &tmp[0])
+  i: U32 = 0
+  while i < n
+    oin_put(c, tmp[i.to_usize])
+    i += 1
+  end
+end
+
+@[nogc]
+priv def oin_put_name(c: Ptr[OinCursor], d: Ptr[OsmIntentDef]) -> Void
+  i: U32 = 0
+  while i < d.name_len.to_u32
+    oin_put(c, d.name[i.to_usize])
+    i += 1
+  end
+end
+
+@[nogc]
+priv def oin_put_kind(c: Ptr[OinCursor], kind: U8) -> Void
+  if kind == oin_kind_button
+    oin_put_lit(c, "button")
+  elsif kind == oin_kind_axis
+    oin_put_lit(c, "axis")
+  else
+    oin_put_lit(c, "vector")
+  end
+end
+
+@[nogc]
+priv def oin_put_source(c: Ptr[OinCursor], src: U8) -> Void
+  if src == oin_src_key
+    oin_put_lit(c, "key")
+  elsif src == oin_src_mouse
+    oin_put_lit(c, "mouse")
+  elsif src == oin_src_wheel
+    oin_put_lit(c, "wheel")
+  elsif src == oin_src_pad_button
+    oin_put_lit(c, "padbutton")
+  elsif src == oin_src_pad_axis
+    oin_put_lit(c, "padaxis")
+  else
+    oin_put_lit(c, "stick")
+  end
+end
+
+@[nogc]
+priv def oin_put_role(c: Ptr[OinCursor], role: U8) -> Void
+  if role == oin_role_up
+    oin_put_lit(c, "up")
+  elsif role == oin_role_down
+    oin_put_lit(c, "down")
+  elsif role == oin_role_left
+    oin_put_lit(c, "left")
+  elsif role == oin_role_right
+    oin_put_lit(c, "right")
+  elsif role == oin_role_x
+    oin_put_lit(c, "xaxis")
+  elsif role == oin_role_y
+    oin_put_lit(c, "yaxis")
+  else
+    oin_put_lit(c, "value")
+  end
+end
+
+# Serializes the profile as text into buf (cap bytes) followed by a NUL.
+# Returns the text length (excluding the NUL), osm_intent_err_buffer when cap
+# is too small, or with buf == nil the length that would be written.
+@[nogc]
+def osm_intent_profile_write(p_opt: Ptr[OsmIntentProfile]?, buf_opt: Ptr[U8]?, cap: U32) -> I32
+  if p_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  cur = OinCursor { buf: buf_opt, cap: cap, pos: 0 }
+  c = &cur
+  oin_put_lit(c, "osmintents 1\n")
+  i: U32 = 0
+  while i < oin_max_intents
+    d = &p.defs[i.to_usize]
+    if d.kind != 0
+      oin_put_lit(c, "intent ")
+      oin_put_name(c, d)
+      oin_put(c, ' ')
+      oin_put_kind(c, d.kind)
+      oin_put_lit(c, " zone ")
+      if d.zone_mode == oin_zone_split
+        oin_put_lit(c, "split ")
+      else
+        oin_put_lit(c, "radial ")
+      end
+      oin_put_f32(c, d.zone_inner)
+      oin_put(c, ' ')
+      oin_put_f32(c, d.zone_outer)
+      oin_put_lit(c, " press ")
+      oin_put_f32(c, d.press_threshold)
+      oin_put_lit(c, " buffer ")
+      oin_put_f32(c, d.buffer_window)
+      oin_put_lit(c, " pad ")
+      if d.pad_index < 0
+        oin_put_lit(c, "any")
+      else
+        oin_put_u32(c, d.pad_index.to_u32)
+      end
+      oin_put(c, '\n')
+      j: U32 = 0
+      while j < d.trigger_count.to_u32
+        t = &d.triggers[j.to_usize]
+        oin_put_lit(c, "bind ")
+        oin_put_name(c, d)
+        oin_put(c, ' ')
+        oin_put_source(c, t.source)
+        oin_put(c, ' ')
+        oin_put_u32(c, t.code)
+        oin_put_lit(c, " dir ")
+        if t.sign > 0
+          oin_put(c, '+')
+        elsif t.sign < 0
+          oin_put(c, '-')
+        else
+          oin_put(c, '~')
+        end
+        oin_put_lit(c, " role ")
+        oin_put_role(c, t.role)
+        oin_put_lit(c, " scale ")
+        oin_put_f32(c, t.scale)
+        oin_put_lit(c, " limit ")
+        oin_put_f32(c, t.limit)
+        oin_put(c, '\n')
+        j += 1
+      end
+    end
+    i += 1
+  end
+  total = cur.pos
+  if buf_opt == nil return total.to_i32 end
+  if total + 1 > cap return oin_err_buffer end
+  b: Ptr[U8] = buf_opt
+  b[total.to_usize] = 0
+  total.to_i32
+end
+
+# ---------------------------------------------------------------------------
+# Profile text reader
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def oin_tok_is(text: Ptr[U8], start: U32, len: U32, lit: Ptr[U8]) -> Bool
+  i: U32 = 0
+  while i < len
+    lc = lit[i.to_usize]
+    if lc == 0 or lc != text[(start + i).to_usize] return false end
+    i += 1
+  end
+  lit[len.to_usize] == 0
+end
+
+@[nogc]
+priv def oin_parse_u32(text: Ptr[U8], start: U32, len: U32, out: Ptr[U32]) -> Bool
+  if len == 0 or len > 9 return false end
+  v: U32 = 0
+  i: U32 = 0
+  while i < len
+    ch = text[(start + i).to_usize]
+    if ch < '0' or ch > '9' return false end
+    v = v * 10 + (ch - '0').to_u32
+    i += 1
+  end
+  out[0] = v
+  true
+end
+
+@[nogc]
+priv def oin_parse_kind(text: Ptr[U8], s: U32, l: U32) -> U32
+  if oin_tok_is(text, s, l, "button") return oin_kind_button.to_u32 end
+  if oin_tok_is(text, s, l, "axis") return oin_kind_axis.to_u32 end
+  if oin_tok_is(text, s, l, "vector") return oin_kind_vector.to_u32 end
+  0
+end
+
+@[nogc]
+priv def oin_parse_source(text: Ptr[U8], s: U32, l: U32) -> U32
+  if oin_tok_is(text, s, l, "key") return oin_src_key.to_u32 end
+  if oin_tok_is(text, s, l, "mouse") return oin_src_mouse.to_u32 end
+  if oin_tok_is(text, s, l, "wheel") return oin_src_wheel.to_u32 end
+  if oin_tok_is(text, s, l, "padbutton") return oin_src_pad_button.to_u32 end
+  if oin_tok_is(text, s, l, "padaxis") return oin_src_pad_axis.to_u32 end
+  if oin_tok_is(text, s, l, "stick") return oin_src_stick.to_u32 end
+  0
+end
+
+# Returns the role code, or 255 for an unknown token.
+@[nogc]
+priv def oin_parse_role(text: Ptr[U8], s: U32, l: U32) -> U32
+  if oin_tok_is(text, s, l, "value") return oin_role_value.to_u32 end
+  if oin_tok_is(text, s, l, "up") return oin_role_up.to_u32 end
+  if oin_tok_is(text, s, l, "down") return oin_role_down.to_u32 end
+  if oin_tok_is(text, s, l, "left") return oin_role_left.to_u32 end
+  if oin_tok_is(text, s, l, "right") return oin_role_right.to_u32 end
+  if oin_tok_is(text, s, l, "xaxis") return oin_role_x.to_u32 end
+  if oin_tok_is(text, s, l, "yaxis") return oin_role_y.to_u32 end
+  255
+end
+
+# Applies one tokenized "intent" line. Returns 0 or a negative error.
+@[nogc]
+priv def oin_read_intent(p: Ptr[OsmIntentProfile], text: Ptr[U8], ts: Ptr[U32], tl: Ptr[U32], n: U32) -> I32
+  if n != 13 return oin_err_syntax end
+  if !oin_tok_is(text, ts[3], tl[3], "zone") return oin_err_syntax end
+  if !oin_tok_is(text, ts[7], tl[7], "press") return oin_err_syntax end
+  if !oin_tok_is(text, ts[9], tl[9], "buffer") return oin_err_syntax end
+  if !oin_tok_is(text, ts[11], tl[11], "pad") return oin_err_syntax end
+  kind = oin_parse_kind(text, ts[2], tl[2])
+  if kind == 0 return oin_err_kind end
+  mode: U32 = 0
+  if oin_tok_is(text, ts[4], tl[4], "split")
+    mode = oin_zone_split.to_u32
+  elsif !oin_tok_is(text, ts[4], tl[4], "radial")
+    return oin_err_syntax
+  end
+  inner = 0.0.to_f32
+  outer = 0.0.to_f32
+  press = 0.0.to_f32
+  window = 0.0.to_f32
+  if !oin_parse_f32(text, ts[5], tl[5], &inner) return oin_err_value end
+  if !oin_parse_f32(text, ts[6], tl[6], &outer) return oin_err_value end
+  if !oin_parse_f32(text, ts[8], tl[8], &press) return oin_err_value end
+  if !oin_parse_f32(text, ts[10], tl[10], &window) return oin_err_value end
+  pad: I32 = -1
+  if !oin_tok_is(text, ts[12], tl[12], "any")
+    pv: U32 = 0
+    if !oin_parse_u32(text, ts[12], tl[12], &pv) return oin_err_value end
+    if pv >= oin_max_pads return oin_err_value end
+    pad = pv.to_i32
+  end
+  id = oin_add_n(p, &text[ts[1].to_usize], tl[1], kind)
+  if id < 0 return id end
+  rc = osm_intent_set_deadzone(p, id, inner, outer, mode)
+  if rc < 0 return rc end
+  rc = osm_intent_set_press_threshold(p, id, press)
+  if rc < 0 return rc end
+  rc = osm_intent_set_buffer_window(p, id, window)
+  if rc < 0 return rc end
+  osm_intent_set_pad(p, id, pad)
+end
+
+# Applies one tokenized "bind" line. Returns 0 or a negative error.
+@[nogc]
+priv def oin_read_bind(p: Ptr[OsmIntentProfile], text: Ptr[U8], ts: Ptr[U32], tl: Ptr[U32], n: U32) -> I32
+  if n != 12 return oin_err_syntax end
+  if !oin_tok_is(text, ts[4], tl[4], "dir") return oin_err_syntax end
+  if !oin_tok_is(text, ts[6], tl[6], "role") return oin_err_syntax end
+  if !oin_tok_is(text, ts[8], tl[8], "scale") return oin_err_syntax end
+  if !oin_tok_is(text, ts[10], tl[10], "limit") return oin_err_syntax end
+  id = oin_find_n(p, &text[ts[1].to_usize], tl[1])
+  if id < 0 return oin_err_not_found end
+  src = oin_parse_source(text, ts[2], tl[2])
+  if src == 0 return oin_err_source end
+  code: U32 = 0
+  if !oin_parse_u32(text, ts[3], tl[3], &code) return oin_err_value end
+  sign: I32 = 0
+  if oin_tok_is(text, ts[5], tl[5], "+")
+    sign = 1
+  elsif oin_tok_is(text, ts[5], tl[5], "-")
+    sign = -1
+  elsif !oin_tok_is(text, ts[5], tl[5], "~")
+    return oin_err_syntax
+  end
+  role = oin_parse_role(text, ts[7], tl[7])
+  if role == 255 return oin_err_role end
+  scale = 0.0.to_f32
+  limit = 0.0.to_f32
+  if !oin_parse_f32(text, ts[9], tl[9], &scale) return oin_err_value end
+  if !oin_parse_f32(text, ts[11], tl[11], &limit) return oin_err_value end
+  trig = osm_intent_trigger_make(src, code, sign, role, scale, limit)
+  rc = osm_intent_bind(p, id, &trig)
+  if rc < 0 return rc end
+  oin_ok
+end
+
+# Parses profile text (len bytes, or up to the first NUL) into p. The profile is
+# reset first. On failure returns a negative error, writes the 1-based line
+# number of the offending line to err_line (0 when the error is not tied to a
+# line), and leaves p reset to an empty profile.
+@[nogc]
+def osm_intent_profile_read(p_opt: Ptr[OsmIntentProfile]?, text_opt: Ptr[U8]?, len: U32, err_line_opt: Ptr[U32]?) -> I32
+  if err_line_opt != nil
+    el0: Ptr[U32] = err_line_opt
+    el0[0] = 0
+  end
+  if p_opt == nil or text_opt == nil return oin_err_null end
+  p: Ptr[OsmIntentProfile] = p_opt
+  text: Ptr[U8] = text_opt
+  _ = osm_intent_profile_init(p)
+  end_pos: U32 = 0
+  while end_pos < len and text[end_pos.to_usize] != 0
+    end_pos += 1
+  end
+  ts = StaticArray[U32, 16].zero()
+  tl = StaticArray[U32, 16].zero()
+  pos: U32 = 0
+  line: U32 = 0
+  header = false
+  rc: I32 = 0
+  while pos < end_pos and rc == 0
+    line += 1
+    line_end = pos
+    while line_end < end_pos and text[line_end.to_usize] != '\n'
+      line_end += 1
+    end
+    n: U32 = 0
+    q = pos
+    while q < line_end and rc == 0
+      ch = text[q.to_usize]
+      if ch == ' ' or ch == '\t' or ch == '\r'
+        q += 1
+      else
+        if n == 0 and ch == '#'
+          q = line_end
+        else
+          st = q
+          while q < line_end and text[q.to_usize] != ' ' and text[q.to_usize] != '\t' and text[q.to_usize] != '\r'
+            q += 1
+          end
+          if n >= oin_max_tokens
+            rc = oin_err_syntax
+          else
+            ts[n.to_usize] = st
+            tl[n.to_usize] = q - st
+            n += 1
+          end
+        end
+      end
+    end
+    if rc == 0 and n > 0
+      if !header
+        if n == 2 and oin_tok_is(text, ts[0], tl[0], "osmintents") and oin_tok_is(text, ts[1], tl[1], "1")
+          header = true
+        else
+          rc = oin_err_header
+        end
+      elsif oin_tok_is(text, ts[0], tl[0], "intent")
+        rc = oin_read_intent(p, text, &ts[0], &tl[0], n)
+      elsif oin_tok_is(text, ts[0], tl[0], "bind")
+        rc = oin_read_bind(p, text, &ts[0], &tl[0], n)
+      else
+        rc = oin_err_syntax
+      end
+    end
+    pos = line_end + 1
+  end
+  if rc == 0 and !header
+    rc = oin_err_header
+    line = 0
+  end
+  if rc < 0
+    if err_line_opt != nil
+      el: Ptr[U32] = err_line_opt
+      el[0] = line
+    end
+    _ = osm_intent_profile_init(p)
+    return rc
+  end
+  oin_ok
+end

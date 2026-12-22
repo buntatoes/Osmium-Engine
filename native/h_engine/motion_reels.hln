@@ -1,0 +1,2183 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Motion reels: keyframed animation clips ("reels") built from
+# typed value lanes (F32, Vec3, rotation quaternion, F32 RGBA color), time
+# marks that fire callbacks when playback crosses them, a closed-form easing
+# set, and a reel deck that plays, crossfades, and blends up to four reels into
+# a per-target output table (with optional additive layers).
+#
+# Conventions:
+# - Reel time starts at 0; reel length is the latest key time over all lanes.
+# - Key times inside one lane are strictly increasing and separated by more
+#   than osm_reel_time_epsilon(); inserting within epsilon replaces the value.
+# - Lane tangents are expressed in value units per second.
+# - Marks fire once per crossing, in the order playback reaches them. A mark
+#   at the exact playhead position after start, seek, or loop wrap fires on the
+#   next advance that moves the playhead.
+# - All runtime entry points are @[nogc], take caller-owned repr(C) storage,
+#   return I32 status codes (0 ok, negative error) or values, and sanitize
+#   non-finite input.
+
+import "math_3d"
+
+extern "C" def mr_floor64(x: F64) -> F64 = "floor"
+
+# Mark callback: (user, reel_id, mark_id, mark_time). Passed as Ptr[Void]? and
+# invoked through this C-ABI function pointer type.
+type OsmReelMarkFn = @[nogc] Fn(Ptr[Void]?, U32, U32, F32) -> Void
+
+const mr_max_reels: U32 = 64
+const mr_max_lanes: U32 = 16
+const mr_max_keys: U32 = 64
+const mr_max_marks: U32 = 32
+const mr_max_layers: U32 = 4
+const mr_max_targets: U32 = 128
+const mr_max_wrap_legs: F64 = 256.0
+
+const mr_kind_f32: U8 = 0
+const mr_kind_vec3: U8 = 1
+const mr_kind_quat: U8 = 2
+const mr_kind_color: U8 = 3
+const mr_kind_none: U8 = 255
+
+const mr_interp_step: U8 = 0
+const mr_interp_linear: U8 = 1
+const mr_interp_hermite: U8 = 2
+const mr_interp_auto: U8 = 3
+const mr_interp_bezier: U8 = 4
+
+const mr_mode_once: U8 = 0
+const mr_mode_loop: U8 = 1
+const mr_mode_bounce: U8 = 2
+const mr_mode_repeat: U8 = 3
+
+const mr_ok: I32 = 0
+const mr_err_null: I32 = -1
+const mr_err_range: I32 = -2
+const mr_err_full: I32 = -3
+const mr_err_invalid: I32 = -4
+const mr_err_kind: I32 = -5
+const mr_err_empty: I32 = -6
+
+const mr_ease_count: U32 = 32
+
+# Four F32 components. F32 lanes use v[0]; Vec3 lanes use v[0..2]; rotation
+# lanes store (x, y, z, w); color lanes store (r, g, b, a).
+@[repr(C)]
+struct OsmReelValue
+  v: StaticArray[F32, 4]
+end
+static_assert(sizeof[OsmReelValue]() == 16, "OsmReelValue must be 16 bytes")
+
+# Linear F32 RGBA color (components nominally in [0, 1], not clamped).
+@[repr(C)]
+struct OsmReelColor
+  r: F32
+  g: F32
+  b: F32
+  a: F32
+end
+static_assert(sizeof[OsmReelColor]() == 16, "OsmReelColor must be 16 bytes")
+
+# One key. tan_in / tan_out are per-second slopes used by hermite lanes.
+# curve holds (x1, y1, x2, y2) Bezier time-curve control points for the
+# segment starting at this key. ease != 0 overrides the lane interpolation for
+# the segment starting at this key.
+@[repr(C)]
+struct OsmReelKey
+  time: F32
+  value: OsmReelValue
+  tan_in: OsmReelValue
+  tan_out: OsmReelValue
+  curve: StaticArray[F32, 4]
+  ease: U8
+  pad0: StaticArray[U8, 3]
+end
+static_assert(sizeof[OsmReelKey]() == 72, "OsmReelKey must be 72 bytes")
+
+@[repr(C)]
+struct OsmReelLane
+  target_id: U32
+  kind: U8
+  interp: U8
+  flags: U8
+  pad0: U8
+  key_count: U32
+  pad1: U32
+  keys: StaticArray[OsmReelKey, 64]
+end
+static_assert(sizeof[OsmReelLane]() == 4624, "OsmReelLane must be 4624 bytes")
+
+@[repr(C)]
+struct OsmReelMark
+  time: F32
+  mark_id: U32
+end
+static_assert(sizeof[OsmReelMark]() == 8, "OsmReelMark must be 8 bytes")
+
+@[repr(C)]
+struct OsmReel
+  reel_id: U32
+  in_use: U8
+  pad0: StaticArray[U8, 3]
+  lane_count: U32
+  mark_count: U32
+  length: F32
+  pad1: U32
+  lanes: StaticArray[OsmReelLane, 16]
+  marks: StaticArray[OsmReelMark, 32]
+end
+static_assert(sizeof[OsmReel]() == 74264, "OsmReel must be 74264 bytes")
+
+@[repr(C)]
+struct OsmReelLibrary
+  reel_count: U32
+  pad0: U32
+  reels: StaticArray[OsmReel, 64]
+end
+static_assert(sizeof[OsmReelLibrary]() == 4752904, "OsmReelLibrary must be 4752904 bytes")
+
+# Playback cursor over one reel. dir is the current bounce leg direction
+# (+1 / -1). pending != 0 means marks at the current time have not fired yet.
+@[repr(C)]
+struct OsmReelPlayhead
+  reel_id: I32
+  mode: U8
+  paused: U8
+  finished: U8
+  pending: U8
+  time: F32
+  speed: F32
+  dir: F32
+  play_count: U32
+  passes: U32
+  skipped_passes: U32
+end
+static_assert(sizeof[OsmReelPlayhead]() == 32, "OsmReelPlayhead must be 32 bytes")
+
+# One deck layer: a playhead plus mixing state. Effective weight is
+# weight * fade_factor; fade_factor moves from fade_from to fade_to over
+# fade_duration seconds shaped by fade_ease.
+@[repr(C)]
+struct OsmReelLayer
+  head: OsmReelPlayhead
+  weight: F32
+  fade_from: F32
+  fade_to: F32
+  fade_elapsed: F32
+  fade_duration: F32
+  fade_factor: F32
+  active: U8
+  additive: U8
+  release_on_fade: U8
+  fade_ease: U8
+end
+static_assert(sizeof[OsmReelLayer]() == 60, "OsmReelLayer must be 60 bytes")
+
+@[repr(C)]
+struct OsmReelDeck
+  layers: StaticArray[OsmReelLayer, 4]
+  mark_cb: Ptr[Void]?
+  mark_user: Ptr[Void]?
+  fill_rest: U8
+  pad0: StaticArray[U8, 3]
+  last_marks_fired: U32
+  acc: StaticArray[OsmReelValue, 128]
+  acc_w: StaticArray[F32, 128]
+  acc_kind: StaticArray[U8, 128]
+end
+static_assert(sizeof[OsmReelDeck]() == 2952, "OsmReelDeck must be 2952 bytes")
+
+# Evaluated value for one target id. written != 0 when the last deck
+# evaluation animated this target; kind == osm_reel_kind_none() when unset.
+@[repr(C)]
+struct OsmReelOutputSlot
+  value: OsmReelValue
+  weight: F32
+  kind: U8
+  written: U8
+  pad0: StaticArray[U8, 2]
+end
+static_assert(sizeof[OsmReelOutputSlot]() == 24, "OsmReelOutputSlot must be 24 bytes")
+
+@[repr(C)]
+struct OsmReelOutput
+  slots: StaticArray[OsmReelOutputSlot, 128]
+  written_count: U32
+  pad0: U32
+end
+static_assert(sizeof[OsmReelOutput]() == 3080, "OsmReelOutput must be 3080 bytes")
+
+# ---------------------------------------------------------------------------
+# Public constants
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_reel_max_reels() -> U32
+  mr_max_reels
+end
+
+@[nogc]
+def osm_reel_max_lanes() -> U32
+  mr_max_lanes
+end
+
+@[nogc]
+def osm_reel_max_keys() -> U32
+  mr_max_keys
+end
+
+@[nogc]
+def osm_reel_max_marks() -> U32
+  mr_max_marks
+end
+
+@[nogc]
+def osm_reel_max_layers() -> U32
+  mr_max_layers
+end
+
+@[nogc]
+def osm_reel_max_targets() -> U32
+  mr_max_targets
+end
+
+@[nogc]
+def osm_reel_time_epsilon() -> F32
+  0.0001.to_f32
+end
+
+@[nogc]
+def osm_reel_kind_f32() -> U8
+  mr_kind_f32
+end
+
+@[nogc]
+def osm_reel_kind_vec3() -> U8
+  mr_kind_vec3
+end
+
+@[nogc]
+def osm_reel_kind_quat() -> U8
+  mr_kind_quat
+end
+
+@[nogc]
+def osm_reel_kind_color() -> U8
+  mr_kind_color
+end
+
+@[nogc]
+def osm_reel_kind_none() -> U8
+  mr_kind_none
+end
+
+@[nogc]
+def osm_reel_interp_step() -> U8
+  mr_interp_step
+end
+
+@[nogc]
+def osm_reel_interp_linear() -> U8
+  mr_interp_linear
+end
+
+@[nogc]
+def osm_reel_interp_hermite() -> U8
+  mr_interp_hermite
+end
+
+@[nogc]
+def osm_reel_interp_auto() -> U8
+  mr_interp_auto
+end
+
+@[nogc]
+def osm_reel_interp_bezier() -> U8
+  mr_interp_bezier
+end
+
+# Lane flag: auto tangents are limited so segments never overshoot their keys.
+@[nogc]
+def osm_reel_lane_flag_no_overshoot() -> U8
+  1
+end
+
+@[nogc]
+def osm_reel_mode_once() -> U8
+  mr_mode_once
+end
+
+@[nogc]
+def osm_reel_mode_loop() -> U8
+  mr_mode_loop
+end
+
+@[nogc]
+def osm_reel_mode_bounce() -> U8
+  mr_mode_bounce
+end
+
+@[nogc]
+def osm_reel_mode_repeat() -> U8
+  mr_mode_repeat
+end
+
+@[nogc]
+def osm_reel_ok() -> I32
+  mr_ok
+end
+
+@[nogc]
+def osm_reel_err_null() -> I32
+  mr_err_null
+end
+
+@[nogc]
+def osm_reel_err_range() -> I32
+  mr_err_range
+end
+
+@[nogc]
+def osm_reel_err_full() -> I32
+  mr_err_full
+end
+
+@[nogc]
+def osm_reel_err_invalid() -> I32
+  mr_err_invalid
+end
+
+@[nogc]
+def osm_reel_err_kind() -> I32
+  mr_err_kind
+end
+
+@[nogc]
+def osm_reel_err_empty() -> I32
+  mr_err_empty
+end
+
+# Easing ids: 0 = none (use lane interpolation), 1 = linear, then
+# 2 + family * 3 + variant for family in [0, 9] and variant in [0, 2].
+@[nogc]
+def osm_reel_ease_none() -> U32
+  0
+end
+
+@[nogc]
+def osm_reel_ease_linear() -> U32
+  1
+end
+
+@[nogc]
+def osm_reel_ease_count() -> U32
+  mr_ease_count
+end
+
+@[nogc]
+def osm_reel_ease_family_sine() -> U32
+  0
+end
+
+@[nogc]
+def osm_reel_ease_family_quad() -> U32
+  1
+end
+
+@[nogc]
+def osm_reel_ease_family_cubic() -> U32
+  2
+end
+
+@[nogc]
+def osm_reel_ease_family_quart() -> U32
+  3
+end
+
+@[nogc]
+def osm_reel_ease_family_quint() -> U32
+  4
+end
+
+@[nogc]
+def osm_reel_ease_family_expo() -> U32
+  5
+end
+
+@[nogc]
+def osm_reel_ease_family_circ() -> U32
+  6
+end
+
+@[nogc]
+def osm_reel_ease_family_back() -> U32
+  7
+end
+
+@[nogc]
+def osm_reel_ease_family_elastic() -> U32
+  8
+end
+
+@[nogc]
+def osm_reel_ease_family_bounce() -> U32
+  9
+end
+
+@[nogc]
+def osm_reel_ease_variant_in() -> U32
+  0
+end
+
+@[nogc]
+def osm_reel_ease_variant_out() -> U32
+  1
+end
+
+@[nogc]
+def osm_reel_ease_variant_in_out() -> U32
+  2
+end
+
+# Builds an easing id from (family, variant); returns 0 when out of range.
+@[nogc]
+def osm_reel_ease_id(family: U32, variant: U32) -> U32
+  if family > 9 or variant > 2 return 0 end
+  2 + family * 3 + variant
+end
+
+# ---------------------------------------------------------------------------
+# Internal scalar and value helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def mr_finite(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+@[nogc]
+priv def mr_finite64(x: F64) -> Bool
+  (x == x) and ((x - x) == 0.0)
+end
+
+@[nogc]
+priv def mr_san(x: F32, fallback: F32) -> F32
+  if !mr_finite(x) return fallback end
+  x
+end
+
+@[nogc]
+priv def mr_abs(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+@[nogc]
+priv def mr_min(a: F32, b: F32) -> F32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+priv def mr_clamp01(x: F32) -> F32
+  if !(x > 0.0.to_f32) return 0.0.to_f32 end
+  if x > 1.0.to_f32 return 1.0.to_f32 end
+  x
+end
+
+@[nogc]
+priv def mr_pi() -> F32
+  3.14159265359.to_f32
+end
+
+@[nogc]
+priv def mr_exp2(x: F32) -> F32
+  osm_powf(2.0.to_f32, x)
+end
+
+@[nogc]
+priv def mr_comp_count(kind: U8) -> U32
+  if kind == mr_kind_f32 return 1 end
+  if kind == mr_kind_vec3 return 3 end
+  4
+end
+
+@[nogc]
+priv def mr_value_zero() -> OsmReelValue
+  OsmReelValue.zero()
+end
+
+@[nogc]
+priv def mr_value_rest(kind: U8) -> OsmReelValue
+  r = OsmReelValue.zero()
+  if kind == mr_kind_quat
+    r.v[3] = 1.0.to_f32
+  end
+  r
+end
+
+@[nogc]
+priv def mr_val_to_quat(a: OsmReelValue) -> OsmiumQuat
+  OsmiumQuat { x: a.v[0], y: a.v[1], z: a.v[2], w: a.v[3] }
+end
+
+@[nogc]
+priv def mr_quat_to_val(q: OsmiumQuat) -> OsmReelValue
+  r = OsmReelValue.zero()
+  r.v[0] = q.x
+  r.v[1] = q.y
+  r.v[2] = q.z
+  r.v[3] = q.w
+  r
+end
+
+@[nogc]
+priv def mr_val_dot4(a: OsmReelValue, b: OsmReelValue) -> F32
+  a.v[0] * b.v[0] + a.v[1] * b.v[1] + a.v[2] * b.v[2] + a.v[3] * b.v[3]
+end
+
+# Normalizes a quaternion value; degenerate or non-finite input becomes identity.
+@[nogc]
+priv def mr_val_quat_normalize(a: OsmReelValue) -> OsmReelValue
+  if !(mr_finite(a.v[0]) and mr_finite(a.v[1]) and mr_finite(a.v[2]) and mr_finite(a.v[3]))
+    return mr_value_rest(mr_kind_quat)
+  end
+  len_sq = mr_val_dot4(a, a)
+  if !mr_finite(len_sq) or len_sq < 0.000000000001.to_f32
+    return mr_value_rest(mr_kind_quat)
+  end
+  mr_quat_to_val(osm_quat_normalize(mr_val_to_quat(a)))
+end
+
+# Replaces non-finite components, zeroes unused components, normalizes rotations.
+@[nogc]
+priv def mr_sanitize_value(kind: U8, a: OsmReelValue) -> OsmReelValue
+  r = a
+  i: Usize = 0
+  while i < 4
+    if !mr_finite(r.v[i]) r.v[i] = 0.0.to_f32 end
+    i += 1
+  end
+  if kind == mr_kind_quat
+    return mr_val_quat_normalize(a)
+  end
+  n = mr_comp_count(kind).to_usize
+  j = n
+  while j < 4
+    r.v[j] = 0.0.to_f32
+    j += 1
+  end
+  r
+end
+
+@[nogc]
+priv def mr_val_lerp(kind: U8, a: OsmReelValue, b: OsmReelValue, f: F32) -> OsmReelValue
+  if kind == mr_kind_quat
+    q = osm_quat_slerp(mr_val_to_quat(a), mr_val_to_quat(b), f)
+    return mr_val_quat_normalize(mr_quat_to_val(q))
+  end
+  r = OsmReelValue.zero()
+  n = mr_comp_count(kind).to_usize
+  i: Usize = 0
+  while i < n
+    r.v[i] = a.v[i] + (b.v[i] - a.v[i]) * f
+    i += 1
+  end
+  mr_sanitize_value(kind, r)
+end
+
+# ---------------------------------------------------------------------------
+# Easing set
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def mr_bounce_out(x: F32) -> F32
+  n1 = 7.5625.to_f32
+  d1 = 2.75.to_f32
+  if x < 1.0.to_f32 / d1
+    return n1 * x * x
+  end
+  if x < 2.0.to_f32 / d1
+    y = x - 1.5.to_f32 / d1
+    return n1 * y * y + 0.75.to_f32
+  end
+  if x < 2.5.to_f32 / d1
+    y = x - 2.25.to_f32 / d1
+    return n1 * y * y + 0.9375.to_f32
+  end
+  y = x - 2.625.to_f32 / d1
+  n1 * y * y + 0.984375.to_f32
+end
+
+# Accelerating ("in") form of each family on u in [0, 1]. The "out" and
+# "in-out" forms are derived by point reflection about (0.5, 0.5).
+@[nogc]
+priv def mr_ease_in(family: U32, u: F32) -> F32
+  if u <= 0.0.to_f32 return 0.0.to_f32 end
+  if u >= 1.0.to_f32 return 1.0.to_f32 end
+  if family == 0
+    return 1.0.to_f32 - osm_cosf(u * mr_pi() * 0.5.to_f32)
+  end
+  if family == 1
+    return u * u
+  end
+  if family == 2
+    return u * u * u
+  end
+  if family == 3
+    u2 = u * u
+    return u2 * u2
+  end
+  if family == 4
+    u2 = u * u
+    return u2 * u2 * u
+  end
+  if family == 5
+    return mr_exp2(10.0.to_f32 * u - 10.0.to_f32)
+  end
+  if family == 6
+    rem = 1.0.to_f32 - u * u
+    if rem < 0.0.to_f32 rem = 0.0.to_f32 end
+    return 1.0.to_f32 - osm_sqrtf(rem)
+  end
+  if family == 7
+    c1 = 1.70158.to_f32
+    c3 = c1 + 1.0.to_f32
+    return c3 * u * u * u - c1 * u * u
+  end
+  if family == 8
+    c4 = (2.0.to_f32 * mr_pi()) / 3.0.to_f32
+    return -mr_exp2(10.0.to_f32 * u - 10.0.to_f32) * osm_sinf((10.0.to_f32 * u - 10.75.to_f32) * c4)
+  end
+  if family == 9
+    return 1.0.to_f32 - mr_bounce_out(1.0.to_f32 - u)
+  end
+  u
+end
+
+# Evaluates easing id at u (clamped to [0, 1]). Every curve maps 0 -> 0 and
+# 1 -> 1 exactly. Unknown ids and 0 behave as linear.
+@[nogc]
+def osm_reel_ease(ease_id: U32, u_in: F32) -> F32
+  u = mr_clamp01(mr_san(u_in, 0.0.to_f32))
+  if u <= 0.0.to_f32 return 0.0.to_f32 end
+  if u >= 1.0.to_f32 return 1.0.to_f32 end
+  if ease_id < 2 or ease_id >= mr_ease_count return u end
+  idx = ease_id - 2
+  family = idx / 3
+  variant = idx % 3
+  if variant == 0
+    return mr_ease_in(family, u)
+  end
+  if variant == 1
+    return 1.0.to_f32 - mr_ease_in(family, 1.0.to_f32 - u)
+  end
+  if u < 0.5.to_f32
+    return 0.5.to_f32 * mr_ease_in(family, 2.0.to_f32 * u)
+  end
+  1.0.to_f32 - 0.5.to_f32 * mr_ease_in(family, 2.0.to_f32 - 2.0.to_f32 * u)
+end
+
+# Evaluates easing by (family, variant).
+@[nogc]
+def osm_reel_ease_by(family: U32, variant: U32, u: F32) -> F32
+  osm_reel_ease(osm_reel_ease_id(family, variant), u)
+end
+
+# ---------------------------------------------------------------------------
+# Cubic Hermite and Bezier time curves
+# ---------------------------------------------------------------------------
+
+# Cubic Hermite segment of duration span with per-second end slopes m0, m1,
+# evaluated at normalized u in [0, 1].
+@[nogc]
+def osm_reel_hermite(p0: F32, m0: F32, p1: F32, m1: F32, span: F32, u: F32) -> F32
+  u2 = u * u
+  u3 = u2 * u
+  h00 = 2.0.to_f32 * u3 - 3.0.to_f32 * u2 + 1.0.to_f32
+  h10 = u3 - 2.0.to_f32 * u2 + u
+  h01 = -2.0.to_f32 * u3 + 3.0.to_f32 * u2
+  h11 = u3 - u2
+  h00 * p0 + h10 * span * m0 + h01 * p1 + h11 * span * m1
+end
+
+# One coordinate of a unit cubic Bezier with endpoints 0 and 1.
+@[nogc]
+priv def mr_bez_coord(s: F32, c1: F32, c2: F32) -> F32
+  r = 1.0.to_f32 - s
+  3.0.to_f32 * r * r * s * c1 + 3.0.to_f32 * r * s * s * c2 + s * s * s
+end
+
+@[nogc]
+priv def mr_bez_slope(s: F32, c1: F32, c2: F32) -> F32
+  r = 1.0.to_f32 - s
+  3.0.to_f32 * r * r * c1 + 6.0.to_f32 * r * s * (c2 - c1) + 3.0.to_f32 * s * s * (1.0.to_f32 - c2)
+end
+
+# Solves x(s) = u for the curve parameter s. Newton iteration from s = u, with
+# bisection on [0, 1] when the slope vanishes or an iterate leaves the range.
+@[nogc]
+def osm_reel_bezier_solve(x1: F32, x2: F32, u: F32) -> F32
+  cx1 = mr_clamp01(mr_san(x1, 0.0.to_f32))
+  cx2 = mr_clamp01(mr_san(x2, 1.0.to_f32))
+  target = mr_clamp01(mr_san(u, 0.0.to_f32))
+  s = target
+  it = 0
+  newton_ok = true
+  while it < 8
+    err = mr_bez_coord(s, cx1, cx2) - target
+    if mr_abs(err) < 0.0000005.to_f32
+      return s
+    end
+    d = mr_bez_slope(s, cx1, cx2)
+    if mr_abs(d) < 0.000001.to_f32
+      newton_ok = false
+      break
+    end
+    s = s - err / d
+    if !(s >= 0.0.to_f32 and s <= 1.0.to_f32)
+      newton_ok = false
+      break
+    end
+    it += 1
+  end
+  if newton_ok and mr_abs(mr_bez_coord(s, cx1, cx2) - target) < 0.000005.to_f32
+    return s
+  end
+  lo = 0.0.to_f32
+  hi = 1.0.to_f32
+  b = 0
+  mid = target
+  while b < 48
+    mid = (lo + hi) * 0.5.to_f32
+    x = mr_bez_coord(mid, cx1, cx2)
+    if mr_abs(x - target) < 0.0000005.to_f32
+      return mid
+    end
+    if x < target
+      lo = mid
+    else
+      hi = mid
+    end
+    b += 1
+  end
+  mid
+end
+
+# Bezier time curve through (0,0), (x1,y1), (x2,y2), (1,1): returns y for the
+# given normalized time u. x1 and x2 are clamped to [0, 1] so x is monotonic.
+@[nogc]
+def osm_reel_bezier_ease(x1: F32, y1: F32, x2: F32, y2: F32, u: F32) -> F32
+  t = mr_clamp01(mr_san(u, 0.0.to_f32))
+  if t <= 0.0.to_f32 return 0.0.to_f32 end
+  if t >= 1.0.to_f32 return 1.0.to_f32 end
+  s = osm_reel_bezier_solve(x1, x2, t)
+  mr_bez_coord(s, mr_san(y1, 0.0.to_f32), mr_san(y2, 1.0.to_f32))
+end
+
+# ---------------------------------------------------------------------------
+# Reel library and reel construction
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def mr_key_defaults(k: Ptr[OsmReelKey], kind: U8, time: F32, value: OsmReelValue) -> Void
+  k.time = time
+  k.value = value
+  k.tan_in = OsmReelValue.zero()
+  k.tan_out = OsmReelValue.zero()
+  k.curve[0] = 0.333333.to_f32
+  k.curve[1] = 0.333333.to_f32
+  k.curve[2] = 0.666667.to_f32
+  k.curve[3] = 0.666667.to_f32
+  k.ease = 0
+end
+
+@[nogc]
+priv def mr_update_length(reel: Ptr[OsmReel]) -> Void
+  len = 0.0.to_f32
+  i: U32 = 0
+  while i < reel.lane_count
+    lane = &reel.lanes[i.to_usize]
+    if lane.key_count > 0
+      lt = lane.keys[(lane.key_count - 1).to_usize].time
+      if lt > len len = lt end
+    end
+    i += 1
+  end
+  reel.length = len
+end
+
+# Clears a standalone reel and assigns its id (used in mark callbacks).
+@[nogc]
+def osm_reel_init(reel_opt: Ptr[OsmReel]?, reel_id: U32) -> I32
+  if reel_opt == nil return mr_err_null end
+  reel: Ptr[OsmReel] = reel_opt
+  reel.reel_id = reel_id
+  reel.in_use = 1
+  reel.lane_count = 0
+  reel.mark_count = 0
+  reel.length = 0.0.to_f32
+  i: Usize = 0
+  while i < 16
+    reel.lanes[i].key_count = 0
+    reel.lanes[i].target_id = 0
+    reel.lanes[i].kind = 0
+    reel.lanes[i].interp = 0
+    reel.lanes[i].flags = 0
+    i += 1
+  end
+  mr_ok
+end
+
+@[nogc]
+def osm_reel_library_init(lib_opt: Ptr[OsmReelLibrary]?) -> I32
+  if lib_opt == nil return mr_err_null end
+  lib: Ptr[OsmReelLibrary] = lib_opt
+  lib.reel_count = 0
+  i: U32 = 0
+  while i < mr_max_reels
+    r = &lib.reels[i.to_usize]
+    r.in_use = 0
+    r.reel_id = i
+    r.lane_count = 0
+    r.mark_count = 0
+    r.length = 0.0.to_f32
+    i += 1
+  end
+  mr_ok
+end
+
+# Claims the lowest free reel slot; returns its id or osm_reel_err_full().
+@[nogc]
+def osm_reel_create(lib_opt: Ptr[OsmReelLibrary]?) -> I32
+  if lib_opt == nil return mr_err_null end
+  lib: Ptr[OsmReelLibrary] = lib_opt
+  i: U32 = 0
+  while i < mr_max_reels
+    if lib.reels[i.to_usize].in_use == 0
+      _ = osm_reel_init(&lib.reels[i.to_usize], i)
+      lib.reel_count = lib.reel_count + 1
+      return i.to_i32
+    end
+    i += 1
+  end
+  mr_err_full
+end
+
+@[nogc]
+def osm_reel_release(lib_opt: Ptr[OsmReelLibrary]?, reel_id: I32) -> I32
+  if lib_opt == nil return mr_err_null end
+  lib: Ptr[OsmReelLibrary] = lib_opt
+  if reel_id < 0 or reel_id >= mr_max_reels.to_i32 return mr_err_range end
+  r = &lib.reels[reel_id.to_usize]
+  if r.in_use == 0 return mr_err_range end
+  r.in_use = 0
+  r.lane_count = 0
+  r.mark_count = 0
+  r.length = 0.0.to_f32
+  if lib.reel_count > 0 lib.reel_count = lib.reel_count - 1 end
+  mr_ok
+end
+
+# Returns the reel with this id, or nil when out of range or not in use.
+@[nogc]
+def osm_reel_get(lib_opt: Ptr[OsmReelLibrary]?, reel_id: I32) -> Ptr[OsmReel]?
+  if lib_opt == nil return nil end
+  lib: Ptr[OsmReelLibrary] = lib_opt
+  if reel_id < 0 or reel_id >= mr_max_reels.to_i32 return nil end
+  if lib.reels[reel_id.to_usize].in_use == 0 return nil end
+  &lib.reels[reel_id.to_usize]
+end
+
+@[nogc]
+def osm_reel_count(lib_opt: Ptr[OsmReelLibrary]?) -> U32
+  if lib_opt == nil return 0 end
+  lib: Ptr[OsmReelLibrary] = lib_opt
+  lib.reel_count
+end
+
+# Adds a lane animating target_id (< osm_reel_max_targets()); returns the lane index.
+@[nogc]
+def osm_reel_add_lane(reel_opt: Ptr[OsmReel]?, target_id: U32, kind: U8, interp: U8) -> I32
+  if reel_opt == nil return mr_err_null end
+  reel: Ptr[OsmReel] = reel_opt
+  if kind > mr_kind_color return mr_err_kind end
+  if interp > mr_interp_bezier return mr_err_invalid end
+  if target_id >= mr_max_targets return mr_err_range end
+  if reel.lane_count >= mr_max_lanes return mr_err_full end
+  idx = reel.lane_count
+  lane = &reel.lanes[idx.to_usize]
+  lane.target_id = target_id
+  lane.kind = kind
+  lane.interp = interp
+  lane.flags = 0
+  lane.key_count = 0
+  reel.lane_count = idx + 1
+  idx.to_i32
+end
+
+@[nogc]
+priv def mr_lane_ptr(reel_opt: Ptr[OsmReel]?, lane: I32) -> Ptr[OsmReelLane]?
+  if reel_opt == nil return nil end
+  reel: Ptr[OsmReel] = reel_opt
+  if lane < 0 or lane >= reel.lane_count.to_i32 return nil end
+  &reel.lanes[lane.to_usize]
+end
+
+@[nogc]
+def osm_reel_lane_count(reel_opt: Ptr[OsmReel]?) -> U32
+  if reel_opt == nil return 0 end
+  reel: Ptr[OsmReel] = reel_opt
+  reel.lane_count
+end
+
+@[nogc]
+def osm_reel_lane_set_interp(reel_opt: Ptr[OsmReel]?, lane: I32, interp: U8, flags: U8) -> I32
+  if reel_opt == nil return mr_err_null end
+  lp = mr_lane_ptr(reel_opt, lane)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLane] = lp
+  if interp > mr_interp_bezier return mr_err_invalid end
+  l.interp = interp
+  l.flags = flags
+  mr_ok
+end
+
+@[nogc]
+def osm_reel_key_count(reel_opt: Ptr[OsmReel]?, lane: I32) -> I32
+  if reel_opt == nil return mr_err_null end
+  lp = mr_lane_ptr(reel_opt, lane)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLane] = lp
+  l.key_count.to_i32
+end
+
+# Inserts a key keeping time order. A key within osm_reel_time_epsilon() of an
+# existing key replaces that key's value (tangents, curve, and ease kept).
+# Returns the key index. Non-finite or negative time is rejected; non-finite
+# value components are replaced by 0 and rotations are normalized.
+@[nogc]
+def osm_reel_insert_key(reel_opt: Ptr[OsmReel]?, lane: I32, time: F32, value_opt: Ptr[OsmReelValue]?) -> I32
+  if reel_opt == nil or value_opt == nil return mr_err_null end
+  reel: Ptr[OsmReel] = reel_opt
+  value: Ptr[OsmReelValue] = value_opt
+  lp = mr_lane_ptr(reel_opt, lane)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLane] = lp
+  if !mr_finite(time) or time < 0.0.to_f32 return mr_err_invalid end
+  v = mr_sanitize_value(l.kind, value[0])
+  eps = osm_reel_time_epsilon()
+  n = l.key_count
+  lo: U32 = 0
+  hi: U32 = n
+  while lo < hi
+    mid = (lo + hi) / 2
+    if l.keys[mid.to_usize].time < time - eps
+      lo = mid + 1
+    else
+      hi = mid
+    end
+  end
+  if lo < n and mr_abs(l.keys[lo.to_usize].time - time) <= eps
+    l.keys[lo.to_usize].value = v
+    return lo.to_i32
+  end
+  if n >= mr_max_keys return mr_err_full end
+  j = n
+  while j > lo
+    l.keys[j.to_usize] = l.keys[(j - 1).to_usize]
+    j -= 1
+  end
+  mr_key_defaults(&l.keys[lo.to_usize], l.kind, time, v)
+  l.key_count = n + 1
+  mr_update_length(reel)
+  lo.to_i32
+end
+
+@[nogc]
+def osm_reel_insert_key_f32(reel_opt: Ptr[OsmReel]?, lane: I32, time: F32, value: F32) -> I32
+  v = OsmReelValue.zero()
+  v.v[0] = value
+  osm_reel_insert_key(reel_opt, lane, time, &v)
+end
+
+@[nogc]
+def osm_reel_insert_key_vec3(reel_opt: Ptr[OsmReel]?, lane: I32, time: F32, value: OsmiumVec3) -> I32
+  v = OsmReelValue.zero()
+  v.v[0] = value.x
+  v.v[1] = value.y
+  v.v[2] = value.z
+  osm_reel_insert_key(reel_opt, lane, time, &v)
+end
+
+@[nogc]
+def osm_reel_insert_key_quat(reel_opt: Ptr[OsmReel]?, lane: I32, time: F32, value: OsmiumQuat) -> I32
+  v = mr_quat_to_val(value)
+  osm_reel_insert_key(reel_opt, lane, time, &v)
+end
+
+@[nogc]
+def osm_reel_insert_key_color(reel_opt: Ptr[OsmReel]?, lane: I32, time: F32, value: OsmReelColor) -> I32
+  v = OsmReelValue.zero()
+  v.v[0] = value.r
+  v.v[1] = value.g
+  v.v[2] = value.b
+  v.v[3] = value.a
+  osm_reel_insert_key(reel_opt, lane, time, &v)
+end
+
+# 8-bit color keys are stored as F32 components in [0, 1].
+@[nogc]
+def osm_reel_insert_key_rgba8(reel_opt: Ptr[OsmReel]?, lane: I32, time: F32, value: OsmiumColorRgba8) -> I32
+  inv = 1.0.to_f32 / 255.0.to_f32
+  v = OsmReelValue.zero()
+  v.v[0] = value.r.to_f32 * inv
+  v.v[1] = value.g.to_f32 * inv
+  v.v[2] = value.b.to_f32 * inv
+  v.v[3] = value.a.to_f32 * inv
+  osm_reel_insert_key(reel_opt, lane, time, &v)
+end
+
+@[nogc]
+def osm_reel_remove_key(reel_opt: Ptr[OsmReel]?, lane: I32, key: I32) -> I32
+  if reel_opt == nil return mr_err_null end
+  reel: Ptr[OsmReel] = reel_opt
+  lp = mr_lane_ptr(reel_opt, lane)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLane] = lp
+  if key < 0 or key >= l.key_count.to_i32 return mr_err_range end
+  j = key.to_u32
+  while j + 1 < l.key_count
+    l.keys[j.to_usize] = l.keys[(j + 1).to_usize]
+    j += 1
+  end
+  l.key_count = l.key_count - 1
+  mr_update_length(reel)
+  mr_ok
+end
+
+@[nogc]
+def osm_reel_key_time(reel_opt: Ptr[OsmReel]?, lane: I32, key: I32) -> F32
+  lp = mr_lane_ptr(reel_opt, lane)
+  if lp == nil return 0.0.to_f32 end
+  l: Ptr[OsmReelLane] = lp
+  if key < 0 or key >= l.key_count.to_i32 return 0.0.to_f32 end
+  l.keys[key.to_usize].time
+end
+
+# Sets per-second in/out slopes for a key (used by hermite lanes).
+@[nogc]
+def osm_reel_set_key_tangents(reel_opt: Ptr[OsmReel]?, lane: I32, key: I32, tan_in_opt: Ptr[OsmReelValue]?, tan_out_opt: Ptr[OsmReelValue]?) -> I32
+  if reel_opt == nil or tan_in_opt == nil or tan_out_opt == nil return mr_err_null end
+  tin: Ptr[OsmReelValue] = tan_in_opt
+  tout: Ptr[OsmReelValue] = tan_out_opt
+  lp = mr_lane_ptr(reel_opt, lane)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLane] = lp
+  if key < 0 or key >= l.key_count.to_i32 return mr_err_range end
+  k = &l.keys[key.to_usize]
+  i: Usize = 0
+  while i < 4
+    k.tan_in.v[i] = mr_san(tin.v[i], 0.0.to_f32)
+    k.tan_out.v[i] = mr_san(tout.v[i], 0.0.to_f32)
+    i += 1
+  end
+  mr_ok
+end
+
+# Convenience for F32 lanes.
+@[nogc]
+def osm_reel_set_key_tangents_f32(reel_opt: Ptr[OsmReel]?, lane: I32, key: I32, tan_in: F32, tan_out: F32) -> I32
+  a = OsmReelValue.zero()
+  b = OsmReelValue.zero()
+  a.v[0] = tan_in
+  b.v[0] = tan_out
+  osm_reel_set_key_tangents(reel_opt, lane, key, &a, &b)
+end
+
+# Sets the Bezier time-curve control points for the segment starting at key.
+@[nogc]
+def osm_reel_set_key_curve(reel_opt: Ptr[OsmReel]?, lane: I32, key: I32, x1: F32, y1: F32, x2: F32, y2: F32) -> I32
+  if reel_opt == nil return mr_err_null end
+  lp = mr_lane_ptr(reel_opt, lane)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLane] = lp
+  if key < 0 or key >= l.key_count.to_i32 return mr_err_range end
+  if !(mr_finite(x1) and mr_finite(y1) and mr_finite(x2) and mr_finite(y2)) return mr_err_invalid end
+  k = &l.keys[key.to_usize]
+  k.curve[0] = mr_clamp01(x1)
+  k.curve[1] = y1
+  k.curve[2] = mr_clamp01(x2)
+  k.curve[3] = y2
+  mr_ok
+end
+
+# Sets the easing override for the segment starting at key (0 clears it).
+@[nogc]
+def osm_reel_set_key_ease(reel_opt: Ptr[OsmReel]?, lane: I32, key: I32, ease_id: U32) -> I32
+  if reel_opt == nil return mr_err_null end
+  lp = mr_lane_ptr(reel_opt, lane)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLane] = lp
+  if key < 0 or key >= l.key_count.to_i32 return mr_err_range end
+  if ease_id >= mr_ease_count return mr_err_invalid end
+  l.keys[key.to_usize].ease = ease_id.to_u8
+  mr_ok
+end
+
+# Index of the last key with time <= t, or -1 when t precedes every key.
+@[nogc]
+def osm_reel_find_key(reel_opt: Ptr[OsmReel]?, lane: I32, t: F32) -> I32
+  lp = mr_lane_ptr(reel_opt, lane)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLane] = lp
+  n = l.key_count
+  if n == 0 or !mr_finite(t) return -1 end
+  if t < l.keys[0].time return -1 end
+  if t >= l.keys[(n - 1).to_usize].time return (n - 1).to_i32 end
+  lo: U32 = 0
+  hi: U32 = n - 1
+  while hi - lo > 1
+    mid = (lo + hi) / 2
+    if l.keys[mid.to_usize].time <= t
+      lo = mid
+    else
+      hi = mid
+    end
+  end
+  lo.to_i32
+end
+
+@[nogc]
+def osm_reel_length(reel_opt: Ptr[OsmReel]?) -> F32
+  if reel_opt == nil return 0.0.to_f32 end
+  reel: Ptr[OsmReel] = reel_opt
+  reel.length
+end
+
+# Adds a mark (marks stay sorted by time; equal times keep insertion order).
+@[nogc]
+def osm_reel_add_mark(reel_opt: Ptr[OsmReel]?, time: F32, mark_id: U32) -> I32
+  if reel_opt == nil return mr_err_null end
+  reel: Ptr[OsmReel] = reel_opt
+  if !mr_finite(time) or time < 0.0.to_f32 return mr_err_invalid end
+  if reel.mark_count >= mr_max_marks return mr_err_full end
+  pos = reel.mark_count
+  while pos > 0 and reel.marks[(pos - 1).to_usize].time > time
+    reel.marks[pos.to_usize] = reel.marks[(pos - 1).to_usize]
+    pos -= 1
+  end
+  reel.marks[pos.to_usize].time = time
+  reel.marks[pos.to_usize].mark_id = mark_id
+  reel.mark_count = reel.mark_count + 1
+  pos.to_i32
+end
+
+@[nogc]
+def osm_reel_remove_mark(reel_opt: Ptr[OsmReel]?, index: I32) -> I32
+  if reel_opt == nil return mr_err_null end
+  reel: Ptr[OsmReel] = reel_opt
+  if index < 0 or index >= reel.mark_count.to_i32 return mr_err_range end
+  j = index.to_u32
+  while j + 1 < reel.mark_count
+    reel.marks[j.to_usize] = reel.marks[(j + 1).to_usize]
+    j += 1
+  end
+  reel.mark_count = reel.mark_count - 1
+  mr_ok
+end
+
+@[nogc]
+def osm_reel_mark_count(reel_opt: Ptr[OsmReel]?) -> U32
+  if reel_opt == nil return 0 end
+  reel: Ptr[OsmReel] = reel_opt
+  reel.mark_count
+end
+
+# ---------------------------------------------------------------------------
+# Lane sampling
+# ---------------------------------------------------------------------------
+
+# Key component c, sign-flipped into the hemisphere of ref for rotation lanes.
+@[nogc]
+priv def mr_aligned(l: Ptr[OsmReelLane], idx: U32, c: Usize, ref: OsmReelValue) -> F32
+  k = &l.keys[idx.to_usize]
+  if l.kind == mr_kind_quat and mr_val_dot4(ref, k.value) < 0.0.to_f32
+    return -k.value.v[c]
+  end
+  k.value.v[c]
+end
+
+# Finite-difference (non-uniform Catmull-Rom) slope at key j for component c.
+# With the no-overshoot flag, extrema get zero slope and slopes are limited to
+# three times the smaller adjacent secant, which keeps each segment monotonic.
+@[nogc]
+priv def mr_auto_slope(l: Ptr[OsmReelLane], j: U32, c: Usize, ref: OsmReelValue) -> F32
+  n = l.key_count
+  if n < 2 return 0.0.to_f32 end
+  if j == 0
+    dt0 = l.keys[1].time - l.keys[0].time
+    return (mr_aligned(l, 1, c, ref) - mr_aligned(l, 0, c, ref)) / dt0
+  end
+  if j >= n - 1
+    dt1 = l.keys[(n - 1).to_usize].time - l.keys[(n - 2).to_usize].time
+    return (mr_aligned(l, n - 1, c, ref) - mr_aligned(l, n - 2, c, ref)) / dt1
+  end
+  pm = mr_aligned(l, j - 1, c, ref)
+  p = mr_aligned(l, j, c, ref)
+  pp = mr_aligned(l, j + 1, c, ref)
+  tm = l.keys[(j - 1).to_usize].time
+  tj = l.keys[j.to_usize].time
+  tp = l.keys[(j + 1).to_usize].time
+  m = (pp - pm) / (tp - tm)
+  if (l.flags & 1) != 0
+    dl = (p - pm) / (tj - tm)
+    dr = (pp - p) / (tp - tj)
+    if dl * dr <= 0.0.to_f32
+      return 0.0.to_f32
+    end
+    limit = 3.0.to_f32 * mr_min(mr_abs(dl), mr_abs(dr))
+    if mr_abs(m) > limit
+      if m < 0.0.to_f32 return -limit end
+      return limit
+    end
+  end
+  m
+end
+
+@[nogc]
+priv def mr_lane_sample(l: Ptr[OsmReelLane], t_in: F32) -> OsmReelValue
+  n = l.key_count
+  if n == 0 return mr_value_rest(l.kind) end
+  t = mr_san(t_in, 0.0.to_f32)
+  if n == 1 or t <= l.keys[0].time
+    return l.keys[0].value
+  end
+  if t >= l.keys[(n - 1).to_usize].time
+    return l.keys[(n - 1).to_usize].value
+  end
+  lo: U32 = 0
+  hi: U32 = n - 1
+  while hi - lo > 1
+    mid = (lo + hi) / 2
+    if l.keys[mid.to_usize].time <= t
+      lo = mid
+    else
+      hi = mid
+    end
+  end
+  k0 = &l.keys[lo.to_usize]
+  k1 = &l.keys[(lo + 1).to_usize]
+  span = k1.time - k0.time
+  u = mr_clamp01((t - k0.time) / span)
+  if k0.ease != 0
+    return mr_val_lerp(l.kind, k0.value, k1.value, osm_reel_ease(k0.ease.to_u32, u))
+  end
+  mode = l.interp
+  if mode == mr_interp_step
+    return k0.value
+  end
+  if mode == mr_interp_bezier
+    f = osm_reel_bezier_ease(k0.curve[0], k0.curve[1], k0.curve[2], k0.curve[3], u)
+    return mr_val_lerp(l.kind, k0.value, k1.value, f)
+  end
+  if mode == mr_interp_hermite or mode == mr_interp_auto
+    ref = k0.value
+    sign1 = 1.0.to_f32
+    if l.kind == mr_kind_quat and mr_val_dot4(k0.value, k1.value) < 0.0.to_f32
+      sign1 = -1.0.to_f32
+    end
+    r = OsmReelValue.zero()
+    nc = mr_comp_count(l.kind).to_usize
+    c: Usize = 0
+    while c < nc
+      p0 = k0.value.v[c]
+      p1 = k1.value.v[c] * sign1
+      m0 = 0.0.to_f32
+      m1 = 0.0.to_f32
+      if mode == mr_interp_hermite
+        m0 = k0.tan_out.v[c]
+        m1 = k1.tan_in.v[c] * sign1
+      else
+        m0 = mr_auto_slope(l, lo, c, ref)
+        m1 = mr_auto_slope(l, lo + 1, c, ref)
+      end
+      r.v[c] = osm_reel_hermite(p0, m0, p1, m1, span, u)
+      c += 1
+    end
+    return mr_sanitize_value(l.kind, r)
+  end
+  mr_val_lerp(l.kind, k0.value, k1.value, u)
+end
+
+# Samples one lane at time t into out. Times before the first key hold the
+# first key, times after the last key hold the last key. Empty lanes yield 0
+# (identity for rotations) and return osm_reel_err_empty().
+@[nogc]
+def osm_reel_sample(reel_opt: Ptr[OsmReel]?, lane: I32, t: F32, out_opt: Ptr[OsmReelValue]?) -> I32
+  if reel_opt == nil or out_opt == nil return mr_err_null end
+  out: Ptr[OsmReelValue] = out_opt
+  lp = mr_lane_ptr(reel_opt, lane)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLane] = lp
+  out[0] = mr_lane_sample(l, t)
+  if l.key_count == 0 return mr_err_empty end
+  mr_ok
+end
+
+@[nogc]
+def osm_reel_sample_f32(reel_opt: Ptr[OsmReel]?, lane: I32, t: F32) -> F32
+  v = OsmReelValue.zero()
+  _ = osm_reel_sample(reel_opt, lane, t, &v)
+  v.v[0]
+end
+
+@[nogc]
+def osm_reel_sample_vec3(reel_opt: Ptr[OsmReel]?, lane: I32, t: F32) -> OsmiumVec3
+  v = OsmReelValue.zero()
+  _ = osm_reel_sample(reel_opt, lane, t, &v)
+  OsmiumVec3 { x: v.v[0], y: v.v[1], z: v.v[2] }
+end
+
+@[nogc]
+def osm_reel_sample_quat(reel_opt: Ptr[OsmReel]?, lane: I32, t: F32) -> OsmiumQuat
+  v = mr_value_rest(mr_kind_quat)
+  _ = osm_reel_sample(reel_opt, lane, t, &v)
+  mr_val_to_quat(mr_val_quat_normalize(v))
+end
+
+@[nogc]
+def osm_reel_sample_color(reel_opt: Ptr[OsmReel]?, lane: I32, t: F32) -> OsmReelColor
+  v = OsmReelValue.zero()
+  _ = osm_reel_sample(reel_opt, lane, t, &v)
+  OsmReelColor { r: v.v[0], g: v.v[1], b: v.v[2], a: v.v[3] }
+end
+
+# Bakes auto slopes into each key's tan_in / tan_out (useful before switching
+# a lane to hermite editing). Returns the number of keys written.
+@[nogc]
+def osm_reel_lane_bake_auto_tangents(reel_opt: Ptr[OsmReel]?, lane: I32) -> I32
+  if reel_opt == nil return mr_err_null end
+  lp = mr_lane_ptr(reel_opt, lane)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLane] = lp
+  n = l.key_count
+  j: U32 = 0
+  while j < n
+    ref = l.keys[j.to_usize].value
+    nc = mr_comp_count(l.kind).to_usize
+    c: Usize = 0
+    while c < nc
+      m = mr_auto_slope(l, j, c, ref)
+      l.keys[j.to_usize].tan_in.v[c] = m
+      l.keys[j.to_usize].tan_out.v[c] = m
+      c += 1
+    end
+    j += 1
+  end
+  n.to_i32
+end
+
+# ---------------------------------------------------------------------------
+# Playheads and mark crossing
+# ---------------------------------------------------------------------------
+
+# Fires marks crossed when moving from a to b. Forward covers (a, b] and
+# reverse covers [b, a); the start a is included only when include_a is set.
+# Marks fire in crossing order. Returns the number of marks crossed.
+@[nogc]
+priv def mr_fire_range(reel: Ptr[OsmReel], a: F32, b: F32, fwd: Bool, include_a: Bool, cb: Ptr[Void]?, user: Ptr[Void]?) -> I32
+  count: I32 = 0
+  n = reel.mark_count
+  if fwd
+    i: U32 = 0
+    while i < n
+      mt = reel.marks[i.to_usize].time
+      hit = (mt > a and mt <= b) or (include_a and mt == a)
+      if hit
+        if cb != nil
+          f = bitcast[OsmReelMarkFn](cb)
+          f(user, reel.reel_id, reel.marks[i.to_usize].mark_id, mt)
+        end
+        count += 1
+      end
+      i += 1
+    end
+  else
+    i = n
+    while i > 0
+      i -= 1
+      mt = reel.marks[i.to_usize].time
+      hit = (mt < a and mt >= b) or (include_a and mt == a)
+      if hit
+        if cb != nil
+          f = bitcast[OsmReelMarkFn](cb)
+          f(user, reel.reel_id, reel.marks[i.to_usize].mark_id, mt)
+        end
+        count += 1
+      end
+    end
+  end
+  count
+end
+
+@[nogc]
+priv def mr_pass_limit(head: Ptr[OsmReelPlayhead]) -> U32
+  if head.mode == mr_mode_once return 1 end
+  if head.mode == mr_mode_loop return 0 end
+  head.play_count
+end
+
+# Starts playback of reel from its beginning (speed >= 0) or end (speed < 0).
+# play_count limits passes for repeat mode (whole cycles) and bounce mode
+# (single legs); 0 means unlimited. Once mode always plays one pass.
+@[nogc]
+def osm_reel_playhead_start(head_opt: Ptr[OsmReelPlayhead]?, reel_opt: Ptr[OsmReel]?, mode: U8, speed: F32, play_count: U32) -> I32
+  if head_opt == nil or reel_opt == nil return mr_err_null end
+  head: Ptr[OsmReelPlayhead] = head_opt
+  reel: Ptr[OsmReel] = reel_opt
+  if mode > mr_mode_repeat return mr_err_invalid end
+  if !mr_finite(speed) return mr_err_invalid end
+  head.reel_id = reel.reel_id.to_i32
+  head.mode = mode
+  head.paused = 0
+  head.finished = 0
+  head.pending = 1
+  head.speed = speed
+  head.dir = 1.0.to_f32
+  head.play_count = play_count
+  head.passes = 0
+  head.skipped_passes = 0
+  head.time = 0.0.to_f32
+  if speed < 0.0.to_f32
+    head.time = reel.length
+  end
+  mr_ok
+end
+
+# Moves the playhead to time (clamped to the reel). Marks exactly at the new
+# time fire on the next advance that moves the playhead. Clears finished.
+@[nogc]
+def osm_reel_playhead_seek(head_opt: Ptr[OsmReelPlayhead]?, reel_opt: Ptr[OsmReel]?, time: F32) -> I32
+  if head_opt == nil or reel_opt == nil return mr_err_null end
+  head: Ptr[OsmReelPlayhead] = head_opt
+  reel: Ptr[OsmReel] = reel_opt
+  if !mr_finite(time) return mr_err_invalid end
+  t = time
+  if t < 0.0.to_f32 t = 0.0.to_f32 end
+  if t > reel.length t = reel.length end
+  head.time = t
+  head.pending = 1
+  head.finished = 0
+  mr_ok
+end
+
+# Advances the playhead by dt * speed reel seconds (either sign), handling
+# once / loop / bounce / repeat modes and firing every crossed mark exactly
+# once in crossing order. Spans longer than 256 reel lengths skip whole cycles
+# (an even number of legs for bounce) without firing them; the count is added
+# to skipped_passes. Returns the number of marks fired or a negative error.
+@[nogc]
+def osm_reel_playhead_advance(head_opt: Ptr[OsmReelPlayhead]?, reel_opt: Ptr[OsmReel]?, dt: F32, cb: Ptr[Void]?, user: Ptr[Void]?) -> I32
+  if head_opt == nil or reel_opt == nil return mr_err_null end
+  head: Ptr[OsmReelPlayhead] = head_opt
+  reel: Ptr[OsmReel] = reel_opt
+  if !mr_finite(dt) return mr_err_invalid end
+  if !mr_finite(head.speed) head.speed = 0.0.to_f32 end
+  if !mr_finite(head.time) head.time = 0.0.to_f32 end
+  if !(head.dir == 1.0.to_f32 or head.dir == -1.0.to_f32) head.dir = 1.0.to_f32 end
+  if head.paused != 0 or head.finished != 0 return 0 end
+  step = dt.to_f64 * head.speed.to_f64
+  if !mr_finite64(step) return mr_err_invalid end
+  if step == 0.0 return 0 end
+  fired: I32 = 0
+  limit = mr_pass_limit(head)
+  length = reel.length.to_f64
+  bounce = head.mode == mr_mode_bounce
+  wraps = head.mode == mr_mode_loop or head.mode == mr_mode_repeat
+
+  if length <= osm_reel_time_epsilon().to_f64
+    fired += mr_fire_range(reel, 0.0.to_f32, 0.0.to_f32, true, head.pending != 0, cb, user)
+    head.pending = 0
+    head.time = 0.0.to_f32
+    if limit > 0
+      head.passes = limit
+      head.finished = 1
+    end
+    return fired
+  end
+
+  s = 1.0
+  if step < 0.0 s = -1.0 end
+  if bounce and head.dir < 0.0.to_f32 s = -s end
+  d = step
+  if d < 0.0 d = -d end
+  pos = head.time.to_f64
+  if pos < 0.0 pos = 0.0 end
+  if pos > length pos = length end
+
+  legs = d / length
+  if legs > mr_max_wrap_legs + 2.0
+    skip = mr_floor64(legs) - mr_max_wrap_legs
+    if bounce
+      skip = 2.0 * mr_floor64(skip * 0.5)
+    end
+    if limit > 0
+      room = limit.to_f64 - head.passes.to_f64 - 1.0
+      if room < 0.0 room = 0.0 end
+      if bounce room = 2.0 * mr_floor64(room * 0.5) end
+      if skip > room skip = room end
+    end
+    if skip > 0.0 and (wraps or bounce)
+      d = d - skip * length
+      sp = head.passes.to_f64 + skip
+      if sp > 4294967295.0 sp = 4294967295.0 end
+      head.passes = sp.to_u32
+      ss = head.skipped_passes.to_f64 + skip
+      if ss > 4294967295.0 ss = 4294967295.0 end
+      head.skipped_passes = ss.to_u32
+    end
+  end
+
+  pending = head.pending != 0
+  iter = 0
+  max_iter = 2 * 256 + 32
+  while d > 0.0 and iter < max_iter
+    iter += 1
+    edge = 0.0
+    to_edge = pos
+    if s > 0.0
+      edge = length
+      to_edge = length - pos
+    end
+    if d < to_edge
+      newp = pos + s * d
+      fired += mr_fire_range(reel, pos.to_f32, newp.to_f32, s > 0.0, pending, cb, user)
+      pending = false
+      pos = newp
+      d = 0.0
+    else
+      fired += mr_fire_range(reel, pos.to_f32, edge.to_f32, s > 0.0, pending, cb, user)
+      pending = false
+      d = d - to_edge
+      pos = edge
+      if to_edge > 0.0 and head.passes < 4294967295
+        head.passes = head.passes + 1
+      end
+      if head.mode == mr_mode_once or (limit > 0 and head.passes >= limit)
+        head.finished = 1
+        break
+      end
+      if bounce
+        s = -s
+        head.dir = -head.dir
+      else
+        if s > 0.0
+          pos = 0.0
+        else
+          pos = length
+        end
+        pending = true
+      end
+    end
+  end
+  head.time = pos.to_f32
+  if pending
+    head.pending = 1
+  else
+    head.pending = 0
+  end
+  fired
+end
+
+# ---------------------------------------------------------------------------
+# Reel deck: playback, crossfades, and blending
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_reel_deck_init(deck_opt: Ptr[OsmReelDeck]?) -> I32
+  if deck_opt == nil return mr_err_null end
+  deck: Ptr[OsmReelDeck] = deck_opt
+  i: Usize = 0
+  while i < 4
+    deck.layers[i] = OsmReelLayer.zero()
+    deck.layers[i].head.reel_id = -1
+    i += 1
+  end
+  deck.mark_cb = nil
+  deck.mark_user = nil
+  deck.fill_rest = 0
+  deck.last_marks_fired = 0
+  mr_ok
+end
+
+# Registers the mark callback (an OsmReelMarkFn passed as Ptr[Void]?) and its
+# user pointer. nil disables callbacks.
+@[nogc]
+def osm_reel_deck_set_mark_callback(deck_opt: Ptr[OsmReelDeck]?, cb: Ptr[Void]?, user: Ptr[Void]?) -> I32
+  if deck_opt == nil return mr_err_null end
+  deck: Ptr[OsmReelDeck] = deck_opt
+  deck.mark_cb = cb
+  deck.mark_user = user
+  mr_ok
+end
+
+# When enabled, a target whose total base weight is below 1 blends from the
+# value already stored in the output slot (for example a caller-seeded rest
+# value) toward the normalized reel result by that weight.
+@[nogc]
+def osm_reel_deck_set_fill_rest(deck_opt: Ptr[OsmReelDeck]?, enabled: Bool) -> I32
+  if deck_opt == nil return mr_err_null end
+  deck: Ptr[OsmReelDeck] = deck_opt
+  if enabled
+    deck.fill_rest = 1
+  else
+    deck.fill_rest = 0
+  end
+  mr_ok
+end
+
+@[nogc]
+priv def mr_layer_ptr(deck_opt: Ptr[OsmReelDeck]?, layer: I32) -> Ptr[OsmReelLayer]?
+  if deck_opt == nil return nil end
+  deck: Ptr[OsmReelDeck] = deck_opt
+  if layer < 0 or layer >= mr_max_layers.to_i32 return nil end
+  &deck.layers[layer.to_usize]
+end
+
+@[nogc]
+priv def mr_layer_eff_weight(l: Ptr[OsmReelLayer]) -> F32
+  if l.active == 0 return 0.0.to_f32 end
+  w = mr_san(l.weight, 0.0.to_f32)
+  if w < 0.0.to_f32 w = 0.0.to_f32 end
+  f = mr_clamp01(mr_san(l.fade_factor, 0.0.to_f32))
+  w * f
+end
+
+# Plays reel_id on a specific layer at full fade factor with the given weight.
+@[nogc]
+def osm_reel_deck_play(deck_opt: Ptr[OsmReelDeck]?, lib_opt: Ptr[OsmReelLibrary]?, layer: I32, reel_id: I32, mode: U8, speed: F32, weight: F32) -> I32
+  if deck_opt == nil or lib_opt == nil return mr_err_null end
+  lp = mr_layer_ptr(deck_opt, layer)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLayer] = lp
+  rp = osm_reel_get(lib_opt, reel_id)
+  if rp == nil return mr_err_range end
+  if mode > mr_mode_repeat or !mr_finite(speed) or !mr_finite(weight) return mr_err_invalid end
+  additive = l.additive
+  l[0] = OsmReelLayer.zero()
+  rc = osm_reel_playhead_start(&l.head, rp, mode, speed, 0)
+  if rc != mr_ok return rc end
+  l.weight = weight
+  if l.weight < 0.0.to_f32 l.weight = 0.0.to_f32 end
+  l.fade_factor = 1.0.to_f32
+  l.fade_from = 1.0.to_f32
+  l.fade_to = 1.0.to_f32
+  l.active = 1
+  l.additive = additive
+  layer
+end
+
+@[nogc]
+def osm_reel_deck_stop(deck_opt: Ptr[OsmReelDeck]?, layer: I32) -> I32
+  if deck_opt == nil return mr_err_null end
+  lp = mr_layer_ptr(deck_opt, layer)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLayer] = lp
+  l.active = 0
+  l.head.reel_id = -1
+  l.fade_duration = 0.0.to_f32
+  mr_ok
+end
+
+# Starts a fade of the layer's fade factor toward `to` (clamped to [0, 1])
+# over duration seconds shaped by ease_id. A non-positive duration applies
+# immediately. With release set, the layer stops once the fade reaches 0.
+@[nogc]
+def osm_reel_deck_fade(deck_opt: Ptr[OsmReelDeck]?, layer: I32, to: F32, duration: F32, ease_id: U32, release: Bool) -> I32
+  if deck_opt == nil return mr_err_null end
+  lp = mr_layer_ptr(deck_opt, layer)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLayer] = lp
+  if l.active == 0 return mr_err_range end
+  if !mr_finite(to) or !mr_finite(duration) return mr_err_invalid end
+  if ease_id >= mr_ease_count return mr_err_invalid end
+  l.fade_from = mr_clamp01(mr_san(l.fade_factor, 0.0.to_f32))
+  l.fade_to = mr_clamp01(to)
+  l.fade_elapsed = 0.0.to_f32
+  l.fade_ease = ease_id.to_u8
+  if release
+    l.release_on_fade = 1
+  else
+    l.release_on_fade = 0
+  end
+  if duration <= 0.0.to_f32
+    l.fade_duration = 0.0.to_f32
+    l.fade_factor = l.fade_to
+    if l.release_on_fade != 0 and l.fade_to <= 0.0.to_f32
+      l.active = 0
+      l.head.reel_id = -1
+    end
+    return mr_ok
+  end
+  l.fade_duration = duration
+  mr_ok
+end
+
+# Crossfades every active base (non-additive) layer out and reel_id in over
+# duration seconds. Outgoing layers release when their fade reaches 0. The
+# incoming reel takes a free layer, or replaces the base layer with the lowest
+# effective weight when all four are busy. Returns the incoming layer index.
+@[nogc]
+def osm_reel_deck_crossfade(deck_opt: Ptr[OsmReelDeck]?, lib_opt: Ptr[OsmReelLibrary]?, reel_id: I32, duration: F32, mode: U8, speed: F32) -> I32
+  if deck_opt == nil or lib_opt == nil return mr_err_null end
+  deck: Ptr[OsmReelDeck] = deck_opt
+  rp = osm_reel_get(lib_opt, reel_id)
+  if rp == nil return mr_err_range end
+  if mode > mr_mode_repeat or !mr_finite(speed) or !mr_finite(duration) return mr_err_invalid end
+  slot: I32 = -1
+  i: I32 = 0
+  while i < mr_max_layers.to_i32
+    if deck.layers[i.to_usize].active == 0
+      slot = i
+      break
+    end
+    i += 1
+  end
+  if slot < 0
+    best_w = 1000000000.0.to_f32
+    i = 0
+    while i < mr_max_layers.to_i32
+      lw = &deck.layers[i.to_usize]
+      if lw.additive == 0
+        w = mr_layer_eff_weight(lw)
+        if w < best_w
+          best_w = w
+          slot = i
+        end
+      end
+      i += 1
+    end
+  end
+  if slot < 0 return mr_err_full end
+  i = 0
+  while i < mr_max_layers.to_i32
+    lo = &deck.layers[i.to_usize]
+    if i != slot and lo.active != 0 and lo.additive == 0
+      _ = osm_reel_deck_fade(deck_opt, i, 0.0.to_f32, duration, 1, true)
+    end
+    i += 1
+  end
+  ln = &deck.layers[slot.to_usize]
+  ln.additive = 0
+  rc = osm_reel_deck_play(deck_opt, lib_opt, slot, reel_id, mode, speed, 1.0.to_f32)
+  if rc < 0 return rc end
+  if duration > 0.0.to_f32
+    ln.fade_factor = 0.0.to_f32
+    _ = osm_reel_deck_fade(deck_opt, slot, 1.0.to_f32, duration, 1, false)
+  end
+  slot
+end
+
+@[nogc]
+def osm_reel_deck_set_additive(deck_opt: Ptr[OsmReelDeck]?, layer: I32, additive: Bool) -> I32
+  lp = mr_layer_ptr(deck_opt, layer)
+  if lp == nil
+    if deck_opt == nil return mr_err_null end
+    return mr_err_range
+  end
+  l: Ptr[OsmReelLayer] = lp
+  if additive
+    l.additive = 1
+  else
+    l.additive = 0
+  end
+  mr_ok
+end
+
+@[nogc]
+def osm_reel_deck_set_weight(deck_opt: Ptr[OsmReelDeck]?, layer: I32, weight: F32) -> I32
+  lp = mr_layer_ptr(deck_opt, layer)
+  if lp == nil
+    if deck_opt == nil return mr_err_null end
+    return mr_err_range
+  end
+  l: Ptr[OsmReelLayer] = lp
+  if !mr_finite(weight) return mr_err_invalid end
+  l.weight = weight
+  if l.weight < 0.0.to_f32 l.weight = 0.0.to_f32 end
+  mr_ok
+end
+
+@[nogc]
+def osm_reel_deck_set_speed(deck_opt: Ptr[OsmReelDeck]?, layer: I32, speed: F32) -> I32
+  lp = mr_layer_ptr(deck_opt, layer)
+  if lp == nil
+    if deck_opt == nil return mr_err_null end
+    return mr_err_range
+  end
+  l: Ptr[OsmReelLayer] = lp
+  if !mr_finite(speed) return mr_err_invalid end
+  l.head.speed = speed
+  mr_ok
+end
+
+@[nogc]
+def osm_reel_deck_set_paused(deck_opt: Ptr[OsmReelDeck]?, layer: I32, paused: Bool) -> I32
+  lp = mr_layer_ptr(deck_opt, layer)
+  if lp == nil
+    if deck_opt == nil return mr_err_null end
+    return mr_err_range
+  end
+  l: Ptr[OsmReelLayer] = lp
+  if paused
+    l.head.paused = 1
+  else
+    l.head.paused = 0
+  end
+  mr_ok
+end
+
+@[nogc]
+def osm_reel_deck_set_play_count(deck_opt: Ptr[OsmReelDeck]?, layer: I32, count: U32) -> I32
+  lp = mr_layer_ptr(deck_opt, layer)
+  if lp == nil
+    if deck_opt == nil return mr_err_null end
+    return mr_err_range
+  end
+  l: Ptr[OsmReelLayer] = lp
+  l.head.play_count = count
+  mr_ok
+end
+
+@[nogc]
+def osm_reel_deck_seek(deck_opt: Ptr[OsmReelDeck]?, lib_opt: Ptr[OsmReelLibrary]?, layer: I32, time: F32) -> I32
+  if deck_opt == nil or lib_opt == nil return mr_err_null end
+  lp = mr_layer_ptr(deck_opt, layer)
+  if lp == nil return mr_err_range end
+  l: Ptr[OsmReelLayer] = lp
+  if l.active == 0 return mr_err_range end
+  rp = osm_reel_get(lib_opt, l.head.reel_id)
+  if rp == nil return mr_err_range end
+  osm_reel_playhead_seek(&l.head, rp, time)
+end
+
+# Effective weight (weight * fade factor) of a layer; 0 when inactive.
+@[nogc]
+def osm_reel_deck_layer_weight(deck_opt: Ptr[OsmReelDeck]?, layer: I32) -> F32
+  lp = mr_layer_ptr(deck_opt, layer)
+  if lp == nil return 0.0.to_f32 end
+  l: Ptr[OsmReelLayer] = lp
+  mr_layer_eff_weight(l)
+end
+
+@[nogc]
+def osm_reel_deck_layer_time(deck_opt: Ptr[OsmReelDeck]?, layer: I32) -> F32
+  lp = mr_layer_ptr(deck_opt, layer)
+  if lp == nil return 0.0.to_f32 end
+  l: Ptr[OsmReelLayer] = lp
+  l.head.time
+end
+
+@[nogc]
+def osm_reel_deck_layer_active(deck_opt: Ptr[OsmReelDeck]?, layer: I32) -> Bool
+  lp = mr_layer_ptr(deck_opt, layer)
+  if lp == nil return false end
+  l: Ptr[OsmReelLayer] = lp
+  l.active != 0
+end
+
+@[nogc]
+def osm_reel_deck_layer_finished(deck_opt: Ptr[OsmReelDeck]?, layer: I32) -> Bool
+  lp = mr_layer_ptr(deck_opt, layer)
+  if lp == nil return false end
+  l: Ptr[OsmReelLayer] = lp
+  l.head.finished != 0
+end
+
+# Advances every active layer by dt (>= 0) seconds: moves playheads (firing
+# marks through the deck callback), then steps fades and releases layers whose
+# release fade has reached 0. Returns the number of marks fired.
+@[nogc]
+def osm_reel_deck_advance(deck_opt: Ptr[OsmReelDeck]?, lib_opt: Ptr[OsmReelLibrary]?, dt: F32) -> I32
+  if deck_opt == nil or lib_opt == nil return mr_err_null end
+  deck: Ptr[OsmReelDeck] = deck_opt
+  if !mr_finite(dt) or dt < 0.0.to_f32 return mr_err_invalid end
+  fired: I32 = 0
+  i: I32 = 0
+  while i < mr_max_layers.to_i32
+    l = &deck.layers[i.to_usize]
+    if l.active != 0
+      rp = osm_reel_get(lib_opt, l.head.reel_id)
+      if rp == nil
+        l.active = 0
+        l.head.reel_id = -1
+      else
+        rc = osm_reel_playhead_advance(&l.head, rp, dt, deck.mark_cb, deck.mark_user)
+        if rc > 0 fired += rc end
+        if l.fade_duration > 0.0.to_f32
+          l.fade_elapsed = l.fade_elapsed + dt
+          a = mr_clamp01(l.fade_elapsed / l.fade_duration)
+          e = osm_reel_ease(l.fade_ease.to_u32, a)
+          l.fade_factor = l.fade_from + (l.fade_to - l.fade_from) * e
+          if a >= 1.0.to_f32
+            l.fade_factor = l.fade_to
+            l.fade_duration = 0.0.to_f32
+          end
+        end
+        if l.fade_duration <= 0.0.to_f32 and l.release_on_fade != 0 and l.fade_factor <= 0.0.to_f32
+          l.active = 0
+          l.head.reel_id = -1
+        end
+      end
+    end
+    i += 1
+  end
+  deck.last_marks_fired = fired.to_u32
+  fired
+end
+
+# Evaluates all active layers into out. Base layers blend per target by
+# effective weight (component lerp for F32 / Vec3 / color; sign-aligned
+# weighted sum then normalization for rotations) and the result is divided by
+# the total weight. Additive layers then add (value(t) - value(first key)) *
+# weight, or pre-multiply the rotation delta scaled by slerp from identity.
+# Targets nobody animates keep their value and get written = 0. Returns the
+# number of written targets.
+@[nogc]
+def osm_reel_deck_evaluate(deck_opt: Ptr[OsmReelDeck]?, lib_opt: Ptr[OsmReelLibrary]?, out_opt: Ptr[OsmReelOutput]?) -> I32
+  if deck_opt == nil or lib_opt == nil or out_opt == nil return mr_err_null end
+  deck: Ptr[OsmReelDeck] = deck_opt
+  out: Ptr[OsmReelOutput] = out_opt
+  ti: Usize = 0
+  while ti < 128
+    deck.acc[ti] = OsmReelValue.zero()
+    deck.acc_w[ti] = 0.0.to_f32
+    deck.acc_kind[ti] = mr_kind_none
+    out.slots[ti].written = 0
+    ti += 1
+  end
+
+  li: I32 = 0
+  while li < mr_max_layers.to_i32
+    l = &deck.layers[li.to_usize]
+    w = mr_layer_eff_weight(l)
+    if l.active != 0 and l.additive == 0 and w > 0.0.to_f32
+      rp = osm_reel_get(lib_opt, l.head.reel_id)
+      if rp != nil
+        reel: Ptr[OsmReel] = rp
+        t = l.head.time
+        ln: U32 = 0
+        while ln < reel.lane_count
+          lane = &reel.lanes[ln.to_usize]
+          tgt = lane.target_id.to_usize
+          if lane.key_count > 0 and tgt < 128
+            if deck.acc_kind[tgt] == mr_kind_none
+              deck.acc_kind[tgt] = lane.kind
+            end
+            if deck.acc_kind[tgt] == lane.kind
+              v = mr_lane_sample(lane, t)
+              sgn = w
+              if lane.kind == mr_kind_quat and deck.acc_w[tgt] > 0.0.to_f32 and mr_val_dot4(deck.acc[tgt], v) < 0.0.to_f32
+                sgn = -w
+              end
+              c: Usize = 0
+              while c < 4
+                deck.acc[tgt].v[c] = deck.acc[tgt].v[c] + v.v[c] * sgn
+                c += 1
+              end
+              deck.acc_w[tgt] = deck.acc_w[tgt] + w
+            end
+          end
+          ln += 1
+        end
+      end
+    end
+    li += 1
+  end
+
+  ti = 0
+  while ti < 128
+    w = deck.acc_w[ti]
+    if w > 0.0.to_f32
+      kind = deck.acc_kind[ti]
+      res = OsmReelValue.zero()
+      inv = 1.0.to_f32 / w
+      c: Usize = 0
+      while c < 4
+        res.v[c] = deck.acc[ti].v[c] * inv
+        c += 1
+      end
+      res = mr_sanitize_value(kind, res)
+      slot = &out.slots[ti]
+      if deck.fill_rest != 0 and w < 1.0.to_f32 and slot.kind == kind
+        res = mr_val_lerp(kind, mr_sanitize_value(kind, slot.value), res, w)
+      end
+      slot.value = res
+      slot.kind = kind
+      slot.weight = w
+      if slot.weight > 1.0.to_f32 slot.weight = 1.0.to_f32 end
+      slot.written = 1
+    end
+    ti += 1
+  end
+
+  li = 0
+  while li < mr_max_layers.to_i32
+    l = &deck.layers[li.to_usize]
+    w = mr_layer_eff_weight(l)
+    if l.active != 0 and l.additive != 0 and w > 0.0.to_f32
+      rp = osm_reel_get(lib_opt, l.head.reel_id)
+      if rp != nil
+        reel: Ptr[OsmReel] = rp
+        t = l.head.time
+        ln: U32 = 0
+        while ln < reel.lane_count
+          lane = &reel.lanes[ln.to_usize]
+          tgt = lane.target_id.to_usize
+          if lane.key_count > 0 and tgt < 128
+            slot = &out.slots[tgt]
+            if slot.kind == mr_kind_none
+              slot.kind = lane.kind
+              slot.value = mr_value_rest(lane.kind)
+              slot.weight = 0.0.to_f32
+            end
+            if slot.kind == lane.kind
+              cur = mr_lane_sample(lane, t)
+              base = lane.keys[0].value
+              if lane.kind == mr_kind_quat
+                qc = mr_val_to_quat(cur)
+                qb = mr_val_to_quat(base)
+                qb_inv = OsmiumQuat { x: -qb.x, y: -qb.y, z: -qb.z, w: qb.w }
+                delta = osm_quat_normalize(osm_quat_mul(qc, qb_inv))
+                ident = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+                scaled = osm_quat_slerp(ident, delta, w)
+                prev = mr_val_to_quat(mr_val_quat_normalize(slot.value))
+                slot.value = mr_val_quat_normalize(mr_quat_to_val(osm_quat_mul(scaled, prev)))
+              else
+                nv = slot.value
+                nc = mr_comp_count(lane.kind).to_usize
+                c: Usize = 0
+                while c < nc
+                  nv.v[c] = nv.v[c] + (cur.v[c] - base.v[c]) * w
+                  c += 1
+                end
+                slot.value = mr_sanitize_value(lane.kind, nv)
+              end
+              slot.written = 1
+            end
+          end
+          ln += 1
+        end
+      end
+    end
+    li += 1
+  end
+
+  count: U32 = 0
+  ti = 0
+  while ti < 128
+    if out.slots[ti].written != 0 count += 1 end
+    ti += 1
+  end
+  out.written_count = count
+  count.to_i32
+end
+
+# ---------------------------------------------------------------------------
+# Output table
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_reel_output_init(out_opt: Ptr[OsmReelOutput]?) -> I32
+  if out_opt == nil return mr_err_null end
+  out: Ptr[OsmReelOutput] = out_opt
+  i: Usize = 0
+  while i < 128
+    out.slots[i] = OsmReelOutputSlot.zero()
+    out.slots[i].kind = mr_kind_none
+    i += 1
+  end
+  out.written_count = 0
+  mr_ok
+end
+
+# Seeds a target with a rest value (used by fill-rest blending and as the
+# base for additive layers on targets no base layer animates).
+@[nogc]
+def osm_reel_output_set(out_opt: Ptr[OsmReelOutput]?, target_id: U32, kind: U8, value_opt: Ptr[OsmReelValue]?) -> I32
+  if out_opt == nil or value_opt == nil return mr_err_null end
+  out: Ptr[OsmReelOutput] = out_opt
+  value: Ptr[OsmReelValue] = value_opt
+  if target_id >= mr_max_targets return mr_err_range end
+  if kind > mr_kind_color return mr_err_kind end
+  slot = &out.slots[target_id.to_usize]
+  slot.value = mr_sanitize_value(kind, value[0])
+  slot.kind = kind
+  mr_ok
+end
+
+@[nogc]
+def osm_reel_output_written(out_opt: Ptr[OsmReelOutput]?, target_id: U32) -> Bool
+  if out_opt == nil or target_id >= mr_max_targets return false end
+  out: Ptr[OsmReelOutput] = out_opt
+  out.slots[target_id.to_usize].written != 0
+end
+
+@[nogc]
+def osm_reel_output_kind(out_opt: Ptr[OsmReelOutput]?, target_id: U32) -> U8
+  if out_opt == nil or target_id >= mr_max_targets return mr_kind_none end
+  out: Ptr[OsmReelOutput] = out_opt
+  out.slots[target_id.to_usize].kind
+end
+
+@[nogc]
+def osm_reel_output_weight(out_opt: Ptr[OsmReelOutput]?, target_id: U32) -> F32
+  if out_opt == nil or target_id >= mr_max_targets return 0.0.to_f32 end
+  out: Ptr[OsmReelOutput] = out_opt
+  out.slots[target_id.to_usize].weight
+end
+
+@[nogc]
+def osm_reel_output_value(out_opt: Ptr[OsmReelOutput]?, target_id: U32) -> OsmReelValue
+  if out_opt == nil or target_id >= mr_max_targets return OsmReelValue.zero() end
+  out: Ptr[OsmReelOutput] = out_opt
+  out.slots[target_id.to_usize].value
+end
+
+@[nogc]
+def osm_reel_output_f32(out_opt: Ptr[OsmReelOutput]?, target_id: U32) -> F32
+  osm_reel_output_value(out_opt, target_id).v[0]
+end
+
+@[nogc]
+def osm_reel_output_vec3(out_opt: Ptr[OsmReelOutput]?, target_id: U32) -> OsmiumVec3
+  v = osm_reel_output_value(out_opt, target_id)
+  OsmiumVec3 { x: v.v[0], y: v.v[1], z: v.v[2] }
+end
+
+@[nogc]
+def osm_reel_output_quat(out_opt: Ptr[OsmReelOutput]?, target_id: U32) -> OsmiumQuat
+  v = osm_reel_output_value(out_opt, target_id)
+  mr_val_to_quat(mr_val_quat_normalize(v))
+end
+
+@[nogc]
+def osm_reel_output_color(out_opt: Ptr[OsmReelOutput]?, target_id: U32) -> OsmReelColor
+  v = osm_reel_output_value(out_opt, target_id)
+  OsmReelColor { r: v.v[0], g: v.v[1], b: v.v[2], a: v.v[3] }
+end
+
+@[nogc]
+priv def mr_unit_to_u8(x: F32) -> U8
+  c = mr_clamp01(mr_san(x, 0.0.to_f32))
+  (c * 255.0.to_f32 + 0.5.to_f32).to_u32.to_u8
+end
+
+# Color output quantized to 8 bits per channel (clamped, rounded).
+@[nogc]
+def osm_reel_output_rgba8(out_opt: Ptr[OsmReelOutput]?, target_id: U32) -> OsmiumColorRgba8
+  v = osm_reel_output_value(out_opt, target_id)
+  OsmiumColorRgba8 { r: mr_unit_to_u8(v.v[0]), g: mr_unit_to_u8(v.v[1]), b: mr_unit_to_u8(v.v[2]), a: mr_unit_to_u8(v.v[3]) }
+end

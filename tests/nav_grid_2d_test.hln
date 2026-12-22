@@ -1,0 +1,1065 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Tests for native/h_engine/nav_grid_2d.hln: Path Grid editing and versioning,
+# A* and jump-point Routes, step modes and corner rules, weighted terrain,
+# node budgets, nearest-cell fallback, regions, smoothing, world conversion,
+# Drift Fields, invalid inputs, determinism, and 256 x 256 worst cases.
+
+import "std/test" as t
+import "nav_grid_2d"
+
+g_rng: U32 = 1
+
+def rng_seed(seed: U32) -> Void
+  g_rng = seed
+  if g_rng == 0 g_rng = 1 end
+end
+
+def rng_next() -> U32
+  x = g_rng
+  x = x ^ (x << 13)
+  x = x ^ (x >> 17)
+  x = x ^ (x << 5)
+  g_rng = x
+  x
+end
+
+def rng_below(n: U32) -> U32
+  rng_next() % n
+end
+
+def abs_i32(v: I32) -> I32
+  if v < 0 return -v end
+  v
+end
+
+def abs_f32(v: F32) -> F32
+  if v < 0.0.to_f32 return -v end
+  v
+end
+
+def approx(a: F32, b: F32, eps: F32) -> Bool
+  abs_f32(a - b) <= eps
+end
+
+def new_grid(w: U32, h: U32) -> Ptr[OsmGridMap]
+  g = Heap.alloc[OsmGridMap]()
+  osm_grid_init(g, w, h, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  g
+end
+
+def new_scratch() -> Ptr[OsmGridScratch]
+  s = Heap.alloc[OsmGridScratch]()
+  osm_grid_scratch_init(s)
+  s
+end
+
+def new_route() -> Ptr[OsmGridRoute]
+  Heap.alloc[OsmGridRoute]()
+end
+
+def new_drift() -> Ptr[OsmGridDrift]
+  Heap.alloc[OsmGridDrift]()
+end
+
+# '#' blocks, '.' is cost 1, '1'..'9' are explicit costs.
+def load_map(g: Ptr[OsmGridMap], rows: Ptr[U8], w: U32, h: U32) -> Void
+  osm_grid_init(g, w, h, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  y: U32 = 0
+  while y < h
+    x: U32 = 0
+    while x < w
+      ch = rows[(y * w + x).to_usize]
+      if ch == '#'
+        osm_grid_set_blocked(g, x.to_i32, y.to_i32, true)
+      elsif ch >= '1' and ch <= '9'
+        osm_grid_set_cost(g, x.to_i32, y.to_i32, ch - '0')
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+def cell_cost(g: Ptr[OsmGridMap], x: I32, y: I32) -> U32
+  osm_grid_cost_at(g, x, y).to_u32
+end
+
+# Independent cost of a full cell route.
+def route_cost(g: Ptr[OsmGridMap], r: Ptr[OsmGridRoute]) -> U32
+  total: U32 = 0
+  i: U32 = 1
+  while i < r.count
+    a = r.steps[(i - 1).to_usize]
+    b = r.steps[i.to_usize]
+    dx = abs_i32(b.x.to_i32 - a.x.to_i32)
+    dy = abs_i32(b.y.to_i32 - a.y.to_i32)
+    base: U32 = 100
+    if dx != 0 and dy != 0 base = 141 end
+    total += base * cell_cost(g, b.x.to_i32, b.y.to_i32)
+    i += 1
+  end
+  total
+end
+
+def open_cell(g: Ptr[OsmGridMap], x: I32, y: I32, mask: U8) -> Bool
+  osm_grid_walkable(g, x, y, mask)
+end
+
+# Independent check that every step is a legal move under `mode`.
+def route_legal(g: Ptr[OsmGridMap], r: Ptr[OsmGridRoute], mode: U8, mask: U8) -> Bool
+  if r.count == 0 return false end
+  first = r.steps[0]
+  if !open_cell(g, first.x.to_i32, first.y.to_i32, mask) return false end
+  i: U32 = 1
+  while i < r.count
+    a = r.steps[(i - 1).to_usize]
+    b = r.steps[i.to_usize]
+    ax = a.x.to_i32
+    ay = a.y.to_i32
+    bx = b.x.to_i32
+    by = b.y.to_i32
+    dx = bx - ax
+    dy = by - ay
+    if abs_i32(dx) > 1 or abs_i32(dy) > 1 or (dx == 0 and dy == 0) return false end
+    if !open_cell(g, bx, by, mask) return false end
+    if dx != 0 and dy != 0
+      if mode == osm_grid_mode_4way() return false end
+      sa = open_cell(g, ax + dx, ay, mask)
+      sb = open_cell(g, ax, ay + dy, mask)
+      if mode == osm_grid_mode_8way_strict() and !(sa and sb) return false end
+      if mode == osm_grid_mode_8way_loose() and !(sa or sb) return false end
+    end
+    i += 1
+  end
+  true
+end
+
+def run_query(g: Ptr[OsmGridMap], s: Ptr[OsmGridScratch], r: Ptr[OsmGridRoute], sx: I32, sy: I32, gx: I32, gy: I32, mode: U8, algo: U8) -> I32
+  q = OsmGridQuery.zero()
+  osm_grid_query_init(&q, sx, sy, gx, gy)
+  q.mode = mode
+  q.algo = algo
+  osm_grid_find_route(g, s, &q, r)
+end
+
+def route_ends(r: Ptr[OsmGridRoute], sx: I32, sy: I32, ex: I32, ey: I32) -> Bool
+  if r.count == 0 return false end
+  a = r.steps[0]
+  b = r.steps[(r.count - 1).to_usize]
+  a.x.to_i32 == sx and a.y.to_i32 == sy and b.x.to_i32 == ex and b.y.to_i32 == ey
+end
+
+def test_layouts_and_constants() -> Void
+  t.assert(sizeof[OsmGridCoord]() == 8, "OsmGridCoord 8 bytes")
+  t.assert(sizeof[OsmGridPoint]() == 8, "OsmGridPoint 8 bytes")
+  t.assert(sizeof[OsmGridStep]() == 4, "OsmGridStep 4 bytes")
+  t.assert(sizeof[OsmGridQuery]() == 24, "OsmGridQuery 24 bytes")
+  t.assert(sizeof[OsmGridMap]() == 262192, "OsmGridMap size")
+  t.assert(sizeof[OsmGridRoute]() == 262176, "OsmGridRoute size")
+  t.assert(sizeof[OsmGridScratch]() == 2097168, "OsmGridScratch size")
+  t.assert(sizeof[OsmGridDrift]() == 327704, "OsmGridDrift size")
+  t.assert(osm_grid_max_dim() == 256, "max dim")
+  t.assert(osm_grid_max_cells() == 65536, "max cells")
+  t.assert(osm_grid_cost_blocked() == 255, "blocked cost")
+  t.assert(osm_grid_unit_orth() == 100 and osm_grid_unit_diag() == 141, "step units")
+  t.assert(osm_grid_status_ok() == 0 and osm_grid_status_partial() == 1 and osm_grid_status_nearest() == 2, "status codes")
+  t.assert(osm_grid_err_null() < 0 and osm_grid_err_range() < 0 and osm_grid_err_stale() < 0, "errors negative")
+  t.assert(osm_grid_dir_goal() == 254 and osm_grid_dir_none() == 255, "dir codes")
+end
+
+def test_init_validation() -> Void
+  g = Heap.alloc[OsmGridMap]()
+  defer Heap.free(g)
+  t.assert(osm_grid_init(nil, 8, 8, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32) == osm_grid_err_null(), "nil grid")
+  t.assert(osm_grid_init(g, 0, 8, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32) == osm_grid_err_param(), "zero width")
+  t.assert(osm_grid_init(g, 8, 257, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32) == osm_grid_err_param(), "height over 256")
+  nan = 0.0.to_f32 / 0.0.to_f32
+  t.assert(osm_grid_init(g, 8, 8, nan, 0.0.to_f32, 0.0.to_f32) == osm_grid_err_param(), "NaN cell size")
+  t.assert(osm_grid_init(g, 8, 8, -1.0.to_f32, 0.0.to_f32, 0.0.to_f32) == osm_grid_err_param(), "negative cell size")
+  t.assert(osm_grid_init(g, 8, 8, 1.0.to_f32, nan, 0.0.to_f32) == osm_grid_err_param(), "NaN origin")
+  t.assert(osm_grid_init(g, 256, 256, 0.5.to_f32, 0.0.to_f32, 0.0.to_f32) == 0, "max grid ok")
+  t.assert(osm_grid_cost_at(g, 255, 255) == 1, "default cost 1")
+  t.assert(osm_grid_layers_at(g, 0, 0) == 255, "default layers all")
+  t.assert(osm_grid_version(g) == 1, "fresh version 1")
+  t.assert(osm_grid_version(nil) == 0, "nil version 0")
+end
+
+def test_cell_edit_and_version() -> Void
+  g = new_grid(8, 8)
+  defer Heap.free(g)
+  v0 = osm_grid_version(g)
+  t.assert(osm_grid_set_cost(g, 2, 3, 7) == 0, "set cost ok")
+  t.assert(osm_grid_cost_at(g, 2, 3) == 7, "cost stored")
+  v1 = osm_grid_version(g)
+  t.assert(v1 != v0, "version bumps on change")
+  osm_grid_set_cost(g, 2, 3, 7)
+  t.assert(osm_grid_version(g) == v1, "no bump when unchanged")
+  osm_grid_set_cost(g, 2, 3, 0)
+  t.assert(osm_grid_cost_at(g, 2, 3) == 1, "cost 0 stored as 1")
+  osm_grid_set_blocked(g, 4, 4, true)
+  t.assert(osm_grid_cost_at(g, 4, 4) == 255, "blocked is 255")
+  t.assert(!osm_grid_walkable(g, 4, 4, 0xFF), "blocked not walkable")
+  osm_grid_set_blocked(g, 4, 4, false)
+  t.assert(osm_grid_cost_at(g, 4, 4) == 1, "unblock restores 1")
+  osm_grid_set_cost(g, 5, 5, 9)
+  osm_grid_set_blocked(g, 5, 5, false)
+  t.assert(osm_grid_cost_at(g, 5, 5) == 9, "unblock keeps open cost")
+  t.assert(osm_grid_set_cost(g, 8, 0, 3) == osm_grid_err_range(), "x out of range")
+  t.assert(osm_grid_set_cost(g, 0, -1, 3) == osm_grid_err_range(), "y negative")
+  t.assert(osm_grid_cost_at(g, -1, 0) == osm_grid_err_range(), "cost_at out of range")
+  t.assert(osm_grid_set_layers(g, 1, 1, 0x02) == 0, "set layers")
+  t.assert(osm_grid_layers_at(g, 1, 1) == 2, "layers stored")
+  t.assert(!osm_grid_walkable(g, 1, 1, 0x01), "layer mask excludes")
+  t.assert(osm_grid_walkable(g, 1, 1, 0x03), "layer mask includes")
+  t.assert(!osm_grid_walkable(g, 99, 1, 0xFF), "out of bounds not walkable")
+  t.assert(osm_grid_set_cost(nil, 0, 0, 1) == osm_grid_err_null(), "nil set cost")
+  t.assert(osm_grid_set_blocked(nil, 0, 0, true) == osm_grid_err_null(), "nil set blocked")
+  t.assert(osm_grid_set_layers(nil, 0, 0, 1) == osm_grid_err_null(), "nil set layers")
+  t.assert(!osm_grid_walkable(nil, 0, 0, 0xFF), "nil walkable false")
+  t.assert(!osm_grid_in_bounds(nil, 0, 0), "nil in bounds false")
+end
+
+def test_fill_rect_clipping() -> Void
+  g = new_grid(10, 10)
+  defer Heap.free(g)
+  t.assert(osm_grid_fill_rect(g, -2, -2, 4, 4, 5) == 4, "clipped to 2x2")
+  t.assert(osm_grid_cost_at(g, 0, 0) == 5 and osm_grid_cost_at(g, 1, 1) == 5, "rect cells set")
+  t.assert(osm_grid_cost_at(g, 2, 2) == 1, "outside rect untouched")
+  t.assert(osm_grid_block_rect(g, 8, 8, 10, 10) == 4, "block clipped corner")
+  t.assert(osm_grid_cost_at(g, 9, 9) == 255, "rect blocked")
+  t.assert(osm_grid_fill_rect(g, 0, 0, -3, 4, 5) == 0, "negative width empty")
+  t.assert(osm_grid_fill_rect(g, 20, 20, 3, 3, 5) == 0, "fully outside empty")
+  v = osm_grid_version(g)
+  osm_grid_fill_rect(g, 0, 0, 2, 2, 5)
+  t.assert(osm_grid_version(g) == v, "unchanged rect keeps version")
+  t.assert(osm_grid_fill_rect(nil, 0, 0, 1, 1, 1) == osm_grid_err_null(), "nil rect")
+end
+
+def test_straight_corridor() -> Void
+  g = new_grid(10, 1)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  st = run_query(g, s, r, 0, 0, 9, 0, osm_grid_mode_4way(), osm_grid_algo_auto())
+  t.assert(st == 0, "corridor found")
+  t.assert(r.count == 10, "corridor 10 cells")
+  t.assert(r.total_cost == 900, "corridor cost 900")
+  t.assert(route_ends(r, 0, 0, 9, 0), "corridor endpoints")
+  t.assert(route_legal(g, r, osm_grid_mode_4way(), 0xFF), "corridor legal")
+  st = run_query(g, s, r, 3, 0, 3, 0, osm_grid_mode_4way(), osm_grid_algo_auto())
+  t.assert(st == 0 and r.count == 1 and r.total_cost == 0, "start == goal single cell")
+end
+
+def test_open_grid_4_vs_8() -> Void
+  g = new_grid(10, 10)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  st = run_query(g, s, r, 0, 0, 9, 9, osm_grid_mode_4way(), osm_grid_algo_auto())
+  t.assert(st == 0 and r.count == 19 and r.total_cost == 1800, "4-way manhattan length")
+  t.assert(route_legal(g, r, osm_grid_mode_4way(), 0xFF), "4-way legal")
+  st = run_query(g, s, r, 0, 0, 9, 9, osm_grid_mode_8way_strict(), osm_grid_algo_astar())
+  t.assert(st == 0 and r.count == 10 and r.total_cost == 1269, "8-way diagonal length")
+  t.assert(r.algo_used == osm_grid_algo_astar(), "forced A*")
+  st = run_query(g, s, r, 0, 0, 9, 9, osm_grid_mode_8way_strict(), osm_grid_algo_auto())
+  t.assert(st == 0 and r.total_cost == 1269 and r.count == 10, "jump diagonal length")
+  t.assert(r.algo_used == osm_grid_algo_jump(), "auto picks jump search on uniform grid")
+  t.assert(route_legal(g, r, osm_grid_mode_8way_strict(), 0xFF), "jump route legal")
+  st = run_query(g, s, r, 0, 0, 9, 4, osm_grid_mode_8way_loose(), osm_grid_algo_auto())
+  t.assert(st == 0 and r.total_cost == 5 * 100 + 4 * 141, "loose octile length")
+  t.assert(r.algo_used == osm_grid_algo_astar(), "loose mode uses A*")
+end
+
+def test_maze_known_lengths() -> Void
+  g = new_grid(5, 5)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  load_map(g, ".#....#.#..#.#..#.#....#.", 5, 5)
+  st = run_query(g, s, r, 0, 0, 4, 0, osm_grid_mode_4way(), osm_grid_algo_auto())
+  t.assert(st == 0 and r.total_cost == 1200 and r.count == 13, "4-way maze 12 steps")
+  t.assert(route_legal(g, r, osm_grid_mode_4way(), 0xFF), "4-way maze legal")
+  st = run_query(g, s, r, 0, 0, 4, 0, osm_grid_mode_8way_strict(), osm_grid_algo_astar())
+  t.assert(st == 0 and r.total_cost == 1200, "strict maze A* cannot cut corners")
+  t.assert(route_legal(g, r, osm_grid_mode_8way_strict(), 0xFF), "strict maze legal")
+  st = run_query(g, s, r, 0, 0, 4, 0, osm_grid_mode_8way_strict(), osm_grid_algo_jump())
+  t.assert(st == 0 and r.total_cost == 1200 and r.algo_used == osm_grid_algo_jump(), "strict maze jump")
+  t.assert(route_legal(g, r, osm_grid_mode_8way_strict(), 0xFF), "strict maze jump legal")
+  t.assert(route_cost(g, r) == r.total_cost, "jump cost matches cells")
+  st = run_query(g, s, r, 0, 0, 4, 0, osm_grid_mode_8way_loose(), osm_grid_algo_auto())
+  t.assert(st == 0 and r.total_cost == 1023 and r.count == 10, "loose maze cuts three corners")
+  t.assert(route_legal(g, r, osm_grid_mode_8way_loose(), 0xFF), "loose maze legal")
+  t.assert(route_cost(g, r) == r.total_cost, "loose cost matches cells")
+end
+
+def test_corner_cutting_rules() -> Void
+  g = new_grid(2, 2)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  osm_grid_set_blocked(g, 1, 0, true)
+  st = run_query(g, s, r, 0, 0, 1, 1, osm_grid_mode_8way_strict(), osm_grid_algo_astar())
+  t.assert(st == 0 and r.count == 3 and r.total_cost == 200, "strict goes around corner")
+  st = run_query(g, s, r, 0, 0, 1, 1, osm_grid_mode_8way_strict(), osm_grid_algo_jump())
+  t.assert(st == 0 and r.count == 3 and r.total_cost == 200, "jump strict goes around corner")
+  st = run_query(g, s, r, 0, 0, 1, 1, osm_grid_mode_8way_loose(), osm_grid_algo_astar())
+  t.assert(st == 0 and r.count == 2 and r.total_cost == 141, "loose cuts corner")
+  osm_grid_set_blocked(g, 0, 1, true)
+  st = run_query(g, s, r, 0, 0, 1, 1, osm_grid_mode_8way_loose(), osm_grid_algo_astar())
+  t.assert(st == osm_grid_err_no_path(), "no squeeze between diagonal blocks (loose)")
+  st = run_query(g, s, r, 0, 0, 1, 1, osm_grid_mode_8way_strict(), osm_grid_algo_auto())
+  t.assert(st == osm_grid_err_no_path(), "no squeeze between diagonal blocks (strict)")
+  t.assert(r.count == 0, "no path leaves empty route")
+end
+
+def test_weighted_detour() -> Void
+  g = new_grid(7, 3)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  osm_grid_fill_rect(g, 1, 1, 5, 1, 9)
+  osm_grid_fill_rect(g, 0, 2, 7, 1, 9)
+  st = run_query(g, s, r, 0, 1, 6, 1, osm_grid_mode_4way(), osm_grid_algo_auto())
+  t.assert(st == 0, "weighted route found")
+  t.assert(r.total_cost == 800, "detour cost 800 beats 4600")
+  t.assert(route_cost(g, r) == r.total_cost, "weighted cost matches cells")
+  i: U32 = 0
+  touches_mud = false
+  while i < r.count
+    c = r.steps[i.to_usize]
+    if cell_cost(g, c.x.to_i32, c.y.to_i32) == 9 touches_mud = true end
+    i += 1
+  end
+  t.assert(!touches_mud, "detour avoids expensive cells")
+  osm_grid_fill_rect(g, 1, 1, 5, 1, 1)
+  st = run_query(g, s, r, 0, 1, 6, 1, osm_grid_mode_4way(), osm_grid_algo_auto())
+  t.assert(st == 0 and r.total_cost == 600, "cheap middle restores direct route")
+  osm_grid_fill_rect(g, 1, 1, 5, 1, 2)
+  st = run_query(g, s, r, 0, 1, 6, 1, osm_grid_mode_8way_strict(), osm_grid_algo_auto())
+  t.assert(r.algo_used == osm_grid_algo_astar(), "non-uniform costs fall back to A*")
+  t.assert(st == 0 and route_cost(g, r) == r.total_cost, "8-way weighted consistent")
+end
+
+def test_uniform_nonunit_cost_uses_jump() -> Void
+  g = new_grid(12, 12)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  osm_grid_fill_rect(g, 0, 0, 12, 12, 3)
+  osm_grid_block_rect(g, 5, 0, 1, 10)
+  st = run_query(g, s, r, 0, 0, 11, 0, osm_grid_mode_8way_strict(), osm_grid_algo_auto())
+  t.assert(st == 0 and r.algo_used == osm_grid_algo_jump(), "uniform cost 3 uses jump")
+  jump_cost = r.total_cost
+  t.assert(route_cost(g, r) == jump_cost, "jump cost scaled by uniform cell cost")
+  st = run_query(g, s, r, 0, 0, 11, 0, osm_grid_mode_8way_strict(), osm_grid_algo_astar())
+  t.assert(st == 0 and r.total_cost == jump_cost, "A* agrees on scaled cost")
+end
+
+def test_jump_matches_astar_random() -> Void
+  g = new_grid(40, 40)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  rng_seed(0x9E3779B9)
+  trial: U32 = 0
+  found: U32 = 0
+  mismatches: U32 = 0
+  illegal: U32 = 0
+  while trial < 120
+    w = 8 + rng_below(33)
+    h = 8 + rng_below(33)
+    osm_grid_init(g, w, h, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+    density = 10 + rng_below(30)
+    y: U32 = 0
+    while y < h
+      x: U32 = 0
+      while x < w
+        if rng_below(100) < density osm_grid_set_blocked(g, x.to_i32, y.to_i32, true) end
+        x += 1
+      end
+      y += 1
+    end
+    sx = rng_below(w).to_i32
+    sy = rng_below(h).to_i32
+    gx = rng_below(w).to_i32
+    gy = rng_below(h).to_i32
+    osm_grid_set_blocked(g, sx, sy, false)
+    osm_grid_set_blocked(g, gx, gy, false)
+    st_a = run_query(g, s, r, sx, sy, gx, gy, osm_grid_mode_8way_strict(), osm_grid_algo_astar())
+    cost_a = r.total_cost
+    st_j = run_query(g, s, r, sx, sy, gx, gy, osm_grid_mode_8way_strict(), osm_grid_algo_jump())
+    if st_a != st_j
+      mismatches += 1
+    elsif st_a == 0
+      found += 1
+      if r.total_cost != cost_a mismatches += 1 end
+      if r.algo_used != osm_grid_algo_jump() mismatches += 1 end
+      if !route_legal(g, r, osm_grid_mode_8way_strict(), 0xFF) illegal += 1 end
+      if route_cost(g, r) != r.total_cost illegal += 1 end
+      if !route_ends(r, sx, sy, gx, gy) illegal += 1 end
+    end
+    trial += 1
+  end
+  t.assert(mismatches == 0, "jump search equals A* cost and status on every random grid")
+  t.assert(illegal == 0, "jump routes are legal and cost-consistent")
+  t.assert(found > 60, "most random trials have a path")
+end
+
+def test_node_budget_partial() -> Void
+  g = new_grid(64, 64)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  osm_grid_block_rect(g, 30, 0, 1, 63)
+  q = OsmGridQuery.zero()
+  osm_grid_query_init(&q, 0, 0, 63, 0)
+  q.node_budget = 25
+  q.algo = osm_grid_algo_astar()
+  st = osm_grid_find_route(g, s, &q, r)
+  t.assert(st == osm_grid_status_partial(), "budget yields partial")
+  t.assert(r.status == osm_grid_status_partial(), "route status recorded")
+  t.assert(r.expanded <= 25, "expansions bounded by budget")
+  t.assert(r.count >= 1 and route_legal(g, r, q.mode, 0xFF), "partial route legal")
+  first = r.steps[0]
+  last = r.steps[(r.count - 1).to_usize]
+  t.assert(first.x == 0 and first.y == 0, "partial starts at start")
+  t.assert(abs_i32(63 - last.x.to_i32) < 63, "partial ends closer to goal")
+  q.algo = osm_grid_algo_jump()
+  st = osm_grid_find_route(g, s, &q, r)
+  t.assert(st == osm_grid_status_partial() or st == 0, "jump budget handled")
+  t.assert(route_legal(g, r, q.mode, 0xFF), "jump partial legal")
+  q.node_budget = 0
+  st = osm_grid_find_route(g, s, &q, r)
+  t.assert(st == 0 and route_ends(r, 0, 0, 63, 0), "unlimited budget reaches goal")
+end
+
+def test_nearest_fallback() -> Void
+  g = new_grid(12, 12)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  osm_grid_set_blocked(g, 8, 5, true)
+  q = OsmGridQuery.zero()
+  osm_grid_query_init(&q, 0, 5, 8, 5)
+  q.mode = osm_grid_mode_4way()
+  st = osm_grid_find_route(g, s, &q, r)
+  t.assert(st == osm_grid_err_goal_blocked(), "blocked goal without fallback")
+  q.allow_nearest = 1
+  st = osm_grid_find_route(g, s, &q, r)
+  t.assert(st == osm_grid_status_nearest(), "blocked goal falls back to nearest")
+  last = r.steps[(r.count - 1).to_usize]
+  t.assert(abs_i32(last.x.to_i32 - 8) + abs_i32(last.y.to_i32 - 5) == 1, "nearest is adjacent to blocked goal")
+  t.assert(route_legal(g, r, q.mode, 0xFF), "nearest route legal")
+
+  # Enclose a goal so it is open but unreachable.
+  osm_grid_set_blocked(g, 8, 5, false)
+  osm_grid_block_rect(g, 7, 4, 3, 1)
+  osm_grid_block_rect(g, 7, 6, 3, 1)
+  osm_grid_set_blocked(g, 7, 5, true)
+  osm_grid_set_blocked(g, 9, 5, true)
+  q.allow_nearest = 0
+  st = osm_grid_find_route(g, s, &q, r)
+  t.assert(st == osm_grid_err_no_path(), "enclosed goal is unreachable")
+  q.allow_nearest = 1
+  q.mode = osm_grid_mode_8way_strict()
+  st = osm_grid_find_route(g, s, &q, r)
+  t.assert(st == osm_grid_status_nearest(), "unreachable goal gives nearest")
+  last = r.steps[(r.count - 1).to_usize]
+  dx = abs_i32(last.x.to_i32 - 8)
+  dy = abs_i32(last.y.to_i32 - 5)
+  t.assert(dx <= 2 and dy <= 2 and !(dx <= 1 and dy <= 1), "nearest hugs the enclosure")
+  t.assert(route_legal(g, r, q.mode, 0xFF), "nearest strict route legal")
+end
+
+def test_regions_and_fast_fail() -> Void
+  g = new_grid(16, 8)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  osm_grid_block_rect(g, 8, 0, 1, 8)
+  t.assert(osm_grid_region_at(g, 0, 0) == osm_grid_err_stale(), "regions stale before build")
+  count = osm_grid_build_regions(g, s, 0xFF)
+  t.assert(count == 2, "two rooms")
+  ra = osm_grid_region_at(g, 1, 1)
+  rb = osm_grid_region_at(g, 12, 6)
+  t.assert(ra > 0 and rb > 0 and ra != rb, "rooms have distinct ids")
+  t.assert(osm_grid_region_at(g, 8, 3) == 0, "wall has region 0")
+  t.assert(osm_grid_same_region(g, 0, 0, 7, 7) == 1, "same room connected")
+  t.assert(osm_grid_same_region(g, 0, 0, 15, 0) == 0, "different rooms")
+  st = run_query(g, s, r, 0, 0, 15, 7, osm_grid_mode_8way_strict(), osm_grid_algo_auto())
+  t.assert(st == osm_grid_err_no_path(), "fast fail across regions")
+  t.assert(r.expanded == 0, "fast fail expands nothing")
+  osm_grid_set_blocked(g, 8, 4, false)
+  t.assert(osm_grid_region_at(g, 0, 0) == osm_grid_err_stale(), "edit makes regions stale")
+  t.assert(osm_grid_build_regions(g, s, 0xFF) == 1, "door merges rooms")
+  st = run_query(g, s, r, 0, 0, 15, 7, osm_grid_mode_8way_strict(), osm_grid_algo_auto())
+  t.assert(st == 0, "route through door")
+  # Checkerboard of isolated cells under 4-connectivity.
+  osm_grid_init(g, 4, 4, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  y: I32 = 0
+  while y < 4
+    x: I32 = 0
+    while x < 4
+      if (x + y) % 2 == 1 osm_grid_set_blocked(g, x, y, true) end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert(osm_grid_build_regions(g, s, 0xFF) == 8, "checkerboard isolates 8 cells")
+  t.assert(osm_grid_build_regions(nil, s, 0xFF) == osm_grid_err_null(), "nil regions")
+  t.assert(osm_grid_region_at(g, 9, 0) == osm_grid_err_range(), "region out of range")
+end
+
+def test_layer_masks() -> Void
+  g = new_grid(9, 3)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  # Row 1 middle cells only admit layer 0x02; rows 0 and 2 x=4 are blocked
+  # except row 0 which offers a long detour for layer 0x01.
+  x: I32 = 1
+  while x < 8
+    osm_grid_set_layers(g, x, 1, 0x02)
+    x += 1
+  end
+  osm_grid_set_blocked(g, 4, 2, true)
+  q = OsmGridQuery.zero()
+  osm_grid_query_init(&q, 0, 1, 8, 1)
+  q.mode = osm_grid_mode_4way()
+  q.agent_mask = 0x02
+  st = osm_grid_find_route(g, s, &q, r)
+  t.assert(st == 0 and r.total_cost == 800, "layer-2 agent goes straight")
+  q.agent_mask = 0x01
+  st = osm_grid_find_route(g, s, &q, r)
+  t.assert(st == 0 and r.total_cost == 1000, "layer-1 agent detours")
+  t.assert(route_legal(g, r, q.mode, 0x01), "detour respects mask")
+  q.agent_mask = 0
+  t.assert(osm_grid_find_route(g, s, &q, r) == osm_grid_err_param(), "empty mask rejected")
+end
+
+def test_line_clear() -> Void
+  g = new_grid(10, 10)
+  defer Heap.free(g)
+  t.assert(osm_grid_line_clear(g, 0, 0, 9, 9, 0xFF), "open diagonal clear")
+  t.assert(osm_grid_line_clear(g, 0, 0, 9, 3, 0xFF), "open shallow line clear")
+  osm_grid_set_blocked(g, 5, 5, true)
+  t.assert(!osm_grid_line_clear(g, 0, 0, 9, 9, 0xFF), "blocked diagonal")
+  t.assert(osm_grid_line_clear(g, 0, 9, 9, 9, 0xFF), "bottom row clear")
+  osm_grid_set_blocked(g, 1, 0, true)
+  osm_grid_set_blocked(g, 0, 1, true)
+  t.assert(!osm_grid_line_clear(g, 0, 0, 1, 1, 0xFF), "no squeeze through corner")
+  osm_grid_set_blocked(g, 0, 1, false)
+  t.assert(!osm_grid_line_clear(g, 0, 0, 1, 1, 0xFF), "corner touch needs both side cells")
+  osm_grid_init(g, 10, 10, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  osm_grid_set_blocked(g, 2, 1, true)
+  t.assert(!osm_grid_line_clear(g, 0, 0, 6, 2, 0xFF), "supercover catches grazed cell")
+  t.assert(osm_grid_line_clear(g, 0, 0, 6, 0, 0xFF), "row 0 clear")
+  t.assert(!osm_grid_line_clear(g, 0, 0, 10, 0, 0xFF), "endpoint out of bounds")
+  t.assert(!osm_grid_line_clear(nil, 0, 0, 1, 1, 0xFF), "nil grid")
+end
+
+# Samples the segment between cell centers densely and reports the highest
+# cell cost touched (255 when a blocked cell is touched).
+def segment_max_cost(g: Ptr[OsmGridMap], ax: I32, ay: I32, bx: I32, by: I32) -> U32
+  steps: I32 = 400
+  hi: U32 = 0
+  k: I32 = 0
+  while k <= steps
+    tt = k.to_f32 / steps.to_f32
+    px = ax.to_f32 + 0.5.to_f32 + (bx - ax).to_f32 * tt
+    py = ay.to_f32 + 0.5.to_f32 + (by - ay).to_f32 * tt
+    cx = px.to_i32
+    cy = py.to_i32
+    c = cell_cost(g, cx, cy)
+    if c > hi hi = c end
+    k += 1
+  end
+  hi
+end
+
+def test_smoothing() -> Void
+  g = new_grid(20, 20)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  st = run_query(g, s, r, 0, 0, 19, 7, osm_grid_mode_8way_strict(), osm_grid_algo_auto())
+  t.assert(st == 0, "open route")
+  n = osm_grid_route_smooth(g, r)
+  t.assert(n == 2 and r.count == 2, "open field collapses to one segment")
+  t.assert(route_ends(r, 0, 0, 19, 7), "smoothing keeps endpoints")
+  t.assert(osm_grid_route_smooth(g, r) == 2, "smoothing twice is stable")
+
+  osm_grid_block_rect(g, 8, 0, 2, 15)
+  st = run_query(g, s, r, 0, 0, 19, 0, osm_grid_mode_8way_strict(), osm_grid_algo_auto())
+  t.assert(st == 0, "route around wall")
+  before = r.count
+  n = osm_grid_route_smooth(g, r)
+  t.assert(n >= 3 and n.to_u32 < before, "wall route keeps corner waypoints")
+  t.assert(route_ends(r, 0, 0, 19, 0), "wall route endpoints kept")
+  i: U32 = 1
+  all_clear = true
+  while i < r.count
+    a = r.steps[(i - 1).to_usize]
+    b = r.steps[i.to_usize]
+    if !osm_grid_line_clear(g, a.x.to_i32, a.y.to_i32, b.x.to_i32, b.y.to_i32, 0xFF) all_clear = false end
+    if segment_max_cost(g, a.x.to_i32, a.y.to_i32, b.x.to_i32, b.y.to_i32) == 255 all_clear = false end
+    i += 1
+  end
+  t.assert(all_clear, "every smoothed segment stays walkable")
+
+  # Expensive terrain the cell route avoided must not be crossed by smoothing.
+  osm_grid_init(g, 20, 20, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  osm_grid_fill_rect(g, 5, 0, 10, 15, 9)
+  st = run_query(g, s, r, 0, 0, 19, 0, osm_grid_mode_8way_strict(), osm_grid_algo_auto())
+  t.assert(st == 0, "cheap detour found")
+  osm_grid_route_smooth(g, r)
+  i = 1
+  cheap = true
+  while i < r.count
+    a = r.steps[(i - 1).to_usize]
+    b = r.steps[i.to_usize]
+    if segment_max_cost(g, a.x.to_i32, a.y.to_i32, b.x.to_i32, b.y.to_i32) > 1 cheap = false end
+    i += 1
+  end
+  t.assert(cheap, "smoothing never shortcuts through costlier cells")
+  t.assert(osm_grid_route_smooth(nil, r) == osm_grid_err_null(), "nil smooth")
+end
+
+def test_world_conversion() -> Void
+  g = Heap.alloc[OsmGridMap]()
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  osm_grid_init(g, 8, 8, 2.0.to_f32, 10.0.to_f32, -5.0.to_f32)
+  p = OsmGridPoint.zero()
+  t.assert(osm_grid_cell_center(g, 0, 0, &p) == 0, "center ok")
+  t.assert(approx(p.x, 11.0.to_f32, 0.0001.to_f32) and approx(p.y, -4.0.to_f32, 0.0001.to_f32), "center of first cell")
+  c = OsmGridCoord.zero()
+  t.assert(osm_grid_world_to_cell(g, 13.9.to_f32, -0.5.to_f32, &c) == 0, "world to cell ok")
+  t.assert(c.x == 1 and c.y == 2, "world to cell values")
+  t.assert(osm_grid_world_to_cell(g, 9.0.to_f32, -5.0.to_f32, &c) == osm_grid_err_range(), "left of grid")
+  t.assert(c.x == -1, "floor for negative offsets")
+  nan = 0.0.to_f32 / 0.0.to_f32
+  t.assert(osm_grid_world_to_cell(g, nan, 0.0.to_f32, &c) == osm_grid_err_param(), "NaN world point")
+  t.assert(osm_grid_world_to_cell(g, 0.0.to_f32, 0.0.to_f32, nil) == osm_grid_err_null(), "nil out")
+  st = run_query(g, s, r, 0, 0, 3, 0, osm_grid_mode_4way(), osm_grid_algo_auto())
+  t.assert(st == 0 and r.count == 4, "short route")
+  pts = StaticArray[OsmGridPoint, 8].zero()
+  t.assert(osm_grid_route_to_world(g, r, &pts[0], 8) == 4, "world points written")
+  t.assert(approx(pts[3].x, 17.0.to_f32, 0.0001.to_f32) and approx(pts[3].y, -4.0.to_f32, 0.0001.to_f32), "last world point")
+  t.assert(osm_grid_route_to_world(g, r, &pts[0], 3) == osm_grid_err_capacity(), "capacity too small")
+  t.assert(osm_grid_route_to_world(g, r, nil, 8) == osm_grid_err_null(), "nil out points")
+end
+
+def test_version_invalidation() -> Void
+  g = new_grid(16, 16)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  st = run_query(g, s, r, 0, 0, 15, 0, osm_grid_mode_8way_strict(), osm_grid_algo_auto())
+  t.assert(st == 0, "route ok")
+  t.assert(r.grid_version == osm_grid_version(g), "route records version")
+  t.assert(osm_grid_route_valid(g, r) == 1, "fresh route valid")
+  osm_grid_set_blocked(g, 5, 10, true)
+  t.assert(r.grid_version != osm_grid_version(g), "edit makes route version stale")
+  t.assert(osm_grid_route_valid(g, r) == 1, "unrelated edit keeps route valid")
+  t.assert(r.grid_version == osm_grid_version(g), "validation refreshes version")
+  osm_grid_set_cost(g, 7, 0, 4)
+  t.assert(osm_grid_route_valid(g, r) == 1, "cost change keeps route walkable")
+  osm_grid_set_blocked(g, 7, 0, true)
+  t.assert(osm_grid_route_valid(g, r) == 0, "blocking a route cell invalidates")
+  osm_grid_set_blocked(g, 7, 0, false)
+  st = run_query(g, s, r, 0, 0, 15, 15, osm_grid_mode_8way_strict(), osm_grid_algo_auto())
+  osm_grid_route_smooth(g, r)
+  t.assert(r.count == 2 and osm_grid_route_valid(g, r) == 1, "smoothed route valid")
+  osm_grid_set_blocked(g, 8, 8, true)
+  t.assert(osm_grid_route_valid(g, r) == 0, "block on smoothed segment invalidates")
+  t.assert(osm_grid_route_valid(nil, r) == osm_grid_err_null(), "nil validity")
+end
+
+def test_drift_downhill_and_follow() -> Void
+  g = new_grid(20, 20)
+  s = new_scratch()
+  f = new_drift()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(f)
+  osm_grid_block_rect(g, 5, 2, 1, 14)
+  osm_grid_block_rect(g, 10, 4, 1, 16)
+  osm_grid_fill_rect(g, 12, 0, 3, 10, 4)
+  # Sealed pocket.
+  osm_grid_block_rect(g, 15, 15, 5, 1)
+  osm_grid_block_rect(g, 15, 15, 1, 5)
+  goal = OsmGridCoord { x: 17, y: 2 }
+  reach = osm_grid_drift_build(g, s, f, &goal, 1, osm_grid_mode_8way_strict(), 0xFF)
+  t.assert(reach > 0, "field built")
+  t.assert(osm_grid_drift_current(g, f), "field current")
+  t.assert(osm_grid_drift_dir_at(f, 17, 2) == osm_grid_dir_goal().to_i32, "goal cell code")
+  t.assert(osm_grid_drift_cost_at(f, 17, 2) == 0, "goal cost 0")
+  t.assert(osm_grid_drift_cost_at(f, 17, 17) == osm_grid_unreachable(), "pocket unreachable")
+  t.assert(osm_grid_drift_dir_at(f, 17, 17) == osm_grid_dir_none().to_i32, "pocket has no direction")
+  t.assert(osm_grid_drift_dir_at(f, 5, 5) == osm_grid_dir_none().to_i32, "wall has no direction")
+  downhill = true
+  arrived = true
+  y: I32 = 0
+  while y < 20
+    x: I32 = 0
+    while x < 20
+      code = osm_grid_drift_dir_at(f, x, y)
+      if code >= 0 and code < 8
+        v = osm_grid_dir_vector(code)
+        dxs: I32 = 0
+        dys: I32 = 0
+        if v.x > 0.1.to_f32 dxs = 1 end
+        if v.x < -0.1.to_f32 dxs = -1 end
+        if v.y > 0.1.to_f32 dys = 1 end
+        if v.y < -0.1.to_f32 dys = -1 end
+        if osm_grid_drift_cost_at(f, x + dxs, y + dys) >= osm_grid_drift_cost_at(f, x, y) downhill = false end
+        # Follow discrete directions to the goal.
+        cx = x
+        cy = y
+        hops: I32 = 0
+        while hops < 400 and osm_grid_drift_dir_at(f, cx, cy) != osm_grid_dir_goal().to_i32
+          cc = osm_grid_drift_dir_at(f, cx, cy)
+          if cc < 0 or cc > 7 break end
+          dv = osm_grid_dir_vector(cc)
+          sx: I32 = 0
+          sy: I32 = 0
+          if dv.x > 0.1.to_f32 sx = 1 end
+          if dv.x < -0.1.to_f32 sx = -1 end
+          if dv.y > 0.1.to_f32 sy = 1 end
+          if dv.y < -0.1.to_f32 sy = -1 end
+          cx += sx
+          cy += sy
+          hops += 1
+        end
+        if osm_grid_drift_dir_at(f, cx, cy) != osm_grid_dir_goal().to_i32 arrived = false end
+      end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert(downhill, "every direction points to a cheaper neighbor")
+  t.assert(arrived, "following directions reaches the goal from every reachable cell")
+  osm_grid_set_blocked(g, 0, 19, true)
+  t.assert(!osm_grid_drift_current(g, f), "grid edit makes field stale")
+end
+
+def test_drift_agents_continuous() -> Void
+  g = Heap.alloc[OsmGridMap]()
+  s = new_scratch()
+  f = new_drift()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(f)
+  osm_grid_init(g, 24, 24, 0.5.to_f32, -3.0.to_f32, 2.0.to_f32)
+  osm_grid_block_rect(g, 8, 0, 2, 18)
+  osm_grid_block_rect(g, 15, 6, 2, 18)
+  goal = OsmGridCoord { x: 21, y: 3 }
+  t.assert(osm_grid_drift_build(g, s, f, &goal, 1, osm_grid_mode_8way_strict(), 0xFF) > 0, "field built")
+  starts = StaticArray[OsmGridCoord, 4].zero()
+  starts[0] = OsmGridCoord { x: 1, y: 1 }
+  starts[1] = OsmGridCoord { x: 2, y: 22 }
+  starts[2] = OsmGridCoord { x: 12, y: 2 }
+  starts[3] = OsmGridCoord { x: 20, y: 22 }
+  all_reached = true
+  a: Usize = 0
+  while a < 4
+    p = OsmGridPoint.zero()
+    osm_grid_cell_center(g, starts[a].x, starts[a].y, &p)
+    reached = false
+    it: I32 = 0
+    while it < 4000
+      dir = OsmGridPoint.zero()
+      st = osm_grid_drift_sample(g, f, p.x, p.y, &dir)
+      if st == 1
+        reached = true
+        break
+      end
+      if st != 0 break end
+      step = 0.1.to_f32
+      nxp = p.x + dir.x * step
+      nyp = p.y + dir.y * step
+      c = OsmGridCoord.zero()
+      osm_grid_world_to_cell(g, nxp, nyp, &c)
+      if osm_grid_walkable(g, c.x, c.y, 0xFF)
+        p.x = nxp
+        p.y = nyp
+      else
+        # Blended vector grazed a wall: step along the cell's own direction.
+        here = OsmGridCoord.zero()
+        osm_grid_world_to_cell(g, p.x, p.y, &here)
+        code = osm_grid_drift_dir_at(f, here.x, here.y)
+        dv = osm_grid_dir_vector(code)
+        p.x += dv.x * step
+        p.y += dv.y * step
+      end
+      it += 1
+    end
+    if !reached all_reached = false end
+    a += 1
+  end
+  t.assert(all_reached, "agents steered by the drift field reach the goal")
+  dir = OsmGridPoint.zero()
+  nan = 0.0.to_f32 / 0.0.to_f32
+  t.assert(osm_grid_drift_sample(g, f, nan, 3.0.to_f32, &dir) == osm_grid_err_param(), "NaN sample")
+  t.assert(osm_grid_drift_sample(g, f, -100.0.to_f32, 3.0.to_f32, &dir) == osm_grid_err_range(), "sample out of grid")
+  t.assert(osm_grid_drift_sample(g, f, 0.0.to_f32, 3.0.to_f32, nil) == osm_grid_err_null(), "nil sample out")
+  p0 = OsmGridPoint.zero()
+  osm_grid_cell_center(g, 3, 10, &p0)
+  st = osm_grid_drift_sample(g, f, p0.x, p0.y, &dir)
+  len = dir.x * dir.x + dir.y * dir.y
+  t.assert(st == 0 and approx(len, 1.0.to_f32, 0.001.to_f32), "sample is unit length")
+end
+
+def test_drift_multi_source() -> Void
+  g = new_grid(30, 12)
+  s = new_scratch()
+  f = new_drift()
+  fa = new_drift()
+  fb = new_drift()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(f)
+  defer Heap.free(fa)
+  defer Heap.free(fb)
+  osm_grid_block_rect(g, 14, 2, 2, 8)
+  osm_grid_fill_rect(g, 5, 0, 3, 6, 6)
+  goals = StaticArray[OsmGridCoord, 3].zero()
+  goals[0] = OsmGridCoord { x: 0, y: 0 }
+  goals[1] = OsmGridCoord { x: 29, y: 11 }
+  goals[2] = OsmGridCoord { x: 29, y: 11 }
+  reach = osm_grid_drift_build(g, s, f, &goals[0], 3, osm_grid_mode_8way_strict(), 0xFF)
+  t.assert(reach == 30 * 12 - 16, "every open cell reachable")
+  t.assert(f.goal_count == 2, "duplicate goals counted once")
+  osm_grid_drift_build(g, s, fa, &goals[0], 1, osm_grid_mode_8way_strict(), 0xFF)
+  osm_grid_drift_build(g, s, fb, &goals[1], 1, osm_grid_mode_8way_strict(), 0xFF)
+  all_match = true
+  y: I32 = 0
+  while y < 12
+    x: I32 = 0
+    while x < 30
+      ca = osm_grid_drift_cost_at(fa, x, y)
+      cb = osm_grid_drift_cost_at(fb, x, y)
+      lo = ca
+      if cb < lo lo = cb end
+      if osm_grid_drift_cost_at(f, x, y) != lo all_match = false end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert(all_match, "multi-source cost is the minimum over single sources")
+  t.assert(osm_grid_drift_dir_at(f, 0, 0) == osm_grid_dir_goal().to_i32, "first goal")
+  t.assert(osm_grid_drift_dir_at(f, 29, 11) == osm_grid_dir_goal().to_i32, "second goal")
+  # Integration cost agrees with A* route cost (entering-cell model).
+  r = new_route()
+  defer Heap.free(r)
+  st = run_query(g, s, r, 20, 3, 29, 11, osm_grid_mode_8way_strict(), osm_grid_algo_astar())
+  t.assert(st == 0 and osm_grid_drift_cost_at(fb, 20, 3) == r.total_cost, "field cost equals route cost")
+  blocked_goal = OsmGridCoord { x: 14, y: 4 }
+  t.assert(osm_grid_drift_build(g, s, f, &blocked_goal, 1, osm_grid_mode_8way_strict(), 0xFF) == osm_grid_err_no_path(), "only blocked goals")
+  t.assert(osm_grid_drift_build(g, s, f, &goals[0], 0, osm_grid_mode_8way_strict(), 0xFF) == osm_grid_err_param(), "zero goals")
+  t.assert(osm_grid_drift_build(g, s, f, nil, 1, osm_grid_mode_8way_strict(), 0xFF) == osm_grid_err_null(), "nil goals")
+  t.assert(osm_grid_drift_build(g, s, f, &goals[0], 1, 3, 0xFF) == osm_grid_err_param(), "bad mode")
+end
+
+def test_drift_four_way() -> Void
+  g = new_grid(10, 10)
+  s = new_scratch()
+  f = new_drift()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(f)
+  goal = OsmGridCoord { x: 9, y: 9 }
+  osm_grid_drift_build(g, s, f, &goal, 1, osm_grid_mode_4way(), 0xFF)
+  t.assert(osm_grid_drift_cost_at(f, 0, 0) == 1800, "4-way field manhattan cost")
+  only_orth = true
+  y: I32 = 0
+  while y < 10
+    x: I32 = 0
+    while x < 10
+      c = osm_grid_drift_dir_at(f, x, y)
+      if c >= 4 and c < 8 only_orth = false end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert(only_orth, "4-way field uses orthogonal directions only")
+  t.assert(osm_grid_drift_dir_at(nil, 0, 0) == osm_grid_err_null(), "nil field dir")
+  t.assert(osm_grid_drift_dir_at(f, 10, 0) == osm_grid_err_range(), "dir out of range")
+  t.assert(osm_grid_drift_cost_at(nil, 0, 0) == osm_grid_unreachable(), "nil field cost")
+end
+
+def test_invalid_inputs() -> Void
+  g = new_grid(8, 8)
+  s = new_scratch()
+  r = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  q = OsmGridQuery.zero()
+  osm_grid_query_init(&q, 0, 0, 7, 7)
+  t.assert(osm_grid_find_route(nil, s, &q, r) == osm_grid_err_null(), "nil grid")
+  t.assert(r.status == osm_grid_err_null(), "route status records nil")
+  t.assert(osm_grid_find_route(g, nil, &q, r) == osm_grid_err_null(), "nil scratch")
+  t.assert(osm_grid_find_route(g, s, nil, r) == osm_grid_err_null(), "nil query")
+  t.assert(osm_grid_find_route(g, s, &q, nil) == osm_grid_err_null(), "nil route")
+  t.assert(osm_grid_query_init(nil, 0, 0, 0, 0) == osm_grid_err_null(), "nil query init")
+  q.goal_x = 8
+  t.assert(osm_grid_find_route(g, s, &q, r) == osm_grid_err_range(), "goal out of range")
+  q.goal_x = 7
+  q.start_y = -1
+  t.assert(osm_grid_find_route(g, s, &q, r) == osm_grid_err_range(), "start out of range")
+  q.start_y = 0
+  q.mode = 9
+  t.assert(osm_grid_find_route(g, s, &q, r) == osm_grid_err_param(), "bad mode")
+  q.mode = osm_grid_mode_4way()
+  q.algo = 7
+  t.assert(osm_grid_find_route(g, s, &q, r) == osm_grid_err_param(), "bad algo")
+  q.algo = osm_grid_algo_auto()
+  osm_grid_set_blocked(g, 0, 0, true)
+  t.assert(osm_grid_find_route(g, s, &q, r) == osm_grid_err_start_blocked(), "start blocked")
+  t.assert(r.count == 0, "failed query leaves empty route")
+  t.assert(osm_grid_route_valid(g, r) == 0, "failed route not valid")
+  t.assert(osm_grid_route_smooth(g, r) == osm_grid_err_param(), "cannot smooth failed route")
+  t.assert(osm_grid_scratch_init(nil) == osm_grid_err_null(), "nil scratch init")
+  t.assert(osm_grid_cell_center(nil, 0, 0, nil) == osm_grid_err_null(), "nil center")
+  t.assert(osm_grid_build_regions(g, nil, 0xFF) == osm_grid_err_null(), "nil scratch regions")
+  t.assert(osm_grid_dir_vector(-3).x == 0.0.to_f32, "bad dir code zero vector")
+end
+
+def test_determinism_and_scratch_reuse() -> Void
+  g = new_grid(48, 48)
+  s = new_scratch()
+  r1 = new_route()
+  r2 = new_route()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r1)
+  defer Heap.free(r2)
+  rng_seed(12345)
+  i: U32 = 0
+  while i < 500
+    osm_grid_set_blocked(g, rng_below(48).to_i32, rng_below(48).to_i32, true)
+    i += 1
+  end
+  osm_grid_set_blocked(g, 0, 0, false)
+  osm_grid_set_blocked(g, 47, 47, false)
+  st1 = run_query(g, s, r1, 0, 0, 47, 47, osm_grid_mode_8way_loose(), osm_grid_algo_auto())
+  # Run unrelated queries in between to churn the scratch.
+  j: U32 = 0
+  while j < 10
+    run_query(g, s, r2, 0, 0, (j * 4).to_i32, 47, osm_grid_mode_4way(), osm_grid_algo_auto())
+    j += 1
+  end
+  st2 = run_query(g, s, r2, 0, 0, 47, 47, osm_grid_mode_8way_loose(), osm_grid_algo_auto())
+  same = st1 == st2 and r1.count == r2.count and r1.total_cost == r2.total_cost
+  k: U32 = 0
+  while same and k < r1.count
+    a = r1.steps[k.to_usize]
+    b = r2.steps[k.to_usize]
+    if a.x != b.x or a.y != b.y same = false end
+    k += 1
+  end
+  t.assert(same, "identical query yields identical route")
+  # Generation counter wrap clears stamps and keeps results identical.
+  s.generation = 0xFFFFFFFD
+  w: U32 = 0
+  while w < 4
+    st2 = run_query(g, s, r2, 0, 0, 47, 47, osm_grid_mode_8way_loose(), osm_grid_algo_auto())
+    w += 1
+  end
+  t.assert(s.generation < 8, "generation wrapped")
+  t.assert(st2 == st1 and r2.total_cost == r1.total_cost and r2.count == r1.count, "results stable across wrap")
+end
+
+def build_serpentine(g: Ptr[OsmGridMap]) -> Void
+  osm_grid_init(g, 256, 256, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  k: I32 = 0
+  while k < 128
+    wy = 2 * k + 1
+    osm_grid_block_rect(g, 0, wy, 256, 1)
+    if wy < 255
+      if k % 2 == 0
+        osm_grid_set_blocked(g, 255, wy, false)
+      else
+        osm_grid_set_blocked(g, 0, wy, false)
+      end
+    end
+    k += 1
+  end
+end
+
+def test_worst_case_256() -> Void
+  g = new_grid(256, 256)
+  s = new_scratch()
+  r = new_route()
+  f = new_drift()
+  defer Heap.free(g)
+  defer Heap.free(s)
+  defer Heap.free(r)
+  defer Heap.free(f)
+  st = run_query(g, s, r, 0, 0, 255, 255, osm_grid_mode_8way_strict(), osm_grid_algo_astar())
+  t.assert(st == 0 and r.total_cost == 255 * 141 and r.count == 256, "open 256 diagonal A*")
+  st = run_query(g, s, r, 0, 0, 255, 255, osm_grid_mode_8way_strict(), osm_grid_algo_jump())
+  t.assert(st == 0 and r.total_cost == 255 * 141 and r.count == 256, "open 256 diagonal jump")
+  st = run_query(g, s, r, 0, 255, 255, 0, osm_grid_mode_4way(), osm_grid_algo_auto())
+  t.assert(st == 0 and r.total_cost == 510 * 100, "open 256 4-way")
+
+  build_serpentine(g)
+  expected: U32 = (128 * 255 + 127 * 2) * 100
+  st = run_query(g, s, r, 0, 0, 0, 254, osm_grid_mode_4way(), osm_grid_algo_auto())
+  t.assert(st == 0 and r.total_cost == expected, "serpentine 4-way length")
+  t.assert(r.count == 128 * 255 + 127 * 2 + 1, "serpentine cell count")
+  t.assert(route_legal(g, r, osm_grid_mode_4way(), 0xFF), "serpentine legal")
+  st = run_query(g, s, r, 0, 0, 0, 254, osm_grid_mode_8way_strict(), osm_grid_algo_astar())
+  t.assert(st == 0 and r.total_cost == expected, "serpentine strict A*")
+  st = run_query(g, s, r, 0, 0, 0, 254, osm_grid_mode_8way_strict(), osm_grid_algo_jump())
+  t.assert(st == 0 and r.total_cost == expected and r.algo_used == osm_grid_algo_jump(), "serpentine jump")
+  t.assert(route_legal(g, r, osm_grid_mode_8way_strict(), 0xFF), "serpentine jump legal")
+  t.assert(osm_grid_route_smooth(g, r) > 2, "serpentine smoothing keeps turns")
+  t.assert(osm_grid_build_regions(g, s, 0xFF) == 1, "serpentine is one region")
+  goal = OsmGridCoord { x: 0, y: 254 }
+  reach = osm_grid_drift_build(g, s, f, &goal, 1, osm_grid_mode_8way_strict(), 0xFF)
+  t.assert(reach == 128 * 256 + 127, "serpentine field covers every open cell")
+  t.assert(osm_grid_drift_cost_at(f, 0, 0) == expected, "field cost equals route cost")
+
+  # Goal unreachable on the max grid with nearest fallback explores everything.
+  osm_grid_set_blocked(g, 255, 1, true)
+  q = OsmGridQuery.zero()
+  osm_grid_query_init(&q, 0, 254, 0, 0)
+  q.allow_nearest = 1
+  st = osm_grid_find_route(g, s, &q, r)
+  t.assert(st == osm_grid_status_nearest(), "sealed serpentine gives nearest")
+  last = r.steps[(r.count - 1).to_usize]
+  t.assert(last.y == 2, "nearest is on the row below the sealed gap")
+end

@@ -1,0 +1,1667 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Relays, Cues and Beats: a fixed-capacity gameplay signalling hub.
+#
+# Relays are named, typed event channels. Listeners subscribe with a callback,
+# a user pointer, an optional owner tag, a priority (higher runs first, ties keep
+# subscription order) and an optional one-shot flag. Each relay keeps a singly
+# linked listener chain sorted by priority, so dispatch is a straight walk.
+# Removal during dispatch is deferred: listeners are marked dead and unlinked
+# once the outermost dispatch returns. Listeners added during a dispatch carry
+# a dispatch serial stamp and are skipped by dispatches that began earlier.
+# Events can be fired immediately or posted to a ring queue that the hub
+# flushes at the end of each update; overflow is reported and counted.
+#
+# Cues are one-shot or repeating timers. Each cue keeps its time-to-next-fire
+# in F64 and adds the interval back after every fire, so long runs stay aligned
+# to the original schedule. A large step fires the cue once per elapsed
+# interval up to a per-update catch-up cap; any backlog past the cap is dropped
+# in whole intervals so the schedule alignment is kept.
+#
+# Beats are small scripts of up to 32 steps: wait seconds, wait frames, wait for
+# a relay to fire, invoke a callback, fire a relay, and loop back to an earlier
+# step a fixed number of times. Zero-time steps chain within one update, bounded
+# by a per-update step budget so a zero-time loop cannot stall the frame.
+#
+# All runtime entry points are @[nogc], take a caller-owned OsmRelayHub, never
+# allocate, and return I32 status codes (0 or a count on success, negative on
+# error).
+
+const osm_relay_max_relays: U32 = 128
+const osm_relay_max_listeners: U32 = 512
+const osm_relay_queue_cap: U32 = 256
+const osm_relay_name_cap: U32 = 24
+const osm_cue_max_cues: U32 = 256
+const osm_beat_max_beats: U32 = 64
+const osm_beat_max_steps: U32 = 32
+
+const osm_relay_default_depth: U32 = 8
+const osm_relay_depth_limit: U32 = 64
+const osm_cue_default_catchup: U32 = 16
+const osm_cue_catchup_limit: U32 = 4096
+const osm_beat_default_budget: U32 = 256
+const osm_beat_budget_limit: U32 = 65536
+
+const osm_relay_ok: I32 = 0
+const osm_relay_e_null: I32 = -1
+const osm_relay_e_name: I32 = -2
+const osm_relay_e_duplicate: I32 = -3
+const osm_relay_e_not_found: I32 = -4
+const osm_relay_e_full: I32 = -5
+const osm_relay_e_bad_id: I32 = -6
+const osm_relay_e_stale: I32 = -7
+const osm_relay_e_depth: I32 = -8
+const osm_relay_e_queue_full: I32 = -9
+const osm_relay_e_arg: I32 = -10
+const osm_relay_e_busy: I32 = -11
+const osm_relay_e_state: I32 = -12
+
+const osm_relay_slot_free: U8 = 0
+const osm_relay_slot_live: U8 = 1
+const osm_relay_slot_dead: U8 = 2
+
+const osm_beat_kind_wait_seconds: U8 = 1
+const osm_beat_kind_wait_frames: U8 = 2
+const osm_beat_kind_wait_relay: U8 = 3
+const osm_beat_kind_call: U8 = 4
+const osm_beat_kind_fire: U8 = 5
+const osm_beat_kind_loop: U8 = 6
+
+const osm_beat_state_idle: U8 = 0
+const osm_beat_state_running: U8 = 1
+const osm_beat_state_paused: U8 = 2
+const osm_beat_state_finished: U8 = 3
+
+# Repeating cues must use at least this interval in seconds.
+const osm_cue_min_interval: F64 = 0.0001
+
+# Event data carried by a relay dispatch. Listeners in one dispatch share a
+# single copy, so a listener may annotate it for lower-priority listeners.
+@[repr(C)]
+struct OsmRelayPayload
+  ints: StaticArray[I64, 4]
+  reals: StaticArray[F32, 4]
+  sender: U64
+end
+
+# Generational handle to a relay listener.
+@[repr(C)]
+struct OsmRelayHandle
+  slot: U32
+  generation: U32
+end
+
+# Generational handle to a cue.
+@[repr(C)]
+struct OsmCueHandle
+  slot: U32
+  generation: U32
+end
+
+# Generational handle to a beat.
+@[repr(C)]
+struct OsmBeatHandle
+  slot: U32
+  generation: U32
+end
+
+# Listener callback: (user, relay_id, payload).
+type OsmRelayListenFn = @[nogc] Fn(Ptr[Void]?, U32, Ptr[OsmRelayPayload]) -> Void
+# Cue callback: (user, cue handle, 1-based fire index).
+type OsmCueFn = @[nogc] Fn(Ptr[Void]?, Ptr[OsmCueHandle], U32) -> Void
+# Beat callback: (user, beat handle, step index).
+type OsmBeatFn = @[nogc] Fn(Ptr[Void]?, Ptr[OsmBeatHandle], U32) -> Void
+
+@[repr(C)]
+struct OsmRelayChannel
+  name: StaticArray[U8, 24]
+  name_len: U8
+  used: U8
+  dirty: U8
+  pad0: U8
+  head: I32
+  fire_serial: U32
+  listener_count: U32
+  fire_count: U32
+  pad1: U32
+end
+
+@[repr(C)]
+struct OsmRelayListener
+  callback: Ptr[Void]?
+  user: Ptr[Void]?
+  owner: U64
+  added_at: U64
+  relay_id: U32
+  priority: I32
+  generation: U32
+  next_slot: I32
+  state: U8
+  one_shot: U8
+  pad0: StaticArray[U8, 6]
+end
+
+@[repr(C)]
+struct OsmRelayQueued
+  relay_id: U32
+  pad0: U32
+  payload: OsmRelayPayload
+end
+
+@[repr(C)]
+struct OsmCue
+  callback: Ptr[Void]?
+  user: Ptr[Void]?
+  owner: U64
+  interval: F64
+  remaining: F64
+  payload: OsmRelayPayload
+  max_fires: U32
+  fires_done: U32
+  generation: U32
+  relay_id: I32
+  used: U8
+  paused: U8
+  ignore_scale: U8
+  fresh: U8
+  pad0: U32
+end
+
+@[repr(C)]
+struct OsmBeatStep
+  kind: U8
+  pad0: StaticArray[U8, 3]
+  arg: I32
+  count: I32
+  seconds: F32
+  value: I64
+  callback: Ptr[Void]?
+  user: Ptr[Void]?
+end
+
+@[repr(C)]
+struct OsmBeat
+  steps: StaticArray[OsmBeatStep, 32]
+  loop_left: StaticArray[I32, 32]
+  owner: U64
+  wait_left: F64
+  step_count: U32
+  current: U32
+  generation: U32
+  frames_left: U32
+  wait_serial: U32
+  run_serial: U32
+  entered_tick: U64
+  used: U8
+  state: U8
+  entered: U8
+  fresh: U8
+  ignore_scale: U8
+  pad0: StaticArray[U8, 3]
+end
+
+# Snapshot of hub occupancy and lifetime counters.
+@[repr(C)]
+struct OsmRelayStats
+  tick: U64
+  relay_count: U32
+  listener_count: U32
+  queue_length: U32
+  queue_high_water: U32
+  cue_count: U32
+  beat_count: U32
+  beat_running: U32
+  queue_overflows: U32
+  depth_rejections: U32
+  listener_rejections: U32
+  cue_fires: U32
+  cue_drops: U32
+  beat_guard_trips: U32
+  dispatch_count: U32
+end
+
+@[repr(C)]
+struct OsmRelayHub
+  relays: StaticArray[OsmRelayChannel, 128]
+  listeners: StaticArray[OsmRelayListener, 512]
+  listener_free: StaticArray[U16, 512]
+  queue: StaticArray[OsmRelayQueued, 256]
+  cues: StaticArray[OsmCue, 256]
+  beats: StaticArray[OsmBeat, 64]
+  stats: OsmRelayStats
+  dispatch_serial: U64
+  tick: U64
+  time_scale: F32
+  relay_count: U32
+  listener_free_count: U32
+  queue_head: U32
+  queue_count: U32
+  depth: U32
+  max_depth: U32
+  catchup_cap: U32
+  step_budget: U32
+  in_update: U8
+  sweep_pending: U8
+  flushing: U8
+  initialized: U8
+end
+
+static_assert(sizeof[OsmRelayPayload]() == 56, "OsmRelayPayload must be 56 bytes")
+static_assert(sizeof[OsmRelayHandle]() == 8, "OsmRelayHandle must be 8 bytes")
+static_assert(sizeof[OsmCueHandle]() == 8, "OsmCueHandle must be 8 bytes")
+static_assert(sizeof[OsmBeatHandle]() == 8, "OsmBeatHandle must be 8 bytes")
+static_assert(sizeof[OsmRelayChannel]() == 48, "OsmRelayChannel must be 48 bytes")
+static_assert(sizeof[OsmRelayListener]() == 56, "OsmRelayListener must be 56 bytes")
+static_assert(sizeof[OsmRelayQueued]() == 64, "OsmRelayQueued must be 64 bytes")
+static_assert(sizeof[OsmCue]() == 120, "OsmCue must be 120 bytes")
+static_assert(sizeof[OsmBeatStep]() == 40, "OsmBeatStep must be 40 bytes")
+static_assert(sizeof[OsmBeat]() == 1464, "OsmBeat must be 1464 bytes")
+static_assert(sizeof[OsmRelayStats]() == 64, "OsmRelayStats must be 64 bytes")
+static_assert(sizeof[OsmRelayHub]() == 176760, "OsmRelayHub must be 176760 bytes")
+
+# ---------------------------------------------------------------------------
+# Public constant getters
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_relay_capacity() -> U32
+  osm_relay_max_relays
+end
+
+@[nogc]
+def osm_relay_listener_capacity() -> U32
+  osm_relay_max_listeners
+end
+
+@[nogc]
+def osm_relay_queue_capacity() -> U32
+  osm_relay_queue_cap
+end
+
+@[nogc]
+def osm_relay_name_capacity() -> U32
+  osm_relay_name_cap
+end
+
+@[nogc]
+def osm_cue_capacity() -> U32
+  osm_cue_max_cues
+end
+
+@[nogc]
+def osm_beat_capacity() -> U32
+  osm_beat_max_beats
+end
+
+@[nogc]
+def osm_beat_step_capacity() -> U32
+  osm_beat_max_steps
+end
+
+@[nogc]
+def osm_relay_status_ok() -> I32
+  osm_relay_ok
+end
+
+@[nogc]
+def osm_relay_status_null() -> I32
+  osm_relay_e_null
+end
+
+@[nogc]
+def osm_relay_status_bad_name() -> I32
+  osm_relay_e_name
+end
+
+@[nogc]
+def osm_relay_status_duplicate() -> I32
+  osm_relay_e_duplicate
+end
+
+@[nogc]
+def osm_relay_status_not_found() -> I32
+  osm_relay_e_not_found
+end
+
+@[nogc]
+def osm_relay_status_full() -> I32
+  osm_relay_e_full
+end
+
+@[nogc]
+def osm_relay_status_bad_id() -> I32
+  osm_relay_e_bad_id
+end
+
+@[nogc]
+def osm_relay_status_stale() -> I32
+  osm_relay_e_stale
+end
+
+@[nogc]
+def osm_relay_status_depth() -> I32
+  osm_relay_e_depth
+end
+
+@[nogc]
+def osm_relay_status_queue_full() -> I32
+  osm_relay_e_queue_full
+end
+
+@[nogc]
+def osm_relay_status_bad_arg() -> I32
+  osm_relay_e_arg
+end
+
+@[nogc]
+def osm_relay_status_busy() -> I32
+  osm_relay_e_busy
+end
+
+@[nogc]
+def osm_relay_status_bad_state() -> I32
+  osm_relay_e_state
+end
+
+@[nogc]
+def osm_beat_state_code_idle() -> I32
+  osm_beat_state_idle.to_i32
+end
+
+@[nogc]
+def osm_beat_state_code_running() -> I32
+  osm_beat_state_running.to_i32
+end
+
+@[nogc]
+def osm_beat_state_code_paused() -> I32
+  osm_beat_state_paused.to_i32
+end
+
+@[nogc]
+def osm_beat_state_code_finished() -> I32
+  osm_beat_state_finished.to_i32
+end
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def osm_relay_f32_finite(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+@[nogc]
+priv def osm_relay_next_gen(g: U32) -> U32
+  if g >= 4294967295.to_u32 return 1 end
+  g + 1
+end
+
+@[nogc]
+priv def osm_relay_next_serial(s: U32) -> U32
+  if s >= 4294967295.to_u32 return 0 end
+  s + 1
+end
+
+@[nogc]
+priv def osm_relay_bump(v: U32) -> U32
+  if v >= 4294967295.to_u32 return v end
+  v + 1
+end
+
+# Copies a payload and replaces non-finite reals with zero.
+@[nogc]
+priv def osm_relay_sanitized(src_opt: Ptr[OsmRelayPayload]?) -> OsmRelayPayload
+  out = OsmRelayPayload.zero()
+  if src_opt == nil return out end
+  src: Ptr[OsmRelayPayload] = src_opt
+  out = src.*
+  k: Usize = 0
+  while k < 4
+    if !osm_relay_f32_finite(out.reals[k])
+      out.reals[k] = 0.0.to_f32
+    end
+    k += 1
+  end
+  out
+end
+
+# Measures a C string; returns -1 when it is empty or does not fit the name cap.
+@[nogc]
+priv def osm_relay_name_measure(name: Ptr[U8]) -> I32
+  n: U32 = 0
+  while n < osm_relay_name_cap
+    if name[n.to_usize] == 0
+      if n == 0 return -1 end
+      return n.to_i32
+    end
+    n += 1
+  end
+  -1
+end
+
+@[nogc]
+priv def osm_relay_name_equal(ch: Ptr[OsmRelayChannel], name: Ptr[U8], len: U32) -> Bool
+  if ch.name_len.to_u32 != len return false end
+  i: U32 = 0
+  while i < len
+    if ch.name[i.to_usize] != name[i.to_usize] return false end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+priv def osm_relay_id_valid(hub: Ptr[OsmRelayHub], relay_id: U32) -> Bool
+  if relay_id >= osm_relay_max_relays return false end
+  hub.relays[relay_id.to_usize].used != 0
+end
+
+@[nogc]
+priv def osm_relay_listener_valid(hub: Ptr[OsmRelayHub], h: OsmRelayHandle) -> Bool
+  if h.slot >= osm_relay_max_listeners or h.generation == 0 return false end
+  l = &hub.listeners[h.slot.to_usize]
+  l.state == osm_relay_slot_live and l.generation == h.generation
+end
+
+# Unlinks dead listeners from every dirty relay chain and returns their slots
+# to the free stack. Only runs while no dispatch is walking a chain.
+@[nogc]
+priv def osm_relay_sweep(hub: Ptr[OsmRelayHub]) -> Void
+  if hub.depth != 0 return end
+  r: U32 = 0
+  while r < osm_relay_max_relays
+    ch = &hub.relays[r.to_usize]
+    if ch.dirty != 0
+      prev: I32 = -1
+      cur = ch.head
+      while cur >= 0
+        l = &hub.listeners[cur.to_usize]
+        nxt = l.next_slot
+        if l.state == osm_relay_slot_dead
+          if prev < 0
+            ch.head = nxt
+          else
+            hub.listeners[prev.to_usize].next_slot = nxt
+          end
+          l.state = osm_relay_slot_free
+          l.next_slot = -1
+          l.callback = nil
+          l.user = nil
+          l.owner = 0
+          l.generation = osm_relay_next_gen(l.generation)
+          if hub.listener_free_count < osm_relay_max_listeners
+            hub.listener_free[hub.listener_free_count.to_usize] = cur.to_u16
+            hub.listener_free_count += 1
+          end
+        else
+          prev = cur
+        end
+        cur = nxt
+      end
+      ch.dirty = 0
+    end
+    r += 1
+  end
+  hub.sweep_pending = 0
+end
+
+@[nogc]
+priv def osm_relay_kill_listener(hub: Ptr[OsmRelayHub], slot: U32) -> Void
+  l = &hub.listeners[slot.to_usize]
+  if l.state != osm_relay_slot_live return end
+  l.state = osm_relay_slot_dead
+  ch = &hub.relays[l.relay_id.to_usize]
+  if ch.listener_count > 0 ch.listener_count -= 1 end
+  ch.dirty = 1
+  hub.sweep_pending = 1
+end
+
+# Walks the relay chain and invokes every live listener that existed when the
+# dispatch began. One-shot listeners are retired before their callback runs.
+@[nogc]
+priv def osm_relay_dispatch(hub: Ptr[OsmRelayHub], relay_id: U32, payload: Ptr[OsmRelayPayload]) -> I32
+  if hub.depth >= hub.max_depth
+    hub.stats.depth_rejections = osm_relay_bump(hub.stats.depth_rejections)
+    return osm_relay_e_depth
+  end
+  my_serial = hub.dispatch_serial
+  hub.dispatch_serial += 1
+  hub.depth += 1
+  ch = &hub.relays[relay_id.to_usize]
+  ch.fire_serial = osm_relay_next_serial(ch.fire_serial)
+  ch.fire_count = osm_relay_bump(ch.fire_count)
+  hub.stats.dispatch_count = osm_relay_bump(hub.stats.dispatch_count)
+  invoked: I32 = 0
+  cur = ch.head
+  while cur >= 0
+    l = &hub.listeners[cur.to_usize]
+    if l.state == osm_relay_slot_live and l.added_at <= my_serial
+      raw = l.callback
+      user = l.user
+      if l.one_shot != 0
+        osm_relay_kill_listener(hub, cur.to_u32)
+      end
+      if raw != nil
+        f = bitcast[OsmRelayListenFn](raw)
+        f(user, relay_id, payload)
+        invoked += 1
+      end
+    end
+    cur = hub.listeners[cur.to_usize].next_slot
+  end
+  hub.depth -= 1
+  if hub.depth == 0 and hub.sweep_pending != 0
+    osm_relay_sweep(hub)
+  end
+  invoked
+end
+
+# ---------------------------------------------------------------------------
+# Hub lifecycle
+# ---------------------------------------------------------------------------
+
+# Resets every relay, listener, queued event, cue and beat in the hub.
+@[nogc]
+def osm_relay_hub_init(hub_opt: Ptr[OsmRelayHub]?) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  r: U32 = 0
+  while r < osm_relay_max_relays
+    hub.relays[r.to_usize] = OsmRelayChannel.zero()
+    hub.relays[r.to_usize].head = -1
+    r += 1
+  end
+  i: U32 = 0
+  while i < osm_relay_max_listeners
+    hub.listeners[i.to_usize] = OsmRelayListener.zero()
+    hub.listeners[i.to_usize].generation = 1
+    hub.listeners[i.to_usize].next_slot = -1
+    # Free stack is filled in reverse so slot 0 is handed out first.
+    hub.listener_free[i.to_usize] = (osm_relay_max_listeners - 1 - i).to_u16
+    i += 1
+  end
+  q: U32 = 0
+  while q < osm_relay_queue_cap
+    hub.queue[q.to_usize] = OsmRelayQueued.zero()
+    q += 1
+  end
+  c: U32 = 0
+  while c < osm_cue_max_cues
+    hub.cues[c.to_usize] = OsmCue.zero()
+    hub.cues[c.to_usize].generation = 1
+    hub.cues[c.to_usize].relay_id = -1
+    c += 1
+  end
+  b: U32 = 0
+  while b < osm_beat_max_beats
+    bp = &hub.beats[b.to_usize]
+    bp.* = OsmBeat.zero()
+    bp.generation = 1
+    b += 1
+  end
+  hub.stats = OsmRelayStats.zero()
+  hub.dispatch_serial = 1
+  hub.tick = 0
+  hub.time_scale = 1.0.to_f32
+  hub.relay_count = 0
+  hub.listener_free_count = osm_relay_max_listeners
+  hub.queue_head = 0
+  hub.queue_count = 0
+  hub.depth = 0
+  hub.max_depth = osm_relay_default_depth
+  hub.catchup_cap = osm_cue_default_catchup
+  hub.step_budget = osm_beat_default_budget
+  hub.in_update = 0
+  hub.sweep_pending = 0
+  hub.flushing = 0
+  hub.initialized = 1
+  osm_relay_ok
+end
+
+# Sets the fire-inside-fire nesting limit (1..64).
+@[nogc]
+def osm_relay_set_max_depth(hub_opt: Ptr[OsmRelayHub]?, depth: U32) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if depth == 0 or depth > osm_relay_depth_limit return osm_relay_e_arg end
+  hub.max_depth = depth
+  osm_relay_ok
+end
+
+# Sets how many times one cue may fire within a single update (1..4096).
+@[nogc]
+def osm_cue_set_catchup_cap(hub_opt: Ptr[OsmRelayHub]?, cap: U32) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if cap == 0 or cap > osm_cue_catchup_limit return osm_relay_e_arg end
+  hub.catchup_cap = cap
+  osm_relay_ok
+end
+
+# Sets how many steps one beat may visit within a single update (1..65536).
+@[nogc]
+def osm_beat_set_step_budget(hub_opt: Ptr[OsmRelayHub]?, budget: U32) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if budget == 0 or budget > osm_beat_budget_limit return osm_relay_e_arg end
+  hub.step_budget = budget
+  osm_relay_ok
+end
+
+# Sets the global time scale applied to cues and beats (finite, >= 0).
+@[nogc]
+def osm_cue_set_time_scale(hub_opt: Ptr[OsmRelayHub]?, scale: F32) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_relay_f32_finite(scale) or scale < 0.0.to_f32 return osm_relay_e_arg end
+  hub.time_scale = scale
+  osm_relay_ok
+end
+
+@[nogc]
+def osm_cue_time_scale(hub_opt: Ptr[OsmRelayHub]?) -> F32
+  if hub_opt == nil return 0.0.to_f32 end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  hub.time_scale
+end
+
+# ---------------------------------------------------------------------------
+# Relays
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_relay_payload_make(i0: I64, r0: F32, sender: U64) -> OsmRelayPayload
+  p = OsmRelayPayload.zero()
+  p.ints[0] = i0
+  p.reals[0] = r0
+  p.sender = sender
+  if !osm_relay_f32_finite(r0) p.reals[0] = 0.0.to_f32 end
+  p
+end
+
+# Looks up a relay by its NUL-terminated name. Returns the relay id or an error.
+@[nogc]
+def osm_relay_find(hub_opt: Ptr[OsmRelayHub]?, name_opt: Ptr[U8]?) -> I32
+  if hub_opt == nil or name_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  name: Ptr[U8] = name_opt
+  len = osm_relay_name_measure(name)
+  if len < 0 return osm_relay_e_name end
+  r: U32 = 0
+  while r < osm_relay_max_relays
+    ch = &hub.relays[r.to_usize]
+    if ch.used != 0 and osm_relay_name_equal(ch, name, len.to_u32)
+      return r.to_i32
+    end
+    r += 1
+  end
+  osm_relay_e_not_found
+end
+
+# Registers a relay under a unique name of 1..23 bytes. Returns the relay id.
+@[nogc]
+def osm_relay_register(hub_opt: Ptr[OsmRelayHub]?, name_opt: Ptr[U8]?) -> I32
+  if hub_opt == nil or name_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  name: Ptr[U8] = name_opt
+  len = osm_relay_name_measure(name)
+  if len < 0 return osm_relay_e_name end
+  if osm_relay_find(hub, name) >= 0 return osm_relay_e_duplicate end
+  if hub.relay_count >= osm_relay_max_relays return osm_relay_e_full end
+  r: U32 = 0
+  while r < osm_relay_max_relays
+    ch = &hub.relays[r.to_usize]
+    if ch.used == 0
+      ch.* = OsmRelayChannel.zero()
+      ch.head = -1
+      ch.used = 1
+      k: U32 = 0
+      while k < len.to_u32
+        ch.name[k.to_usize] = name[k.to_usize]
+        k += 1
+      end
+      ch.name_len = len.to_u8
+      hub.relay_count += 1
+      return r.to_i32
+    end
+    r += 1
+  end
+  osm_relay_e_full
+end
+
+# Number of live listeners on a relay, or an error.
+@[nogc]
+def osm_relay_listener_count(hub_opt: Ptr[OsmRelayHub]?, relay_id: U32) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_relay_id_valid(hub, relay_id) return osm_relay_e_bad_id end
+  hub.relays[relay_id.to_usize].listener_count.to_i32
+end
+
+# Number of dispatches a relay has performed (saturating), or an error.
+@[nogc]
+def osm_relay_fire_count(hub_opt: Ptr[OsmRelayHub]?, relay_id: U32) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_relay_id_valid(hub, relay_id) return osm_relay_e_bad_id end
+  c = hub.relays[relay_id.to_usize].fire_count
+  if c > 2147483647.to_u32 return 2147483647 end
+  c.to_i32
+end
+
+# Subscribes a listener. Higher priority runs first; equal priorities run in
+# subscription order. A listener added during a dispatch first runs on the
+# next dispatch. Writes the handle to out_opt when provided.
+@[nogc]
+def osm_relay_listen(
+  hub_opt: Ptr[OsmRelayHub]?,
+  relay_id: U32,
+  callback: OsmRelayListenFn?,
+  user: Ptr[Void]?,
+  owner: U64,
+  priority: I32,
+  one_shot: Bool,
+  out_opt: Ptr[OsmRelayHandle]?
+) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if callback == nil return osm_relay_e_null end
+  if !osm_relay_id_valid(hub, relay_id) return osm_relay_e_bad_id end
+  if hub.listener_free_count == 0
+    hub.stats.listener_rejections = osm_relay_bump(hub.stats.listener_rejections)
+    return osm_relay_e_full
+  end
+  cb: OsmRelayListenFn = callback
+  hub.listener_free_count -= 1
+  slot = hub.listener_free[hub.listener_free_count.to_usize].to_u32
+  l = &hub.listeners[slot.to_usize]
+  l.callback = bitcast[Ptr[Void]](cb)
+  l.user = user
+  l.owner = owner
+  l.added_at = hub.dispatch_serial
+  l.relay_id = relay_id
+  l.priority = priority
+  l.state = osm_relay_slot_live
+  l.one_shot = 0
+  if one_shot l.one_shot = 1 end
+  if l.generation == 0 l.generation = 1 end
+  ch = &hub.relays[relay_id.to_usize]
+  prev: I32 = -1
+  cur = ch.head
+  while cur >= 0 and hub.listeners[cur.to_usize].priority >= priority
+    prev = cur
+    cur = hub.listeners[cur.to_usize].next_slot
+  end
+  l.next_slot = cur
+  if prev < 0
+    ch.head = slot.to_i32
+  else
+    hub.listeners[prev.to_usize].next_slot = slot.to_i32
+  end
+  ch.listener_count += 1
+  if out_opt != nil
+    out: Ptr[OsmRelayHandle] = out_opt
+    out.slot = slot
+    out.generation = l.generation
+  end
+  osm_relay_ok
+end
+
+# Removes a listener. Stale or already removed handles are rejected.
+@[nogc]
+def osm_relay_unlisten(hub_opt: Ptr[OsmRelayHub]?, handle: OsmRelayHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_relay_listener_valid(hub, handle) return osm_relay_e_stale end
+  osm_relay_kill_listener(hub, handle.slot)
+  if hub.depth == 0 osm_relay_sweep(hub) end
+  osm_relay_ok
+end
+
+@[nogc]
+def osm_relay_listener_alive(hub_opt: Ptr[OsmRelayHub]?, handle: OsmRelayHandle) -> Bool
+  if hub_opt == nil return false end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  osm_relay_listener_valid(hub, handle)
+end
+
+# Removes every listener tagged with owner (non-zero). Returns the count removed.
+@[nogc]
+def osm_relay_unlisten_owner(hub_opt: Ptr[OsmRelayHub]?, owner: U64) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if owner == 0 return osm_relay_e_arg end
+  removed: I32 = 0
+  i: U32 = 0
+  while i < osm_relay_max_listeners
+    l = &hub.listeners[i.to_usize]
+    if l.state == osm_relay_slot_live and l.owner == owner
+      osm_relay_kill_listener(hub, i)
+      removed += 1
+    end
+    i += 1
+  end
+  if hub.depth == 0 and hub.sweep_pending != 0 osm_relay_sweep(hub) end
+  removed
+end
+
+# Dispatches immediately. Returns the number of listeners invoked or an error.
+# A nil payload dispatches a zeroed payload.
+@[nogc]
+def osm_relay_fire(hub_opt: Ptr[OsmRelayHub]?, relay_id: U32, payload_opt: Ptr[OsmRelayPayload]?) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_relay_id_valid(hub, relay_id) return osm_relay_e_bad_id end
+  p = osm_relay_sanitized(payload_opt)
+  osm_relay_dispatch(hub, relay_id, &p)
+end
+
+# Queues an event for the next flush. A full queue rejects the event, counts
+# the overflow, and returns osm_relay_status_queue_full().
+@[nogc]
+def osm_relay_post(hub_opt: Ptr[OsmRelayHub]?, relay_id: U32, payload_opt: Ptr[OsmRelayPayload]?) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_relay_id_valid(hub, relay_id) return osm_relay_e_bad_id end
+  if hub.queue_count >= osm_relay_queue_cap
+    hub.stats.queue_overflows = osm_relay_bump(hub.stats.queue_overflows)
+    return osm_relay_e_queue_full
+  end
+  idx = (hub.queue_head + hub.queue_count) % osm_relay_queue_cap
+  e = &hub.queue[idx.to_usize]
+  e.relay_id = relay_id
+  e.pad0 = 0
+  e.payload = osm_relay_sanitized(payload_opt)
+  hub.queue_count += 1
+  if hub.queue_count > hub.stats.queue_high_water
+    hub.stats.queue_high_water = hub.queue_count
+  end
+  osm_relay_ok
+end
+
+@[nogc]
+def osm_relay_queue_length(hub_opt: Ptr[OsmRelayHub]?) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  hub.queue_count.to_i32
+end
+
+# Dispatches the events that were queued when the flush began, in post order.
+# Events posted by listeners during the flush wait for the next flush.
+# Returns the number of events dispatched.
+@[nogc]
+def osm_relay_flush(hub_opt: Ptr[OsmRelayHub]?) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if hub.flushing != 0 return osm_relay_e_busy end
+  hub.flushing = 1
+  pending = hub.queue_count
+  done: I32 = 0
+  k: U32 = 0
+  while k < pending and hub.queue_count > 0
+    e = hub.queue[hub.queue_head.to_usize]
+    hub.queue_head = (hub.queue_head + 1) % osm_relay_queue_cap
+    hub.queue_count -= 1
+    if osm_relay_id_valid(hub, e.relay_id)
+      p = e.payload
+      if osm_relay_dispatch(hub, e.relay_id, &p) >= 0
+        done += 1
+      end
+    end
+    k += 1
+  end
+  hub.flushing = 0
+  done
+end
+
+# ---------------------------------------------------------------------------
+# Cues
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def osm_cue_valid(hub: Ptr[OsmRelayHub], h: OsmCueHandle) -> Bool
+  if h.slot >= osm_cue_max_cues or h.generation == 0 return false end
+  c = &hub.cues[h.slot.to_usize]
+  c.used != 0 and c.generation == h.generation
+end
+
+@[nogc]
+priv def osm_cue_free(hub: Ptr[OsmRelayHub], slot: U32) -> Void
+  c = &hub.cues[slot.to_usize]
+  g = osm_relay_next_gen(c.generation)
+  c.* = OsmCue.zero()
+  c.generation = g
+  c.relay_id = -1
+end
+
+@[nogc]
+priv def osm_cue_spawn(
+  hub: Ptr[OsmRelayHub],
+  interval: F32,
+  max_fires: U32,
+  raw_cb: Ptr[Void]?,
+  user: Ptr[Void]?,
+  relay_id: I32,
+  payload_opt: Ptr[OsmRelayPayload]?,
+  owner: U64,
+  out_opt: Ptr[OsmCueHandle]?
+) -> I32
+  if !osm_relay_f32_finite(interval) or interval < 0.0.to_f32 return osm_relay_e_arg end
+  iv = interval.to_f64
+  if max_fires != 1 and iv < osm_cue_min_interval return osm_relay_e_arg end
+  s: U32 = 0
+  while s < osm_cue_max_cues
+    c = &hub.cues[s.to_usize]
+    if c.used == 0
+      c.callback = raw_cb
+      c.user = user
+      c.owner = owner
+      c.interval = iv
+      c.remaining = iv
+      c.payload = osm_relay_sanitized(payload_opt)
+      c.max_fires = max_fires
+      c.fires_done = 0
+      c.relay_id = relay_id
+      c.used = 1
+      c.paused = 0
+      c.ignore_scale = 0
+      c.fresh = hub.in_update
+      if c.generation == 0 c.generation = 1 end
+      if out_opt != nil
+        out: Ptr[OsmCueHandle] = out_opt
+        out.slot = s
+        out.generation = c.generation
+      end
+      return osm_relay_ok
+    end
+    s += 1
+  end
+  osm_relay_e_full
+end
+
+# Starts a one-shot cue that invokes callback after delay seconds (>= 0).
+@[nogc]
+def osm_cue_after(
+  hub_opt: Ptr[OsmRelayHub]?,
+  delay: F32,
+  callback: OsmCueFn?,
+  user: Ptr[Void]?,
+  owner: U64,
+  out_opt: Ptr[OsmCueHandle]?
+) -> I32
+  if hub_opt == nil or callback == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  cb: OsmCueFn = callback
+  osm_cue_spawn(hub, delay, 1, bitcast[Ptr[Void]](cb), user, -1, nil, owner, out_opt)
+end
+
+# Starts a repeating cue firing every interval seconds. max_fires == 0 repeats
+# until cancelled; otherwise the cue retires after max_fires fires.
+@[nogc]
+def osm_cue_every(
+  hub_opt: Ptr[OsmRelayHub]?,
+  interval: F32,
+  max_fires: U32,
+  callback: OsmCueFn?,
+  user: Ptr[Void]?,
+  owner: U64,
+  out_opt: Ptr[OsmCueHandle]?
+) -> I32
+  if hub_opt == nil or callback == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  cb: OsmCueFn = callback
+  osm_cue_spawn(hub, interval, max_fires, bitcast[Ptr[Void]](cb), user, -1, nil, owner, out_opt)
+end
+
+# Starts a cue that fires a relay instead of a callback. max_fires == 1 is a
+# one-shot after interval seconds; 0 repeats until cancelled.
+@[nogc]
+def osm_cue_relay(
+  hub_opt: Ptr[OsmRelayHub]?,
+  interval: F32,
+  max_fires: U32,
+  relay_id: U32,
+  payload_opt: Ptr[OsmRelayPayload]?,
+  owner: U64,
+  out_opt: Ptr[OsmCueHandle]?
+) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_relay_id_valid(hub, relay_id) return osm_relay_e_bad_id end
+  osm_cue_spawn(hub, interval, max_fires, nil, nil, relay_id.to_i32, payload_opt, owner, out_opt)
+end
+
+@[nogc]
+def osm_cue_alive(hub_opt: Ptr[OsmRelayHub]?, handle: OsmCueHandle) -> Bool
+  if hub_opt == nil return false end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  osm_cue_valid(hub, handle)
+end
+
+@[nogc]
+def osm_cue_cancel(hub_opt: Ptr[OsmRelayHub]?, handle: OsmCueHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_cue_valid(hub, handle) return osm_relay_e_stale end
+  osm_cue_free(hub, handle.slot)
+  osm_relay_ok
+end
+
+@[nogc]
+def osm_cue_pause(hub_opt: Ptr[OsmRelayHub]?, handle: OsmCueHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_cue_valid(hub, handle) return osm_relay_e_stale end
+  hub.cues[handle.slot.to_usize].paused = 1
+  osm_relay_ok
+end
+
+@[nogc]
+def osm_cue_resume(hub_opt: Ptr[OsmRelayHub]?, handle: OsmCueHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_cue_valid(hub, handle) return osm_relay_e_stale end
+  hub.cues[handle.slot.to_usize].paused = 0
+  osm_relay_ok
+end
+
+# Resets the countdown to a full interval, clears the fire count, and unpauses.
+@[nogc]
+def osm_cue_restart(hub_opt: Ptr[OsmRelayHub]?, handle: OsmCueHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_cue_valid(hub, handle) return osm_relay_e_stale end
+  c = &hub.cues[handle.slot.to_usize]
+  c.remaining = c.interval
+  c.fires_done = 0
+  c.paused = 0
+  osm_relay_ok
+end
+
+# When enabled the cue advances by raw dt regardless of the global time scale.
+@[nogc]
+def osm_cue_set_ignore_scale(hub_opt: Ptr[OsmRelayHub]?, handle: OsmCueHandle, ignore: Bool) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_cue_valid(hub, handle) return osm_relay_e_stale end
+  hub.cues[handle.slot.to_usize].ignore_scale = 0
+  if ignore hub.cues[handle.slot.to_usize].ignore_scale = 1 end
+  osm_relay_ok
+end
+
+# Seconds until the next fire (>= 0), or -1 for an invalid handle.
+@[nogc]
+def osm_cue_remaining(hub_opt: Ptr[OsmRelayHub]?, handle: OsmCueHandle) -> F32
+  if hub_opt == nil return -1.0.to_f32 end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_cue_valid(hub, handle) return -1.0.to_f32 end
+  rem = hub.cues[handle.slot.to_usize].remaining
+  if rem < 0.0 return 0.0.to_f32 end
+  rem.to_f32
+end
+
+# Fires performed since start or the last restart, or an error.
+@[nogc]
+def osm_cue_fire_total(hub_opt: Ptr[OsmRelayHub]?, handle: OsmCueHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_cue_valid(hub, handle) return osm_relay_e_stale end
+  n = hub.cues[handle.slot.to_usize].fires_done
+  if n > 2147483647.to_u32 return 2147483647 end
+  n.to_i32
+end
+
+# Cancels every cue tagged with owner (non-zero). Returns the count cancelled.
+@[nogc]
+def osm_cue_cancel_owner(hub_opt: Ptr[OsmRelayHub]?, owner: U64) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if owner == 0 return osm_relay_e_arg end
+  n: I32 = 0
+  s: U32 = 0
+  while s < osm_cue_max_cues
+    c = &hub.cues[s.to_usize]
+    if c.used != 0 and c.owner == owner
+      osm_cue_free(hub, s)
+      n += 1
+    end
+    s += 1
+  end
+  n
+end
+
+# Advances one cue by step seconds and performs its due fires.
+@[nogc]
+priv def osm_cue_advance(hub: Ptr[OsmRelayHub], slot: U32, step: F64) -> Void
+  c = &hub.cues[slot.to_usize]
+  gen = c.generation
+  c.remaining = c.remaining - step
+  fired: U32 = 0
+  while c.used != 0 and c.generation == gen and c.paused == 0 and c.remaining <= 0.0
+    if fired >= hub.catchup_cap
+      # Drop the backlog in whole intervals so the schedule alignment is preserved.
+      iv = c.interval
+      if iv < osm_cue_min_interval iv = osm_cue_min_interval end
+      behind = (0.0 - c.remaining) / iv
+      if behind > 1000000000.0 behind = 1000000000.0 end
+      whole = behind.to_i64 + 1
+      c.remaining = c.remaining + whole.to_f64 * iv
+      if c.remaining <= 0.0 c.remaining = iv end
+      drop: U64 = whole.to_u64
+      if c.max_fires != 0
+        left = c.max_fires - c.fires_done
+        if drop > left.to_u64 drop = left.to_u64 end
+      end
+      d32: U32 = 4294967295.to_u32
+      if drop < 4294967295.to_u64 d32 = drop.to_u32 end
+      if hub.stats.cue_drops > 4294967295.to_u32 - d32
+        hub.stats.cue_drops = 4294967295.to_u32
+      else
+        hub.stats.cue_drops += d32
+      end
+      if c.max_fires != 0
+        c.fires_done = c.fires_done + drop.to_u32
+        if c.fires_done >= c.max_fires
+          osm_cue_free(hub, slot)
+        end
+      end
+      return
+    end
+    fired += 1
+    c.fires_done = osm_relay_bump(c.fires_done)
+    c.remaining = c.remaining + c.interval
+    hub.stats.cue_fires = osm_relay_bump(hub.stats.cue_fires)
+    fire_index = c.fires_done
+    if c.relay_id >= 0
+      rid = c.relay_id.to_u32
+      if osm_relay_id_valid(hub, rid)
+        p = c.payload
+        osm_relay_dispatch(hub, rid, &p)
+      end
+    elsif c.callback != nil
+      f = bitcast[OsmCueFn](c.callback)
+      h = OsmCueHandle { slot: slot, generation: gen }
+      f(c.user, &h, fire_index)
+    end
+    if c.used == 0 or c.generation != gen return end
+    if c.max_fires != 0 and c.fires_done >= c.max_fires
+      osm_cue_free(hub, slot)
+      return
+    end
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Beats
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def osm_beat_valid(hub: Ptr[OsmRelayHub], h: OsmBeatHandle) -> Bool
+  if h.slot >= osm_beat_max_beats or h.generation == 0 return false end
+  b = &hub.beats[h.slot.to_usize]
+  b.used != 0 and b.generation == h.generation
+end
+
+@[nogc]
+priv def osm_beat_free(hub: Ptr[OsmRelayHub], slot: U32) -> Void
+  b = &hub.beats[slot.to_usize]
+  g = osm_relay_next_gen(b.generation)
+  b.* = OsmBeat.zero()
+  b.generation = g
+end
+
+# Appends a step; returns its index or an error.
+@[nogc]
+priv def osm_beat_push(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle, step: OsmBeatStep) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_beat_valid(hub, handle) return osm_relay_e_stale end
+  b = &hub.beats[handle.slot.to_usize]
+  if b.step_count >= osm_beat_max_steps return osm_relay_e_full end
+  idx = b.step_count
+  b.steps[idx.to_usize] = step
+  b.loop_left[idx.to_usize] = -1
+  b.step_count = idx + 1
+  idx.to_i32
+end
+
+# Allocates an empty idle beat.
+@[nogc]
+def osm_beat_create(hub_opt: Ptr[OsmRelayHub]?, owner: U64, out_opt: Ptr[OsmBeatHandle]?) -> I32
+  if hub_opt == nil or out_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  out: Ptr[OsmBeatHandle] = out_opt
+  s: U32 = 0
+  while s < osm_beat_max_beats
+    b = &hub.beats[s.to_usize]
+    if b.used == 0
+      g = b.generation
+      if g == 0 g = 1 end
+      b.* = OsmBeat.zero()
+      b.generation = g
+      b.owner = owner
+      b.used = 1
+      b.state = osm_beat_state_idle
+      out.slot = s
+      out.generation = g
+      return osm_relay_ok
+    end
+    s += 1
+  end
+  osm_relay_e_full
+end
+
+@[nogc]
+def osm_beat_add_wait(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle, seconds: F32) -> I32
+  if !osm_relay_f32_finite(seconds) or seconds < 0.0.to_f32 return osm_relay_e_arg end
+  st = OsmBeatStep.zero()
+  st.kind = osm_beat_kind_wait_seconds
+  st.seconds = seconds
+  osm_beat_push(hub_opt, handle, st)
+end
+
+# Waits for the given number of subsequent updates (0 passes straight through).
+@[nogc]
+def osm_beat_add_wait_frames(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle, frames: U32) -> I32
+  if frames > 2147483647.to_u32 return osm_relay_e_arg end
+  st = OsmBeatStep.zero()
+  st.kind = osm_beat_kind_wait_frames
+  st.arg = frames.to_i32
+  osm_beat_push(hub_opt, handle, st)
+end
+
+# Waits until the relay dispatches after the step is entered. The dispatch is
+# observed on the next hub update.
+@[nogc]
+def osm_beat_add_wait_relay(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle, relay_id: U32) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_relay_id_valid(hub, relay_id) return osm_relay_e_bad_id end
+  st = OsmBeatStep.zero()
+  st.kind = osm_beat_kind_wait_relay
+  st.arg = relay_id.to_i32
+  osm_beat_push(hub, handle, st)
+end
+
+@[nogc]
+def osm_beat_add_call(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle, callback: OsmBeatFn?, user: Ptr[Void]?) -> I32
+  if callback == nil return osm_relay_e_null end
+  cb: OsmBeatFn = callback
+  st = OsmBeatStep.zero()
+  st.kind = osm_beat_kind_call
+  st.callback = bitcast[Ptr[Void]](cb)
+  st.user = user
+  osm_beat_push(hub_opt, handle, st)
+end
+
+# Fires a relay immediately. The payload carries ints[0] = value,
+# ints[1] = beat slot, ints[2] = step index and sender = beat owner.
+@[nogc]
+def osm_beat_add_fire(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle, relay_id: U32, value: I64) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_relay_id_valid(hub, relay_id) return osm_relay_e_bad_id end
+  st = OsmBeatStep.zero()
+  st.kind = osm_beat_kind_fire
+  st.arg = relay_id.to_i32
+  st.value = value
+  osm_beat_push(hub, handle, st)
+end
+
+# Jumps back to an earlier step target_step `count` times, then continues past
+# this step; the enclosed steps therefore run count + 1 times. count == 0
+# loops until the beat is stopped.
+@[nogc]
+def osm_beat_add_loop(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle, target_step: U32, count: U32) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_beat_valid(hub, handle) return osm_relay_e_stale end
+  if target_step >= hub.beats[handle.slot.to_usize].step_count return osm_relay_e_arg end
+  if count > 2147483647.to_u32 return osm_relay_e_arg end
+  st = OsmBeatStep.zero()
+  st.kind = osm_beat_kind_loop
+  st.arg = target_step.to_i32
+  st.count = count.to_i32
+  osm_beat_push(hub, handle, st)
+end
+
+# Starts (or restarts) the beat from step 0. A beat started during an update
+# begins on the following update.
+@[nogc]
+def osm_beat_start(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_beat_valid(hub, handle) return osm_relay_e_stale end
+  b = &hub.beats[handle.slot.to_usize]
+  k: Usize = 0
+  while k < 32
+    b.loop_left[k] = -1
+    k += 1
+  end
+  b.current = 0
+  b.entered = 0
+  b.wait_left = 0.0
+  b.frames_left = 0
+  b.run_serial = osm_relay_next_serial(b.run_serial)
+  b.state = osm_beat_state_running
+  b.fresh = hub.in_update
+  osm_relay_ok
+end
+
+# Halts the beat and leaves it idle at its current step.
+@[nogc]
+def osm_beat_stop(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_beat_valid(hub, handle) return osm_relay_e_stale end
+  b = &hub.beats[handle.slot.to_usize]
+  b.state = osm_beat_state_idle
+  b.run_serial = osm_relay_next_serial(b.run_serial)
+  osm_relay_ok
+end
+
+@[nogc]
+def osm_beat_pause(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_beat_valid(hub, handle) return osm_relay_e_stale end
+  b = &hub.beats[handle.slot.to_usize]
+  if b.state != osm_beat_state_running return osm_relay_e_state end
+  b.state = osm_beat_state_paused
+  osm_relay_ok
+end
+
+@[nogc]
+def osm_beat_resume(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_beat_valid(hub, handle) return osm_relay_e_stale end
+  b = &hub.beats[handle.slot.to_usize]
+  if b.state != osm_beat_state_paused return osm_relay_e_state end
+  b.state = osm_beat_state_running
+  osm_relay_ok
+end
+
+# Frees the beat slot; the handle becomes stale.
+@[nogc]
+def osm_beat_release(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_beat_valid(hub, handle) return osm_relay_e_stale end
+  osm_beat_free(hub, handle.slot)
+  osm_relay_ok
+end
+
+# When enabled the beat's waits advance by raw dt regardless of the time scale.
+@[nogc]
+def osm_beat_set_ignore_scale(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle, ignore: Bool) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_beat_valid(hub, handle) return osm_relay_e_stale end
+  hub.beats[handle.slot.to_usize].ignore_scale = 0
+  if ignore hub.beats[handle.slot.to_usize].ignore_scale = 1 end
+  osm_relay_ok
+end
+
+# Index of the step the beat is on (equals the step count once finished).
+@[nogc]
+def osm_beat_current_step(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_beat_valid(hub, handle) return osm_relay_e_stale end
+  hub.beats[handle.slot.to_usize].current.to_i32
+end
+
+# One of osm_beat_state_code_*(), or an error.
+@[nogc]
+def osm_beat_state(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_beat_valid(hub, handle) return osm_relay_e_stale end
+  hub.beats[handle.slot.to_usize].state.to_i32
+end
+
+@[nogc]
+def osm_beat_step_count(hub_opt: Ptr[OsmRelayHub]?, handle: OsmBeatHandle) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if !osm_beat_valid(hub, handle) return osm_relay_e_stale end
+  hub.beats[handle.slot.to_usize].step_count.to_i32
+end
+
+# Releases every beat tagged with owner (non-zero). Returns the count released.
+@[nogc]
+def osm_beat_release_owner(hub_opt: Ptr[OsmRelayHub]?, owner: U64) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if owner == 0 return osm_relay_e_arg end
+  n: I32 = 0
+  s: U32 = 0
+  while s < osm_beat_max_beats
+    b = &hub.beats[s.to_usize]
+    if b.used != 0 and b.owner == owner
+      osm_beat_free(hub, s)
+      n += 1
+    end
+    s += 1
+  end
+  n
+end
+
+@[nogc]
+priv def osm_beat_next(b: Ptr[OsmBeat]) -> Void
+  b.current = b.current + 1
+  b.entered = 0
+end
+
+# Runs one beat for one update. budget is the time available this update;
+# waits consume it so the leftover carries into following waits.
+@[nogc]
+priv def osm_beat_advance(hub: Ptr[OsmRelayHub], slot: U32, dt: F64) -> Void
+  b = &hub.beats[slot.to_usize]
+  gen = b.generation
+  run = b.run_serial
+  budget = dt
+  visits: U32 = 0
+  while b.state == osm_beat_state_running
+    if b.current >= b.step_count
+      b.state = osm_beat_state_finished
+      return
+    end
+    if visits >= hub.step_budget
+      hub.stats.beat_guard_trips = osm_relay_bump(hub.stats.beat_guard_trips)
+      return
+    end
+    visits += 1
+    cur = b.current
+    st = &b.steps[cur.to_usize]
+    kind = st.kind
+    if b.entered == 0
+      b.entered = 1
+      b.entered_tick = hub.tick
+      if kind == osm_beat_kind_wait_seconds
+        b.wait_left = st.seconds.to_f64
+      elsif kind == osm_beat_kind_wait_frames
+        b.frames_left = st.arg.to_u32
+      elsif kind == osm_beat_kind_wait_relay
+        b.wait_serial = hub.relays[st.arg.to_usize].fire_serial
+      end
+    end
+    if kind == osm_beat_kind_wait_seconds
+      if budget >= b.wait_left
+        budget = budget - b.wait_left
+        b.wait_left = 0.0
+        osm_beat_next(b)
+      else
+        b.wait_left = b.wait_left - budget
+        return
+      end
+    elsif kind == osm_beat_kind_wait_frames
+      if b.frames_left == 0
+        osm_beat_next(b)
+      elsif b.entered_tick == hub.tick
+        return
+      else
+        b.frames_left -= 1
+        if b.frames_left == 0
+          osm_beat_next(b)
+        else
+          return
+        end
+      end
+    elsif kind == osm_beat_kind_wait_relay
+      if hub.relays[st.arg.to_usize].fire_serial != b.wait_serial
+        osm_beat_next(b)
+      else
+        return
+      end
+    elsif kind == osm_beat_kind_call
+      raw = st.callback
+      user = st.user
+      osm_beat_next(b)
+      if raw != nil
+        f = bitcast[OsmBeatFn](raw)
+        h = OsmBeatHandle { slot: slot, generation: gen }
+        f(user, &h, cur)
+      end
+      if b.used == 0 or b.generation != gen or b.run_serial != run return end
+    elsif kind == osm_beat_kind_fire
+      rid = st.arg.to_u32
+      p = OsmRelayPayload.zero()
+      p.ints[0] = st.value
+      p.ints[1] = slot.to_i64
+      p.ints[2] = cur.to_i64
+      p.sender = b.owner
+      osm_beat_next(b)
+      if osm_relay_id_valid(hub, rid)
+        osm_relay_dispatch(hub, rid, &p)
+      end
+      if b.used == 0 or b.generation != gen or b.run_serial != run return end
+    elsif kind == osm_beat_kind_loop
+      target = st.arg.to_u32
+      if st.count == 0
+        b.current = target
+        b.entered = 0
+      else
+        if b.loop_left[cur.to_usize] < 0
+          b.loop_left[cur.to_usize] = st.count
+        end
+        if b.loop_left[cur.to_usize] > 0
+          b.loop_left[cur.to_usize] -= 1
+          b.current = target
+          b.entered = 0
+        else
+          b.loop_left[cur.to_usize] = -1
+          osm_beat_next(b)
+        end
+      end
+    else
+      osm_beat_next(b)
+    end
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Update, owner release and stats
+# ---------------------------------------------------------------------------
+
+# Advances cues, then beats, then flushes the relay queue. Returns the number
+# of queued events dispatched, or an error. Re-entrant calls are rejected.
+@[nogc]
+def osm_relay_hub_update(hub_opt: Ptr[OsmRelayHub]?, dt: F32) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  if hub.in_update != 0 return osm_relay_e_busy end
+  if !osm_relay_f32_finite(dt) or dt < 0.0.to_f32 return osm_relay_e_arg end
+  hub.in_update = 1
+  hub.tick += 1
+  raw = dt.to_f64
+  scaled = raw * hub.time_scale.to_f64
+  c: U32 = 0
+  while c < osm_cue_max_cues
+    hub.cues[c.to_usize].fresh = 0
+    c += 1
+  end
+  b: U32 = 0
+  while b < osm_beat_max_beats
+    hub.beats[b.to_usize].fresh = 0
+    b += 1
+  end
+  c = 0
+  while c < osm_cue_max_cues
+    cp = &hub.cues[c.to_usize]
+    if cp.used != 0 and cp.fresh == 0 and cp.paused == 0
+      step = scaled
+      if cp.ignore_scale != 0 step = raw end
+      osm_cue_advance(hub, c, step)
+    end
+    c += 1
+  end
+  b = 0
+  while b < osm_beat_max_beats
+    bp = &hub.beats[b.to_usize]
+    if bp.used != 0 and bp.fresh == 0 and bp.state == osm_beat_state_running
+      step = scaled
+      if bp.ignore_scale != 0 step = raw end
+      osm_beat_advance(hub, b, step)
+    end
+    b += 1
+  end
+  flushed = osm_relay_flush(hub)
+  hub.in_update = 0
+  flushed
+end
+
+# Removes every listener, cue and beat tagged with owner (non-zero).
+# Returns the total count removed.
+@[nogc]
+def osm_relay_hub_release_owner(hub_opt: Ptr[OsmRelayHub]?, owner: U64) -> I32
+  if hub_opt == nil return osm_relay_e_null end
+  if owner == 0 return osm_relay_e_arg end
+  a = osm_relay_unlisten_owner(hub_opt, owner)
+  c = osm_cue_cancel_owner(hub_opt, owner)
+  b = osm_beat_release_owner(hub_opt, owner)
+  a + c + b
+end
+
+@[nogc]
+def osm_relay_hub_stats(hub_opt: Ptr[OsmRelayHub]?, out_opt: Ptr[OsmRelayStats]?) -> I32
+  if hub_opt == nil or out_opt == nil return osm_relay_e_null end
+  hub: Ptr[OsmRelayHub] = hub_opt
+  out: Ptr[OsmRelayStats] = out_opt
+  s = hub.stats
+  s.tick = hub.tick
+  s.relay_count = hub.relay_count
+  live: U32 = 0
+  i: U32 = 0
+  while i < osm_relay_max_listeners
+    if hub.listeners[i.to_usize].state == osm_relay_slot_live live += 1 end
+    i += 1
+  end
+  s.listener_count = live
+  s.queue_length = hub.queue_count
+  cues: U32 = 0
+  c: U32 = 0
+  while c < osm_cue_max_cues
+    if hub.cues[c.to_usize].used != 0 cues += 1 end
+    c += 1
+  end
+  s.cue_count = cues
+  beats: U32 = 0
+  running: U32 = 0
+  b: U32 = 0
+  while b < osm_beat_max_beats
+    bp = &hub.beats[b.to_usize]
+    if bp.used != 0
+      beats += 1
+      if bp.state == osm_beat_state_running running += 1 end
+    end
+    b += 1
+  end
+  s.beat_count = beats
+  s.beat_running = running
+  out.* = s
+  osm_relay_ok
+end

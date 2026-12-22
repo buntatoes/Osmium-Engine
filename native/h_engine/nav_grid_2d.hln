@@ -1,0 +1,1763 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Path Grid routing for 2D cell maps in @[nogc] H.
+#
+# A Path Grid (OsmGridMap) is a row-major cell map of up to 256 x 256 cells.
+# Each cell stores a traversal cost (1..254, 255 = blocked) and a layer bit
+# set; an agent may enter a cell when the cost is not 255 and the cell layer
+# bits intersect the agent mask.
+#
+# Routes (OsmGridRoute) are computed by best-first search over integer step
+# costs: an orthogonal step costs 100 units and a diagonal step 141 units,
+# each multiplied by the cost of the entered cell. Three step modes exist:
+#   0 = 4-way,
+#   1 = 8-way strict (a diagonal step needs both orthogonal side cells open),
+#   2 = 8-way loose (a diagonal step needs at least one side cell open).
+# Under every mode two cells are connected exactly when they are connected
+# by orthogonal steps, so connectivity regions use 4-way flood fill.
+#
+# Search uses a binary min-heap keyed by (f, h, cell index) for fully
+# deterministic tie-breaking, plus generation stamps so the scratch arrays
+# never need clearing between queries. Uniform-cost strict 8-way queries use
+# jump-point search; every other query uses A*.
+#
+# Drift Fields (OsmGridDrift) hold a multi-source Dijkstra integration field
+# plus one steering direction per cell; agents sample a blended unit vector
+# at any world position.
+#
+# No function here allocates; every buffer is caller-owned.
+
+extern "C" def grid_sqrtf(x: F32) -> F32 = "sqrtf"
+
+const grid_max_dim: U32 = 256
+const grid_max_cells: U32 = 65536
+const grid_cost_blocked: U8 = 255
+const grid_none: U32 = 0xFFFFFFFF
+const grid_unit_orth: U32 = 100
+const grid_unit_diag: U32 = 141
+
+const grid_mode_4: U8 = 0
+const grid_mode_8_strict: U8 = 1
+const grid_mode_8_loose: U8 = 2
+
+const grid_algo_auto: U8 = 0
+const grid_algo_astar: U8 = 1
+const grid_algo_jump: U8 = 2
+
+const grid_status_ok: I32 = 0
+const grid_status_partial: I32 = 1
+const grid_status_nearest: I32 = 2
+
+const grid_err_null: I32 = -1
+const grid_err_range: I32 = -2
+const grid_err_start_blocked: I32 = -3
+const grid_err_goal_blocked: I32 = -4
+const grid_err_no_path: I32 = -5
+const grid_err_param: I32 = -6
+const grid_err_capacity: I32 = -7
+const grid_err_stale: I32 = -8
+
+const grid_dir_goal: U8 = 254
+const grid_dir_none: U8 = 255
+
+# Integer cell coordinate.
+@[repr(C)]
+struct OsmGridCoord
+  x: I32
+  y: I32
+end
+static_assert(sizeof[OsmGridCoord]() == 8, "OsmGridCoord must be 8 bytes")
+
+# World-space 2D point or direction.
+@[repr(C)]
+struct OsmGridPoint
+  x: F32
+  y: F32
+end
+static_assert(sizeof[OsmGridPoint]() == 8, "OsmGridPoint must be 8 bytes")
+
+# Packed route cell.
+@[repr(C)]
+struct OsmGridStep
+  x: U16
+  y: U16
+end
+static_assert(sizeof[OsmGridStep]() == 4, "OsmGridStep must be 4 bytes")
+
+# Path Grid storage. Cells are row-major: index = y * width + x.
+# The stats_* and region_* fields are caches keyed to `version`.
+@[repr(C)]
+struct OsmGridMap
+  width: U32
+  height: U32
+  cell_size: F32
+  origin_x: F32
+  origin_y: F32
+  version: U32
+  stats_version: U32
+  stats_min: U32
+  stats_max: U32
+  region_version: U32
+  region_count: U32
+  region_mask: U8
+  stats_valid: U8
+  region_valid: U8
+  pad0: U8
+  cost: StaticArray[U8, 65536]
+  layers: StaticArray[U8, 65536]
+  region: StaticArray[U16, 65536]
+end
+static_assert(sizeof[OsmGridMap]() == 262192, "OsmGridMap must be 262192 bytes")
+
+# Route request. node_budget = 0 means unlimited expansions.
+@[repr(C)]
+struct OsmGridQuery
+  start_x: I32
+  start_y: I32
+  goal_x: I32
+  goal_y: I32
+  node_budget: U32
+  mode: U8
+  algo: U8
+  agent_mask: U8
+  allow_nearest: U8
+end
+static_assert(sizeof[OsmGridQuery]() == 24, "OsmGridQuery must be 24 bytes")
+
+# Computed route. `steps` holds every cell from start to end (inclusive)
+# until osm_grid_route_smooth compacts it into line-of-sight waypoints.
+@[repr(C)]
+struct OsmGridRoute
+  status: I32
+  count: U32
+  total_cost: U32
+  grid_version: U32
+  expanded: U32
+  goal_x: I32
+  goal_y: I32
+  mode: U8
+  agent_mask: U8
+  smoothed: U8
+  algo_used: U8
+  steps: StaticArray[OsmGridStep, 65536]
+end
+static_assert(sizeof[OsmGridRoute]() == 262176, "OsmGridRoute must be 262176 bytes")
+
+# Reusable search scratch. A node's g/key/tie/parent entries are valid only
+# when seen[i] == generation; closed[i] == generation marks a settled node.
+@[repr(C)]
+struct OsmGridScratch
+  generation: U32
+  heap_size: U32
+  expanded: U32
+  pad0: U32
+  g: StaticArray[U32, 65536]
+  key: StaticArray[U32, 65536]
+  tie: StaticArray[U32, 65536]
+  parent: StaticArray[U32, 65536]
+  seen: StaticArray[U32, 65536]
+  closed: StaticArray[U32, 65536]
+  heap_pos: StaticArray[U32, 65536]
+  heap: StaticArray[U32, 65536]
+end
+static_assert(sizeof[OsmGridScratch]() == 2097168, "OsmGridScratch must be 2097168 bytes")
+
+# Drift Field: cost-to-goal per cell (0xFFFFFFFF = unreachable) and a
+# steering direction code per cell (0..7, 254 = goal, 255 = unreachable).
+@[repr(C)]
+struct OsmGridDrift
+  width: U32
+  height: U32
+  grid_version: U32
+  reachable: U32
+  goal_count: U32
+  mode: U8
+  agent_mask: U8
+  built: U8
+  pad0: U8
+  cost: StaticArray[U32, 65536]
+  dir: StaticArray[U8, 65536]
+end
+static_assert(sizeof[OsmGridDrift]() == 327704, "OsmGridDrift must be 327704 bytes")
+
+# ---------------------------------------------------------------------------
+# Public constant getters
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_grid_max_dim() -> U32
+  grid_max_dim
+end
+
+@[nogc]
+def osm_grid_max_cells() -> U32
+  grid_max_cells
+end
+
+@[nogc]
+def osm_grid_cost_blocked() -> U8
+  grid_cost_blocked
+end
+
+@[nogc]
+def osm_grid_unreachable() -> U32
+  grid_none
+end
+
+@[nogc]
+def osm_grid_unit_orth() -> U32
+  grid_unit_orth
+end
+
+@[nogc]
+def osm_grid_unit_diag() -> U32
+  grid_unit_diag
+end
+
+@[nogc]
+def osm_grid_mode_4way() -> U8
+  grid_mode_4
+end
+
+@[nogc]
+def osm_grid_mode_8way_strict() -> U8
+  grid_mode_8_strict
+end
+
+@[nogc]
+def osm_grid_mode_8way_loose() -> U8
+  grid_mode_8_loose
+end
+
+@[nogc]
+def osm_grid_algo_auto() -> U8
+  grid_algo_auto
+end
+
+@[nogc]
+def osm_grid_algo_astar() -> U8
+  grid_algo_astar
+end
+
+@[nogc]
+def osm_grid_algo_jump() -> U8
+  grid_algo_jump
+end
+
+@[nogc]
+def osm_grid_status_ok() -> I32
+  grid_status_ok
+end
+
+@[nogc]
+def osm_grid_status_partial() -> I32
+  grid_status_partial
+end
+
+@[nogc]
+def osm_grid_status_nearest() -> I32
+  grid_status_nearest
+end
+
+@[nogc]
+def osm_grid_err_null() -> I32
+  grid_err_null
+end
+
+@[nogc]
+def osm_grid_err_range() -> I32
+  grid_err_range
+end
+
+@[nogc]
+def osm_grid_err_start_blocked() -> I32
+  grid_err_start_blocked
+end
+
+@[nogc]
+def osm_grid_err_goal_blocked() -> I32
+  grid_err_goal_blocked
+end
+
+@[nogc]
+def osm_grid_err_no_path() -> I32
+  grid_err_no_path
+end
+
+@[nogc]
+def osm_grid_err_param() -> I32
+  grid_err_param
+end
+
+@[nogc]
+def osm_grid_err_capacity() -> I32
+  grid_err_capacity
+end
+
+@[nogc]
+def osm_grid_err_stale() -> I32
+  grid_err_stale
+end
+
+@[nogc]
+def osm_grid_dir_goal() -> U8
+  grid_dir_goal
+end
+
+@[nogc]
+def osm_grid_dir_none() -> U8
+  grid_dir_none
+end
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def grid_is_finite(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+@[nogc]
+priv def grid_abs_i32(v: I32) -> I32
+  if v < 0 return -v end
+  v
+end
+
+@[nogc]
+priv def grid_sign_i32(v: I32) -> I32
+  if v > 0 return 1 end
+  if v < 0 return -1 end
+  0
+end
+
+# Floor for finite values clamped to a range far outside any grid.
+@[nogc]
+priv def grid_floor_i32(v_in: F32) -> I32
+  v = v_in
+  if v > 1000000.0.to_f32 v = 1000000.0.to_f32 end
+  if v < -1000000.0.to_f32 v = -1000000.0.to_f32 end
+  t = v.to_i32
+  if v < t.to_f32 t -= 1 end
+  t
+end
+
+# Direction table: 0 E(+1,0), 1 S(0,+1), 2 W(-1,0), 3 N(0,-1),
+# 4 (+1,+1), 5 (-1,+1), 6 (-1,-1), 7 (+1,-1).
+@[nogc]
+priv def grid_dir_dx(d: U32) -> I32
+  if d == 0 or d == 4 or d == 7 return 1 end
+  if d == 2 or d == 5 or d == 6 return -1 end
+  0
+end
+
+@[nogc]
+priv def grid_dir_dy(d: U32) -> I32
+  if d == 1 or d == 4 or d == 5 return 1 end
+  if d == 3 or d == 6 or d == 7 return -1 end
+  0
+end
+
+@[nogc]
+priv def grid_dir_base(d: U32) -> U32
+  if d < 4 return grid_unit_orth end
+  grid_unit_diag
+end
+
+@[nogc]
+priv def grid_dir_count(mode: U8) -> U32
+  if mode == grid_mode_4 return 4 end
+  8
+end
+
+@[nogc]
+priv def grid_in_bounds(g: Ptr[OsmGridMap], x: I32, y: I32) -> Bool
+  x >= 0 and y >= 0 and x < g.width.to_i32 and y < g.height.to_i32
+end
+
+@[nogc]
+priv def grid_index(g: Ptr[OsmGridMap], x: I32, y: I32) -> U32
+  y.to_u32 * g.width + x.to_u32
+end
+
+@[nogc]
+priv def grid_open(g: Ptr[OsmGridMap], x: I32, y: I32, mask: U8) -> Bool
+  if x < 0 or y < 0 or x >= g.width.to_i32 or y >= g.height.to_i32 return false end
+  i = (y.to_u32 * g.width + x.to_u32).to_usize
+  if g.cost[i] == grid_cost_blocked return false end
+  (g.layers[i] & mask) != 0
+end
+
+# True when an agent at (x, y) may take step direction d (target must be open).
+@[nogc]
+priv def grid_step_ok(g: Ptr[OsmGridMap], x: I32, y: I32, d: U32, mode: U8, mask: U8) -> Bool
+  dx = grid_dir_dx(d)
+  dy = grid_dir_dy(d)
+  if !grid_open(g, x + dx, y + dy, mask) return false end
+  if d < 4 return true end
+  if mode == grid_mode_4 return false end
+  side_a = grid_open(g, x + dx, y, mask)
+  side_b = grid_open(g, x, y + dy, mask)
+  if mode == grid_mode_8_strict return side_a and side_b end
+  side_a or side_b
+end
+
+@[nogc]
+priv def grid_bump_version(g: Ptr[OsmGridMap]) -> Void
+  if g.version >= 0xFFFFFFFE
+    g.version = 1
+  else
+    g.version = g.version + 1
+  end
+end
+
+# Refreshes the cached min/max cost over non-blocked cells.
+@[nogc]
+priv def grid_refresh_stats(g: Ptr[OsmGridMap]) -> Void
+  if g.stats_valid != 0 and g.stats_version == g.version return end
+  n = g.width * g.height
+  lo: U32 = 255
+  hi: U32 = 0
+  i: U32 = 0
+  while i < n
+    c = g.cost[i.to_usize].to_u32
+    if c != 255
+      if c < lo lo = c end
+      if c > hi hi = c end
+    end
+    i += 1
+  end
+  if hi == 0
+    lo = 1
+    hi = 1
+  end
+  g.stats_min = lo
+  g.stats_max = hi
+  g.stats_version = g.version
+  g.stats_valid = 1
+end
+
+# Admissible, consistent distance estimate scaled by the cheapest cell cost.
+@[nogc]
+priv def grid_heuristic(ax: I32, ay: I32, bx: I32, by: I32, mode: U8, min_cost: U32) -> U32
+  dx = grid_abs_i32(ax - bx).to_u32
+  dy = grid_abs_i32(ay - by).to_u32
+  if mode == grid_mode_4
+    return (dx + dy) * grid_unit_orth * min_cost
+  end
+  hi = dx
+  lo = dy
+  if dy > dx
+    hi = dy
+    lo = dx
+  end
+  (hi * grid_unit_orth + lo * (grid_unit_diag - grid_unit_orth)) * min_cost
+end
+
+# ---------------------------------------------------------------------------
+# Scratch and binary heap
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def grid_scratch_begin(s: Ptr[OsmGridScratch]) -> Void
+  if s.generation >= 0xFFFFFFFE
+    i: U32 = 0
+    while i < grid_max_cells
+      s.seen[i.to_usize] = 0
+      s.closed[i.to_usize] = 0
+      i += 1
+    end
+    s.generation = 1
+  else
+    s.generation = s.generation + 1
+  end
+  s.heap_size = 0
+  s.expanded = 0
+end
+
+@[nogc]
+priv def grid_heap_less(s: Ptr[OsmGridScratch], a: U32, b: U32) -> Bool
+  ka = s.key[a.to_usize]
+  kb = s.key[b.to_usize]
+  if ka != kb return ka < kb end
+  ta = s.tie[a.to_usize]
+  tb = s.tie[b.to_usize]
+  if ta != tb return ta < tb end
+  a < b
+end
+
+@[nogc]
+priv def grid_heap_sift_up(s: Ptr[OsmGridScratch], pos_in: U32) -> Void
+  pos = pos_in
+  cell = s.heap[pos.to_usize]
+  while pos > 0
+    up = (pos - 1) >> 1
+    up_cell = s.heap[up.to_usize]
+    if !grid_heap_less(s, cell, up_cell) break end
+    s.heap[pos.to_usize] = up_cell
+    s.heap_pos[up_cell.to_usize] = pos
+    pos = up
+  end
+  s.heap[pos.to_usize] = cell
+  s.heap_pos[cell.to_usize] = pos
+end
+
+@[nogc]
+priv def grid_heap_sift_down(s: Ptr[OsmGridScratch], pos_in: U32) -> Void
+  pos = pos_in
+  n = s.heap_size
+  cell = s.heap[pos.to_usize]
+  while true
+    left = pos * 2 + 1
+    if left >= n break end
+    child = left
+    right = left + 1
+    if right < n
+      if grid_heap_less(s, s.heap[right.to_usize], s.heap[left.to_usize]) child = right end
+    end
+    child_cell = s.heap[child.to_usize]
+    if !grid_heap_less(s, child_cell, cell) break end
+    s.heap[pos.to_usize] = child_cell
+    s.heap_pos[child_cell.to_usize] = pos
+    pos = child
+  end
+  s.heap[pos.to_usize] = cell
+  s.heap_pos[cell.to_usize] = pos
+end
+
+@[nogc]
+priv def grid_heap_push(s: Ptr[OsmGridScratch], cell: U32) -> Void
+  pos = s.heap_size
+  s.heap[pos.to_usize] = cell
+  s.heap_pos[cell.to_usize] = pos
+  s.heap_size = pos + 1
+  grid_heap_sift_up(s, pos)
+end
+
+@[nogc]
+priv def grid_heap_pop(s: Ptr[OsmGridScratch]) -> U32
+  top = s.heap[0]
+  s.heap_size = s.heap_size - 1
+  if s.heap_size > 0
+    last = s.heap[s.heap_size.to_usize]
+    s.heap[0] = last
+    s.heap_pos[last.to_usize] = 0
+    grid_heap_sift_down(s, 0)
+  end
+  top
+end
+
+# Opens or improves node `to`; settled nodes are never reopened.
+@[nogc]
+priv def grid_relax(s: Ptr[OsmGridScratch], from: U32, to: U32, ng: U32, h: U32) -> Void
+  tu = to.to_usize
+  gen = s.generation
+  if s.closed[tu] == gen return end
+  if s.seen[tu] != gen
+    s.seen[tu] = gen
+    s.g[tu] = ng
+    s.tie[tu] = h
+    s.key[tu] = ng + h
+    s.parent[tu] = from
+    grid_heap_push(s, to)
+    return
+  end
+  if ng < s.g[tu]
+    s.g[tu] = ng
+    s.key[tu] = ng + s.tie[tu]
+    s.parent[tu] = from
+    grid_heap_sift_up(s, s.heap_pos[tu])
+  end
+end
+
+@[nogc]
+priv def grid_seed(s: Ptr[OsmGridScratch], cell: U32, h: U32) -> Void
+  cu = cell.to_usize
+  s.seen[cu] = s.generation
+  s.g[cu] = 0
+  s.tie[cu] = h
+  s.key[cu] = h
+  s.parent[cu] = grid_none
+  grid_heap_push(s, cell)
+end
+
+# ---------------------------------------------------------------------------
+# Grid construction and cell editing
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_grid_init(grid_opt: Ptr[OsmGridMap]?, width: U32, height: U32, cell_size: F32, origin_x: F32, origin_y: F32) -> I32
+  if grid_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  if width == 0 or height == 0 or width > grid_max_dim or height > grid_max_dim return grid_err_param end
+  if !grid_is_finite(cell_size) or cell_size <= 0.0.to_f32 return grid_err_param end
+  if !grid_is_finite(origin_x) or !grid_is_finite(origin_y) return grid_err_param end
+  g.width = width
+  g.height = height
+  g.cell_size = cell_size
+  g.origin_x = origin_x
+  g.origin_y = origin_y
+  g.version = 1
+  g.stats_version = 0
+  g.stats_min = 1
+  g.stats_max = 1
+  g.stats_valid = 0
+  g.region_version = 0
+  g.region_count = 0
+  g.region_mask = 0
+  g.region_valid = 0
+  g.pad0 = 0
+  i: U32 = 0
+  while i < grid_max_cells
+    iu = i.to_usize
+    g.cost[iu] = 1
+    g.layers[iu] = 0xFF
+    g.region[iu] = 0
+    i += 1
+  end
+  grid_status_ok
+end
+
+@[nogc]
+def osm_grid_scratch_init(scratch_opt: Ptr[OsmGridScratch]?) -> I32
+  if scratch_opt == nil return grid_err_null end
+  s: Ptr[OsmGridScratch] = scratch_opt
+  s.generation = 0
+  s.heap_size = 0
+  s.expanded = 0
+  s.pad0 = 0
+  i: U32 = 0
+  while i < grid_max_cells
+    s.seen[i.to_usize] = 0
+    s.closed[i.to_usize] = 0
+    i += 1
+  end
+  grid_status_ok
+end
+
+@[nogc]
+def osm_grid_version(grid_opt: Ptr[OsmGridMap]?) -> U32
+  if grid_opt == nil return 0 end
+  g: Ptr[OsmGridMap] = grid_opt
+  g.version
+end
+
+@[nogc]
+def osm_grid_in_bounds(grid_opt: Ptr[OsmGridMap]?, x: I32, y: I32) -> Bool
+  if grid_opt == nil return false end
+  g: Ptr[OsmGridMap] = grid_opt
+  grid_in_bounds(g, x, y)
+end
+
+@[nogc]
+def osm_grid_walkable(grid_opt: Ptr[OsmGridMap]?, x: I32, y: I32, agent_mask: U8) -> Bool
+  if grid_opt == nil return false end
+  g: Ptr[OsmGridMap] = grid_opt
+  grid_open(g, x, y, agent_mask)
+end
+
+# Sets a cell cost; 0 is stored as 1 and 255 blocks the cell.
+@[nogc]
+def osm_grid_set_cost(grid_opt: Ptr[OsmGridMap]?, x: I32, y: I32, cost: U8) -> I32
+  if grid_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  if !grid_in_bounds(g, x, y) return grid_err_range end
+  c = cost
+  if c == 0 c = 1 end
+  i = grid_index(g, x, y).to_usize
+  if g.cost[i] != c
+    g.cost[i] = c
+    grid_bump_version(g)
+  end
+  grid_status_ok
+end
+
+# Returns the cell cost (1..255) or a negative error.
+@[nogc]
+def osm_grid_cost_at(grid_opt: Ptr[OsmGridMap]?, x: I32, y: I32) -> I32
+  if grid_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  if !grid_in_bounds(g, x, y) return grid_err_range end
+  g.cost[grid_index(g, x, y).to_usize].to_i32
+end
+
+# Blocking stores cost 255; unblocking a blocked cell restores cost 1.
+@[nogc]
+def osm_grid_set_blocked(grid_opt: Ptr[OsmGridMap]?, x: I32, y: I32, blocked: Bool) -> I32
+  if grid_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  if !grid_in_bounds(g, x, y) return grid_err_range end
+  i = grid_index(g, x, y).to_usize
+  if blocked
+    if g.cost[i] != grid_cost_blocked
+      g.cost[i] = grid_cost_blocked
+      grid_bump_version(g)
+    end
+  else
+    if g.cost[i] == grid_cost_blocked
+      g.cost[i] = 1
+      grid_bump_version(g)
+    end
+  end
+  grid_status_ok
+end
+
+@[nogc]
+def osm_grid_set_layers(grid_opt: Ptr[OsmGridMap]?, x: I32, y: I32, layers: U8) -> I32
+  if grid_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  if !grid_in_bounds(g, x, y) return grid_err_range end
+  i = grid_index(g, x, y).to_usize
+  if g.layers[i] != layers
+    g.layers[i] = layers
+    grid_bump_version(g)
+  end
+  grid_status_ok
+end
+
+@[nogc]
+def osm_grid_layers_at(grid_opt: Ptr[OsmGridMap]?, x: I32, y: I32) -> I32
+  if grid_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  if !grid_in_bounds(g, x, y) return grid_err_range end
+  g.layers[grid_index(g, x, y).to_usize].to_i32
+end
+
+# Writes `cost` into the rectangle [x, x + w) x [y, y + h), clipped to the
+# grid. Returns the number of cells covered by the clipped rectangle.
+@[nogc]
+def osm_grid_fill_rect(grid_opt: Ptr[OsmGridMap]?, x: I32, y: I32, w: I32, h: I32, cost: U8) -> I32
+  if grid_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  if w <= 0 or h <= 0 return 0 end
+  c = cost
+  if c == 0 c = 1 end
+  x0 = x.to_i64
+  y0 = y.to_i64
+  x1 = x0 + w.to_i64
+  y1 = y0 + h.to_i64
+  if x0 < 0 x0 = 0 end
+  if y0 < 0 y0 = 0 end
+  if x1 > g.width.to_i64 x1 = g.width.to_i64 end
+  if y1 > g.height.to_i64 y1 = g.height.to_i64 end
+  if x0 >= x1 or y0 >= y1 return 0 end
+  changed = false
+  cy = y0
+  while cy < y1
+    cx = x0
+    while cx < x1
+      i = (cy.to_u32 * g.width + cx.to_u32).to_usize
+      if g.cost[i] != c
+        g.cost[i] = c
+        changed = true
+      end
+      cx += 1
+    end
+    cy += 1
+  end
+  if changed grid_bump_version(g) end
+  ((x1 - x0) * (y1 - y0)).to_i32
+end
+
+@[nogc]
+def osm_grid_block_rect(grid_opt: Ptr[OsmGridMap]?, x: I32, y: I32, w: I32, h: I32) -> I32
+  osm_grid_fill_rect(grid_opt, x, y, w, h, grid_cost_blocked)
+end
+
+# ---------------------------------------------------------------------------
+# World-space conversion
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_grid_cell_center(grid_opt: Ptr[OsmGridMap]?, x: I32, y: I32, out_opt: Ptr[OsmGridPoint]?) -> I32
+  if grid_opt == nil or out_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  out: Ptr[OsmGridPoint] = out_opt
+  out.x = g.origin_x + (x.to_f32 + 0.5.to_f32) * g.cell_size
+  out.y = g.origin_y + (y.to_f32 + 0.5.to_f32) * g.cell_size
+  if !grid_in_bounds(g, x, y) return grid_err_range end
+  grid_status_ok
+end
+
+# Writes the cell containing a world point; returns grid_err_range (with the
+# unclamped cell still written) when the point lies outside the grid.
+@[nogc]
+def osm_grid_world_to_cell(grid_opt: Ptr[OsmGridMap]?, wx: F32, wy: F32, out_opt: Ptr[OsmGridCoord]?) -> I32
+  if grid_opt == nil or out_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  out: Ptr[OsmGridCoord] = out_opt
+  out.x = -1
+  out.y = -1
+  if !grid_is_finite(wx) or !grid_is_finite(wy) return grid_err_param end
+  if !grid_is_finite(g.cell_size) or g.cell_size <= 0.0.to_f32 return grid_err_param end
+  out.x = grid_floor_i32((wx - g.origin_x) / g.cell_size)
+  out.y = grid_floor_i32((wy - g.origin_y) / g.cell_size)
+  if !grid_in_bounds(g, out.x, out.y) return grid_err_range end
+  grid_status_ok
+end
+
+# ---------------------------------------------------------------------------
+# Connectivity regions
+# ---------------------------------------------------------------------------
+
+# Labels every cell open for `agent_mask` with a 4-connected region id
+# (1..N); blocked cells get 0. Uses the scratch heap array as a BFS queue.
+@[nogc]
+def osm_grid_build_regions(grid_opt: Ptr[OsmGridMap]?, scratch_opt: Ptr[OsmGridScratch]?, agent_mask: U8) -> I32
+  if grid_opt == nil or scratch_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  s: Ptr[OsmGridScratch] = scratch_opt
+  if g.width == 0 or g.height == 0 or g.width > grid_max_dim or g.height > grid_max_dim return grid_err_param end
+  w = g.width
+  n = g.width * g.height
+  i: U32 = 0
+  while i < n
+    g.region[i.to_usize] = 0
+    i += 1
+  end
+  next_id: U32 = 0
+  i = 0
+  while i < n
+    x = (i % w).to_i32
+    y = (i / w).to_i32
+    if g.region[i.to_usize] == 0 and grid_open(g, x, y, agent_mask)
+      next_id += 1
+      id16 = next_id.to_u16
+      g.region[i.to_usize] = id16
+      head: U32 = 0
+      tail: U32 = 1
+      s.heap[0] = i
+      while head < tail
+        c = s.heap[head.to_usize]
+        head += 1
+        cx = (c % w).to_i32
+        cy = (c / w).to_i32
+        d: U32 = 0
+        while d < 4
+          nx = cx + grid_dir_dx(d)
+          ny = cy + grid_dir_dy(d)
+          if grid_open(g, nx, ny, agent_mask)
+            ni = grid_index(g, nx, ny)
+            if g.region[ni.to_usize] == 0
+              g.region[ni.to_usize] = id16
+              s.heap[tail.to_usize] = ni
+              tail += 1
+            end
+          end
+          d += 1
+        end
+      end
+    end
+    i += 1
+  end
+  s.heap_size = 0
+  g.region_count = next_id
+  g.region_mask = agent_mask
+  g.region_version = g.version
+  g.region_valid = 1
+  next_id.to_i32
+end
+
+@[nogc]
+priv def grid_regions_current(g: Ptr[OsmGridMap], mask: U8) -> Bool
+  g.region_valid != 0 and g.region_version == g.version and g.region_mask == mask
+end
+
+# Region id at a cell (0 = blocked), grid_err_stale when the labels predate
+# the current grid version.
+@[nogc]
+def osm_grid_region_at(grid_opt: Ptr[OsmGridMap]?, x: I32, y: I32) -> I32
+  if grid_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  if !grid_in_bounds(g, x, y) return grid_err_range end
+  if g.region_valid == 0 or g.region_version != g.version return grid_err_stale end
+  g.region[grid_index(g, x, y).to_usize].to_i32
+end
+
+# 1 when both cells share a region, 0 when not (or either is blocked).
+@[nogc]
+def osm_grid_same_region(grid_opt: Ptr[OsmGridMap]?, ax: I32, ay: I32, bx: I32, by: I32) -> I32
+  ra = osm_grid_region_at(grid_opt, ax, ay)
+  if ra < 0 return ra end
+  rb = osm_grid_region_at(grid_opt, bx, by)
+  if rb < 0 return rb end
+  if ra == 0 or rb == 0 return 0 end
+  if ra == rb return 1 end
+  0
+end
+
+# ---------------------------------------------------------------------------
+# Route emission
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def grid_route_clear(route: Ptr[OsmGridRoute]) -> Void
+  route.status = grid_err_no_path
+  route.count = 0
+  route.total_cost = 0
+  route.grid_version = 0
+  route.expanded = 0
+  route.goal_x = 0
+  route.goal_y = 0
+  route.mode = 0
+  route.agent_mask = 0
+  route.smoothed = 0
+  route.algo_used = 0
+end
+
+# Writes the parent chain ending at `end_cell` where consecutive nodes are
+# neighbors (A* output).
+@[nogc]
+priv def grid_emit_cells(g: Ptr[OsmGridMap], s: Ptr[OsmGridScratch], end_cell: U32, route: Ptr[OsmGridRoute]) -> I32
+  n: U32 = 0
+  cur = end_cell
+  while cur != grid_none
+    n += 1
+    if n > grid_max_cells return grid_err_capacity end
+    cur = s.parent[cur.to_usize]
+  end
+  w = g.width
+  i = n
+  cur = end_cell
+  while cur != grid_none
+    i -= 1
+    route.steps[i.to_usize] = OsmGridStep { x: (cur % w).to_u16, y: (cur / w).to_u16 }
+    cur = s.parent[cur.to_usize]
+  end
+  route.count = n
+  route.total_cost = s.g[end_cell.to_usize]
+  grid_status_ok
+end
+
+# Writes a jump-point parent chain, filling the straight or diagonal cell
+# runs between consecutive jump points.
+@[nogc]
+priv def grid_emit_jumps(g: Ptr[OsmGridMap], s: Ptr[OsmGridScratch], end_cell: U32, route: Ptr[OsmGridRoute]) -> I32
+  w = g.width
+  n: U32 = 1
+  cur = end_cell
+  guard: U32 = 0
+  while s.parent[cur.to_usize] != grid_none
+    p = s.parent[cur.to_usize]
+    dx = grid_abs_i32((cur % w).to_i32 - (p % w).to_i32).to_u32
+    dy = grid_abs_i32((cur / w).to_i32 - (p / w).to_i32).to_u32
+    if dx > dy
+      n += dx
+    else
+      n += dy
+    end
+    if n > grid_max_cells return grid_err_capacity end
+    guard += 1
+    if guard > grid_max_cells return grid_err_capacity end
+    cur = p
+  end
+  i = n
+  cur = end_cell
+  while true
+    p = s.parent[cur.to_usize]
+    cx = (cur % w).to_i32
+    cy = (cur / w).to_i32
+    if p == grid_none
+      i -= 1
+      route.steps[i.to_usize] = OsmGridStep { x: cx.to_u16, y: cy.to_u16 }
+      break
+    end
+    px = (p % w).to_i32
+    py = (p / w).to_i32
+    sx = grid_sign_i32(px - cx)
+    sy = grid_sign_i32(py - cy)
+    len = grid_abs_i32(px - cx)
+    if grid_abs_i32(py - cy) > len len = grid_abs_i32(py - cy) end
+    k: I32 = 0
+    while k < len
+      i -= 1
+      route.steps[i.to_usize] = OsmGridStep { x: (cx + sx * k).to_u16, y: (cy + sy * k).to_u16 }
+      k += 1
+    end
+    cur = p
+  end
+  route.count = n
+  route.total_cost = s.g[end_cell.to_usize]
+  grid_status_ok
+end
+
+# ---------------------------------------------------------------------------
+# A* search
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def grid_astar(g: Ptr[OsmGridMap], s: Ptr[OsmGridScratch], q: Ptr[OsmGridQuery], route: Ptr[OsmGridRoute]) -> I32
+  w = g.width
+  mode = q.mode
+  mask = q.agent_mask
+  budget = q.node_budget
+  min_cost = g.stats_min
+  gx = q.goal_x
+  gy = q.goal_y
+  start = grid_index(g, q.start_x, q.start_y)
+  goal = grid_index(g, gx, gy)
+  dirs = grid_dir_count(mode)
+
+  grid_scratch_begin(s)
+  grid_seed(s, start, grid_heuristic(q.start_x, q.start_y, gx, gy, mode, min_cost))
+  best = start
+  best_h = s.tie[start.to_usize]
+  best_g: U32 = 0
+  reached = false
+  budget_hit = false
+
+  while s.heap_size > 0
+    cur = grid_heap_pop(s)
+    cu = cur.to_usize
+    if cur == goal
+      s.closed[cu] = s.generation
+      reached = true
+      break
+    end
+    if budget != 0 and s.expanded >= budget
+      budget_hit = true
+      break
+    end
+    s.closed[cu] = s.generation
+    s.expanded += 1
+    ch = s.tie[cu]
+    cg = s.g[cu]
+    if ch < best_h or (ch == best_h and cg < best_g)
+      best = cur
+      best_h = ch
+      best_g = cg
+    end
+    cx = (cur % w).to_i32
+    cy = (cur / w).to_i32
+    d: U32 = 0
+    while d < dirs
+      if grid_step_ok(g, cx, cy, d, mode, mask)
+        nx = cx + grid_dir_dx(d)
+        ny = cy + grid_dir_dy(d)
+        ni = grid_index(g, nx, ny)
+        if s.closed[ni.to_usize] != s.generation
+          ng = cg + grid_dir_base(d) * g.cost[ni.to_usize].to_u32
+          h = grid_heuristic(nx, ny, gx, gy, mode, min_cost)
+          grid_relax(s, cur, ni, ng, h)
+        end
+      end
+      d += 1
+    end
+  end
+
+  route.expanded = s.expanded
+  route.algo_used = grid_algo_astar
+  if reached
+    st = grid_emit_cells(g, s, goal, route)
+    if st < 0 return st end
+    return grid_status_ok
+  end
+  if budget_hit
+    st = grid_emit_cells(g, s, best, route)
+    if st < 0 return st end
+    return grid_status_partial
+  end
+  if q.allow_nearest != 0
+    st = grid_emit_cells(g, s, best, route)
+    if st < 0 return st end
+    return grid_status_nearest
+  end
+  route.count = 0
+  grid_err_no_path
+end
+
+# ---------------------------------------------------------------------------
+# Jump-point search (uniform cost, strict 8-way)
+# ---------------------------------------------------------------------------
+
+# Strict 8-way move test without a precomputed direction code.
+@[nogc]
+priv def grid_move_ok(g: Ptr[OsmGridMap], x: I32, y: I32, dx: I32, dy: I32, mask: U8) -> Bool
+  if !grid_open(g, x + dx, y + dy, mask) return false end
+  if dx != 0 and dy != 0
+    return grid_open(g, x + dx, y, mask) and grid_open(g, x, y + dy, mask)
+  end
+  true
+end
+
+# Scans a straight line from (x0, y0). A cell is a jump point when it is the
+# goal or when a side cell is open while the side cell one step behind it is
+# blocked (that side cell can then only be entered through this cell).
+@[nogc]
+priv def grid_jump_line(g: Ptr[OsmGridMap], x0: I32, y0: I32, dx: I32, dy: I32, gx: I32, gy: I32, mask: U8) -> U32
+  x = x0
+  y = y0
+  while true
+    if !grid_open(g, x + dx, y + dy, mask) return grid_none end
+    x += dx
+    y += dy
+    if x == gx and y == gy return grid_index(g, x, y) end
+    if dx != 0
+      if grid_open(g, x, y + 1, mask) and !grid_open(g, x - dx, y + 1, mask) return grid_index(g, x, y) end
+      if grid_open(g, x, y - 1, mask) and !grid_open(g, x - dx, y - 1, mask) return grid_index(g, x, y) end
+    else
+      if grid_open(g, x + 1, y, mask) and !grid_open(g, x + 1, y - dy, mask) return grid_index(g, x, y) end
+      if grid_open(g, x - 1, y, mask) and !grid_open(g, x - 1, y - dy, mask) return grid_index(g, x, y) end
+    end
+  end
+  grid_none
+end
+
+# Scans a diagonal from (x0, y0). A diagonal cell is a jump point when it is
+# the goal or when either straight component scan from it finds a jump point.
+@[nogc]
+priv def grid_jump_diag(g: Ptr[OsmGridMap], x0: I32, y0: I32, dx: I32, dy: I32, gx: I32, gy: I32, mask: U8) -> U32
+  x = x0
+  y = y0
+  while true
+    if !grid_move_ok(g, x, y, dx, dy, mask) return grid_none end
+    x += dx
+    y += dy
+    if x == gx and y == gy return grid_index(g, x, y) end
+    if grid_jump_line(g, x, y, dx, 0, gx, gy, mask) != grid_none return grid_index(g, x, y) end
+    if grid_jump_line(g, x, y, 0, dy, gx, gy, mask) != grid_none return grid_index(g, x, y) end
+  end
+  grid_none
+end
+
+@[nogc]
+priv def grid_jump_try(g: Ptr[OsmGridMap], s: Ptr[OsmGridScratch], cur: U32, cx: I32, cy: I32, dx: I32, dy: I32, q: Ptr[OsmGridQuery], unit_cost: U32) -> Void
+  mask = q.agent_mask
+  if !grid_move_ok(g, cx, cy, dx, dy, mask) return end
+  jp = grid_none
+  if dx != 0 and dy != 0
+    jp = grid_jump_diag(g, cx, cy, dx, dy, q.goal_x, q.goal_y, mask)
+  else
+    jp = grid_jump_line(g, cx, cy, dx, dy, q.goal_x, q.goal_y, mask)
+  end
+  if jp == grid_none return end
+  if s.closed[jp.to_usize] == s.generation return end
+  w = g.width
+  jx = (jp % w).to_i32
+  jy = (jp / w).to_i32
+  seg = grid_heuristic(cx, cy, jx, jy, grid_mode_8_strict, unit_cost)
+  ng = s.g[cur.to_usize] + seg
+  h = grid_heuristic(jx, jy, q.goal_x, q.goal_y, grid_mode_8_strict, unit_cost)
+  grid_relax(s, cur, jp, ng, h)
+end
+
+@[nogc]
+priv def grid_jump_search(g: Ptr[OsmGridMap], s: Ptr[OsmGridScratch], q: Ptr[OsmGridQuery], route: Ptr[OsmGridRoute]) -> I32
+  w = g.width
+  mask = q.agent_mask
+  budget = q.node_budget
+  unit_cost = g.stats_min
+  gx = q.goal_x
+  gy = q.goal_y
+  start = grid_index(g, q.start_x, q.start_y)
+  goal = grid_index(g, gx, gy)
+
+  grid_scratch_begin(s)
+  grid_seed(s, start, grid_heuristic(q.start_x, q.start_y, gx, gy, grid_mode_8_strict, unit_cost))
+  best = start
+  best_h = s.tie[start.to_usize]
+  best_g: U32 = 0
+  reached = false
+  budget_hit = false
+
+  while s.heap_size > 0
+    cur = grid_heap_pop(s)
+    cu = cur.to_usize
+    if cur == goal
+      s.closed[cu] = s.generation
+      reached = true
+      break
+    end
+    if budget != 0 and s.expanded >= budget
+      budget_hit = true
+      break
+    end
+    s.closed[cu] = s.generation
+    s.expanded += 1
+    ch = s.tie[cu]
+    cg = s.g[cu]
+    if ch < best_h or (ch == best_h and cg < best_g)
+      best = cur
+      best_h = ch
+      best_g = cg
+    end
+    cx = (cur % w).to_i32
+    cy = (cur / w).to_i32
+    p = s.parent[cu]
+    if p == grid_none
+      d: U32 = 0
+      while d < 8
+        grid_jump_try(g, s, cur, cx, cy, grid_dir_dx(d), grid_dir_dy(d), q, unit_cost)
+        d += 1
+      end
+    else
+      ddx = grid_sign_i32(cx - (p % w).to_i32)
+      ddy = grid_sign_i32(cy - (p / w).to_i32)
+      if ddx != 0 and ddy != 0
+        grid_jump_try(g, s, cur, cx, cy, ddx, 0, q, unit_cost)
+        grid_jump_try(g, s, cur, cx, cy, 0, ddy, q, unit_cost)
+        grid_jump_try(g, s, cur, cx, cy, ddx, ddy, q, unit_cost)
+      elsif ddx != 0
+        grid_jump_try(g, s, cur, cx, cy, ddx, 0, q, unit_cost)
+        if grid_open(g, cx, cy + 1, mask) and !grid_open(g, cx - ddx, cy + 1, mask)
+          grid_jump_try(g, s, cur, cx, cy, 0, 1, q, unit_cost)
+          grid_jump_try(g, s, cur, cx, cy, ddx, 1, q, unit_cost)
+        end
+        if grid_open(g, cx, cy - 1, mask) and !grid_open(g, cx - ddx, cy - 1, mask)
+          grid_jump_try(g, s, cur, cx, cy, 0, -1, q, unit_cost)
+          grid_jump_try(g, s, cur, cx, cy, ddx, -1, q, unit_cost)
+        end
+      else
+        grid_jump_try(g, s, cur, cx, cy, 0, ddy, q, unit_cost)
+        if grid_open(g, cx + 1, cy, mask) and !grid_open(g, cx + 1, cy - ddy, mask)
+          grid_jump_try(g, s, cur, cx, cy, 1, 0, q, unit_cost)
+          grid_jump_try(g, s, cur, cx, cy, 1, ddy, q, unit_cost)
+        end
+        if grid_open(g, cx - 1, cy, mask) and !grid_open(g, cx - 1, cy - ddy, mask)
+          grid_jump_try(g, s, cur, cx, cy, -1, 0, q, unit_cost)
+          grid_jump_try(g, s, cur, cx, cy, -1, ddy, q, unit_cost)
+        end
+      end
+    end
+  end
+
+  route.expanded = s.expanded
+  route.algo_used = grid_algo_jump
+  if reached
+    st = grid_emit_jumps(g, s, goal, route)
+    if st < 0 return st end
+    return grid_status_ok
+  end
+  if budget_hit
+    st = grid_emit_jumps(g, s, best, route)
+    if st < 0 return st end
+    return grid_status_partial
+  end
+  route.count = 0
+  grid_err_no_path
+end
+
+# ---------------------------------------------------------------------------
+# Route queries
+# ---------------------------------------------------------------------------
+
+# Fills a query with defaults: strict 8-way, automatic algorithm choice,
+# all layers, unlimited budget, no nearest-cell fallback.
+@[nogc]
+def osm_grid_query_init(query_opt: Ptr[OsmGridQuery]?, start_x: I32, start_y: I32, goal_x: I32, goal_y: I32) -> I32
+  if query_opt == nil return grid_err_null end
+  q: Ptr[OsmGridQuery] = query_opt
+  q.start_x = start_x
+  q.start_y = start_y
+  q.goal_x = goal_x
+  q.goal_y = goal_y
+  q.node_budget = 0
+  q.mode = grid_mode_8_strict
+  q.algo = grid_algo_auto
+  q.agent_mask = 0xFF
+  q.allow_nearest = 0
+  grid_status_ok
+end
+
+# Computes a route. Returns grid_status_ok (goal reached), grid_status_partial
+# (node budget exhausted; route ends at the explored cell closest to the
+# goal), grid_status_nearest (goal blocked or unreachable with allow_nearest
+# set; route ends at the closest reachable cell), or a negative error.
+@[nogc]
+def osm_grid_find_route(grid_opt: Ptr[OsmGridMap]?, scratch_opt: Ptr[OsmGridScratch]?, query_opt: Ptr[OsmGridQuery]?, route_opt: Ptr[OsmGridRoute]?) -> I32
+  if route_opt == nil return grid_err_null end
+  route: Ptr[OsmGridRoute] = route_opt
+  grid_route_clear(route)
+  if grid_opt == nil or scratch_opt == nil or query_opt == nil
+    route.status = grid_err_null
+    return grid_err_null
+  end
+  g: Ptr[OsmGridMap] = grid_opt
+  s: Ptr[OsmGridScratch] = scratch_opt
+  q: Ptr[OsmGridQuery] = query_opt
+  route.grid_version = g.version
+  route.goal_x = q.goal_x
+  route.goal_y = q.goal_y
+  route.mode = q.mode
+  route.agent_mask = q.agent_mask
+  if g.width == 0 or g.height == 0 or g.width > grid_max_dim or g.height > grid_max_dim or q.mode > grid_mode_8_loose or q.algo > grid_algo_jump or q.agent_mask == 0
+    route.status = grid_err_param
+    return grid_err_param
+  end
+  if !grid_in_bounds(g, q.start_x, q.start_y) or !grid_in_bounds(g, q.goal_x, q.goal_y)
+    route.status = grid_err_range
+    return grid_err_range
+  end
+  mask = q.agent_mask
+  if !grid_open(g, q.start_x, q.start_y, mask)
+    route.status = grid_err_start_blocked
+    return grid_err_start_blocked
+  end
+  goal_open = grid_open(g, q.goal_x, q.goal_y, mask)
+  if !goal_open and q.allow_nearest == 0
+    route.status = grid_err_goal_blocked
+    return grid_err_goal_blocked
+  end
+  if goal_open and q.start_x == q.goal_x and q.start_y == q.goal_y
+    route.steps[0] = OsmGridStep { x: q.start_x.to_u16, y: q.start_y.to_u16 }
+    route.count = 1
+    route.algo_used = grid_algo_astar
+    route.status = grid_status_ok
+    return grid_status_ok
+  end
+  if goal_open and q.allow_nearest == 0 and grid_regions_current(g, mask)
+    ra = g.region[grid_index(g, q.start_x, q.start_y).to_usize]
+    rb = g.region[grid_index(g, q.goal_x, q.goal_y).to_usize]
+    if ra != rb
+      route.status = grid_err_no_path
+      return grid_err_no_path
+    end
+  end
+  grid_refresh_stats(g)
+  use_jump = q.algo != grid_algo_astar and q.mode == grid_mode_8_strict and g.stats_min == g.stats_max and goal_open
+  st = grid_err_no_path
+  if use_jump
+    st = grid_jump_search(g, s, q, route)
+    if st == grid_err_no_path and q.allow_nearest != 0
+      st = grid_astar(g, s, q, route)
+    end
+  else
+    st = grid_astar(g, s, q, route)
+  end
+  route.status = st
+  st
+end
+
+# ---------------------------------------------------------------------------
+# Line of sight, smoothing, validity
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def grid_los_cell_ok(g: Ptr[OsmGridMap], x: I32, y: I32, mask: U8, max_cost: U32) -> Bool
+  if !grid_open(g, x, y, mask) return false end
+  g.cost[grid_index(g, x, y).to_usize].to_u32 <= max_cost
+end
+
+# Supercover traversal of the segment between two cell centers: every cell
+# the segment touches must be open with cost <= max_cost. When the segment
+# passes exactly through a cell corner both cells sharing that corner must
+# pass, so a visible segment never squeezes between diagonal obstacles.
+@[nogc]
+priv def grid_line_ok(g: Ptr[OsmGridMap], ax: I32, ay: I32, bx: I32, by: I32, mask: U8, max_cost: U32) -> Bool
+  x = ax
+  y = ay
+  if !grid_los_cell_ok(g, x, y, mask, max_cost) return false end
+  nx = grid_abs_i32(bx - ax).to_i64
+  ny = grid_abs_i32(by - ay).to_i64
+  sx = grid_sign_i32(bx - ax)
+  sy = grid_sign_i32(by - ay)
+  ix: I64 = 0
+  iy: I64 = 0
+  while ix < nx or iy < ny
+    lhs = (1 + 2 * ix) * ny
+    rhs = (1 + 2 * iy) * nx
+    if lhs == rhs
+      if !grid_los_cell_ok(g, x + sx, y, mask, max_cost) return false end
+      if !grid_los_cell_ok(g, x, y + sy, mask, max_cost) return false end
+      x += sx
+      y += sy
+      ix += 1
+      iy += 1
+    elsif lhs < rhs
+      x += sx
+      ix += 1
+    else
+      y += sy
+      iy += 1
+    end
+    if !grid_los_cell_ok(g, x, y, mask, max_cost) return false end
+  end
+  true
+end
+
+# True when the straight segment between two cell centers stays on open cells.
+@[nogc]
+def osm_grid_line_clear(grid_opt: Ptr[OsmGridMap]?, ax: I32, ay: I32, bx: I32, by: I32, agent_mask: U8) -> Bool
+  if grid_opt == nil return false end
+  g: Ptr[OsmGridMap] = grid_opt
+  if !grid_in_bounds(g, ax, ay) or !grid_in_bounds(g, bx, by) return false end
+  grid_line_ok(g, ax, ay, bx, by, agent_mask, 254)
+end
+
+@[nogc]
+priv def grid_step_cost(g: Ptr[OsmGridMap], st: OsmGridStep) -> U32
+  g.cost[(st.y.to_u32 * g.width + st.x.to_u32).to_usize].to_u32
+end
+
+# Greedy line-of-sight compaction of a full cell route. From each anchor the
+# route is followed while the direct segment to the probe cell stays open and
+# never crosses a cell costlier than the most expensive cell on the skipped
+# stretch; the last visible cell becomes the next waypoint. Returns the new
+# waypoint count. total_cost keeps the cost of the original cell route.
+@[nogc]
+def osm_grid_route_smooth(grid_opt: Ptr[OsmGridMap]?, route_opt: Ptr[OsmGridRoute]?) -> I32
+  if grid_opt == nil or route_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  route: Ptr[OsmGridRoute] = route_opt
+  if route.status < 0 or route.count == 0 return grid_err_param end
+  if route.smoothed != 0 return route.count.to_i32 end
+  n = route.count
+  mask = route.agent_mask
+  i: U32 = 0
+  while i < n
+    st = route.steps[i.to_usize]
+    if !grid_in_bounds(g, st.x.to_i32, st.y.to_i32) return grid_err_range end
+    i += 1
+  end
+  if n <= 2
+    route.smoothed = 1
+    return n.to_i32
+  end
+  anchor = route.steps[0]
+  anchor_i: U32 = 0
+  out: U32 = 1
+  span_max = grid_step_cost(g, anchor)
+  c1 = grid_step_cost(g, route.steps[1])
+  if c1 > span_max span_max = c1 end
+  k: U32 = 2
+  while k < n
+    probe = route.steps[k.to_usize]
+    pc = grid_step_cost(g, probe)
+    probe_max = span_max
+    if pc > probe_max probe_max = pc end
+    if grid_line_ok(g, anchor.x.to_i32, anchor.y.to_i32, probe.x.to_i32, probe.y.to_i32, mask, probe_max)
+      span_max = probe_max
+      k += 1
+    else
+      anchor_i = k - 1
+      anchor = route.steps[anchor_i.to_usize]
+      route.steps[out.to_usize] = anchor
+      out += 1
+      span_max = grid_step_cost(g, anchor)
+      if pc > span_max span_max = pc end
+      k += 1
+    end
+  end
+  route.steps[out.to_usize] = route.steps[(n - 1).to_usize]
+  out += 1
+  route.count = out
+  route.smoothed = 1
+  out.to_i32
+end
+
+# 1 when the route is still usable on the current grid, 0 when an edit broke
+# it. Unchanged grid versions return 1 without inspecting cells; otherwise
+# every step (or smoothed segment) is re-verified and, on success, the
+# route's grid_version is refreshed so the next check is O(1).
+@[nogc]
+def osm_grid_route_valid(grid_opt: Ptr[OsmGridMap]?, route_opt: Ptr[OsmGridRoute]?) -> I32
+  if grid_opt == nil or route_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  route: Ptr[OsmGridRoute] = route_opt
+  if route.status < 0 or route.count == 0 return 0 end
+  if route.grid_version == g.version return 1 end
+  n = route.count
+  mask = route.agent_mask
+  prev = route.steps[0]
+  if !grid_open(g, prev.x.to_i32, prev.y.to_i32, mask) return 0 end
+  i: U32 = 1
+  while i < n
+    cur = route.steps[i.to_usize]
+    px = prev.x.to_i32
+    py = prev.y.to_i32
+    cx = cur.x.to_i32
+    cy = cur.y.to_i32
+    if route.smoothed != 0
+      if !grid_in_bounds(g, cx, cy) return 0 end
+      if !grid_line_ok(g, px, py, cx, cy, mask, 254) return 0 end
+    else
+      ddx = cx - px
+      ddy = cy - py
+      if grid_abs_i32(ddx) > 1 or grid_abs_i32(ddy) > 1 or (ddx == 0 and ddy == 0) return 0 end
+      d: U32 = 0
+      found = false
+      while d < 8
+        if grid_dir_dx(d) == ddx and grid_dir_dy(d) == ddy
+          found = true
+          break
+        end
+        d += 1
+      end
+      if !found return 0 end
+      if !grid_step_ok(g, px, py, d, route.mode, mask) return 0 end
+    end
+    prev = cur
+    i += 1
+  end
+  route.grid_version = g.version
+  1
+end
+
+# Writes world-space cell centers for every route step. Returns the count
+# written, or grid_err_capacity when `capacity` is too small.
+@[nogc]
+def osm_grid_route_to_world(grid_opt: Ptr[OsmGridMap]?, route_opt: Ptr[OsmGridRoute]?, out_opt: Ptr[OsmGridPoint]?, capacity: U32) -> I32
+  if grid_opt == nil or route_opt == nil or out_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  route: Ptr[OsmGridRoute] = route_opt
+  out: Ptr[OsmGridPoint] = out_opt
+  if route.count > capacity return grid_err_capacity end
+  i: U32 = 0
+  while i < route.count
+    st = route.steps[i.to_usize]
+    out[i.to_usize] = OsmGridPoint {
+      x: g.origin_x + (st.x.to_f32 + 0.5.to_f32) * g.cell_size,
+      y: g.origin_y + (st.y.to_f32 + 0.5.to_f32) * g.cell_size
+    }
+    i += 1
+  end
+  route.count.to_i32
+end
+
+# ---------------------------------------------------------------------------
+# Drift fields
+# ---------------------------------------------------------------------------
+
+# Builds a Drift Field toward every open goal cell at once. Integration cost
+# of a cell is the cheapest route cost from that cell to any goal (entering a
+# cell costs step units times its cost). Each reachable non-goal cell then
+# stores the neighbor direction that minimises neighbor cost plus step cost,
+# which always strictly decreases the integration cost. Returns the number of
+# reachable cells, or grid_err_no_path when no goal cell is open.
+@[nogc]
+def osm_grid_drift_build(grid_opt: Ptr[OsmGridMap]?, scratch_opt: Ptr[OsmGridScratch]?, field_opt: Ptr[OsmGridDrift]?, goals_opt: Ptr[OsmGridCoord]?, goal_count: U32, mode: U8, agent_mask: U8) -> I32
+  if grid_opt == nil or scratch_opt == nil or field_opt == nil or goals_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  s: Ptr[OsmGridScratch] = scratch_opt
+  f: Ptr[OsmGridDrift] = field_opt
+  goals: Ptr[OsmGridCoord] = goals_opt
+  if g.width == 0 or g.height == 0 or g.width > grid_max_dim or g.height > grid_max_dim return grid_err_param end
+  if goal_count == 0 or goal_count > grid_max_cells or mode > grid_mode_8_loose or agent_mask == 0 return grid_err_param end
+  w = g.width
+  n = g.width * g.height
+  f.width = g.width
+  f.height = g.height
+  f.grid_version = g.version
+  f.reachable = 0
+  f.goal_count = 0
+  f.mode = mode
+  f.agent_mask = agent_mask
+  f.built = 1
+  f.pad0 = 0
+  i: U32 = 0
+  while i < n
+    f.cost[i.to_usize] = grid_none
+    f.dir[i.to_usize] = grid_dir_none
+    i += 1
+  end
+
+  grid_scratch_begin(s)
+  gi: U32 = 0
+  while gi < goal_count
+    gc = goals[gi.to_usize]
+    if grid_open(g, gc.x, gc.y, agent_mask)
+      cell = grid_index(g, gc.x, gc.y)
+      if s.seen[cell.to_usize] != s.generation
+        grid_seed(s, cell, 0)
+        f.goal_count = f.goal_count + 1
+      end
+    end
+    gi += 1
+  end
+  if s.heap_size == 0 return grid_err_no_path end
+
+  dirs = grid_dir_count(mode)
+  while s.heap_size > 0
+    v = grid_heap_pop(s)
+    vu = v.to_usize
+    s.closed[vu] = s.generation
+    s.expanded += 1
+    vx = (v % w).to_i32
+    vy = (v / w).to_i32
+    enter = g.cost[vu].to_u32
+    vg = s.g[vu]
+    d: U32 = 0
+    while d < dirs
+      if grid_step_ok(g, vx, vy, d, mode, agent_mask)
+        ui = grid_index(g, vx + grid_dir_dx(d), vy + grid_dir_dy(d))
+        grid_relax(s, v, ui, vg + grid_dir_base(d) * enter, 0)
+      end
+      d += 1
+    end
+  end
+
+  reach: U32 = 0
+  i = 0
+  while i < n
+    iu = i.to_usize
+    if s.closed[iu] == s.generation
+      f.cost[iu] = s.g[iu]
+      reach += 1
+    end
+    i += 1
+  end
+  i = 0
+  while i < n
+    iu = i.to_usize
+    c = f.cost[iu]
+    if c == 0
+      f.dir[iu] = grid_dir_goal
+    elsif c != grid_none
+      x = (i % w).to_i32
+      y = (i / w).to_i32
+      best_d: U32 = 255
+      best_c = grid_none
+      d: U32 = 0
+      while d < dirs
+        if grid_step_ok(g, x, y, d, mode, agent_mask)
+          vi = grid_index(g, x + grid_dir_dx(d), y + grid_dir_dy(d)).to_usize
+          vc = f.cost[vi]
+          if vc != grid_none
+            cand = vc + grid_dir_base(d) * g.cost[vi].to_u32
+            if cand < best_c
+              best_c = cand
+              best_d = d
+            end
+          end
+        end
+        d += 1
+      end
+      f.dir[iu] = best_d.to_u8
+    end
+    i += 1
+  end
+  f.reachable = reach
+  reach.to_i32
+end
+
+# True when the field was built against the grid's current version.
+@[nogc]
+def osm_grid_drift_current(grid_opt: Ptr[OsmGridMap]?, field_opt: Ptr[OsmGridDrift]?) -> Bool
+  if grid_opt == nil or field_opt == nil return false end
+  g: Ptr[OsmGridMap] = grid_opt
+  f: Ptr[OsmGridDrift] = field_opt
+  f.built != 0 and f.grid_version == g.version and f.width == g.width and f.height == g.height
+end
+
+# Integration cost at a cell (osm_grid_unreachable() when unreachable or out
+# of range).
+@[nogc]
+def osm_grid_drift_cost_at(field_opt: Ptr[OsmGridDrift]?, x: I32, y: I32) -> U32
+  if field_opt == nil return grid_none end
+  f: Ptr[OsmGridDrift] = field_opt
+  if f.built == 0 return grid_none end
+  if x < 0 or y < 0 or x >= f.width.to_i32 or y >= f.height.to_i32 return grid_none end
+  f.cost[(y.to_u32 * f.width + x.to_u32).to_usize]
+end
+
+# Direction code at a cell: 0..7, osm_grid_dir_goal(), osm_grid_dir_none(),
+# or a negative error.
+@[nogc]
+def osm_grid_drift_dir_at(field_opt: Ptr[OsmGridDrift]?, x: I32, y: I32) -> I32
+  if field_opt == nil return grid_err_null end
+  f: Ptr[OsmGridDrift] = field_opt
+  if f.built == 0 return grid_err_stale end
+  if x < 0 or y < 0 or x >= f.width.to_i32 or y >= f.height.to_i32 return grid_err_range end
+  f.dir[(y.to_u32 * f.width + x.to_u32).to_usize].to_i32
+end
+
+# Unit vector for a direction code (zero vector for goal/none codes).
+@[nogc]
+def osm_grid_dir_vector(code: I32) -> OsmGridPoint
+  if code < 0 or code > 7 return OsmGridPoint { x: 0.0.to_f32, y: 0.0.to_f32 } end
+  d = code.to_u32
+  dx = grid_dir_dx(d).to_f32
+  dy = grid_dir_dy(d).to_f32
+  if d >= 4
+    k = 0.70710678.to_f32
+    return OsmGridPoint { x: dx * k, y: dy * k }
+  end
+  OsmGridPoint { x: dx, y: dy }
+end
+
+# Samples a steering direction at a world position by bilinearly blending
+# the direction vectors of the four nearest cell centers. Unreachable cells
+# contribute nothing; goal cells contribute the unit vector toward their
+# center. Returns 0 with a unit vector, 1 when the position lies inside a
+# goal cell (zero vector), or a negative error (grid_err_no_path when no
+# direction is available).
+@[nogc]
+def osm_grid_drift_sample(grid_opt: Ptr[OsmGridMap]?, field_opt: Ptr[OsmGridDrift]?, wx: F32, wy: F32, out_opt: Ptr[OsmGridPoint]?) -> I32
+  if grid_opt == nil or field_opt == nil or out_opt == nil return grid_err_null end
+  g: Ptr[OsmGridMap] = grid_opt
+  f: Ptr[OsmGridDrift] = field_opt
+  out: Ptr[OsmGridPoint] = out_opt
+  out.x = 0.0.to_f32
+  out.y = 0.0.to_f32
+  if f.built == 0 or f.width != g.width or f.height != g.height return grid_err_stale end
+  if !grid_is_finite(wx) or !grid_is_finite(wy) return grid_err_param end
+  if !grid_is_finite(g.cell_size) or g.cell_size <= 0.0.to_f32 return grid_err_param end
+  inv = 1.0.to_f32 / g.cell_size
+  fx = (wx - g.origin_x) * inv
+  fy = (wy - g.origin_y) * inv
+  cx = grid_floor_i32(fx)
+  cy = grid_floor_i32(fy)
+  if !grid_in_bounds(g, cx, cy) return grid_err_range end
+  own = f.dir[grid_index(g, cx, cy).to_usize]
+  if own == grid_dir_goal return 1 end
+
+  bx = fx - 0.5.to_f32
+  by = fy - 0.5.to_f32
+  x0 = grid_floor_i32(bx)
+  y0 = grid_floor_i32(by)
+  tx = bx - x0.to_f32
+  ty = by - y0.to_f32
+  vx = 0.0.to_f32
+  vy = 0.0.to_f32
+  corner: U32 = 0
+  while corner < 4
+    ox: I32 = 0
+    oy: I32 = 0
+    wgt = 0.0.to_f32
+    if corner == 0
+      wgt = (1.0.to_f32 - tx) * (1.0.to_f32 - ty)
+    elsif corner == 1
+      ox = 1
+      wgt = tx * (1.0.to_f32 - ty)
+    elsif corner == 2
+      oy = 1
+      wgt = (1.0.to_f32 - tx) * ty
+    else
+      ox = 1
+      oy = 1
+      wgt = tx * ty
+    end
+    nx = x0 + ox
+    ny = y0 + oy
+    if wgt > 0.0.to_f32 and grid_in_bounds(g, nx, ny)
+      code = f.dir[grid_index(g, nx, ny).to_usize]
+      if code < 8
+        dv = osm_grid_dir_vector(code.to_i32)
+        vx += dv.x * wgt
+        vy += dv.y * wgt
+      elsif code == grid_dir_goal
+        gx = (nx.to_f32 + 0.5.to_f32) - fx
+        gy = (ny.to_f32 + 0.5.to_f32) - fy
+        gl = grid_sqrtf(gx * gx + gy * gy)
+        if gl > 0.000001.to_f32
+          vx += (gx / gl) * wgt
+          vy += (gy / gl) * wgt
+        end
+      end
+    end
+    corner += 1
+  end
+  len = grid_sqrtf(vx * vx + vy * vy)
+  if !grid_is_finite(len) or len < 0.0001.to_f32
+    if own < 8
+      dv = osm_grid_dir_vector(own.to_i32)
+      out.x = dv.x
+      out.y = dv.y
+      return grid_status_ok
+    end
+    return grid_err_no_path
+  end
+  out.x = vx / len
+  out.y = vy / len
+  grid_status_ok
+end

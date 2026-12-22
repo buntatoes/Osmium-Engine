@@ -1,0 +1,1294 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit tests for native/h_engine/motion_reels.hln: easing endpoints and shape,
+# Hermite and Bezier time-curve math, key ordering and sampling for every lane
+# kind and interpolation, mark crossing in all playback modes (including
+# reverse play, loop wrap, bounce, and very large time steps), deck
+# crossfades, rotation blending, additive layers, capacity limits, invalid
+# input handling, non-finite sanitizing, and deterministic evaluation.
+
+import "std/test" as t
+import "math_3d"
+import "motion_reels"
+
+extern "C" def mrt_calloc(n: Usize, sz: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def mrt_free(p: Ptr[U8]?) -> Void = "free"
+
+struct MrtMarkLog
+  count: U32
+  reel_ids: StaticArray[U32, 1024]
+  ids: StaticArray[U32, 1024]
+  times: StaticArray[F32, 1024]
+end
+
+@[nogc]
+def mrt_on_mark(user: Ptr[Void]?, reel_id: U32, mark_id: U32, time: F32) -> Void
+  if user == nil return end
+  log = bitcast[Ptr[MrtMarkLog]](user)
+  if log.count < 1024
+    log.reel_ids[log.count.to_usize] = reel_id
+    log.ids[log.count.to_usize] = mark_id
+    log.times[log.count.to_usize] = time
+  end
+  log.count = log.count + 1
+end
+
+def mrt_cb() -> Ptr[Void]?
+  bitcast[Ptr[Void]?](&mrt_on_mark)
+end
+
+def new_log() -> Ptr[MrtMarkLog]
+  raw = mrt_calloc(1, sizeof[MrtMarkLog]())
+  bitcast[Ptr[MrtMarkLog]](raw)
+end
+
+def log_user(log: Ptr[MrtMarkLog]) -> Ptr[Void]?
+  bitcast[Ptr[Void]?](log)
+end
+
+def free_log(log: Ptr[MrtMarkLog]) -> Void
+  mrt_free(bitcast[Ptr[U8]?](log))
+end
+
+def new_lib() -> Ptr[OsmReelLibrary]
+  raw = mrt_calloc(1, sizeof[OsmReelLibrary]())
+  lib = bitcast[Ptr[OsmReelLibrary]](raw)
+  _ = osm_reel_library_init(lib)
+  lib
+end
+
+def free_lib(lib: Ptr[OsmReelLibrary]) -> Void
+  mrt_free(bitcast[Ptr[U8]?](lib))
+end
+
+def new_reel(id: U32) -> Ptr[OsmReel]
+  raw = mrt_calloc(1, sizeof[OsmReel]())
+  r = bitcast[Ptr[OsmReel]](raw)
+  _ = osm_reel_init(r, id)
+  r
+end
+
+def free_reel(r: Ptr[OsmReel]) -> Void
+  mrt_free(bitcast[Ptr[U8]?](r))
+end
+
+def new_deck() -> Ptr[OsmReelDeck]
+  raw = mrt_calloc(1, sizeof[OsmReelDeck]())
+  d = bitcast[Ptr[OsmReelDeck]](raw)
+  _ = osm_reel_deck_init(d)
+  d
+end
+
+def free_deck(d: Ptr[OsmReelDeck]) -> Void
+  mrt_free(bitcast[Ptr[U8]?](d))
+end
+
+def new_out() -> Ptr[OsmReelOutput]
+  raw = mrt_calloc(1, sizeof[OsmReelOutput]())
+  o = bitcast[Ptr[OsmReelOutput]](raw)
+  _ = osm_reel_output_init(o)
+  o
+end
+
+def free_out(o: Ptr[OsmReelOutput]) -> Void
+  mrt_free(bitcast[Ptr[U8]?](o))
+end
+
+def f(x: F64) -> F32
+  x.to_f32
+end
+
+def is_finite(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+def abs_f(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+def near(a: F32, b: F32, eps: F32) -> Bool
+  is_finite(a) and is_finite(b) and abs_f(a - b) <= eps
+end
+
+def nan_f() -> F32
+  z = 0.0.to_f32
+  z / z
+end
+
+def inf_f() -> F32
+  z = 0.0.to_f32
+  1.0.to_f32 / z
+end
+
+def q_axis(ax: F32, ay: F32, az: F32, rad: F32) -> OsmiumQuat
+  axis = OsmiumVec3 { x: ax, y: ay, z: az }
+  out = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  osmium_h_quat_from_axis_angle(&axis, rad, &out)
+  out
+end
+
+def q_len(q: OsmiumQuat) -> F32
+  osm_sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+end
+
+# Angle between two orientations, independent of quaternion sign.
+def q_angle(a: OsmiumQuat, b: OsmiumQuat) -> F32
+  d = abs_f(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w)
+  if d > 1.0.to_f32 d = 1.0.to_f32 end
+  2.0.to_f32 * osm_acosf(d)
+end
+
+def val_f32(x: F32) -> OsmReelValue
+  v = OsmReelValue.zero()
+  v.v[0] = x
+  v
+end
+
+# Reel of length 1 with one linear F32 lane keyed 0 -> 1 on target 0.
+def make_unit_reel(lib: Ptr[OsmReelLibrary]) -> I32
+  id = osm_reel_create(lib)
+  r = osm_reel_get(lib, id)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), osm_reel_interp_linear())
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(1.0), f(1.0))
+  id
+end
+
+# ---------------------------------------------------------------------------
+# Layout and constants
+# ---------------------------------------------------------------------------
+
+def test_layout_sizes_and_capacities() -> Void
+  t.assert(sizeof[OsmReelValue]() == 16, "value is 16 bytes")
+  t.assert(sizeof[OsmReelKey]() == 72, "key is 72 bytes")
+  t.assert(sizeof[OsmReelLane]() == 4624, "lane is 4624 bytes")
+  t.assert(sizeof[OsmReelMark]() == 8, "mark is 8 bytes")
+  t.assert(sizeof[OsmReel]() == 74264, "reel is 74264 bytes")
+  t.assert(sizeof[OsmReelPlayhead]() == 32, "playhead is 32 bytes")
+  t.assert(sizeof[OsmReelLayer]() == 60, "layer is 60 bytes")
+  t.assert(sizeof[OsmReelDeck]() == 2952, "deck is 2952 bytes")
+  t.assert(sizeof[OsmReelOutput]() == 3080, "output is 3080 bytes")
+  t.assert(osm_reel_max_reels() == 64, "64 reels")
+  t.assert(osm_reel_max_lanes() == 16, "16 lanes")
+  t.assert(osm_reel_max_keys() == 64, "64 keys")
+  t.assert(osm_reel_max_marks() == 32, "32 marks")
+  t.assert(osm_reel_max_layers() == 4, "4 layers")
+  t.assert(osm_reel_max_targets() == 128, "128 targets")
+  t.assert(osm_reel_ease_id(10, 0) == 0, "family out of range")
+  t.assert(osm_reel_ease_id(0, 3) == 0, "variant out of range")
+  t.assert(osm_reel_ease_id(9, 2) == 31, "last ease id")
+end
+
+# ---------------------------------------------------------------------------
+# Easing
+# ---------------------------------------------------------------------------
+
+def test_ease_endpoints_exact() -> Void
+  id: U32 = 0
+  while id < osm_reel_ease_count()
+    t.assert(osm_reel_ease(id, f(0.0)) == f(0.0), "ease(0) == 0")
+    t.assert(osm_reel_ease(id, f(1.0)) == f(1.0), "ease(1) == 1")
+    t.assert(osm_reel_ease(id, f(-3.0)) == f(0.0), "ease clamps below")
+    t.assert(osm_reel_ease(id, f(7.0)) == f(1.0), "ease clamps above")
+    i = 1
+    while i < 100
+      v = osm_reel_ease(id, f(i.to_f64 / 100.0))
+      t.assert(is_finite(v), "ease is finite inside")
+      i += 1
+    end
+    id += 1
+  end
+end
+
+def test_ease_monotonic_families() -> Void
+  fam: U32 = 0
+  while fam <= osm_reel_ease_family_circ()
+    var: U32 = 0
+    while var < 3
+      id = osm_reel_ease_id(fam, var)
+      prev = osm_reel_ease(id, f(0.0))
+      i = 1
+      ok = true
+      while i <= 400
+        cur = osm_reel_ease(id, f(i.to_f64 / 400.0))
+        if cur < prev - f(0.000001) ok = false end
+        if cur < f(-0.000001) or cur > f(1.000001) ok = false end
+        prev = cur
+        i += 1
+      end
+      t.assert(ok, "monotonic family stays non-decreasing inside [0, 1]")
+      var += 1
+    end
+    fam += 1
+  end
+end
+
+def test_ease_known_values_and_shapes() -> Void
+  quad_in = osm_reel_ease_id(osm_reel_ease_family_quad(), osm_reel_ease_variant_in())
+  quad_out = osm_reel_ease_id(osm_reel_ease_family_quad(), osm_reel_ease_variant_out())
+  t.assert(near(osm_reel_ease(quad_in, f(0.5)), f(0.25), f(0.000001)), "quad in at 0.5")
+  t.assert(near(osm_reel_ease(quad_out, f(0.5)), f(0.75), f(0.000001)), "quad out at 0.5")
+  cubic_in = osm_reel_ease_id(osm_reel_ease_family_cubic(), 0)
+  t.assert(near(osm_reel_ease(cubic_in, f(0.5)), f(0.125), f(0.000001)), "cubic in at 0.5")
+  quint_in = osm_reel_ease_id(osm_reel_ease_family_quint(), 0)
+  t.assert(near(osm_reel_ease(quint_in, f(0.5)), f(0.03125), f(0.000001)), "quint in at 0.5")
+  fam: U32 = 0
+  while fam < 10
+    io = osm_reel_ease_id(fam, osm_reel_ease_variant_in_out())
+    t.assert(near(osm_reel_ease(io, f(0.5)), f(0.5), f(0.0001)), "in-out passes through center")
+    a = osm_reel_ease(io, f(0.3))
+    b = osm_reel_ease(io, f(0.7))
+    t.assert(near(a + b, f(1.0), f(0.0001)), "in-out is point symmetric")
+    fam += 1
+  end
+  sine_out = osm_reel_ease_id(osm_reel_ease_family_sine(), 1)
+  t.assert(near(osm_reel_ease(sine_out, f(0.5)), f(0.70710678), f(0.00001)), "sine out at 0.5")
+  circ_in = osm_reel_ease_id(osm_reel_ease_family_circ(), 0)
+  t.assert(near(osm_reel_ease(circ_in, f(0.6)), f(0.2), f(0.00001)), "circ in at 0.6")
+  expo_in = osm_reel_ease_id(osm_reel_ease_family_expo(), 0)
+  t.assert(near(osm_reel_ease(expo_in, f(0.9)), f(0.5), f(0.00001)), "expo in at 0.9")
+  back_in = osm_reel_ease_id(osm_reel_ease_family_back(), 0)
+  t.assert(osm_reel_ease(back_in, f(0.2)) < f(0.0), "back in dips below 0")
+  elastic_out = osm_reel_ease_id(osm_reel_ease_family_elastic(), 1)
+  max_el = f(0.0)
+  i = 1
+  while i < 100
+    v = osm_reel_ease(elastic_out, f(i.to_f64 / 100.0))
+    if v > max_el max_el = v end
+    i += 1
+  end
+  t.assert(max_el > f(1.0), "elastic out overshoots 1")
+  bounce_out = osm_reel_ease_id(osm_reel_ease_family_bounce(), 1)
+  t.assert(near(osm_reel_ease(bounce_out, f(1.0 / 2.75)), f(1.0), f(0.00001)), "bounce out first contact")
+  i = 0
+  ok = true
+  while i <= 100
+    v = osm_reel_ease(bounce_out, f(i.to_f64 / 100.0))
+    if v < f(0.0) or v > f(1.00001) ok = false end
+    i += 1
+  end
+  t.assert(ok, "bounce stays in [0, 1]")
+  t.assert(near(osm_reel_ease(999, f(0.37)), f(0.37), f(0.000001)), "unknown id is linear")
+  t.assert(near(osm_reel_ease(osm_reel_ease_linear(), f(0.37)), f(0.37), f(0.000001)), "linear id")
+  t.assert(osm_reel_ease(quad_in, nan_f()) == f(0.0), "NaN u maps to 0")
+  t.assert(near(osm_reel_ease_by(1, 0, f(0.5)), f(0.25), f(0.000001)), "ease by family and variant")
+end
+
+# ---------------------------------------------------------------------------
+# Hermite and Bezier math
+# ---------------------------------------------------------------------------
+
+def test_hermite_known_points() -> Void
+  t.assert(near(osm_reel_hermite(f(0.0), f(0.0), f(1.0), f(0.0), f(1.0), f(0.5)), f(0.5), f(0.000001)), "flat tangents midpoint")
+  t.assert(near(osm_reel_hermite(f(0.0), f(0.0), f(1.0), f(0.0), f(1.0), f(0.25)), f(0.15625), f(0.000001)), "smoothstep at 0.25")
+  t.assert(near(osm_reel_hermite(f(2.0), f(5.0), f(7.0), f(-1.0), f(3.0), f(0.0)), f(2.0), f(0.000001)), "start value")
+  t.assert(near(osm_reel_hermite(f(2.0), f(5.0), f(7.0), f(-1.0), f(3.0), f(1.0)), f(7.0), f(0.000001)), "end value")
+  i = 0
+  while i <= 10
+    u = f(i.to_f64 / 10.0)
+    t.assert(near(osm_reel_hermite(f(0.0), f(2.0), f(4.0), f(2.0), f(2.0), u), f(4.0) * u, f(0.00001)), "secant slopes give a straight line")
+    i += 1
+  end
+  # p0=0, m0=1, p1=0, m1=0 over span 1: value = u^3 - 2u^2 + u.
+  t.assert(near(osm_reel_hermite(f(0.0), f(1.0), f(0.0), f(0.0), f(1.0), f(0.5)), f(0.125), f(0.000001)), "out slope basis")
+end
+
+def test_bezier_ease_and_solver() -> Void
+  i = 0
+  while i <= 20
+    u = f(i.to_f64 / 20.0)
+    y = osm_reel_bezier_ease(f(1.0 / 3.0), f(1.0 / 3.0), f(2.0 / 3.0), f(2.0 / 3.0), u)
+    t.assert(near(y, u, f(0.00002)), "evenly spaced controls are linear")
+    i += 1
+  end
+  t.assert(near(osm_reel_bezier_ease(f(0.42), f(0.0), f(0.58), f(1.0), f(0.5)), f(0.5), f(0.00002)), "symmetric curve center")
+  t.assert(osm_reel_bezier_ease(f(0.42), f(0.0), f(0.58), f(1.0), f(0.0)) == f(0.0), "endpoint 0")
+  t.assert(osm_reel_bezier_ease(f(0.42), f(0.0), f(0.58), f(1.0), f(1.0)) == f(1.0), "endpoint 1")
+  # Solver accuracy including flat-start controls that defeat Newton at s = 0.
+  ctrl = 0
+  while ctrl < 4
+    x1 = f(0.0)
+    x2 = f(1.0)
+    if ctrl == 1
+      x1 = f(0.9)
+      x2 = f(0.1)
+    elsif ctrl == 2
+      x1 = f(0.05)
+      x2 = f(0.95)
+    elsif ctrl == 3
+      x1 = f(1.0)
+      x2 = f(0.0)
+    end
+    j = 0
+    while j <= 50
+      u = f(j.to_f64 / 50.0)
+      s = osm_reel_bezier_solve(x1, x2, u)
+      r = f(1.0) - s
+      x = f(3.0) * r * r * s * x1 + f(3.0) * r * s * s * x2 + s * s * s
+      t.assert(near(x, u, f(0.00005)), "bezier solve inverts x(s)")
+      j += 1
+    end
+    ctrl += 1
+  end
+  # Monotonic y for y controls inside [0, 1].
+  prev = f(0.0)
+  ok = true
+  k = 1
+  while k <= 100
+    y = osm_reel_bezier_ease(f(0.25), f(0.1), f(0.25), f(1.0), f(k.to_f64 / 100.0))
+    if y < prev - f(0.00001) ok = false end
+    prev = y
+    k += 1
+  end
+  t.assert(ok, "bezier curve with in-range controls is monotonic")
+end
+
+# ---------------------------------------------------------------------------
+# Keys, lanes, and sampling
+# ---------------------------------------------------------------------------
+
+def test_key_insert_order_replace_remove() -> Void
+  r = new_reel(3)
+  ln = osm_reel_add_lane(r, 2, osm_reel_kind_f32(), osm_reel_interp_linear())
+  t.assert(ln == 0, "first lane index")
+  t.assert(osm_reel_insert_key_f32(r, ln, f(2.0), f(20.0)) == 0, "first key")
+  t.assert(osm_reel_insert_key_f32(r, ln, f(0.5), f(5.0)) == 0, "earlier key goes first")
+  t.assert(osm_reel_insert_key_f32(r, ln, f(1.0), f(10.0)) == 1, "middle key")
+  t.assert(osm_reel_insert_key_f32(r, ln, f(3.0), f(30.0)) == 3, "last key")
+  t.assert(osm_reel_key_count(r, ln) == 4, "four keys")
+  t.assert(near(osm_reel_length(r), f(3.0), f(0.000001)), "length from last key")
+  k: I32 = 0
+  while k < 3
+    t.assert(osm_reel_key_time(r, ln, k) < osm_reel_key_time(r, ln, k + 1), "keys sorted")
+    k += 1
+  end
+  t.assert(osm_reel_insert_key_f32(r, ln, f(1.00005), f(99.0)) == 1, "same time within epsilon replaces")
+  t.assert(osm_reel_key_count(r, ln) == 4, "replace keeps count")
+  t.assert(near(osm_reel_sample_f32(r, ln, f(1.0)), f(99.0), f(0.0001)), "replaced value sampled")
+  t.assert(osm_reel_remove_key(r, ln, 3) == osm_reel_ok(), "remove last")
+  t.assert(near(osm_reel_length(r), f(2.0), f(0.000001)), "length shrinks after removal")
+  t.assert(osm_reel_remove_key(r, ln, 0) == osm_reel_ok(), "remove first")
+  t.assert(near(osm_reel_key_time(r, ln, 0), f(1.0), f(0.000001)), "remaining keys shift")
+  t.assert(osm_reel_remove_key(r, ln, 5) == osm_reel_err_range(), "remove out of range")
+  t.assert(osm_reel_insert_key_f32(r, ln, f(-1.0), f(1.0)) == osm_reel_err_invalid(), "negative time rejected")
+  t.assert(osm_reel_insert_key_f32(r, ln, nan_f(), f(1.0)) == osm_reel_err_invalid(), "NaN time rejected")
+  t.assert(osm_reel_insert_key_f32(r, ln, inf_f(), f(1.0)) == osm_reel_err_invalid(), "infinite time rejected")
+  free_reel(r)
+end
+
+def test_key_capacity_limit() -> Void
+  r = new_reel(0)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), osm_reel_interp_linear())
+  i = 0
+  while i < 64
+    t.assert(osm_reel_insert_key_f32(r, ln, f(i.to_f64 * 0.1), i.to_f32) == i.to_i32, "fill keys in order")
+    i += 1
+  end
+  t.assert(osm_reel_insert_key_f32(r, ln, f(100.0), f(1.0)) == osm_reel_err_full(), "65th key rejected")
+  t.assert(osm_reel_insert_key_f32(r, ln, f(0.3), f(-7.0)) == 3, "replacing still works when full")
+  t.assert(osm_reel_key_count(r, ln) == 64, "count stays 64")
+  free_reel(r)
+end
+
+def test_find_key_binary_search() -> Void
+  r = new_reel(0)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), osm_reel_interp_step())
+  i = 0
+  while i < 40
+    _ = osm_reel_insert_key_f32(r, ln, f(i.to_f64 * 0.25), i.to_f32)
+    i += 1
+  end
+  t.assert(osm_reel_find_key(r, ln, f(-0.1)) == -1, "before first key")
+  t.assert(osm_reel_find_key(r, ln, f(0.0)) == 0, "at first key")
+  t.assert(osm_reel_find_key(r, ln, f(0.3)) == 1, "between keys")
+  t.assert(osm_reel_find_key(r, ln, f(5.0)) == 20, "exactly on key")
+  t.assert(osm_reel_find_key(r, ln, f(1000.0)) == 39, "after last key")
+  t.assert(osm_reel_find_key(r, ln, nan_f()) == -1, "NaN time")
+  t.assert(osm_reel_find_key(r, 7, f(1.0)) == osm_reel_err_range(), "bad lane")
+  free_reel(r)
+end
+
+def test_step_and_linear_sampling() -> Void
+  r = new_reel(0)
+  st = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), osm_reel_interp_step())
+  li = osm_reel_add_lane(r, 1, osm_reel_kind_f32(), osm_reel_interp_linear())
+  _ = osm_reel_insert_key_f32(r, st, f(0.0), f(1.0))
+  _ = osm_reel_insert_key_f32(r, st, f(1.0), f(3.0))
+  _ = osm_reel_insert_key_f32(r, li, f(1.0), f(10.0))
+  _ = osm_reel_insert_key_f32(r, li, f(3.0), f(20.0))
+  t.assert(near(osm_reel_sample_f32(r, st, f(0.99)), f(1.0), f(0.000001)), "step holds previous key")
+  t.assert(near(osm_reel_sample_f32(r, st, f(1.0)), f(3.0), f(0.000001)), "step switches at key")
+  t.assert(near(osm_reel_sample_f32(r, li, f(2.0)), f(15.0), f(0.0001)), "linear midpoint")
+  t.assert(near(osm_reel_sample_f32(r, li, f(2.5)), f(17.5), f(0.0001)), "linear three quarters")
+  t.assert(near(osm_reel_sample_f32(r, li, f(0.0)), f(10.0), f(0.000001)), "hold first before start")
+  t.assert(near(osm_reel_sample_f32(r, li, f(9.0)), f(20.0), f(0.000001)), "hold last after end")
+  e = osm_reel_add_lane(r, 2, osm_reel_kind_f32(), osm_reel_interp_linear())
+  v = val_f32(f(5.0))
+  t.assert(osm_reel_sample(r, e, f(0.5), &v) == osm_reel_err_empty(), "empty lane reports empty")
+  t.assert(v.v[0] == f(0.0), "empty lane yields zero")
+  free_reel(r)
+end
+
+def test_hermite_lane_tangents() -> Void
+  r = new_reel(0)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), osm_reel_interp_hermite())
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(1.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(2.0), f(5.0))
+  t.assert(osm_reel_set_key_tangents_f32(r, ln, 0, f(0.0), f(3.0)) == osm_reel_ok(), "set tangents key 0")
+  t.assert(osm_reel_set_key_tangents_f32(r, ln, 1, f(-1.0), f(0.0)) == osm_reel_ok(), "set tangents key 1")
+  i = 0
+  while i <= 8
+    u = f(i.to_f64 / 8.0)
+    expect = osm_reel_hermite(f(1.0), f(3.0), f(5.0), f(-1.0), f(2.0), u)
+    t.assert(near(osm_reel_sample_f32(r, ln, u * f(2.0)), expect, f(0.0001)), "hermite lane matches closed form")
+    i += 1
+  end
+  # Numerical slope at the start equals the out tangent.
+  h = f(0.001)
+  slope = (osm_reel_sample_f32(r, ln, h) - osm_reel_sample_f32(r, ln, f(0.0))) / h
+  t.assert(near(slope, f(3.0), f(0.02)), "start slope equals out tangent")
+  t.assert(osm_reel_set_key_tangents_f32(r, ln, 9, f(0.0), f(0.0)) == osm_reel_err_range(), "bad key index")
+  free_reel(r)
+end
+
+def test_auto_tangents_and_no_overshoot() -> Void
+  r = new_reel(0)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), osm_reel_interp_auto())
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(1.0), f(1.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(2.0), f(1.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(3.0), f(0.0))
+  t.assert(near(osm_reel_sample_f32(r, ln, f(1.5)), f(1.125), f(0.0001)), "free auto tangents overshoot plateau")
+  t.assert(near(osm_reel_sample_f32(r, ln, f(1.0)), f(1.0), f(0.000001)), "passes through key")
+  t.assert(osm_reel_lane_set_interp(r, ln, osm_reel_interp_auto(), osm_reel_lane_flag_no_overshoot()) == osm_reel_ok(), "enable clamp")
+  i = 0
+  ok = true
+  while i <= 300
+    v = osm_reel_sample_f32(r, ln, f(i.to_f64 / 100.0))
+    if v > f(1.000001) or v < f(-0.000001) ok = false end
+    i += 1
+  end
+  t.assert(ok, "clamped auto tangents never overshoot")
+  t.assert(near(osm_reel_sample_f32(r, ln, f(1.5)), f(1.0), f(0.000001)), "plateau stays flat")
+
+  r2 = new_reel(1)
+  m = osm_reel_add_lane(r2, 0, osm_reel_kind_f32(), osm_reel_interp_auto())
+  _ = osm_reel_lane_set_interp(r2, m, osm_reel_interp_auto(), osm_reel_lane_flag_no_overshoot())
+  _ = osm_reel_insert_key_f32(r2, m, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r2, m, f(1.0), f(0.1))
+  _ = osm_reel_insert_key_f32(r2, m, f(2.0), f(5.0))
+  _ = osm_reel_insert_key_f32(r2, m, f(3.0), f(5.1))
+  prev = f(-1.0)
+  mono = true
+  j = 0
+  while j <= 300
+    v = osm_reel_sample_f32(r2, m, f(j.to_f64 / 100.0))
+    if v < prev - f(0.000001) mono = false end
+    if v < f(-0.000001) or v > f(5.100001) mono = false end
+    prev = v
+    j += 1
+  end
+  t.assert(mono, "clamped auto tangents keep monotonic data monotonic")
+  t.assert(osm_reel_lane_bake_auto_tangents(r2, m) == 4, "bake writes every key")
+  free_reel(r)
+  free_reel(r2)
+end
+
+def test_bezier_lane_segment() -> Void
+  r = new_reel(0)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), osm_reel_interp_bezier())
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(10.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(4.0), f(30.0))
+  t.assert(near(osm_reel_sample_f32(r, ln, f(1.0)), f(15.0), f(0.01)), "default curve is near linear")
+  t.assert(osm_reel_set_key_curve(r, ln, 0, f(0.42), f(0.0), f(0.58), f(1.0)) == osm_reel_ok(), "set curve")
+  t.assert(near(osm_reel_sample_f32(r, ln, f(2.0)), f(20.0), f(0.001)), "symmetric curve hits midpoint")
+  e = osm_reel_bezier_ease(f(0.42), f(0.0), f(0.58), f(1.0), f(0.25))
+  t.assert(near(osm_reel_sample_f32(r, ln, f(1.0)), f(10.0) + f(20.0) * e, f(0.001)), "segment uses curve y")
+  t.assert(osm_reel_sample_f32(r, ln, f(1.0)) < f(15.0), "slow start below linear")
+  t.assert(osm_reel_set_key_curve(r, ln, 0, nan_f(), f(0.0), f(0.5), f(1.0)) == osm_reel_err_invalid(), "NaN control rejected")
+  free_reel(r)
+end
+
+def test_key_ease_override() -> Void
+  r = new_reel(0)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), osm_reel_interp_linear())
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(2.0), f(8.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(4.0), f(0.0))
+  quad_in = osm_reel_ease_id(osm_reel_ease_family_quad(), 0)
+  t.assert(osm_reel_set_key_ease(r, ln, 0, quad_in) == osm_reel_ok(), "set ease")
+  t.assert(near(osm_reel_sample_f32(r, ln, f(1.0)), f(2.0), f(0.0001)), "eased segment uses quad in")
+  t.assert(near(osm_reel_sample_f32(r, ln, f(3.0)), f(4.0), f(0.0001)), "next segment stays linear")
+  t.assert(osm_reel_set_key_ease(r, ln, 0, 32) == osm_reel_err_invalid(), "bad ease id rejected")
+  t.assert(osm_reel_set_key_ease(r, ln, 0, 0) == osm_reel_ok(), "clear ease")
+  t.assert(near(osm_reel_sample_f32(r, ln, f(1.0)), f(4.0), f(0.0001)), "cleared ease back to linear")
+  free_reel(r)
+end
+
+def test_quat_lanes_unit_and_shortest_path() -> Void
+  r = new_reel(0)
+  interp: U8 = 0
+  while interp <= osm_reel_interp_bezier()
+    ln = osm_reel_add_lane(r, interp.to_u32, osm_reel_kind_quat(), interp)
+    _ = osm_reel_insert_key_quat(r, ln, f(0.0), q_axis(f(0.0), f(1.0), f(0.0), f(0.2)))
+    q1 = q_axis(f(0.0), f(1.0), f(0.0), f(0.8))
+    neg = OsmiumQuat { x: -q1.x, y: -q1.y, z: -q1.z, w: -q1.w }
+    _ = osm_reel_insert_key_quat(r, ln, f(1.0), neg)
+    _ = osm_reel_insert_key_quat(r, ln, f(2.0), q_axis(f(1.0), f(0.0), f(0.0), f(1.2)))
+    _ = osm_reel_insert_key_quat(r, ln, f(3.0), q_axis(f(0.0), f(0.0), f(1.0), f(-2.5)))
+    i = 0
+    while i <= 60
+      q = osm_reel_sample_quat(r, ln, f(i.to_f64 / 20.0))
+      t.assert(near(q_len(q), f(1.0), f(0.0001)), "rotation samples are unit length")
+      i += 1
+    end
+    interp += 1
+  end
+  # Linear lane: shortest path between 0.2 rad and 0.8 rad (stored negated) passes 0.5 rad.
+  mid = osm_reel_sample_quat(r, 1, f(0.5))
+  t.assert(q_angle(mid, q_axis(f(0.0), f(1.0), f(0.0), f(0.5))) < f(0.001), "slerp takes shortest path")
+  t.assert(q_angle(osm_reel_sample_quat(r, 1, f(1.0)), q_axis(f(0.0), f(1.0), f(0.0), f(0.8))) < f(0.001), "key orientation reproduced")
+  # Auto lane between hemisphere-flipped keys also stays near the short arc.
+  mid_auto = osm_reel_sample_quat(r, 3, f(0.5))
+  t.assert(q_angle(mid_auto, q_axis(f(0.0), f(1.0), f(0.0), f(0.5))) < f(0.2), "cubic rotation stays on short arc")
+  # Non-unit key input is normalized on insert.
+  l2 = osm_reel_add_lane(r, 50, osm_reel_kind_quat(), osm_reel_interp_linear())
+  _ = osm_reel_insert_key_quat(r, l2, f(0.0), OsmiumQuat { x: f(0.0), y: f(0.0), z: f(0.0), w: f(5.0) })
+  t.assert(near(q_len(osm_reel_sample_quat(r, l2, f(0.0))), f(1.0), f(0.000001)), "key normalized")
+  free_reel(r)
+end
+
+def test_vec3_and_color_lanes() -> Void
+  r = new_reel(0)
+  lv = osm_reel_add_lane(r, 1, osm_reel_kind_vec3(), osm_reel_interp_linear())
+  _ = osm_reel_insert_key_vec3(r, lv, f(0.0), OsmiumVec3 { x: f(0.0), y: f(2.0), z: f(-4.0) })
+  _ = osm_reel_insert_key_vec3(r, lv, f(2.0), OsmiumVec3 { x: f(4.0), y: f(2.0), z: f(4.0) })
+  v = osm_reel_sample_vec3(r, lv, f(0.5))
+  t.assert(near(v.x, f(1.0), f(0.0001)) and near(v.y, f(2.0), f(0.0001)) and near(v.z, f(-2.0), f(0.0001)), "vec3 linear")
+  lc = osm_reel_add_lane(r, 2, osm_reel_kind_color(), osm_reel_interp_linear())
+  _ = osm_reel_insert_key_color(r, lc, f(0.0), OsmReelColor { r: f(1.0), g: f(0.0), b: f(0.0), a: f(1.0) })
+  _ = osm_reel_insert_key_rgba8(r, lc, f(1.0), OsmiumColorRgba8 { r: 0, g: 0, b: 255, a: 0 })
+  c = osm_reel_sample_color(r, lc, f(0.5))
+  t.assert(near(c.r, f(0.5), f(0.0001)) and near(c.b, f(0.5), f(0.0001)) and near(c.a, f(0.5), f(0.0001)), "color midpoint")
+  t.assert(near(c.g, f(0.0), f(0.0001)), "color green zero")
+  t.assert(osm_reel_add_lane(r, 3, 9, osm_reel_interp_linear()) == osm_reel_err_kind(), "bad kind")
+  t.assert(osm_reel_add_lane(r, 3, osm_reel_kind_f32(), 9) == osm_reel_err_invalid(), "bad interp")
+  t.assert(osm_reel_add_lane(r, 128, osm_reel_kind_f32(), 1) == osm_reel_err_range(), "target out of range")
+  free_reel(r)
+end
+
+def test_lane_and_mark_capacity() -> Void
+  r = new_reel(0)
+  i: U32 = 0
+  while i < 16
+    t.assert(osm_reel_add_lane(r, i, osm_reel_kind_f32(), 1) == i.to_i32, "lane added")
+    i += 1
+  end
+  t.assert(osm_reel_add_lane(r, 20, osm_reel_kind_f32(), 1) == osm_reel_err_full(), "17th lane rejected")
+  t.assert(osm_reel_lane_count(r) == 16, "lane count 16")
+  j = 0
+  while j < 32
+    t.assert(osm_reel_add_mark(r, f((31 - j).to_f64 * 0.1), j.to_u32) >= 0, "mark added")
+    j += 1
+  end
+  t.assert(osm_reel_add_mark(r, f(1.0), 99) == osm_reel_err_full(), "33rd mark rejected")
+  k = 0
+  while k + 1 < 32
+    t.assert(r.marks[k.to_usize].time <= r.marks[(k + 1).to_usize].time, "marks sorted")
+    k += 1
+  end
+  t.assert(osm_reel_remove_mark(r, 0) == osm_reel_ok(), "remove mark")
+  t.assert(osm_reel_mark_count(r) == 31, "mark count after removal")
+  t.assert(osm_reel_remove_mark(r, 31) == osm_reel_err_range(), "remove mark out of range")
+  t.assert(osm_reel_add_mark(r, nan_f(), 1) == osm_reel_err_invalid(), "NaN mark time")
+  free_reel(r)
+end
+
+def test_library_capacity_and_release() -> Void
+  lib = new_lib()
+  i = 0
+  while i < 64
+    t.assert(osm_reel_create(lib) == i.to_i32, "reel created")
+    i += 1
+  end
+  t.assert(osm_reel_create(lib) == osm_reel_err_full(), "65th reel rejected")
+  t.assert(osm_reel_count(lib) == 64, "64 in use")
+  t.assert(osm_reel_release(lib, 10) == osm_reel_ok(), "release reel")
+  t.assert(osm_reel_get(lib, 10) == nil, "released reel not returned")
+  t.assert(osm_reel_release(lib, 10) == osm_reel_err_range(), "double release")
+  t.assert(osm_reel_create(lib) == 10, "freed slot reused")
+  t.assert(osm_reel_get(lib, -1) == nil, "negative id")
+  t.assert(osm_reel_get(lib, 64) == nil, "id past end")
+  t.assert(osm_reel_release(lib, 99) == osm_reel_err_range(), "release out of range")
+  free_lib(lib)
+end
+
+# ---------------------------------------------------------------------------
+# Playback and marks
+# ---------------------------------------------------------------------------
+
+def test_marks_once_mode_forward() -> Void
+  r = new_reel(7)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(1.0), f(1.0))
+  _ = osm_reel_add_mark(r, f(0.5), 2)
+  _ = osm_reel_add_mark(r, f(0.0), 0)
+  _ = osm_reel_add_mark(r, f(1.0), 3)
+  _ = osm_reel_add_mark(r, f(0.25), 1)
+  log = new_log()
+  head = OsmReelPlayhead.zero()
+  t.assert(osm_reel_playhead_start(&head, r, osm_reel_mode_once(), f(1.0), 0) == osm_reel_ok(), "start")
+  steps = 0
+  while steps < 30
+    _ = osm_reel_playhead_advance(&head, r, f(0.1), mrt_cb(), log_user(log))
+    steps += 1
+  end
+  t.assert(log.count == 4, "each mark exactly once")
+  i: U32 = 0
+  while i < 4
+    t.assert(log.ids[i.to_usize] == i, "marks in time order")
+    t.assert(log.reel_ids[i.to_usize] == 7, "reel id passed through")
+    i += 1
+  end
+  t.assert(near(log.times[2], f(0.5), f(0.000001)), "mark time passed through")
+  t.assert(head.finished != 0, "once mode finishes")
+  t.assert(near(head.time, f(1.0), f(0.000001)), "holds last frame")
+  free_log(log)
+  free_reel(r)
+end
+
+def test_marks_reverse_playback() -> Void
+  r = new_reel(1)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(2.0), f(1.0))
+  _ = osm_reel_add_mark(r, f(0.0), 0)
+  _ = osm_reel_add_mark(r, f(0.5), 1)
+  _ = osm_reel_add_mark(r, f(1.5), 2)
+  _ = osm_reel_add_mark(r, f(2.0), 3)
+  log = new_log()
+  head = OsmReelPlayhead.zero()
+  _ = osm_reel_playhead_start(&head, r, osm_reel_mode_once(), f(-1.0), 0)
+  t.assert(near(head.time, f(2.0), f(0.000001)), "reverse starts at end")
+  s = 0
+  while s < 50
+    _ = osm_reel_playhead_advance(&head, r, f(0.125), mrt_cb(), log_user(log))
+    s += 1
+  end
+  t.assert(log.count == 4, "reverse fires every mark once")
+  t.assert(log.ids[0] == 3 and log.ids[1] == 2 and log.ids[2] == 1 and log.ids[3] == 0, "reverse fires in crossing order")
+  t.assert(head.finished != 0 and near(head.time, f(0.0), f(0.000001)), "reverse holds first frame")
+  free_log(log)
+  free_reel(r)
+end
+
+def test_marks_loop_wrap_exactly_once() -> Void
+  r = new_reel(2)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(1.0), f(1.0))
+  _ = osm_reel_add_mark(r, f(0.0), 0)
+  _ = osm_reel_add_mark(r, f(0.3), 1)
+  _ = osm_reel_add_mark(r, f(0.9), 2)
+  log = new_log()
+  head = OsmReelPlayhead.zero()
+  _ = osm_reel_playhead_start(&head, r, osm_reel_mode_loop(), f(1.0), 0)
+  s = 0
+  while s < 40
+    _ = osm_reel_playhead_advance(&head, r, f(0.25), mrt_cb(), log_user(log))
+    s += 1
+  end
+  # 10 seconds: mark 0 fires at start and at wraps 1..9 (wrap 10 is pending).
+  t.assert(log.count == 30, "three marks times ten loops")
+  ok = true
+  i: U32 = 0
+  while i < 30
+    if log.ids[i.to_usize] != i % 3 ok = false end
+    i += 1
+  end
+  t.assert(ok, "loop crossings stay in time order across wraps")
+  t.assert(near(head.time, f(0.0), f(0.000001)), "loop wrapped to start")
+  t.assert(head.passes == 10, "ten passes counted")
+  _ = osm_reel_playhead_advance(&head, r, f(0.1), mrt_cb(), log_user(log))
+  t.assert(log.count == 31 and log.ids[30] == 0, "pending start mark fires on next move")
+  free_log(log)
+  free_reel(r)
+end
+
+def test_marks_large_dt_spanning_loops() -> Void
+  r = new_reel(4)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(1.0), f(1.0))
+  _ = osm_reel_add_mark(r, f(0.2), 1)
+  _ = osm_reel_add_mark(r, f(0.7), 2)
+  log = new_log()
+  head = OsmReelPlayhead.zero()
+  _ = osm_reel_playhead_start(&head, r, osm_reel_mode_loop(), f(1.0), 0)
+  n = osm_reel_playhead_advance(&head, r, f(5.5), mrt_cb(), log_user(log))
+  t.assert(n == 11, "5.5 loops cross 0.2 six times and 0.7 five times")
+  t.assert(log.count == 11, "callback count matches return")
+  ok = true
+  i: U32 = 0
+  while i < 11
+    expect: U32 = 1
+    if i % 2 == 1 expect = 2 end
+    if log.ids[i.to_usize] != expect ok = false end
+    i += 1
+  end
+  t.assert(ok, "large step preserves alternating time order")
+  t.assert(near(head.time, f(0.5), f(0.0001)), "lands at 0.5")
+
+  # Several marks inside one step without loops.
+  r2 = new_reel(5)
+  l2 = osm_reel_add_lane(r2, 0, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(r2, l2, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r2, l2, f(10.0), f(1.0))
+  k = 0
+  while k < 8
+    _ = osm_reel_add_mark(r2, f(1.0 + k.to_f64), k.to_u32)
+    k += 1
+  end
+  log2 = new_log()
+  h2 = OsmReelPlayhead.zero()
+  _ = osm_reel_playhead_start(&h2, r2, osm_reel_mode_once(), f(1.0), 0)
+  t.assert(osm_reel_playhead_advance(&h2, r2, f(8.5), mrt_cb(), log_user(log2)) == 8, "one step crosses eight marks")
+  ok2 = true
+  j: U32 = 0
+  while j < 8
+    if log2.ids[j.to_usize] != j ok2 = false end
+    j += 1
+  end
+  t.assert(ok2, "multi-mark step in order")
+
+  # Enormous step is bounded and reports skipped cycles.
+  log3 = new_log()
+  h3 = OsmReelPlayhead.zero()
+  _ = osm_reel_playhead_start(&h3, r, osm_reel_mode_loop(), f(1.0), 0)
+  n3 = osm_reel_playhead_advance(&h3, r, f(1000000.25), mrt_cb(), log_user(log3))
+  t.assert(n3 > 0 and n3 <= 2 * 260, "huge step fires a bounded number of marks")
+  t.assert(h3.skipped_passes > 0, "huge step records skipped cycles")
+  t.assert(is_finite(h3.time) and h3.time >= f(0.0) and h3.time <= f(1.0), "huge step lands inside reel")
+  free_log(log)
+  free_log(log2)
+  free_log(log3)
+  free_reel(r)
+  free_reel(r2)
+end
+
+def test_marks_bounce_mode() -> Void
+  r = new_reel(6)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(1.0), f(1.0))
+  _ = osm_reel_add_mark(r, f(0.0), 0)
+  _ = osm_reel_add_mark(r, f(0.5), 1)
+  _ = osm_reel_add_mark(r, f(1.0), 2)
+  log = new_log()
+  head = OsmReelPlayhead.zero()
+  _ = osm_reel_playhead_start(&head, r, osm_reel_mode_bounce(), f(1.0), 0)
+  s = 0
+  while s < 16
+    _ = osm_reel_playhead_advance(&head, r, f(0.125), mrt_cb(), log_user(log))
+    s += 1
+  end
+  t.assert(log.count == 5, "there and back crosses five marks")
+  t.assert(log.ids[0] == 0 and log.ids[1] == 1 and log.ids[2] == 2 and log.ids[3] == 1 and log.ids[4] == 0, "bounce order")
+  t.assert(near(head.time, f(0.0), f(0.000001)), "back at start")
+  t.assert(near(osm_reel_sample_f32(r, ln, head.time), f(0.0), f(0.000001)), "sample at bounce position")
+  s = 0
+  while s < 8
+    _ = osm_reel_playhead_advance(&head, r, f(0.125), mrt_cb(), log_user(log))
+    s += 1
+  end
+  t.assert(log.count == 7, "no duplicate fire when leaving turn point")
+  t.assert(log.ids[5] == 1 and log.ids[6] == 2, "second outbound leg order")
+  # Bounce math: after 1.25 s from start, playhead sits at 0.75 moving back.
+  h2 = OsmReelPlayhead.zero()
+  _ = osm_reel_playhead_start(&h2, r, osm_reel_mode_bounce(), f(1.0), 0)
+  _ = osm_reel_playhead_advance(&h2, r, f(1.25), nil, nil)
+  t.assert(near(h2.time, f(0.75), f(0.0001)) and h2.dir < f(0.0), "bounce reflects at end")
+  _ = osm_reel_playhead_advance(&h2, r, f(3.0), nil, nil)
+  t.assert(near(h2.time, f(0.25), f(0.0001)), "bounce over several legs")
+  free_log(log)
+  free_reel(r)
+end
+
+def test_repeat_and_bounce_play_counts() -> Void
+  r = new_reel(8)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(1.0), f(1.0))
+  _ = osm_reel_add_mark(r, f(0.5), 1)
+  log = new_log()
+  head = OsmReelPlayhead.zero()
+  _ = osm_reel_playhead_start(&head, r, osm_reel_mode_repeat(), f(1.0), 3)
+  t.assert(osm_reel_playhead_advance(&head, r, f(10.0), mrt_cb(), log_user(log)) == 3, "repeat 3 fires mark three times")
+  t.assert(head.finished != 0 and head.passes == 3, "repeat finishes after three passes")
+  t.assert(near(head.time, f(1.0), f(0.000001)), "repeat holds end")
+  t.assert(osm_reel_playhead_advance(&head, r, f(1.0), mrt_cb(), log_user(log)) == 0, "finished playhead fires nothing")
+  h2 = OsmReelPlayhead.zero()
+  _ = osm_reel_playhead_start(&h2, r, osm_reel_mode_bounce(), f(1.0), 2)
+  t.assert(osm_reel_playhead_advance(&h2, r, f(10.0), mrt_cb(), log_user(log)) == 2, "bounce two legs crosses mark twice")
+  t.assert(h2.finished != 0 and near(h2.time, f(0.0), f(0.000001)), "bounce count ends back at start")
+  # Repeat with a huge count and a huge step stays bounded and keeps counting.
+  h3 = OsmReelPlayhead.zero()
+  _ = osm_reel_playhead_start(&h3, r, osm_reel_mode_repeat(), f(1.0), 100000)
+  _ = osm_reel_playhead_advance(&h3, r, f(1000000.0), nil, nil)
+  t.assert(h3.finished != 0 and h3.passes == 100000, "huge step reaches play count")
+  free_log(log)
+  free_reel(r)
+end
+
+def test_speed_pause_seek_reverse() -> Void
+  r = new_reel(0)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(4.0), f(8.0))
+  head = OsmReelPlayhead.zero()
+  _ = osm_reel_playhead_start(&head, r, osm_reel_mode_loop(), f(2.0), 0)
+  _ = osm_reel_playhead_advance(&head, r, f(0.5), nil, nil)
+  t.assert(near(head.time, f(1.0), f(0.00001)), "speed scales time")
+  head.paused = 1
+  _ = osm_reel_playhead_advance(&head, r, f(0.5), nil, nil)
+  t.assert(near(head.time, f(1.0), f(0.00001)), "paused holds time")
+  head.paused = 0
+  head.speed = f(-1.0)
+  _ = osm_reel_playhead_advance(&head, r, f(1.5), nil, nil)
+  t.assert(near(head.time, f(3.5), f(0.00001)), "negative speed loops backward through start")
+  t.assert(osm_reel_playhead_seek(&head, r, f(2.5)) == osm_reel_ok(), "seek")
+  t.assert(near(head.time, f(2.5), f(0.000001)), "seek sets time")
+  _ = osm_reel_playhead_seek(&head, r, f(99.0))
+  t.assert(near(head.time, f(4.0), f(0.000001)), "seek clamps to length")
+  _ = osm_reel_playhead_seek(&head, r, f(-5.0))
+  t.assert(near(head.time, f(0.0), f(0.000001)), "seek clamps to zero")
+  t.assert(osm_reel_playhead_seek(&head, r, nan_f()) == osm_reel_err_invalid(), "seek NaN rejected")
+  head.speed = f(1.0)
+  _ = osm_reel_playhead_seek(&head, r, f(2.0))
+  _ = osm_reel_playhead_advance(&head, r, f(-0.5), nil, nil)
+  t.assert(near(head.time, f(1.5), f(0.00001)), "negative dt plays backward")
+  t.assert(osm_reel_playhead_advance(&head, r, nan_f(), nil, nil) == osm_reel_err_invalid(), "NaN dt rejected")
+  t.assert(osm_reel_playhead_start(&head, r, 9, f(1.0), 0) == osm_reel_err_invalid(), "bad mode rejected")
+  t.assert(osm_reel_playhead_start(&head, r, 0, inf_f(), 0) == osm_reel_err_invalid(), "infinite speed rejected")
+  free_reel(r)
+end
+
+def test_seek_then_mark_at_position() -> Void
+  r = new_reel(0)
+  ln = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(2.0), f(1.0))
+  _ = osm_reel_add_mark(r, f(1.0), 5)
+  log = new_log()
+  head = OsmReelPlayhead.zero()
+  _ = osm_reel_playhead_start(&head, r, osm_reel_mode_once(), f(1.0), 0)
+  _ = osm_reel_playhead_advance(&head, r, f(1.0), mrt_cb(), log_user(log))
+  t.assert(log.count == 1, "mark at arrival fires")
+  _ = osm_reel_playhead_advance(&head, r, f(0.0), mrt_cb(), log_user(log))
+  _ = osm_reel_playhead_advance(&head, r, f(0.5), mrt_cb(), log_user(log))
+  t.assert(log.count == 1, "mark does not refire when leaving")
+  _ = osm_reel_playhead_seek(&head, r, f(1.0))
+  _ = osm_reel_playhead_advance(&head, r, f(0.25), mrt_cb(), log_user(log))
+  t.assert(log.count == 2, "seek onto mark fires it once on next move")
+  free_log(log)
+  free_reel(r)
+end
+
+# ---------------------------------------------------------------------------
+# Deck mixing
+# ---------------------------------------------------------------------------
+
+def test_deck_play_and_untouched_targets() -> Void
+  lib = new_lib()
+  deck = new_deck()
+  out = new_out()
+  id = osm_reel_create(lib)
+  r = osm_reel_get(lib, id)
+  ln = osm_reel_add_lane(r, 5, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(r, ln, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(r, ln, f(2.0), f(4.0))
+  seed = val_f32(f(42.0))
+  _ = osm_reel_output_set(out, 7, osm_reel_kind_f32(), &seed)
+  t.assert(osm_reel_deck_play(deck, lib, 0, id, osm_reel_mode_once(), f(1.0), f(1.0)) == 0, "play on layer 0")
+  _ = osm_reel_deck_advance(deck, lib, f(0.5))
+  t.assert(osm_reel_deck_evaluate(deck, lib, out) == 1, "one target written")
+  t.assert(osm_reel_output_written(out, 5), "animated target flagged")
+  t.assert(near(osm_reel_output_f32(out, 5), f(1.0), f(0.0001)), "animated value")
+  t.assert(!osm_reel_output_written(out, 7), "untouched target not flagged")
+  t.assert(near(osm_reel_output_f32(out, 7), f(42.0), f(0.000001)), "untouched target keeps value")
+  t.assert(osm_reel_output_kind(out, 9) == osm_reel_kind_none(), "never-set target has no kind")
+  t.assert(near(osm_reel_deck_layer_time(deck, 0), f(0.5), f(0.00001)), "layer time")
+  _ = osm_reel_deck_advance(deck, lib, f(5.0))
+  t.assert(osm_reel_deck_layer_finished(deck, 0), "once layer finished")
+  _ = osm_reel_deck_evaluate(deck, lib, out)
+  t.assert(near(osm_reel_output_f32(out, 5), f(4.0), f(0.0001)), "finished layer holds last value")
+  t.assert(osm_reel_deck_stop(deck, 0) == osm_reel_ok(), "stop layer")
+  t.assert(osm_reel_deck_evaluate(deck, lib, out) == 0, "stopped deck writes nothing")
+  free_out(out)
+  free_deck(deck)
+  free_lib(lib)
+end
+
+def test_deck_crossfade_weight_sum() -> Void
+  lib = new_lib()
+  deck = new_deck()
+  out = new_out()
+  a = osm_reel_create(lib)
+  ra = osm_reel_get(lib, a)
+  la = osm_reel_add_lane(ra, 0, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(ra, la, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(ra, la, f(1.0), f(0.0))
+  b = osm_reel_create(lib)
+  rb = osm_reel_get(lib, b)
+  lb = osm_reel_add_lane(rb, 0, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(rb, lb, f(0.0), f(10.0))
+  _ = osm_reel_insert_key_f32(rb, lb, f(1.0), f(10.0))
+  _ = osm_reel_deck_play(deck, lib, 0, a, osm_reel_mode_loop(), f(1.0), f(1.0))
+  nb = osm_reel_deck_crossfade(deck, lib, b, f(1.0), osm_reel_mode_loop(), f(1.0))
+  t.assert(nb == 1, "incoming reel takes free layer")
+  s = 0
+  ok_sum = true
+  ok_val = true
+  while s < 9
+    _ = osm_reel_deck_advance(deck, lib, f(0.1))
+    w0 = osm_reel_deck_layer_weight(deck, 0)
+    w1 = osm_reel_deck_layer_weight(deck, 1)
+    if !near(w0 + w1, f(1.0), f(0.0001)) ok_sum = false end
+    _ = osm_reel_deck_evaluate(deck, lib, out)
+    if !near(osm_reel_output_f32(out, 0), f(10.0) * w1, f(0.001)) ok_val = false end
+    s += 1
+  end
+  t.assert(ok_sum, "crossfade weights sum to one")
+  t.assert(ok_val, "blend follows incoming weight")
+  t.assert(near(osm_reel_deck_layer_weight(deck, 1), f(0.9), f(0.001)), "incoming weight after 0.9 s")
+  _ = osm_reel_deck_advance(deck, lib, f(0.2))
+  t.assert(!osm_reel_deck_layer_active(deck, 0), "outgoing layer released")
+  t.assert(near(osm_reel_deck_layer_weight(deck, 1), f(1.0), f(0.000001)), "incoming at full weight")
+  _ = osm_reel_deck_evaluate(deck, lib, out)
+  t.assert(near(osm_reel_output_f32(out, 0), f(10.0), f(0.0001)), "fully switched")
+  # Crossfade with every layer busy replaces the weakest base layer.
+  _ = osm_reel_deck_play(deck, lib, 0, a, 1, f(1.0), f(0.9))
+  _ = osm_reel_deck_play(deck, lib, 2, a, 1, f(1.0), f(0.2))
+  _ = osm_reel_deck_play(deck, lib, 3, a, 1, f(1.0), f(0.7))
+  t.assert(osm_reel_deck_crossfade(deck, lib, b, f(0.5), 1, f(1.0)) == 2, "weakest layer replaced")
+  t.assert(osm_reel_deck_crossfade(deck, lib, 50, f(0.5), 1, f(1.0)) == osm_reel_err_range(), "unknown reel rejected")
+  # Zero duration switches instantly.
+  t.assert(osm_reel_deck_crossfade(deck, lib, a, f(0.0), 1, f(1.0)) >= 0, "instant crossfade")
+  _ = osm_reel_deck_evaluate(deck, lib, out)
+  t.assert(near(osm_reel_output_f32(out, 0), f(0.0), f(0.0001)), "instant switch result")
+  free_out(out)
+  free_deck(deck)
+  free_lib(lib)
+end
+
+def test_deck_quat_blend_hemisphere() -> Void
+  lib = new_lib()
+  deck = new_deck()
+  out = new_out()
+  qa = q_axis(f(0.0), f(1.0), f(0.0), f(0.4))
+  qb = q_axis(f(0.0), f(1.0), f(0.0), f(1.0))
+  qb_neg = OsmiumQuat { x: -qb.x, y: -qb.y, z: -qb.z, w: -qb.w }
+  a = osm_reel_create(lib)
+  ra = osm_reel_get(lib, a)
+  la = osm_reel_add_lane(ra, 3, osm_reel_kind_quat(), 1)
+  _ = osm_reel_insert_key_quat(ra, la, f(0.0), qa)
+  b = osm_reel_create(lib)
+  rb = osm_reel_get(lib, b)
+  lb = osm_reel_add_lane(rb, 3, osm_reel_kind_quat(), 1)
+  _ = osm_reel_insert_key_quat(rb, lb, f(0.0), qb_neg)
+  _ = osm_reel_deck_play(deck, lib, 0, a, 1, f(1.0), f(1.0))
+  _ = osm_reel_deck_play(deck, lib, 1, b, 1, f(1.0), f(1.0))
+  _ = osm_reel_deck_evaluate(deck, lib, out)
+  q = osm_reel_output_quat(out, 3)
+  t.assert(near(q_len(q), f(1.0), f(0.0001)), "blended rotation unit length")
+  t.assert(q_angle(q, q_axis(f(0.0), f(1.0), f(0.0), f(0.7))) < f(0.002), "hemisphere corrected blend")
+  _ = osm_reel_deck_set_weight(deck, 1, f(3.0))
+  _ = osm_reel_deck_evaluate(deck, lib, out)
+  q2 = osm_reel_output_quat(out, 3)
+  t.assert(q_angle(q2, qb) < q_angle(q2, qa), "heavier layer dominates")
+  t.assert(near(q_len(q2), f(1.0), f(0.0001)), "weighted blend unit length")
+  free_out(out)
+  free_deck(deck)
+  free_lib(lib)
+end
+
+def test_deck_vec3_color_blend_and_fill_rest() -> Void
+  lib = new_lib()
+  deck = new_deck()
+  out = new_out()
+  a = osm_reel_create(lib)
+  ra = osm_reel_get(lib, a)
+  lv = osm_reel_add_lane(ra, 1, osm_reel_kind_vec3(), 1)
+  _ = osm_reel_insert_key_vec3(ra, lv, f(0.0), OsmiumVec3 { x: f(2.0), y: f(0.0), z: f(0.0) })
+  lc = osm_reel_add_lane(ra, 2, osm_reel_kind_color(), 1)
+  _ = osm_reel_insert_key_color(ra, lc, f(0.0), OsmReelColor { r: f(1.0), g: f(1.0), b: f(1.0), a: f(1.0) })
+  lf = osm_reel_add_lane(ra, 4, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(ra, lf, f(0.0), f(8.0))
+  b = osm_reel_create(lib)
+  rb = osm_reel_get(lib, b)
+  lv2 = osm_reel_add_lane(rb, 1, osm_reel_kind_vec3(), 1)
+  _ = osm_reel_insert_key_vec3(rb, lv2, f(0.0), OsmiumVec3 { x: f(0.0), y: f(4.0), z: f(0.0) })
+  lc2 = osm_reel_add_lane(rb, 2, osm_reel_kind_color(), 1)
+  _ = osm_reel_insert_key_color(rb, lc2, f(0.0), OsmReelColor { r: f(0.0), g: f(0.0), b: f(0.0), a: f(1.0) })
+  _ = osm_reel_deck_play(deck, lib, 0, a, 1, f(1.0), f(0.75))
+  _ = osm_reel_deck_play(deck, lib, 1, b, 1, f(1.0), f(0.25))
+  _ = osm_reel_deck_evaluate(deck, lib, out)
+  v = osm_reel_output_vec3(out, 1)
+  t.assert(near(v.x, f(1.5), f(0.0001)) and near(v.y, f(1.0), f(0.0001)), "vec3 weighted lerp")
+  c = osm_reel_output_color(out, 2)
+  t.assert(near(c.r, f(0.75), f(0.0001)) and near(c.a, f(1.0), f(0.0001)), "color weighted lerp")
+  c8 = osm_reel_output_rgba8(out, 2)
+  t.assert(c8.r == 191 and c8.a == 255, "color quantized to 8 bits")
+  t.assert(near(osm_reel_output_f32(out, 4), f(8.0), f(0.0001)), "single contributor normalized")
+  t.assert(near(osm_reel_output_weight(out, 4), f(0.75), f(0.0001)), "slot weight reports coverage")
+  # Fill rest: blend from the seeded value by the total weight.
+  seed = val_f32(f(4.0))
+  _ = osm_reel_output_set(out, 4, osm_reel_kind_f32(), &seed)
+  _ = osm_reel_deck_set_fill_rest(deck, true)
+  _ = osm_reel_deck_set_weight(deck, 0, f(0.25))
+  _ = osm_reel_deck_evaluate(deck, lib, out)
+  t.assert(near(osm_reel_output_f32(out, 4), f(5.0), f(0.0001)), "fill rest blends seeded value")
+  free_out(out)
+  free_deck(deck)
+  free_lib(lib)
+end
+
+def test_deck_additive_layers() -> Void
+  lib = new_lib()
+  deck = new_deck()
+  out = new_out()
+  base = osm_reel_create(lib)
+  rb = osm_reel_get(lib, base)
+  lb = osm_reel_add_lane(rb, 0, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(rb, lb, f(0.0), f(2.0))
+  lq = osm_reel_add_lane(rb, 1, osm_reel_kind_quat(), 1)
+  _ = osm_reel_insert_key_quat(rb, lq, f(0.0), q_axis(f(0.0), f(1.0), f(0.0), f(0.0)))
+  add = osm_reel_create(lib)
+  ra = osm_reel_get(lib, add)
+  la = osm_reel_add_lane(ra, 0, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(ra, la, f(0.0), f(5.0))
+  _ = osm_reel_insert_key_f32(ra, la, f(1.0), f(6.0))
+  laq = osm_reel_add_lane(ra, 1, osm_reel_kind_quat(), 1)
+  _ = osm_reel_insert_key_quat(ra, laq, f(0.0), q_axis(f(1.0), f(0.0), f(0.0), f(0.3)))
+  _ = osm_reel_insert_key_quat(ra, laq, f(1.0), q_axis(f(1.0), f(0.0), f(0.0), f(1.3)))
+  lt = osm_reel_add_lane(ra, 9, osm_reel_kind_f32(), 1)
+  _ = osm_reel_insert_key_f32(ra, lt, f(0.0), f(0.0))
+  _ = osm_reel_insert_key_f32(ra, lt, f(1.0), f(2.0))
+  _ = osm_reel_deck_play(deck, lib, 0, base, 1, f(1.0), f(1.0))
+  _ = osm_reel_deck_set_additive(deck, 1, true)
+  _ = osm_reel_deck_play(deck, lib, 1, add, osm_reel_mode_once(), f(1.0), f(0.5))
+  seed = val_f32(f(10.0))
+  _ = osm_reel_output_set(out, 9, osm_reel_kind_f32(), &seed)
+  _ = osm_reel_deck_advance(deck, lib, f(1.0))
+  _ = osm_reel_deck_evaluate(deck, lib, out)
+  t.assert(near(osm_reel_output_f32(out, 0), f(2.5), f(0.0001)), "additive adds weighted delta from first key")
+  q = osm_reel_output_quat(out, 1)
+  t.assert(q_angle(q, q_axis(f(1.0), f(0.0), f(0.0), f(0.5))) < f(0.002), "additive rotation scaled by weight")
+  t.assert(near(q_len(q), f(1.0), f(0.0001)), "additive rotation unit length")
+  t.assert(osm_reel_output_written(out, 9), "additive-only target flagged")
+  t.assert(near(osm_reel_output_f32(out, 9), f(11.0), f(0.0001)), "additive applies over seeded value")
+  _ = osm_reel_deck_set_weight(deck, 1, f(1.0))
+  _ = osm_reel_deck_evaluate(deck, lib, out)
+  t.assert(near(osm_reel_output_f32(out, 0), f(3.0), f(0.0001)), "full weight additive")
+  t.assert(q_angle(osm_reel_output_quat(out, 1), q_axis(f(1.0), f(0.0), f(0.0), f(1.0))) < f(0.002), "full additive rotation")
+  free_out(out)
+  free_deck(deck)
+  free_lib(lib)
+end
+
+def test_deck_marks_callback() -> Void
+  lib = new_lib()
+  deck = new_deck()
+  log = new_log()
+  id = make_unit_reel(lib)
+  r = osm_reel_get(lib, id)
+  _ = osm_reel_add_mark(r, f(0.5), 77)
+  _ = osm_reel_deck_set_mark_callback(deck, mrt_cb(), log_user(log))
+  _ = osm_reel_deck_play(deck, lib, 2, id, osm_reel_mode_loop(), f(1.0), f(1.0))
+  n = osm_reel_deck_advance(deck, lib, f(3.0))
+  t.assert(n == 3 and log.count == 3, "deck forwards every crossing")
+  t.assert(log.ids[0] == 77 and log.reel_ids[0] == id.to_u32, "deck callback arguments")
+  _ = osm_reel_deck_set_paused(deck, 2, true)
+  t.assert(osm_reel_deck_advance(deck, lib, f(3.0)) == 0, "paused layer fires nothing")
+  _ = osm_reel_deck_set_paused(deck, 2, false)
+  _ = osm_reel_deck_set_speed(deck, 2, f(-1.0))
+  _ = osm_reel_deck_advance(deck, lib, f(1.0))
+  t.assert(log.count == 4, "reverse deck playback crosses once per loop")
+  _ = osm_reel_deck_set_mark_callback(deck, nil, nil)
+  t.assert(osm_reel_deck_advance(deck, lib, f(1.0)) == 1, "crossings counted without callback")
+  t.assert(log.count == 4, "no callback after clearing")
+  free_log(log)
+  free_deck(deck)
+  free_lib(lib)
+end
+
+def test_deck_fade_and_release() -> Void
+  lib = new_lib()
+  deck = new_deck()
+  id = make_unit_reel(lib)
+  _ = osm_reel_deck_play(deck, lib, 0, id, 1, f(1.0), f(1.0))
+  ease = osm_reel_ease_id(osm_reel_ease_family_sine(), 2)
+  t.assert(osm_reel_deck_fade(deck, 0, f(0.0), f(1.0), ease, true) == osm_reel_ok(), "fade out")
+  _ = osm_reel_deck_advance(deck, lib, f(0.5))
+  t.assert(near(osm_reel_deck_layer_weight(deck, 0), f(0.5), f(0.0001)), "eased fade midpoint")
+  _ = osm_reel_deck_advance(deck, lib, f(0.6))
+  t.assert(!osm_reel_deck_layer_active(deck, 0), "released after fade")
+  _ = osm_reel_deck_play(deck, lib, 0, id, 1, f(1.0), f(1.0))
+  t.assert(osm_reel_deck_fade(deck, 0, f(0.25), f(0.0), 1, false) == osm_reel_ok(), "instant fade")
+  t.assert(near(osm_reel_deck_layer_weight(deck, 0), f(0.25), f(0.000001)), "instant fade applied")
+  t.assert(osm_reel_deck_fade(deck, 0, f(0.0), f(1.0), 40, false) == osm_reel_err_invalid(), "bad fade ease")
+  t.assert(osm_reel_deck_fade(deck, 3, f(0.0), f(1.0), 1, false) == osm_reel_err_range(), "fade inactive layer")
+  _ = osm_reel_release(lib, id)
+  _ = osm_reel_deck_advance(deck, lib, f(0.1))
+  t.assert(!osm_reel_deck_layer_active(deck, 0), "layer of released reel deactivates")
+  free_deck(deck)
+  free_lib(lib)
+end
+
+# ---------------------------------------------------------------------------
+# Invalid input, sanitizing, determinism
+# ---------------------------------------------------------------------------
+
+def test_nil_and_range_inputs() -> Void
+  t.assert(osm_reel_library_init(nil) == osm_reel_err_null(), "library init nil")
+  t.assert(osm_reel_create(nil) == osm_reel_err_null(), "create nil")
+  t.assert(osm_reel_release(nil, 0) == osm_reel_err_null(), "release nil")
+  t.assert(osm_reel_get(nil, 0) == nil, "get nil")
+  t.assert(osm_reel_init(nil, 0) == osm_reel_err_null(), "reel init nil")
+  t.assert(osm_reel_add_lane(nil, 0, 0, 0) == osm_reel_err_null(), "add lane nil")
+  t.assert(osm_reel_insert_key_f32(nil, 0, f(0.0), f(0.0)) == osm_reel_err_null(), "insert nil")
+  t.assert(osm_reel_remove_key(nil, 0, 0) == osm_reel_err_null(), "remove nil")
+  t.assert(osm_reel_add_mark(nil, f(0.0), 0) == osm_reel_err_null(), "mark nil")
+  t.assert(osm_reel_sample(nil, 0, f(0.0), nil) == osm_reel_err_null(), "sample nil")
+  t.assert(osm_reel_length(nil) == f(0.0), "length nil")
+  t.assert(osm_reel_playhead_start(nil, nil, 0, f(1.0), 0) == osm_reel_err_null(), "start nil")
+  t.assert(osm_reel_playhead_advance(nil, nil, f(0.1), nil, nil) == osm_reel_err_null(), "advance nil")
+  t.assert(osm_reel_playhead_seek(nil, nil, f(0.0)) == osm_reel_err_null(), "seek nil")
+  t.assert(osm_reel_deck_init(nil) == osm_reel_err_null(), "deck init nil")
+  t.assert(osm_reel_deck_advance(nil, nil, f(0.1)) == osm_reel_err_null(), "deck advance nil")
+  t.assert(osm_reel_deck_evaluate(nil, nil, nil) == osm_reel_err_null(), "deck evaluate nil")
+  t.assert(osm_reel_deck_play(nil, nil, 0, 0, 0, f(1.0), f(1.0)) == osm_reel_err_null(), "deck play nil")
+  t.assert(osm_reel_deck_crossfade(nil, nil, 0, f(1.0), 0, f(1.0)) == osm_reel_err_null(), "crossfade nil")
+  t.assert(osm_reel_deck_set_weight(nil, 0, f(1.0)) == osm_reel_err_null(), "set weight nil")
+  t.assert(osm_reel_output_init(nil) == osm_reel_err_null(), "output init nil")
+  t.assert(!osm_reel_output_written(nil, 0), "output written nil")
+  t.assert(osm_reel_deck_layer_weight(nil, 0) == f(0.0), "layer weight nil")
+
+  lib = new_lib()
+  deck = new_deck()
+  out = new_out()
+  id = make_unit_reel(lib)
+  r = osm_reel_get(lib, id)
+  t.assert(osm_reel_insert_key_f32(r, 5, f(0.0), f(0.0)) == osm_reel_err_range(), "bad lane on insert")
+  t.assert(osm_reel_insert_key_f32(r, -1, f(0.0), f(0.0)) == osm_reel_err_range(), "negative lane")
+  t.assert(osm_reel_deck_play(deck, lib, 4, id, 0, f(1.0), f(1.0)) == osm_reel_err_range(), "layer out of range")
+  t.assert(osm_reel_deck_play(deck, lib, -1, id, 0, f(1.0), f(1.0)) == osm_reel_err_range(), "negative layer")
+  t.assert(osm_reel_deck_play(deck, lib, 0, 33, 0, f(1.0), f(1.0)) == osm_reel_err_range(), "unused reel id")
+  t.assert(osm_reel_deck_play(deck, lib, 0, id, 7, f(1.0), f(1.0)) == osm_reel_err_invalid(), "bad mode")
+  t.assert(osm_reel_deck_play(deck, lib, 0, id, 0, nan_f(), f(1.0)) == osm_reel_err_invalid(), "NaN speed")
+  t.assert(osm_reel_deck_play(deck, lib, 0, id, 0, f(1.0), nan_f()) == osm_reel_err_invalid(), "NaN weight")
+  t.assert(osm_reel_deck_advance(deck, lib, f(-0.1)) == osm_reel_err_invalid(), "negative deck dt")
+  t.assert(osm_reel_deck_advance(deck, lib, nan_f()) == osm_reel_err_invalid(), "NaN deck dt")
+  t.assert(osm_reel_deck_set_weight(deck, 9, f(1.0)) == osm_reel_err_range(), "weight bad layer")
+  t.assert(osm_reel_deck_set_weight(deck, 0, inf_f()) == osm_reel_err_invalid(), "infinite weight")
+  t.assert(osm_reel_deck_seek(deck, lib, 0, f(0.5)) == osm_reel_err_range(), "seek inactive layer")
+  v = val_f32(f(1.0))
+  t.assert(osm_reel_output_set(out, 128, 0, &v) == osm_reel_err_range(), "output target out of range")
+  t.assert(osm_reel_output_set(out, 1, 8, &v) == osm_reel_err_kind(), "output bad kind")
+  t.assert(osm_reel_output_f32(out, 500) == f(0.0), "output read out of range")
+  free_out(out)
+  free_deck(deck)
+  free_lib(lib)
+end
+
+def test_nan_sanitizing() -> Void
+  r = new_reel(0)
+  lf = osm_reel_add_lane(r, 0, osm_reel_kind_f32(), osm_reel_interp_hermite())
+  _ = osm_reel_insert_key_f32(r, lf, f(0.0), nan_f())
+  _ = osm_reel_insert_key_f32(r, lf, f(1.0), inf_f())
+  t.assert(osm_reel_sample_f32(r, lf, f(0.0)) == f(0.0), "NaN key value stored as 0")
+  t.assert(osm_reel_sample_f32(r, lf, f(1.0)) == f(0.0), "infinite key value stored as 0")
+  _ = osm_reel_set_key_tangents_f32(r, lf, 0, nan_f(), nan_f())
+  t.assert(is_finite(osm_reel_sample_f32(r, lf, f(0.5))), "NaN tangents sanitized")
+  t.assert(is_finite(osm_reel_sample_f32(r, lf, nan_f())), "NaN sample time is safe")
+  lq = osm_reel_add_lane(r, 1, osm_reel_kind_quat(), osm_reel_interp_auto())
+  _ = osm_reel_insert_key_quat(r, lq, f(0.0), OsmiumQuat { x: nan_f(), y: f(0.0), z: f(0.0), w: f(1.0) })
+  _ = osm_reel_insert_key_quat(r, lq, f(1.0), OsmiumQuat { x: f(0.0), y: f(0.0), z: f(0.0), w: f(0.0) })
+  q = osm_reel_sample_quat(r, lq, f(0.5))
+  t.assert(near(q.w, f(1.0), f(0.0001)) and near(q_len(q), f(1.0), f(0.0001)), "degenerate rotations become identity")
+  lv = osm_reel_add_lane(r, 2, osm_reel_kind_vec3(), osm_reel_interp_linear())
+  _ = osm_reel_insert_key_vec3(r, lv, f(0.0), OsmiumVec3 { x: f(1.0), y: nan_f(), z: inf_f() })
+  vv = osm_reel_sample_vec3(r, lv, f(0.0))
+  t.assert(vv.x == f(1.0) and vv.y == f(0.0) and vv.z == f(0.0), "vec3 components sanitized")
+  head = OsmReelPlayhead.zero()
+  _ = osm_reel_playhead_start(&head, r, osm_reel_mode_loop(), f(1.0), 0)
+  head.speed = nan_f()
+  t.assert(osm_reel_playhead_advance(&head, r, f(0.5), nil, nil) == 0, "NaN speed treated as stopped")
+  t.assert(head.speed == f(0.0), "NaN speed reset")
+  head.speed = f(1.0)
+  head.time = nan_f()
+  _ = osm_reel_playhead_advance(&head, r, f(0.25), nil, nil)
+  t.assert(near(head.time, f(0.25), f(0.00001)), "NaN time reset before advancing")
+  t.assert(osm_reel_hermite(f(0.0), f(0.0), f(1.0), f(0.0), f(1.0), f(0.5)) == f(0.5), "hermite stays exact")
+  t.assert(is_finite(osm_reel_bezier_ease(nan_f(), nan_f(), nan_f(), nan_f(), f(0.5))), "NaN bezier controls safe")
+  free_reel(r)
+end
+
+def run_deck_script(lib: Ptr[OsmReelLibrary], out: Ptr[OsmReelOutput]) -> Void
+  deck = new_deck()
+  _ = osm_reel_deck_play(deck, lib, 0, 0, osm_reel_mode_bounce(), f(1.3), f(1.0))
+  _ = osm_reel_deck_set_additive(deck, 3, true)
+  _ = osm_reel_deck_play(deck, lib, 3, 1, osm_reel_mode_loop(), f(0.7), f(0.6))
+  s = 0
+  while s < 37
+    _ = osm_reel_deck_advance(deck, lib, f(0.0173))
+    if s == 11
+      _ = osm_reel_deck_crossfade(deck, lib, 1, f(1.0), osm_reel_mode_loop(), f(-1.1))
+    end
+    s += 1
+  end
+  _ = osm_reel_deck_evaluate(deck, lib, out)
+  free_deck(deck)
+end
+
+def test_determinism() -> Void
+  lib = new_lib()
+  a = osm_reel_create(lib)
+  ra = osm_reel_get(lib, a)
+  l0 = osm_reel_add_lane(ra, 0, osm_reel_kind_f32(), osm_reel_interp_auto())
+  l1 = osm_reel_add_lane(ra, 1, osm_reel_kind_quat(), osm_reel_interp_bezier())
+  i = 0
+  while i < 6
+    _ = osm_reel_insert_key_f32(ra, l0, f(i.to_f64 * 0.2), f((i * i).to_f64 * 0.3 - 1.0))
+    _ = osm_reel_insert_key_quat(ra, l1, f(i.to_f64 * 0.2), q_axis(f(0.3), f(1.0), f(0.2), f(i.to_f64 * 0.9)))
+    i += 1
+  end
+  b = osm_reel_create(lib)
+  rb = osm_reel_get(lib, b)
+  m0 = osm_reel_add_lane(rb, 0, osm_reel_kind_f32(), osm_reel_interp_linear())
+  _ = osm_reel_insert_key_f32(rb, m0, f(0.0), f(3.0))
+  _ = osm_reel_insert_key_f32(rb, m0, f(0.5), f(-3.0))
+  out1 = new_out()
+  out2 = new_out()
+  run_deck_script(lib, out1)
+  run_deck_script(lib, out2)
+  same = true
+  k: Usize = 0
+  while k < 128
+    c: Usize = 0
+    while c < 4
+      if out1.slots[k].value.v[c] != out2.slots[k].value.v[c] same = false end
+      c += 1
+    end
+    if out1.slots[k].written != out2.slots[k].written same = false end
+    k += 1
+  end
+  t.assert(same, "identical scripts give identical output")
+  t.assert(out1.written_count == 2, "two targets animated")
+  t.assert(near(q_len(osm_reel_output_quat(out1, 1)), f(1.0), f(0.0001)), "script rotation unit length")
+  free_out(out1)
+  free_out(out2)
+  free_lib(lib)
+end

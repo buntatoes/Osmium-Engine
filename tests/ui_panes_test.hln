@@ -1,0 +1,1043 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit tests for native/h_engine/ui_panes.hln: pins, stacks, clipping, hit
+# testing, pointer and directional interaction, events, draw lists, scaling,
+# generational handles, capacity limits, and invalid inputs.
+
+import "std/test" as t
+import "ui_panes" as up
+
+g_ui: up.OsmPaneUi = up.OsmPaneUi.zero()
+g_ui2: up.OsmPaneUi = up.OsmPaneUi.zero()
+
+# Fixed 10 px per byte regardless of font size, for predictable text layout.
+@[nogc]
+def mono_measure(user: Ptr[Void]?, text: Ptr[U8], len: U32, size_px: F32) -> F32
+  len.to_f32 * 10.0.to_f32
+end
+
+# Returns NaN so the module falls back to the built-in advance.
+@[nogc]
+def broken_measure(user: Ptr[Void]?, text: Ptr[U8], len: U32, size_px: F32) -> F32
+  z = 0.0.to_f32
+  z / z
+end
+
+def ui() -> Ptr[up.OsmPaneUi]
+  &g_ui
+end
+
+def fresh(w: F32, h: F32) -> U32
+  _ = up.osm_pane_ui_init(&g_ui, w, h)
+  _ = up.osm_pane_set_measure(&g_ui, &mono_measure, nil)
+  up.osm_pane_root(&g_ui)
+end
+
+def f(x: F64) -> F32
+  x.to_f32
+end
+
+def near(a: F32, b: F32) -> Bool
+  d = a - b
+  if d < 0.0.to_f32 d = -d end
+  d < 0.01.to_f32
+end
+
+def rect_of(h: U32) -> up.OsmPaneRect
+  r = up.OsmPaneRect.zero()
+  _ = up.osm_pane_rect(&g_ui, h, &r)
+  r
+end
+
+def rect_is(h: U32, x: F64, y: F64, w: F64, hh: F64) -> Bool
+  r = rect_of(h)
+  near(r.x, f(x)) and near(r.y, f(y)) and near(r.w, f(w)) and near(r.h, f(hh))
+end
+
+def panel_at(parent: U32, x: F64, y: F64, w: F64, h: F64) -> U32
+  p = up.osm_pane_create(&g_ui, parent, up.osm_pane_kind_panel())
+  _ = up.osm_pane_set_pins(&g_ui, p, up.osm_pane_pins_fixed(f(x), f(y), f(w), f(h)))
+  p
+end
+
+def button_at(parent: U32, x: F64, y: F64, w: F64, h: F64) -> U32
+  b = up.osm_pane_create(&g_ui, parent, up.osm_pane_kind_button())
+  _ = up.osm_pane_set_pins(&g_ui, b, up.osm_pane_pins_fixed(f(x), f(y), f(w), f(h)))
+  b
+end
+
+def sized_child(parent: U32, kind: U32, w: F64, h: F64) -> U32
+  c = up.osm_pane_create(&g_ui, parent, kind)
+  _ = up.osm_pane_set_preferred_size(&g_ui, c, f(w), f(h))
+  c
+end
+
+def input(x: F64, y: F64, down: Bool) -> up.OsmPaneInput
+  i = up.OsmPaneInput.zero()
+  i.pointer_x = f(x)
+  i.pointer_y = f(y)
+  i.pointer_present = 1
+  if down i.pointer_down = 1 end
+  i
+end
+
+def pointer(x: F64, y: F64, down: Bool) -> Void
+  i = input(x, y, down)
+  _ = up.osm_pane_process_input(&g_ui, &i)
+end
+
+def nav(dir: U32) -> Void
+  i = up.OsmPaneInput.zero()
+  i.nav = dir.to_u8
+  _ = up.osm_pane_process_input(&g_ui, &i)
+end
+
+def accept() -> Void
+  i = up.OsmPaneInput.zero()
+  i.accept = 1
+  _ = up.osm_pane_process_input(&g_ui, &i)
+end
+
+def drain() -> Void
+  ev = up.OsmPaneEvent.zero()
+  while up.osm_pane_poll_event(&g_ui, &ev) == 1
+  end
+end
+
+def count_events(kind: U32, pane: U32) -> I64
+  n: I64 = 0
+  ev = up.OsmPaneEvent.zero()
+  while up.osm_pane_poll_event(&g_ui, &ev) == 1
+    if ev.kind == kind and ev.pane == pane n += 1 end
+  end
+  n
+end
+
+def cmd_at(i: U32) -> up.OsmPaneDrawCmd
+  c = up.OsmPaneDrawCmd.zero()
+  _ = up.osm_pane_draw_get(&g_ui, i, &c)
+  c
+end
+
+def first_cmd_index(kind: U32, pane: U32) -> I64
+  n = up.osm_pane_draw_count(&g_ui)
+  i: U32 = 0
+  while i < n
+    c = cmd_at(i)
+    if c.kind == kind and c.pane == pane return i.to_i64 end
+    i += 1
+  end
+  -1
+end
+
+# ---------------------------------------------------------------------------
+
+def test_init_and_root() -> Void
+  t.assert_eq_i64(up.osm_pane_ui_init(&g_ui, f(800.0), f(600.0)).to_i64, 0, "init ok")
+  root = up.osm_pane_root(&g_ui)
+  t.assert(root != 0, "root handle non-zero")
+  t.assert(up.osm_pane_is_alive(&g_ui, root), "root alive")
+  t.assert_eq_i64(up.osm_pane_count(&g_ui).to_i64, 1, "one live pane")
+  t.assert(rect_is(root, 0.0, 0.0, 800.0, 600.0), "root covers viewport")
+  t.assert_eq_i64(up.osm_pane_destroy(&g_ui, root).to_i64, up.osm_pane_err_root().to_i64, "root cannot be destroyed")
+  t.assert_eq_i64(up.osm_pane_reorder(&g_ui, root, 0).to_i64, up.osm_pane_err_root().to_i64, "root cannot be reordered")
+  _ = up.osm_pane_set_viewport(&g_ui, f(1024.0), f(768.0))
+  t.assert(rect_is(root, 0.0, 0.0, 1024.0, 768.0), "viewport resize")
+  t.assert_eq_i64(up.osm_pane_set_viewport(&g_ui, f(-1.0), f(10.0)).to_i64, up.osm_pane_err_arg().to_i64, "negative viewport rejected")
+end
+
+def test_pins_fixed() -> Void
+  root = fresh(f(800.0), f(600.0))
+  p = panel_at(root, 10.0, 20.0, 100.0, 50.0)
+  t.assert(rect_is(p, 10.0, 20.0, 100.0, 50.0), "fixed pins rect")
+  c = panel_at(p, 5.0, 5.0, 10.0, 10.0)
+  t.assert(rect_is(c, 15.0, 25.0, 10.0, 10.0), "fixed pins relative to parent")
+  _ = up.osm_pane_set_viewport(&g_ui, f(400.0), f(300.0))
+  t.assert(rect_is(p, 10.0, 20.0, 100.0, 50.0), "fixed pins ignore parent size")
+  pins = up.OsmPanePins.zero()
+  t.assert_eq_i64(up.osm_pane_get_pins(&g_ui, p, &pins).to_i64, 0, "get pins")
+  t.assert(near(pins.inset_r, f(110.0)), "stored right inset")
+end
+
+def test_pins_stretch() -> Void
+  root = fresh(f(800.0), f(600.0))
+  p = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_panel())
+  t.assert(rect_is(p, 0.0, 0.0, 800.0, 600.0), "panels default to filling the parent")
+  _ = up.osm_pane_set_pins(&g_ui, p, up.osm_pane_pins_stretch(f(10.0), f(20.0), f(30.0), f(40.0)))
+  t.assert(rect_is(p, 10.0, 20.0, 760.0, 540.0), "stretch with margins")
+  _ = up.osm_pane_set_viewport(&g_ui, f(400.0), f(300.0))
+  t.assert(rect_is(p, 10.0, 20.0, 360.0, 240.0), "stretch follows parent")
+  q = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_panel())
+  _ = up.osm_pane_set_pins(&g_ui, q, up.osm_pane_pins_edges(f(0.25), f(0.5), f(0.75), f(1.0), f(0.0), f(0.0), f(0.0), f(0.0)))
+  t.assert(rect_is(q, 100.0, 150.0, 200.0, 150.0), "fractional edges")
+end
+
+def test_pins_center_and_corner() -> Void
+  root = fresh(f(800.0), f(600.0))
+  c = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_panel())
+  _ = up.osm_pane_set_pins(&g_ui, c, up.osm_pane_pins_placed(f(0.5), f(0.5), f(200.0), f(100.0), f(0.0), f(0.0)))
+  t.assert(rect_is(c, 300.0, 250.0, 200.0, 100.0), "centered")
+  br = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_panel())
+  _ = up.osm_pane_set_pins(&g_ui, br, up.osm_pane_pins_placed(f(1.0), f(1.0), f(50.0), f(40.0), f(-10.0), f(-10.0)))
+  t.assert(rect_is(br, 740.0, 550.0, 50.0, 40.0), "bottom-right corner with margin")
+  tr = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_panel())
+  _ = up.osm_pane_set_pins(&g_ui, tr, up.osm_pane_pins_placed(f(1.0), f(0.0), f(50.0), f(40.0), f(-5.0), f(5.0)))
+  t.assert(rect_is(tr, 745.0, 5.0, 50.0, 40.0), "top-right corner")
+  _ = up.osm_pane_set_viewport(&g_ui, f(1000.0), f(400.0))
+  t.assert(rect_is(c, 400.0, 150.0, 200.0, 100.0), "center follows resize")
+  t.assert(rect_is(br, 940.0, 350.0, 50.0, 40.0), "corner follows resize")
+end
+
+def test_pins_fit_content() -> Void
+  root = fresh(f(800.0), f(600.0))
+  lbl = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_label())
+  _ = up.osm_pane_set_text_cstr(&g_ui, lbl, "Hello")
+  t.assert(rect_is(lbl, 0.0, 0.0, 50.0, 20.0), "label fits its text at top-left by default")
+  _ = up.osm_pane_set_pins(&g_ui, lbl, up.osm_pane_pins_placed(f(1.0), f(0.0), f(0.0), f(0.0), f(-10.0), f(0.0)))
+  _ = up.osm_pane_set_fit(&g_ui, lbl, true, true)
+  t.assert(rect_is(lbl, 740.0, 0.0, 50.0, 20.0), "fitted label anchored at top-right")
+  _ = up.osm_pane_set_pins(&g_ui, lbl, up.osm_pane_pins_placed(f(0.5), f(0.5), f(0.0), f(0.0), f(0.0), f(0.0)))
+  _ = up.osm_pane_set_fit(&g_ui, lbl, true, true)
+  t.assert(rect_is(lbl, 375.0, 290.0, 50.0, 20.0), "fitted label centered")
+  mw = f(0.0)
+  mh = f(0.0)
+  t.assert_eq_i64(up.osm_pane_measured_size(&g_ui, lbl, &mw, &mh).to_i64, 0, "measured size")
+  t.assert(near(mw, f(50.0)) and near(mh, f(20.0)), "measured 50x20")
+  btn = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_button())
+  _ = up.osm_pane_set_text_cstr(&g_ui, btn, "Play")
+  t.assert(rect_is(btn, 0.0, 0.0, 60.0, 28.0), "button fits text plus default padding")
+end
+
+def test_row_weights_and_alignment() -> Void
+  root = fresh(f(800.0), f(600.0))
+  row = panel_at(root, 0.0, 0.0, 400.0, 100.0)
+  _ = up.osm_pane_set_stack(&g_ui, row, up.osm_pane_stack_row(), f(10.0), up.osm_pane_align_start())
+  a = sized_child(row, up.osm_pane_kind_panel(), 50.0, 30.0)
+  b = sized_child(row, up.osm_pane_kind_panel(), 50.0, 30.0)
+  c = sized_child(row, up.osm_pane_kind_panel(), 50.0, 30.0)
+  t.assert(rect_is(a, 0.0, 0.0, 50.0, 30.0), "row child a packed at start")
+  t.assert(rect_is(b, 60.0, 0.0, 50.0, 30.0), "row child b after spacing")
+  t.assert(rect_is(c, 120.0, 0.0, 50.0, 30.0), "row child c after spacing")
+  _ = up.osm_pane_set_weight(&g_ui, b, f(1.0))
+  _ = up.osm_pane_set_weight(&g_ui, c, f(3.0))
+  # leftover = 400 - 150 - 20 = 230 -> b gets 57.5, c gets 172.5
+  t.assert(rect_is(b, 60.0, 0.0, 107.5, 30.0), "weight 1 share")
+  t.assert(rect_is(c, 177.5, 0.0, 222.5, 30.0), "weight 3 share")
+  _ = up.osm_pane_set_stack(&g_ui, row, up.osm_pane_stack_row(), f(10.0), up.osm_pane_align_center())
+  t.assert(rect_is(a, 0.0, 35.0, 50.0, 30.0), "cross center")
+  _ = up.osm_pane_set_stack(&g_ui, row, up.osm_pane_stack_row(), f(10.0), up.osm_pane_align_end())
+  t.assert(rect_is(a, 0.0, 70.0, 50.0, 30.0), "cross end")
+  _ = up.osm_pane_set_stack(&g_ui, row, up.osm_pane_stack_row(), f(10.0), up.osm_pane_align_fill())
+  t.assert(rect_is(a, 0.0, 0.0, 50.0, 100.0), "cross fill")
+end
+
+def test_column_alignment_and_padding() -> Void
+  root = fresh(f(800.0), f(600.0))
+  col = panel_at(root, 100.0, 100.0, 220.0, 320.0)
+  _ = up.osm_pane_set_padding(&g_ui, col, f(10.0), f(10.0), f(10.0), f(10.0))
+  _ = up.osm_pane_set_stack(&g_ui, col, up.osm_pane_stack_column(), f(5.0), up.osm_pane_align_center())
+  a = sized_child(col, up.osm_pane_kind_panel(), 100.0, 40.0)
+  b = sized_child(col, up.osm_pane_kind_panel(), 60.0, 20.0)
+  t.assert(rect_is(a, 160.0, 110.0, 100.0, 40.0), "column center first")
+  t.assert(rect_is(b, 180.0, 155.0, 60.0, 20.0), "column center second below spacing")
+  _ = up.osm_pane_set_stack(&g_ui, col, up.osm_pane_stack_column(), f(5.0), up.osm_pane_align_end())
+  t.assert(rect_is(a, 210.0, 110.0, 100.0, 40.0), "column end")
+  _ = up.osm_pane_set_stack(&g_ui, col, up.osm_pane_stack_column(), f(5.0), up.osm_pane_align_fill())
+  t.assert(rect_is(a, 110.0, 110.0, 200.0, 40.0), "column fill")
+  _ = up.osm_pane_set_weight(&g_ui, b, f(2.0))
+  # content h = 300; leftover = 300 - 60 - 5 = 235
+  t.assert(rect_is(b, 110.0, 155.0, 200.0, 255.0), "column weight takes leftover")
+  # Content-sized column measures its children bottom-up.
+  auto = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_panel())
+  _ = up.osm_pane_set_pins(&g_ui, auto, up.osm_pane_pins_fixed(f(0.0), f(0.0), f(0.0), f(0.0)))
+  _ = up.osm_pane_set_fit(&g_ui, auto, true, true)
+  _ = up.osm_pane_set_stack(&g_ui, auto, up.osm_pane_stack_column(), f(4.0), up.osm_pane_align_start())
+  _ = up.osm_pane_set_padding(&g_ui, auto, f(2.0), f(2.0), f(2.0), f(2.0))
+  _ = sized_child(auto, up.osm_pane_kind_panel(), 30.0, 10.0)
+  _ = sized_child(auto, up.osm_pane_kind_panel(), 50.0, 20.0)
+  t.assert(rect_is(auto, 0.0, 0.0, 54.0, 38.0), "fit column = children + spacing + padding")
+end
+
+def test_grid_layout() -> Void
+  root = fresh(f(800.0), f(600.0))
+  g = panel_at(root, 0.0, 0.0, 320.0, 200.0)
+  t.assert_eq_i64(up.osm_pane_set_grid(&g_ui, g, 3, f(10.0), up.osm_pane_align_fill()).to_i64, 0, "grid set")
+  kids = StaticArray[U32, 5].zero()
+  i = 0
+  while i < 5
+    kids[i] = sized_child(g, up.osm_pane_kind_panel(), 50.0, 20.0)
+    i += 1
+  end
+  t.assert(rect_is(kids[0], 0.0, 0.0, 100.0, 20.0), "cell 0")
+  t.assert(rect_is(kids[2], 220.0, 0.0, 100.0, 20.0), "cell 2")
+  t.assert(rect_is(kids[3], 0.0, 30.0, 100.0, 20.0), "cell 3 wraps to row 2")
+  t.assert(rect_is(kids[4], 110.0, 30.0, 100.0, 20.0), "cell 4")
+  _ = up.osm_pane_set_grid(&g_ui, g, 3, f(10.0), up.osm_pane_align_center())
+  t.assert(rect_is(kids[1], 135.0, 0.0, 50.0, 20.0), "centered in cell")
+  _ = up.osm_pane_set_preferred_size(&g_ui, kids[0], f(50.0), f(40.0))
+  t.assert(rect_is(kids[1], 135.0, 10.0, 50.0, 20.0), "row height = tallest, centered vertically")
+  t.assert(rect_is(kids[3], 0.0, 50.0, 0.0, 0.0) == false, "sanity")
+  t.assert(near(rect_of(kids[3]).y, f(50.0)), "second row starts after tallest + spacing")
+  t.assert_eq_i64(up.osm_pane_set_grid(&g_ui, g, 0, f(10.0), up.osm_pane_align_fill()).to_i64, up.osm_pane_err_arg().to_i64, "zero columns rejected")
+end
+
+def test_min_max_clamps() -> Void
+  root = fresh(f(800.0), f(600.0))
+  p = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_panel())
+  _ = up.osm_pane_set_size_limits(&g_ui, p, f(0.0), f(0.0), f(100.0), f(50.0))
+  t.assert(rect_is(p, 0.0, 0.0, 100.0, 50.0), "stretch clamped by max at left/top")
+  q = panel_at(root, 10.0, 10.0, 5.0, 5.0)
+  _ = up.osm_pane_set_size_limits(&g_ui, q, f(40.0), f(30.0), f(0.0), f(0.0))
+  t.assert(rect_is(q, 10.0, 10.0, 40.0, 30.0), "fixed clamped by min")
+  c = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_panel())
+  _ = up.osm_pane_set_pins(&g_ui, c, up.osm_pane_pins_placed(f(0.5), f(0.5), f(300.0), f(300.0), f(0.0), f(0.0)))
+  _ = up.osm_pane_set_size_limits(&g_ui, c, f(0.0), f(0.0), f(100.0), f(100.0))
+  t.assert(rect_is(c, 350.0, 250.0, 100.0, 100.0), "centered pane stays centered after max clamp")
+  row = panel_at(root, 0.0, 100.0, 400.0, 50.0)
+  _ = up.osm_pane_set_stack(&g_ui, row, up.osm_pane_stack_row(), f(0.0), up.osm_pane_align_start())
+  w = sized_child(row, up.osm_pane_kind_panel(), 50.0, 20.0)
+  _ = up.osm_pane_set_weight(&g_ui, w, f(1.0))
+  _ = up.osm_pane_set_size_limits(&g_ui, w, f(0.0), f(0.0), f(120.0), f(0.0))
+  t.assert(near(rect_of(w).w, f(120.0)), "weighted child clamped by max")
+  t.assert_eq_i64(up.osm_pane_set_size_limits(&g_ui, w, f(-1.0), f(0.0), f(0.0), f(0.0)).to_i64, up.osm_pane_err_arg().to_i64, "negative min rejected")
+end
+
+def test_hidden_panes_take_no_space() -> Void
+  root = fresh(f(800.0), f(600.0))
+  row = panel_at(root, 0.0, 0.0, 400.0, 50.0)
+  _ = up.osm_pane_set_stack(&g_ui, row, up.osm_pane_stack_row(), f(10.0), up.osm_pane_align_start())
+  a = sized_child(row, up.osm_pane_kind_button(), 50.0, 20.0)
+  b = sized_child(row, up.osm_pane_kind_button(), 50.0, 20.0)
+  c = sized_child(row, up.osm_pane_kind_button(), 50.0, 20.0)
+  _ = up.osm_pane_set_visible(&g_ui, b, false)
+  t.assert(!up.osm_pane_is_visible(&g_ui, b), "b hidden")
+  t.assert(rect_is(c, 60.0, 0.0, 50.0, 20.0), "c moves into b's slot")
+  t.assert(rect_is(b, 0.0, 0.0, 0.0, 0.0), "hidden pane has empty rect")
+  t.assert_eq_i64(up.osm_pane_hit_test(&g_ui, f(65.0), f(10.0)).to_i64, c.to_i64, "hit goes to c")
+  _ = up.osm_pane_build_draw_list(&g_ui)
+  t.assert_eq_i64(first_cmd_index(up.osm_pane_cmd_fill_rect(), b), -1, "hidden pane not drawn")
+  t.assert(first_cmd_index(up.osm_pane_cmd_fill_rect(), a) >= 0, "visible pane drawn")
+  _ = up.osm_pane_set_visible(&g_ui, b, true)
+  t.assert(rect_is(c, 120.0, 0.0, 50.0, 20.0), "c restored after unhide")
+  _ = up.osm_pane_set_visible(&g_ui, row, false)
+  t.assert(rect_is(a, 0.0, 0.0, 0.0, 0.0), "hiding parent hides subtree")
+  t.assert_eq_i64(up.osm_pane_hit_test(&g_ui, f(5.0), f(5.0)).to_i64, 0, "nothing hit under hidden subtree")
+end
+
+def test_nested_clipping() -> Void
+  root = fresh(f(800.0), f(600.0))
+  a = panel_at(root, 0.0, 0.0, 200.0, 200.0)
+  _ = up.osm_pane_set_clip(&g_ui, a, true, false)
+  b = panel_at(a, 150.0, 150.0, 200.0, 200.0)
+  _ = up.osm_pane_set_clip(&g_ui, b, true, false)
+  c = panel_at(b, 0.0, 0.0, 100.0, 100.0)
+  cr = up.OsmPaneRect.zero()
+  _ = up.osm_pane_clip_rect(&g_ui, b, &cr)
+  t.assert(near(cr.x, f(0.0)) and near(cr.w, f(200.0)), "b inherits a's clip")
+  _ = up.osm_pane_clip_rect(&g_ui, c, &cr)
+  t.assert(near(cr.x, f(150.0)) and near(cr.y, f(150.0)) and near(cr.w, f(50.0)) and near(cr.h, f(50.0)), "c clipped to a and b intersection")
+  _ = up.osm_pane_build_draw_list(&g_ui)
+  n = up.osm_pane_draw_count(&g_ui)
+  depth: I64 = 0
+  pushes: I64 = 0
+  max_depth: I64 = 0
+  i: U32 = 0
+  ok = true
+  while i < n
+    cmd = cmd_at(i)
+    if cmd.kind == up.osm_pane_cmd_push_clip()
+      depth += 1
+      pushes += 1
+      if depth > max_depth max_depth = depth end
+      if depth == 2
+        ok = ok and near(cmd.rect.x, f(150.0)) and near(cmd.rect.w, f(50.0))
+      end
+    elsif cmd.kind == up.osm_pane_cmd_pop_clip()
+      depth -= 1
+      if depth < 0 ok = false end
+    end
+    i += 1
+  end
+  t.assert_eq_i64(depth, 0, "push/pop balanced")
+  t.assert_eq_i64(pushes, 2, "two clip pushes")
+  t.assert_eq_i64(max_depth, 2, "clips nest")
+  t.assert(ok, "inner push carries intersected rect")
+end
+
+def test_scroll_container() -> Void
+  root = fresh(f(800.0), f(600.0))
+  view = panel_at(root, 0.0, 0.0, 200.0, 100.0)
+  _ = up.osm_pane_set_clip(&g_ui, view, true, true)
+  _ = up.osm_pane_set_stack(&g_ui, view, up.osm_pane_stack_column(), f(0.0), up.osm_pane_align_fill())
+  first = sized_child(view, up.osm_pane_kind_button(), 0.0, 50.0)
+  i = 1
+  while i < 10
+    _ = sized_child(view, up.osm_pane_kind_button(), 0.0, 50.0)
+    i += 1
+  end
+  _ = up.osm_pane_layout(&g_ui)
+  _ = up.osm_pane_set_scroll(&g_ui, view, f(0.0), f(120.0))
+  t.assert(near(rect_of(first).y, f(-120.0)), "children offset by scroll")
+  inp = input(50.0, 50.0, false)
+  inp.wheel_y = f(-1.0)
+  _ = up.osm_pane_process_input(&g_ui, &inp)
+  sx = f(0.0)
+  sy = f(0.0)
+  _ = up.osm_pane_get_scroll(&g_ui, view, &sx, &sy)
+  t.assert(near(sy, f(160.0)), "wheel down scrolls forward by 40")
+  _ = up.osm_pane_set_scroll(&g_ui, view, f(0.0), f(10000.0))
+  _ = up.osm_pane_layout(&g_ui)
+  _ = up.osm_pane_get_scroll(&g_ui, view, &sx, &sy)
+  t.assert(near(sy, f(400.0)), "scroll clamped to content extent")
+  inp.wheel_y = f(50.0)
+  _ = up.osm_pane_process_input(&g_ui, &inp)
+  _ = up.osm_pane_get_scroll(&g_ui, view, &sx, &sy)
+  t.assert(near(sy, f(0.0)), "scroll clamped at start")
+  # A child scrolled out of view is clipped from hit testing.
+  _ = up.osm_pane_set_scroll(&g_ui, view, f(0.0), f(120.0))
+  t.assert(up.osm_pane_hit_test(&g_ui, f(50.0), f(-100.0)) == 0, "scrolled-out child not hittable")
+  plain = panel_at(root, 300.0, 0.0, 50.0, 50.0)
+  t.assert_eq_i64(up.osm_pane_set_scroll(&g_ui, plain, f(0.0), f(1.0)).to_i64, up.osm_pane_err_kind().to_i64, "scroll requires scrollable clip")
+end
+
+def test_hit_overlap_z_order() -> Void
+  root = fresh(f(800.0), f(600.0))
+  a = button_at(root, 0.0, 0.0, 100.0, 100.0)
+  b = button_at(root, 50.0, 50.0, 100.0, 100.0)
+  t.assert_eq_i64(up.osm_pane_hit_test(&g_ui, f(75.0), f(75.0)).to_i64, b.to_i64, "later sibling on top")
+  t.assert_eq_i64(up.osm_pane_hit_test(&g_ui, f(25.0), f(25.0)).to_i64, a.to_i64, "a hit outside overlap")
+  t.assert_eq_i64(up.osm_pane_hit_test(&g_ui, f(500.0), f(500.0)).to_i64, 0, "root passes through")
+  _ = up.osm_pane_reorder(&g_ui, a, 99)
+  t.assert_eq_i64(up.osm_pane_hit_test(&g_ui, f(75.0), f(75.0)).to_i64, a.to_i64, "raised pane now on top")
+  t.assert_eq_i64(up.osm_pane_first_child(&g_ui, root).to_i64, b.to_i64, "b is now first child")
+  t.assert_eq_i64(up.osm_pane_next_sibling(&g_ui, b).to_i64, a.to_i64, "a follows b")
+  _ = up.osm_pane_reorder(&g_ui, a, 0)
+  t.assert_eq_i64(up.osm_pane_first_child(&g_ui, root).to_i64, a.to_i64, "a moved back to first")
+  lbl = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_label())
+  _ = up.osm_pane_set_pins(&g_ui, lbl, up.osm_pane_pins_fixed(f(0.0), f(0.0), f(40.0), f(40.0)))
+  t.assert_eq_i64(up.osm_pane_hit_test(&g_ui, f(10.0), f(10.0)).to_i64, a.to_i64, "labels pass through by default")
+  _ = up.osm_pane_set_pass_through(&g_ui, lbl, false)
+  t.assert_eq_i64(up.osm_pane_hit_test(&g_ui, f(10.0), f(10.0)).to_i64, lbl.to_i64, "opaque label blocks")
+  t.assert_eq_i64(up.osm_pane_hit_test(&g_ui, f(0.0) / f(0.0), f(10.0)).to_i64, 0, "NaN point hits nothing")
+end
+
+def test_hit_respects_clip() -> Void
+  root = fresh(f(800.0), f(600.0))
+  box = panel_at(root, 0.0, 0.0, 100.0, 100.0)
+  _ = up.osm_pane_set_pass_through(&g_ui, box, true)
+  _ = up.osm_pane_set_clip(&g_ui, box, true, false)
+  b = button_at(box, 50.0, 50.0, 100.0, 100.0)
+  t.assert_eq_i64(up.osm_pane_hit_test(&g_ui, f(75.0), f(75.0)).to_i64, b.to_i64, "inside clip hits button")
+  t.assert_eq_i64(up.osm_pane_hit_test(&g_ui, f(120.0), f(120.0)).to_i64, 0, "outside clip misses button")
+  _ = up.osm_pane_set_clip(&g_ui, box, false, false)
+  t.assert_eq_i64(up.osm_pane_hit_test(&g_ui, f(120.0), f(120.0)).to_i64, b.to_i64, "no clip: overflow is hittable")
+end
+
+def test_click_requires_press_and_release_inside() -> Void
+  root = fresh(f(800.0), f(600.0))
+  b = button_at(root, 10.0, 10.0, 100.0, 40.0)
+  pointer(50.0, 30.0, false)
+  t.assert_eq_i64(up.osm_pane_state(&g_ui, b).to_i64, up.osm_pane_state_hovered().to_i64, "hovered")
+  pointer(50.0, 30.0, true)
+  t.assert_eq_i64(up.osm_pane_state(&g_ui, b).to_i64, up.osm_pane_state_pressed().to_i64, "pressed")
+  pointer(50.0, 30.0, false)
+  ev = up.OsmPaneEvent.zero()
+  clicks: I64 = 0
+  while up.osm_pane_poll_event(&g_ui, &ev) == 1
+    if ev.kind == up.osm_pane_event_clicked()
+      clicks += 1
+      t.assert_eq_i64(ev.pane.to_i64, b.to_i64, "click carries handle")
+    end
+  end
+  t.assert_eq_i64(clicks, 1, "one click for press+release inside")
+  t.assert_eq_i64(up.osm_pane_poll_event(&g_ui, &ev).to_i64, 0, "queue empty after poll")
+  pointer(50.0, 30.0, true)
+  pointer(300.0, 300.0, true)
+  pointer(300.0, 300.0, false)
+  t.assert_eq_i64(count_events(up.osm_pane_event_clicked(), b), 0, "release outside: no click")
+  pointer(300.0, 300.0, true)
+  pointer(50.0, 30.0, true)
+  pointer(50.0, 30.0, false)
+  t.assert_eq_i64(count_events(up.osm_pane_event_clicked(), b), 0, "press outside: no click")
+  pointer(50.0, 30.0, true)
+  pointer(50.0, 30.0, true)
+  pointer(50.0, 30.0, true)
+  pointer(50.0, 30.0, false)
+  pointer(50.0, 30.0, false)
+  t.assert_eq_i64(count_events(up.osm_pane_event_clicked(), b), 1, "held press clicks exactly once")
+  _ = up.osm_pane_set_enabled(&g_ui, b, false)
+  pointer(50.0, 30.0, true)
+  pointer(50.0, 30.0, false)
+  t.assert_eq_i64(count_events(up.osm_pane_event_clicked(), b), 0, "disabled button does not click")
+  t.assert_eq_i64(up.osm_pane_state(&g_ui, b).to_i64, up.osm_pane_state_disabled().to_i64, "disabled state")
+end
+
+def test_toggle_pointer_and_accept() -> Void
+  root = fresh(f(800.0), f(600.0))
+  tg = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_toggle())
+  _ = up.osm_pane_set_text_cstr(&g_ui, tg, "Sound")
+  r = rect_of(tg)
+  t.assert(near(r.w, f(18.0 + 6.0 + 50.0)), "toggle width = box + spacing + text")
+  pointer(5.0, 5.0, true)
+  pointer(5.0, 5.0, false)
+  t.assert(near(up.osm_pane_get_value(&g_ui, tg), f(1.0)), "toggled on")
+  ev = up.OsmPaneEvent.zero()
+  got = 0
+  while up.osm_pane_poll_event(&g_ui, &ev) == 1
+    if ev.kind == up.osm_pane_event_toggled()
+      got += 1
+      t.assert(near(ev.value, f(1.0)) and near(ev.prev_value, f(0.0)), "toggle event values")
+    end
+  end
+  t.assert_eq_i64(got, 1, "one toggle event")
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, tg.to_i64, "press focuses toggle")
+  accept()
+  t.assert(near(up.osm_pane_get_value(&g_ui, tg), f(0.0)), "accept toggles off")
+  t.assert_eq_i64(count_events(up.osm_pane_event_toggled(), tg), 1, "accept emits toggle")
+  _ = up.osm_pane_set_value(&g_ui, tg, f(0.7))
+  t.assert(near(up.osm_pane_get_value(&g_ui, tg), f(1.0)), "set_value snaps toggle to 1")
+  t.assert_eq_i64(up.osm_pane_event_count(&g_ui).to_i64, 0, "set_value emits no event")
+end
+
+def test_slider_drag_and_step() -> Void
+  root = fresh(f(800.0), f(600.0))
+  s = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_slider())
+  _ = up.osm_pane_set_pins(&g_ui, s, up.osm_pane_pins_fixed(f(0.0), f(0.0), f(218.0), f(18.0)))
+  _ = up.osm_pane_set_range(&g_ui, s, f(0.0), f(10.0), f(1.0))
+  # Track spans x = 9 .. 209 (200 px).
+  pointer(95.0, 9.0, true)
+  t.assert(near(up.osm_pane_get_value(&g_ui, s), f(4.0)), "press at 43% snaps to 4")
+  pointer(300.0, 200.0, true)
+  t.assert(near(up.osm_pane_get_value(&g_ui, s), f(10.0)), "drag beyond end clamps to max")
+  pointer(-50.0, 9.0, true)
+  t.assert(near(up.osm_pane_get_value(&g_ui, s), f(0.0)), "drag before start clamps to min")
+  pointer(-50.0, 9.0, true)
+  pointer(-50.0, 9.0, false)
+  ev = up.OsmPaneEvent.zero()
+  n: I64 = 0
+  last_prev = f(-1.0)
+  while up.osm_pane_poll_event(&g_ui, &ev) == 1
+    if ev.kind == up.osm_pane_event_value_changed()
+      n += 1
+      last_prev = ev.prev_value
+    end
+  end
+  t.assert_eq_i64(n, 3, "one value event per actual change")
+  t.assert(near(last_prev, f(10.0)), "prev value reported")
+  pointer(500.0, 500.0, false)
+  pointer(109.0, 9.0, false)
+  t.assert(near(up.osm_pane_get_value(&g_ui, s), f(0.0)), "hover without press does not change value")
+  _ = up.osm_pane_set_range(&g_ui, s, f(0.0), f(1.0), f(0.25))
+  _ = up.osm_pane_set_value(&g_ui, s, f(0.6))
+  t.assert(near(up.osm_pane_get_value(&g_ui, s), f(0.5)), "set_value snaps to step")
+  _ = up.osm_pane_set_range(&g_ui, s, f(5.0), f(-5.0), f(0.0))
+  _ = up.osm_pane_set_value(&g_ui, s, f(7.0))
+  t.assert(near(up.osm_pane_get_value(&g_ui, s), f(5.0)), "reversed range swapped and clamped")
+  t.assert_eq_i64(up.osm_pane_set_range(&g_ui, s, f(0.0) / f(0.0), f(1.0), f(0.0)).to_i64, up.osm_pane_err_arg().to_i64, "NaN range rejected")
+  t.assert_eq_i64(up.osm_pane_set_value(&g_ui, s, f(0.0) / f(0.0)).to_i64, up.osm_pane_err_arg().to_i64, "NaN value rejected")
+end
+
+def test_slider_nav_keys() -> Void
+  root = fresh(f(800.0), f(600.0))
+  s = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_slider())
+  _ = up.osm_pane_set_range(&g_ui, s, f(0.0), f(10.0), f(2.0))
+  _ = up.osm_pane_focus(&g_ui, s)
+  drain()
+  nav(up.osm_pane_nav_right())
+  nav(up.osm_pane_nav_right())
+  t.assert(near(up.osm_pane_get_value(&g_ui, s), f(4.0)), "right steps up")
+  nav(up.osm_pane_nav_left())
+  t.assert(near(up.osm_pane_get_value(&g_ui, s), f(2.0)), "left steps down")
+  t.assert_eq_i64(count_events(up.osm_pane_event_value_changed(), s), 3, "value events from keys")
+end
+
+# 3x3 button grid at 100 px pitch: index = row * 3 + col.
+def build_grid(btns: Ptr[U32]) -> Void
+  root = up.osm_pane_root(&g_ui)
+  r = 0
+  while r < 3
+    c = 0
+    while c < 3
+      btns[(r * 3 + c).to_usize] = button_at(root, 100.0 + c.to_f64 * 100.0, 100.0 + r.to_f64 * 100.0, 80.0, 40.0)
+      c += 1
+    end
+    r += 1
+  end
+end
+
+def test_directional_focus() -> Void
+  _ = fresh(f(800.0), f(600.0))
+  b = StaticArray[U32, 9].zero()
+  build_grid(&b[0])
+  nav(up.osm_pane_nav_down())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, b[0].to_i64, "first nav picks top-left")
+  nav(up.osm_pane_nav_right())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, b[1].to_i64, "right")
+  nav(up.osm_pane_nav_down())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, b[4].to_i64, "down")
+  nav(up.osm_pane_nav_right())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, b[5].to_i64, "right again")
+  nav(up.osm_pane_nav_right())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, b[5].to_i64, "edge without wrap stays")
+  nav(up.osm_pane_nav_down())
+  nav(up.osm_pane_nav_left())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, b[7].to_i64, "down then left")
+  nav(up.osm_pane_nav_up())
+  nav(up.osm_pane_nav_up())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, b[1].to_i64, "up twice")
+  # Perpendicular penalty: from b[1] moving left, the aligned b[0] beats the
+  # diagonal b[3] even though they are equally far along the axis.
+  nav(up.osm_pane_nav_left())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, b[0].to_i64, "aligned neighbor preferred")
+  # Disabled and hidden panes are skipped.
+  _ = up.osm_pane_set_enabled(&g_ui, b[1], false)
+  _ = up.osm_pane_set_visible(&g_ui, b[2], false)
+  nav(up.osm_pane_nav_right())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, b[4].to_i64, "skips disabled/hidden to nearest scored pane")
+end
+
+def test_focus_explicit_override() -> Void
+  _ = fresh(f(800.0), f(600.0))
+  b = StaticArray[U32, 9].zero()
+  build_grid(&b[0])
+  _ = up.osm_pane_focus(&g_ui, b[0])
+  t.assert_eq_i64(up.osm_pane_set_neighbor(&g_ui, b[0], up.osm_pane_nav_right(), b[8]).to_i64, 0, "override set")
+  nav(up.osm_pane_nav_right())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, b[8].to_i64, "override wins")
+  _ = up.osm_pane_focus(&g_ui, b[0])
+  _ = up.osm_pane_destroy(&g_ui, b[8])
+  nav(up.osm_pane_nav_right())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, b[1].to_i64, "stale override falls back to scoring")
+  t.assert_eq_i64(up.osm_pane_set_neighbor(&g_ui, b[0], 9, b[1]).to_i64, up.osm_pane_err_arg().to_i64, "bad direction rejected")
+  t.assert_eq_i64(up.osm_pane_set_neighbor(&g_ui, b[0], up.osm_pane_nav_up(), b[8]).to_i64, up.osm_pane_err_handle().to_i64, "dead target rejected")
+end
+
+def test_focus_wrap_in_group() -> Void
+  root = fresh(f(800.0), f(600.0))
+  g1 = StaticArray[U32, 3].zero()
+  i = 0
+  while i < 3
+    g1[i] = button_at(root, 10.0 + i.to_f64 * 100.0, 10.0, 80.0, 40.0)
+    _ = up.osm_pane_set_focus_group(&g_ui, g1[i], 1, true)
+    i += 1
+  end
+  other = button_at(root, 400.0, 10.0, 80.0, 40.0)
+  _ = up.osm_pane_set_focus_group(&g_ui, other, 2, false)
+  _ = up.osm_pane_focus(&g_ui, g1[2])
+  nav(up.osm_pane_nav_right())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, g1[0].to_i64, "wraps to first of group, ignoring other group")
+  nav(up.osm_pane_nav_left())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, g1[2].to_i64, "wraps backwards")
+  _ = up.osm_pane_set_focus_group(&g_ui, g1[2], 1, false)
+  nav(up.osm_pane_nav_right())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, g1[2].to_i64, "no wrap: stays")
+  _ = up.osm_pane_focus(&g_ui, other)
+  nav(up.osm_pane_nav_left())
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, other.to_i64, "group 2 has no left neighbor")
+end
+
+def test_accept_and_focus_events() -> Void
+  root = fresh(f(800.0), f(600.0))
+  a = button_at(root, 10.0, 10.0, 80.0, 40.0)
+  b = button_at(root, 10.0, 100.0, 80.0, 40.0)
+  nav(up.osm_pane_nav_down())
+  ev = up.OsmPaneEvent.zero()
+  t.assert_eq_i64(up.osm_pane_poll_event(&g_ui, &ev).to_i64, 1, "focus event queued")
+  t.assert_eq_i64(ev.kind.to_i64, up.osm_pane_event_focus_changed().to_i64, "focus kind")
+  t.assert_eq_i64(ev.pane.to_i64, a.to_i64, "focused a")
+  t.assert_eq_i64(ev.other.to_i64, 0, "no previous focus")
+  nav(up.osm_pane_nav_down())
+  _ = up.osm_pane_poll_event(&g_ui, &ev)
+  t.assert(ev.pane == b and ev.other == a, "focus moved a -> b")
+  t.assert_eq_i64(up.osm_pane_state(&g_ui, b).to_i64, up.osm_pane_state_focused().to_i64, "focused state")
+  accept()
+  t.assert_eq_i64(count_events(up.osm_pane_event_clicked(), b), 1, "accept clicks focused button")
+  bk = up.OsmPaneInput.zero()
+  bk.back = 1
+  _ = up.osm_pane_process_input(&g_ui, &bk)
+  _ = up.osm_pane_poll_event(&g_ui, &ev)
+  t.assert(ev.kind == up.osm_pane_event_back() and ev.pane == b, "back event carries focused pane")
+  _ = up.osm_pane_set_visible(&g_ui, b, false)
+  _ = up.osm_pane_layout(&g_ui)
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, 0, "hiding focused pane clears focus")
+  _ = up.osm_pane_poll_event(&g_ui, &ev)
+  t.assert(ev.kind == up.osm_pane_event_focus_changed() and ev.pane == 0 and ev.other == b, "focus cleared event")
+  _ = up.osm_pane_set_enabled(&g_ui, a, false)
+  t.assert_eq_i64(up.osm_pane_focus(&g_ui, a).to_i64, up.osm_pane_err_arg().to_i64, "disabled pane not focusable")
+  accept()
+  t.assert_eq_i64(up.osm_pane_event_count(&g_ui).to_i64, 0, "accept with no focus does nothing")
+  lbl = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_label())
+  _ = up.osm_pane_set_text_cstr(&g_ui, lbl, "x")
+  t.assert_eq_i64(up.osm_pane_focus(&g_ui, lbl).to_i64, up.osm_pane_err_arg().to_i64, "labels not focusable by default")
+end
+
+def test_event_queue_overflow() -> Void
+  root = fresh(f(800.0), f(600.0))
+  b = button_at(root, 10.0, 10.0, 80.0, 40.0)
+  _ = up.osm_pane_focus(&g_ui, b)
+  i = 0
+  while i < 80
+    accept()
+    i += 1
+  end
+  t.assert_eq_i64(up.osm_pane_event_count(&g_ui).to_i64, up.osm_pane_event_capacity().to_i64, "queue full")
+  t.assert_eq_i64(up.osm_pane_events_dropped(&g_ui).to_i64, 17, "overflow counted (1 focus + 80 clicks - 64)")
+  ev = up.OsmPaneEvent.zero()
+  n: I64 = 0
+  while up.osm_pane_poll_event(&g_ui, &ev) == 1
+    n += 1
+  end
+  t.assert_eq_i64(n, 64, "each queued event polled exactly once")
+  t.assert_eq_i64(up.osm_pane_poll_event(&g_ui, &ev).to_i64, 0, "empty afterwards")
+end
+
+def test_draw_list_ordering() -> Void
+  root = fresh(f(800.0), f(600.0))
+  panel = panel_at(root, 0.0, 0.0, 300.0, 200.0)
+  a = button_at(panel, 10.0, 10.0, 100.0, 40.0)
+  _ = up.osm_pane_set_text_cstr(&g_ui, a, "Start")
+  b = button_at(panel, 10.0, 60.0, 100.0, 40.0)
+  img = up.osm_pane_create(&g_ui, panel, up.osm_pane_kind_image())
+  _ = up.osm_pane_set_pins(&g_ui, img, up.osm_pane_pins_fixed(f(200.0), f(10.0), f(64.0), f(32.0)))
+  _ = up.osm_pane_set_image(&g_ui, img, 77, f(0.0), f(0.5), f(0.5), f(1.0))
+  m = up.osm_pane_create(&g_ui, panel, up.osm_pane_kind_meter())
+  _ = up.osm_pane_set_pins(&g_ui, m, up.osm_pane_pins_fixed(f(10.0), f(150.0), f(200.0), f(10.0)))
+  _ = up.osm_pane_set_value(&g_ui, m, f(0.25))
+  n = up.osm_pane_build_draw_list(&g_ui)
+  t.assert(n > 0, "commands emitted")
+  t.assert_eq_i64(n.to_i64, up.osm_pane_draw_count(&g_ui).to_i64, "count matches")
+  t.assert_eq_i64(up.osm_pane_draw_dropped(&g_ui).to_i64, 0, "nothing dropped")
+  ip = first_cmd_index(up.osm_pane_cmd_fill_rect(), panel)
+  ia = first_cmd_index(up.osm_pane_cmd_fill_rect(), a)
+  ta = first_cmd_index(up.osm_pane_cmd_text_run(), a)
+  ib = first_cmd_index(up.osm_pane_cmd_fill_rect(), b)
+  ii = first_cmd_index(up.osm_pane_cmd_image_quad(), img)
+  t.assert(ip == 0, "parent panel drawn first")
+  t.assert(ip < ia and ia < ta and ta < ib and ib < ii, "back-to-front order")
+  tc = cmd_at(ta.to_u32)
+  t.assert_eq_i64(tc.ref_len.to_i64, 5, "text run length")
+  tp = up.osm_pane_text_at(&g_ui, tc.ref_id)
+  ok = false
+  if tp != nil
+    q: Ptr[U8] = tp
+    ok = q[0] == 'S' and q[4] == 't'
+  end
+  t.assert(ok, "text run points at pool bytes")
+  t.assert(near(tc.param, f(16.0)), "body font size")
+  t.assert(near(tc.rect.x, f(10.0 + 25.0)), "button text centered")
+  ic = cmd_at(ii.to_u32)
+  t.assert(ic.ref_id == 77 and near(ic.v0, f(0.5)) and near(ic.u1, f(0.5)) and ic.color == 0xFFFFFFFF, "image quad fields")
+  mi = first_cmd_index(up.osm_pane_cmd_fill_rect(), m)
+  mfill = cmd_at((mi + 1).to_u32)
+  t.assert(near(mfill.rect.w, f(50.0)), "meter fill width = 25%")
+  dp = up.osm_pane_draw_data(&g_ui)
+  t.assert(dp != nil, "draw data pointer")
+  bad = up.OsmPaneDrawCmd.zero()
+  t.assert_eq_i64(up.osm_pane_draw_get(&g_ui, n.to_u32, &bad).to_i64, up.osm_pane_err_arg().to_i64, "out-of-range command index")
+end
+
+def test_draw_list_capacity_and_clip_balance() -> Void
+  root = fresh(f(4000.0), f(4000.0))
+  g = 0
+  while g < 20
+    box = panel_at(root, g.to_f64 * 150.0, 0.0, 28.0, 4000.0)
+    _ = up.osm_pane_set_clip(&g_ui, box, true, false)
+    _ = up.osm_pane_set_stack(&g_ui, box, up.osm_pane_stack_column(), f(0.0), up.osm_pane_align_fill())
+    k = 0
+    while k < 20
+      btn = sized_child(box, up.osm_pane_kind_button(), 0.0, 0.0)
+      _ = up.osm_pane_set_text_cstr(&g_ui, btn, "aa bb cc dd ee")
+      _ = up.osm_pane_set_text_align(&g_ui, btn, up.osm_pane_align_start(), true)
+      k += 1
+    end
+    g += 1
+  end
+  n = up.osm_pane_build_draw_list(&g_ui)
+  t.assert(n.to_i64 <= up.osm_pane_draw_capacity().to_i64, "never exceeds capacity")
+  t.assert(up.osm_pane_draw_dropped(&g_ui) > 0, "overflow reported")
+  depth: I64 = 0
+  ok = true
+  i: U32 = 0
+  while i < n.to_u32
+    c = cmd_at(i)
+    if c.kind == up.osm_pane_cmd_push_clip() depth += 1 end
+    if c.kind == up.osm_pane_cmd_pop_clip() depth -= 1 end
+    if depth < 0 ok = false end
+    i += 1
+  end
+  t.assert(ok and depth == 0, "clip stack balanced under overflow")
+end
+
+def test_text_wrap_and_alignment() -> Void
+  root = fresh(f(800.0), f(600.0))
+  lbl = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_label())
+  _ = up.osm_pane_set_text_cstr(&g_ui, lbl, "hello world again")
+  _ = up.osm_pane_set_preferred_size(&g_ui, lbl, f(100.0), f(0.0))
+  _ = up.osm_pane_set_text_align(&g_ui, lbl, up.osm_pane_align_center(), true)
+  t.assert(rect_is(lbl, 0.0, 0.0, 100.0, 60.0), "three wrapped lines of 20 px")
+  _ = up.osm_pane_build_draw_list(&g_ui)
+  n = up.osm_pane_draw_count(&g_ui)
+  runs: I64 = 0
+  i: U32 = 0
+  ok = true
+  while i < n
+    c = cmd_at(i)
+    if c.kind == up.osm_pane_cmd_text_run()
+      if runs == 0 ok = ok and c.ref_len == 5 and near(c.rect.x, f(25.0)) and near(c.rect.y, f(0.0)) end
+      if runs == 1 ok = ok and c.ref_len == 5 and near(c.rect.y, f(20.0)) end
+      if runs == 2 ok = ok and c.ref_len == 5 and near(c.rect.y, f(40.0)) end
+      runs += 1
+    end
+    i += 1
+  end
+  t.assert_eq_i64(runs, 3, "one run per line")
+  t.assert(ok, "line lengths and centered positions")
+  # Wrapped labels in a fill column take their height from the column width.
+  col = panel_at(root, 200.0, 0.0, 60.0, 300.0)
+  _ = up.osm_pane_set_stack(&g_ui, col, up.osm_pane_stack_column(), f(0.0), up.osm_pane_align_fill())
+  w = up.osm_pane_create(&g_ui, col, up.osm_pane_kind_label())
+  _ = up.osm_pane_set_text_cstr(&g_ui, w, "ab cd ef")
+  _ = up.osm_pane_set_text_align(&g_ui, w, up.osm_pane_align_start(), true)
+  t.assert(rect_is(w, 200.0, 0.0, 60.0, 40.0), "column width drives wrapped height")
+  nl = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_label())
+  _ = up.osm_pane_set_pins(&g_ui, nl, up.osm_pane_pins_fixed(f(0.0), f(400.0), f(0.0), f(0.0)))
+  _ = up.osm_pane_set_fit(&g_ui, nl, true, true)
+  _ = up.osm_pane_set_text_cstr(&g_ui, nl, "one\ntwo!")
+  t.assert(rect_is(nl, 0.0, 400.0, 40.0, 40.0), "explicit newline breaks lines")
+end
+
+def test_measure_callback_and_fallback() -> Void
+  root = fresh(f(800.0), f(600.0))
+  lbl = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_label())
+  _ = up.osm_pane_set_text_cstr(&g_ui, lbl, "abcd")
+  t.assert(near(rect_of(lbl).w, f(40.0)), "callback width")
+  _ = up.osm_pane_clear_measure(&g_ui)
+  t.assert(near(rect_of(lbl).w, f(4.0 * 16.0 * 0.55)), "fallback advance")
+  _ = up.osm_pane_set_measure(&g_ui, &broken_measure, nil)
+  t.assert(near(rect_of(lbl).w, f(4.0 * 16.0 * 0.55)), "non-finite callback result falls back")
+  _ = up.osm_pane_set_font_role(&g_ui, lbl, 1)
+  t.assert(near(rect_of(lbl).w, f(4.0 * 22.0 * 0.55)), "title font role")
+  t.assert_eq_i64(up.osm_pane_set_font_role(&g_ui, lbl, 5).to_i64, up.osm_pane_err_arg().to_i64, "bad font role")
+end
+
+def test_dpi_scale() -> Void
+  root = fresh(f(800.0), f(600.0))
+  t.assert_eq_i64(up.osm_pane_set_scale(&g_ui, f(2.0)).to_i64, 0, "scale set")
+  t.assert(near(up.osm_pane_get_scale(&g_ui), f(2.0)), "scale read back")
+  p = panel_at(root, 10.0, 20.0, 100.0, 50.0)
+  t.assert(rect_is(p, 20.0, 40.0, 200.0, 100.0), "pins scaled")
+  row = panel_at(root, 0.0, 100.0, 300.0, 100.0)
+  _ = up.osm_pane_set_padding(&g_ui, row, f(5.0), f(5.0), f(5.0), f(5.0))
+  _ = up.osm_pane_set_stack(&g_ui, row, up.osm_pane_stack_row(), f(10.0), up.osm_pane_align_start())
+  a = sized_child(row, up.osm_pane_kind_panel(), 20.0, 10.0)
+  b = sized_child(row, up.osm_pane_kind_panel(), 20.0, 10.0)
+  t.assert(rect_is(a, 10.0, 210.0, 40.0, 20.0), "padding and preferred size scaled")
+  t.assert(rect_is(b, 70.0, 210.0, 40.0, 20.0), "spacing scaled")
+  _ = up.osm_pane_clear_measure(&g_ui)
+  lbl = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_label())
+  _ = up.osm_pane_set_text_cstr(&g_ui, lbl, "abcd")
+  t.assert(near(rect_of(lbl).w, f(4.0 * 32.0 * 0.55)), "font size scaled for measuring")
+  _ = up.osm_pane_build_draw_list(&g_ui)
+  tc = cmd_at(first_cmd_index(up.osm_pane_cmd_text_run(), lbl).to_u32)
+  t.assert(near(tc.param, f(32.0)), "text run size scaled")
+  pc = cmd_at(first_cmd_index(up.osm_pane_cmd_fill_rect(), p).to_u32)
+  t.assert(near(pc.param, f(8.0)), "corner radius scaled")
+  t.assert_eq_i64(up.osm_pane_set_scale(&g_ui, f(0.0)).to_i64, up.osm_pane_err_arg().to_i64, "zero scale rejected")
+  t.assert_eq_i64(up.osm_pane_set_scale(&g_ui, f(0.0) / f(0.0)).to_i64, up.osm_pane_err_arg().to_i64, "NaN scale rejected")
+  _ = up.osm_pane_set_scale(&g_ui, f(100.0))
+  t.assert(near(up.osm_pane_get_scale(&g_ui), f(8.0)), "scale clamped")
+end
+
+def test_pixel_snap() -> Void
+  root = fresh(f(800.0), f(600.0))
+  p = panel_at(root, 10.3, 20.6, 100.4, 50.2)
+  t.assert(rect_is(p, 10.3, 20.6, 100.4, 50.2), "unsnapped fractional rect")
+  _ = up.osm_pane_set_pixel_snap(&g_ui, true)
+  t.assert(rect_is(p, 10.0, 21.0, 101.0, 50.0), "edges rounded to whole pixels")
+  _ = up.osm_pane_set_scale(&g_ui, f(1.5))
+  r = rect_of(p)
+  t.assert(near(r.x, f(15.0)) and near(r.y, f(31.0)), "snapped after scaling")
+end
+
+def test_generational_handles() -> Void
+  root = fresh(f(800.0), f(600.0))
+  a = panel_at(root, 0.0, 0.0, 10.0, 10.0)
+  child = panel_at(a, 0.0, 0.0, 5.0, 5.0)
+  grand = panel_at(child, 0.0, 0.0, 2.0, 2.0)
+  t.assert_eq_i64(up.osm_pane_count(&g_ui).to_i64, 4, "four live panes")
+  t.assert_eq_i64(up.osm_pane_parent(&g_ui, grand).to_i64, child.to_i64, "parent link")
+  t.assert_eq_i64(up.osm_pane_child_count(&g_ui, a).to_i64, 1, "child count")
+  t.assert_eq_i64(up.osm_pane_destroy(&g_ui, a).to_i64, 0, "destroy subtree")
+  t.assert_eq_i64(up.osm_pane_count(&g_ui).to_i64, 1, "subtree removed")
+  t.assert(!up.osm_pane_is_alive(&g_ui, a) and !up.osm_pane_is_alive(&g_ui, child) and !up.osm_pane_is_alive(&g_ui, grand), "all descendants dead")
+  b = panel_at(root, 0.0, 0.0, 10.0, 10.0)
+  t.assert((b & 0xFFFF) == (grand & 0xFFFF) or (b & 0xFFFF) == (a & 0xFFFF) or (b & 0xFFFF) == (child & 0xFFFF), "slot reused")
+  t.assert(b != a and b != child and b != grand, "new generation differs")
+  t.assert_eq_i64(up.osm_pane_set_weight(&g_ui, a, f(1.0)).to_i64, up.osm_pane_err_handle().to_i64, "stale handle rejected")
+  t.assert_eq_i64(up.osm_pane_destroy(&g_ui, a).to_i64, up.osm_pane_err_handle().to_i64, "double destroy rejected")
+  t.assert_eq_i64(up.osm_pane_create(&g_ui, a, up.osm_pane_kind_panel()).to_i64, 0, "create under stale parent fails")
+  t.assert_eq_i64(up.osm_pane_last_error(&g_ui).to_i64, up.osm_pane_err_handle().to_i64, "last error = handle")
+  t.assert_eq_i64(up.osm_pane_set_visible(&g_ui, 0, true).to_i64, up.osm_pane_err_handle().to_i64, "handle 0 rejected")
+  t.assert_eq_i64(up.osm_pane_set_visible(&g_ui, 0xFFFF0FFF, true).to_i64, up.osm_pane_err_handle().to_i64, "out-of-range slot rejected")
+  t.assert_eq_i64(up.osm_pane_create(&g_ui, root, 99).to_i64, 0, "bad kind")
+  t.assert_eq_i64(up.osm_pane_last_error(&g_ui).to_i64, up.osm_pane_err_kind().to_i64, "last error = kind")
+  t.assert(up.osm_pane_is_alive(&g_ui, b), "new handle valid")
+end
+
+def test_capacity_limits() -> Void
+  root = fresh(f(800.0), f(600.0))
+  made: U32 = 0
+  while true
+    h = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_panel())
+    if h == 0 break end
+    made += 1
+  end
+  t.assert_eq_i64(made.to_i64, up.osm_pane_max_panes().to_i64 - 1, "511 panes besides root")
+  t.assert_eq_i64(up.osm_pane_last_error(&g_ui).to_i64, up.osm_pane_err_full().to_i64, "full error")
+  t.assert_eq_i64(up.osm_pane_count(&g_ui).to_i64, up.osm_pane_max_panes().to_i64, "count at capacity")
+  t.assert(up.osm_pane_build_draw_list(&g_ui) >= 0, "draws at capacity")
+  root = fresh(f(800.0), f(600.0))
+  cur = root
+  depth: U32 = 0
+  while true
+    h = up.osm_pane_create(&g_ui, cur, up.osm_pane_kind_panel())
+    if h == 0 break end
+    cur = h
+    depth += 1
+  end
+  t.assert_eq_i64(depth.to_i64, up.osm_pane_max_depth().to_i64 - 1, "depth limited")
+  t.assert_eq_i64(up.osm_pane_last_error(&g_ui).to_i64, up.osm_pane_err_depth().to_i64, "depth error")
+  t.assert_eq_i64(up.osm_pane_layout(&g_ui).to_i64, 0, "deep tree lays out")
+end
+
+def test_text_pool_limits_and_compaction() -> Void
+  root = fresh(f(800.0), f(600.0))
+  big = StaticArray[U8, 9000].zero()
+  i = 0
+  while i < 9000
+    big[i] = 'x'
+    i += 1
+  end
+  a = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_label())
+  b = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_label())
+  c = up.osm_pane_create(&g_ui, root, up.osm_pane_kind_label())
+  t.assert_eq_i64(up.osm_pane_set_text(&g_ui, a, &big[0], 9000).to_i64, 0, "first big text")
+  t.assert_eq_i64(up.osm_pane_set_text(&g_ui, b, &big[0], 9000).to_i64, up.osm_pane_err_text_full().to_i64, "pool full")
+  t.assert_eq_i64(up.osm_pane_set_text_cstr(&g_ui, c, "tail").to_i64, 0, "small text fits")
+  t.assert_eq_i64(up.osm_pane_set_text(&g_ui, a, &big[0], 10).to_i64, 0, "shrink in place")
+  t.assert_eq_i64(up.osm_pane_text_len(&g_ui, a).to_i64, 10, "length updated")
+  t.assert_eq_i64(up.osm_pane_destroy(&g_ui, a).to_i64, 0, "free a")
+  t.assert_eq_i64(up.osm_pane_set_text(&g_ui, b, &big[0], 9000).to_i64, 0, "compaction reclaims freed text")
+  t.assert_eq_i64(up.osm_pane_text_used(&g_ui).to_i64, 9004, "pool holds tail + big")
+  _ = up.osm_pane_build_draw_list(&g_ui)
+  tc = cmd_at(first_cmd_index(up.osm_pane_cmd_text_run(), c).to_u32)
+  tp = up.osm_pane_text_at(&g_ui, tc.ref_id)
+  ok = false
+  if tp != nil
+    q: Ptr[U8] = tp
+    ok = q[0] == 't' and q[3] == 'l'
+  end
+  t.assert(ok, "moved text still intact")
+  t.assert_eq_i64(up.osm_pane_set_text(&g_ui, c, nil, 4).to_i64, up.osm_pane_err_null().to_i64, "nil text with length")
+  t.assert_eq_i64(up.osm_pane_set_text(&g_ui, c, nil, 0).to_i64, 0, "clear text")
+  t.assert_eq_i64(up.osm_pane_set_text(&g_ui, c, &big[0], 20000).to_i64, up.osm_pane_err_text_full().to_i64, "oversized text")
+end
+
+def test_nil_inputs() -> Void
+  np: Ptr[up.OsmPaneUi]? = nil
+  t.assert_eq_i64(up.osm_pane_ui_init(np, f(1.0), f(1.0)).to_i64, up.osm_pane_err_null().to_i64, "init nil")
+  t.assert_eq_i64(up.osm_pane_root(np).to_i64, 0, "root nil")
+  t.assert_eq_i64(up.osm_pane_create(np, 1, 0).to_i64, 0, "create nil")
+  t.assert_eq_i64(up.osm_pane_destroy(np, 1).to_i64, up.osm_pane_err_null().to_i64, "destroy nil")
+  t.assert_eq_i64(up.osm_pane_layout(np).to_i64, up.osm_pane_err_null().to_i64, "layout nil")
+  t.assert_eq_i64(up.osm_pane_build_draw_list(np).to_i64, up.osm_pane_err_null().to_i64, "draw nil")
+  t.assert_eq_i64(up.osm_pane_frame(np, nil).to_i64, up.osm_pane_err_null().to_i64, "frame nil")
+  t.assert_eq_i64(up.osm_pane_hit_test(np, f(1.0), f(1.0)).to_i64, 0, "hit nil")
+  t.assert(!up.osm_pane_is_alive(np, 1), "alive nil")
+  t.assert(up.osm_pane_draw_data(np) == nil, "draw data nil")
+  t.assert(up.osm_pane_text_at(np, 0) == nil, "text_at nil")
+  t.assert_eq_i64(up.osm_pane_style_default(nil).to_i64, up.osm_pane_err_null().to_i64, "style default nil")
+  t.assert_eq_i64(up.osm_pane_last_error(np).to_i64, up.osm_pane_err_null().to_i64, "last error nil")
+  # Uninitialized (zeroed) context rejects use.
+  g_ui2 = up.OsmPaneUi.zero()
+  t.assert_eq_i64(up.osm_pane_root(&g_ui2).to_i64, 0, "zeroed context has no root")
+  t.assert_eq_i64(up.osm_pane_layout(&g_ui2).to_i64, up.osm_pane_err_null().to_i64, "zeroed context layout rejected")
+  root = fresh(f(800.0), f(600.0))
+  b = button_at(root, 0.0, 0.0, 10.0, 10.0)
+  t.assert_eq_i64(up.osm_pane_process_input(&g_ui, nil).to_i64, up.osm_pane_err_null().to_i64, "input nil")
+  t.assert_eq_i64(up.osm_pane_poll_event(&g_ui, nil).to_i64, up.osm_pane_err_null().to_i64, "poll nil")
+  t.assert_eq_i64(up.osm_pane_rect(&g_ui, b, nil).to_i64, up.osm_pane_err_null().to_i64, "rect nil out")
+  t.assert_eq_i64(up.osm_pane_get_style(&g_ui, nil).to_i64, up.osm_pane_err_null().to_i64, "get style nil")
+  t.assert_eq_i64(up.osm_pane_set_style(&g_ui, nil).to_i64, up.osm_pane_err_null().to_i64, "set style nil")
+  nan = f(0.0) / f(0.0)
+  t.assert_eq_i64(up.osm_pane_set_weight(&g_ui, b, nan).to_i64, up.osm_pane_err_arg().to_i64, "NaN weight")
+  t.assert_eq_i64(up.osm_pane_set_padding(&g_ui, b, nan, f(0.0), f(0.0), f(0.0)).to_i64, up.osm_pane_err_arg().to_i64, "NaN padding")
+  t.assert_eq_i64(up.osm_pane_set_pins(&g_ui, b, up.osm_pane_pins_fixed(nan, f(0.0), f(1.0), f(1.0))).to_i64, up.osm_pane_err_arg().to_i64, "NaN pins")
+  t.assert_eq_i64(up.osm_pane_set_preferred_size(&g_ui, b, f(-1.0), f(0.0)).to_i64, up.osm_pane_err_arg().to_i64, "negative preferred size")
+  t.assert_eq_i64(up.osm_pane_set_stack(&g_ui, b, 9, f(0.0), 0).to_i64, up.osm_pane_err_arg().to_i64, "bad stack mode")
+  t.assert_eq_i64(up.osm_pane_set_image(&g_ui, b, 1, nan, f(0.0), f(1.0), f(1.0)).to_i64, up.osm_pane_err_arg().to_i64, "NaN uv")
+  inp = input(0.0, 0.0, true)
+  inp.pointer_x = nan
+  t.assert_eq_i64(up.osm_pane_process_input(&g_ui, &inp).to_i64, 0, "NaN pointer tolerated")
+  t.assert_eq_i64(up.osm_pane_hovered(&g_ui).to_i64, 0, "NaN pointer hovers nothing")
+  st = up.OsmPaneStyleSheet.zero()
+  _ = up.osm_pane_style_default(&st)
+  st.font_body = nan
+  st.corner_radius = f(-3.0)
+  t.assert_eq_i64(up.osm_pane_set_style(&g_ui, &st).to_i64, 0, "style with bad metrics accepted")
+  back = up.OsmPaneStyleSheet.zero()
+  _ = up.osm_pane_get_style(&g_ui, &back)
+  t.assert(near(back.font_body, f(16.0)) and near(back.corner_radius, f(0.0)), "style metrics sanitized")
+end
+
+def build_scene(u: Ptr[up.OsmPaneUi]) -> Void
+  _ = up.osm_pane_ui_init(u, f(640.0), f(480.0))
+  _ = up.osm_pane_set_measure(u, &mono_measure, nil)
+  root = up.osm_pane_root(u)
+  col = up.osm_pane_create(u, root, up.osm_pane_kind_panel())
+  _ = up.osm_pane_set_pins(u, col, up.osm_pane_pins_placed(f(0.5), f(0.5), f(240.0), f(300.0), f(0.0), f(0.0)))
+  _ = up.osm_pane_set_stack(u, col, up.osm_pane_stack_column(), f(8.0), up.osm_pane_align_fill())
+  _ = up.osm_pane_set_padding(u, col, f(12.0), f(12.0), f(12.0), f(12.0))
+  _ = up.osm_pane_set_clip(u, col, true, true)
+  i = 0
+  while i < 6
+    b = up.osm_pane_create(u, col, up.osm_pane_kind_button())
+    _ = up.osm_pane_set_text_cstr(u, b, "Option")
+    i += 1
+  end
+  s = up.osm_pane_create(u, col, up.osm_pane_kind_slider())
+  _ = up.osm_pane_set_range(u, s, f(0.0), f(100.0), f(5.0))
+end
+
+def test_determinism() -> Void
+  build_scene(&g_ui)
+  build_scene(&g_ui2)
+  i = 0
+  while i < 6
+    a = input(320.0, 120.0 + i.to_f64 * 30.0, i % 2 == 0)
+    b = input(320.0, 120.0 + i.to_f64 * 30.0, i % 2 == 0)
+    a.nav = (i % 4 + 1).to_u8
+    b.nav = (i % 4 + 1).to_u8
+    _ = up.osm_pane_frame(&g_ui, &a)
+    _ = up.osm_pane_frame(&g_ui2, &b)
+    i += 1
+  end
+  n1 = up.osm_pane_draw_count(&g_ui)
+  n2 = up.osm_pane_draw_count(&g_ui2)
+  t.assert(n1 > 0 and n1 == n2, "same command count")
+  same = true
+  k: U32 = 0
+  while k < n1
+    c1 = up.OsmPaneDrawCmd.zero()
+    c2 = up.OsmPaneDrawCmd.zero()
+    _ = up.osm_pane_draw_get(&g_ui, k, &c1)
+    _ = up.osm_pane_draw_get(&g_ui2, k, &c2)
+    if c1.kind != c2.kind or c1.color != c2.color or c1.rect.x != c2.rect.x or c1.rect.y != c2.rect.y or c1.rect.w != c2.rect.w or c1.ref_id != c2.ref_id or c1.pane != c2.pane
+      same = false
+    end
+    k += 1
+  end
+  t.assert(same, "identical draw lists")
+  t.assert_eq_i64(up.osm_pane_focused(&g_ui).to_i64, up.osm_pane_focused(&g_ui2).to_i64, "identical focus")
+  t.assert_eq_i64(up.osm_pane_event_count(&g_ui).to_i64, up.osm_pane_event_count(&g_ui2).to_i64, "identical event counts")
+end

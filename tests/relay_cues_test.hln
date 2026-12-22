@@ -1,0 +1,1138 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Tests for relay_cues.hln: relay registration, priority-ordered dispatch,
+# one-shot listeners, generational handles, mutation during dispatch, queued
+# flush and overflow, recursion guard, owner cleanup, cue timing (catch-up,
+# drift, time scale, pause), beat scripts with every step kind, invalid input
+# handling, capacity limits and determinism.
+
+import "std/test" as t
+import "relay_cues"
+
+g_hub: OsmRelayHub = OsmRelayHub.zero()
+g_hub2: OsmRelayHub = OsmRelayHub.zero()
+
+g_tags: StaticArray[I64, 32] = StaticArray[I64, 32].zero()
+g_log: StaticArray[I64, 1024] = StaticArray[I64, 1024].zero()
+g_log_len: U32 = 0
+g_last_int: I64 = 0
+g_last_int1: I64 = 0
+g_last_int2: I64 = 0
+g_last_sender: U64 = 0
+g_last_real: F32 = 0.0.to_f32
+
+g_hub_ptr: Ptr[OsmRelayHub]? = nil
+g_relay_a: U32 = 0
+g_relay_b: U32 = 0
+g_handle_a: OsmRelayHandle = OsmRelayHandle.zero()
+g_handle_b: OsmRelayHandle = OsmRelayHandle.zero()
+g_sub_done: I32 = 0
+g_rec_calls: I32 = 0
+g_rec_last_err: I32 = 0
+g_reentry_result: I32 = 0
+g_flush_reentry_result: I32 = 0
+g_post_result: I32 = 0
+g_release_result: I32 = 0
+g_cue_spawn_result: I32 = 0
+g_cue_spawned: OsmCueHandle = OsmCueHandle.zero()
+g_beat_start_result: I32 = 0
+
+# ---------------------------------------------------------------------------
+# Helpers and callbacks
+# ---------------------------------------------------------------------------
+
+def reset_log() -> Void
+  i: Usize = 0
+  while i < 32
+    g_tags[i] = i.to_i64
+    i += 1
+  end
+  g_log_len = 0
+  g_last_int = 0
+  g_last_int1 = 0
+  g_last_int2 = 0
+  g_last_sender = 0
+  g_last_real = 0.0.to_f32
+  g_sub_done = 0
+  g_rec_calls = 0
+  g_rec_last_err = 0
+  g_reentry_result = 0
+  g_flush_reentry_result = 0
+  g_post_result = 0
+  g_release_result = 0
+  g_cue_spawn_result = 0
+  g_beat_start_result = 0
+end
+
+def tag(i: Usize) -> Ptr[Void]?
+  bitcast[Ptr[Void]](&g_tags[i])
+end
+
+def fresh_hub() -> Ptr[OsmRelayHub]
+  reset_log()
+  hub: Ptr[OsmRelayHub] = &g_hub
+  t.assert(osm_relay_hub_init(hub) == 0, "hub init ok")
+  g_hub_ptr = hub
+  hub
+end
+
+def log_at(i: U32) -> I64
+  if i >= g_log_len return -999 end
+  g_log[i.to_usize]
+end
+
+@[nogc]
+def log_push(v: I64) -> Void
+  if g_log_len < 1024
+    g_log[g_log_len.to_usize] = v
+    g_log_len += 1
+  end
+end
+
+@[nogc]
+def user_tag(user: Ptr[Void]?) -> I64
+  if user == nil return -1 end
+  p = bitcast[Ptr[I64]](user)
+  p[0]
+end
+
+@[nogc]
+def on_log(user: Ptr[Void]?, relay_id: U32, p: Ptr[OsmRelayPayload]) -> Void
+  log_push(user_tag(user))
+  g_last_int = p.ints[0]
+  g_last_int1 = p.ints[1]
+  g_last_int2 = p.ints[2]
+  g_last_sender = p.sender
+  g_last_real = p.reals[0]
+end
+
+@[nogc]
+def on_log_payload_int(user: Ptr[Void]?, relay_id: U32, p: Ptr[OsmRelayPayload]) -> Void
+  log_push(p.ints[0])
+end
+
+@[nogc]
+def on_unlisten_b(user: Ptr[Void]?, relay_id: U32, p: Ptr[OsmRelayPayload]) -> Void
+  log_push(user_tag(user))
+  osm_relay_unlisten(g_hub_ptr, g_handle_b)
+end
+
+@[nogc]
+def on_unlisten_self(user: Ptr[Void]?, relay_id: U32, p: Ptr[OsmRelayPayload]) -> Void
+  log_push(user_tag(user))
+  osm_relay_unlisten(g_hub_ptr, g_handle_a)
+end
+
+@[nogc]
+def on_subscribe_more(user: Ptr[Void]?, relay_id: U32, p: Ptr[OsmRelayPayload]) -> Void
+  log_push(user_tag(user))
+  if g_sub_done == 0
+    g_sub_done = 1
+    osm_relay_listen(g_hub_ptr, relay_id, &on_log, bitcast[Ptr[Void]](&g_tags[9]), 0, 100, false, nil)
+    osm_relay_listen(g_hub_ptr, relay_id, &on_log, bitcast[Ptr[Void]](&g_tags[8]), 0, -100, false, nil)
+  end
+end
+
+@[nogc]
+def on_recurse(user: Ptr[Void]?, relay_id: U32, p: Ptr[OsmRelayPayload]) -> Void
+  g_rec_calls += 1
+  if g_rec_calls < 100
+    r = osm_relay_fire(g_hub_ptr, relay_id, p)
+    if r < 0 g_rec_last_err = r end
+  end
+end
+
+@[nogc]
+def on_post_b(user: Ptr[Void]?, relay_id: U32, p: Ptr[OsmRelayPayload]) -> Void
+  log_push(user_tag(user))
+  g_post_result = osm_relay_post(g_hub_ptr, g_relay_b, nil)
+end
+
+@[nogc]
+def on_mutate(user: Ptr[Void]?, relay_id: U32, p: Ptr[OsmRelayPayload]) -> Void
+  p.ints[1] = 77
+end
+
+@[nogc]
+def on_release_owner7(user: Ptr[Void]?, relay_id: U32, p: Ptr[OsmRelayPayload]) -> Void
+  log_push(user_tag(user))
+  g_release_result = osm_relay_unlisten_owner(g_hub_ptr, 7)
+end
+
+@[nogc]
+def on_reenter(user: Ptr[Void]?, relay_id: U32, p: Ptr[OsmRelayPayload]) -> Void
+  log_push(user_tag(user))
+  g_reentry_result = osm_relay_hub_update(g_hub_ptr, 0.1.to_f32)
+  g_flush_reentry_result = osm_relay_flush(g_hub_ptr)
+end
+
+@[nogc]
+def on_cue_log(user: Ptr[Void]?, h: Ptr[OsmCueHandle], fire_index: U32) -> Void
+  log_push(user_tag(user) * 1000 + fire_index.to_i64)
+end
+
+@[nogc]
+def on_cue_cancel_self(user: Ptr[Void]?, h: Ptr[OsmCueHandle], fire_index: U32) -> Void
+  log_push(user_tag(user))
+  osm_cue_cancel(g_hub_ptr, h.*)
+end
+
+@[nogc]
+def on_cue_restart_self(user: Ptr[Void]?, h: Ptr[OsmCueHandle], fire_index: U32) -> Void
+  log_push(user_tag(user))
+  osm_cue_restart(g_hub_ptr, h.*)
+end
+
+@[nogc]
+def on_cue_spawn(user: Ptr[Void]?, h: Ptr[OsmCueHandle], fire_index: U32) -> Void
+  log_push(user_tag(user))
+  g_cue_spawn_result = osm_cue_after(g_hub_ptr, 0.0.to_f32, &on_cue_log, bitcast[Ptr[Void]](&g_tags[5]), 0, &g_cue_spawned)
+end
+
+@[nogc]
+def on_beat_log(user: Ptr[Void]?, h: Ptr[OsmBeatHandle], step: U32) -> Void
+  log_push(user_tag(user))
+end
+
+@[nogc]
+def on_beat_stop_self(user: Ptr[Void]?, h: Ptr[OsmBeatHandle], step: U32) -> Void
+  log_push(user_tag(user))
+  osm_beat_stop(g_hub_ptr, h.*)
+end
+
+@[nogc]
+def on_beat_restart_self(user: Ptr[Void]?, h: Ptr[OsmBeatHandle], step: U32) -> Void
+  log_push(user_tag(user))
+  g_beat_start_result = osm_beat_start(g_hub_ptr, h.*)
+end
+
+def listen(hub: Ptr[OsmRelayHub], relay: U32, cb: OsmRelayListenFn, ti: Usize, owner: U64, prio: I32, once: Bool) -> OsmRelayHandle
+  h = OsmRelayHandle.zero()
+  t.assert(osm_relay_listen(hub, relay, cb, tag(ti), owner, prio, once, &h) == 0, "listen ok")
+  h
+end
+
+def write_name(buf: Ptr[U8], i: U32) -> Void
+  buf[0] = 114.to_u8
+  buf[1] = (48 + (i / 100) % 10).to_u8
+  buf[2] = (48 + (i / 10) % 10).to_u8
+  buf[3] = (48 + i % 10).to_u8
+  buf[4] = 0.to_u8
+end
+
+def approx(a: F32, b: F32, eps: F32) -> Bool
+  d = a - b
+  if d < 0.0.to_f32 d = -d end
+  d <= eps
+end
+
+# ---------------------------------------------------------------------------
+# Layout and lifecycle
+# ---------------------------------------------------------------------------
+
+def test_layout_sizes() -> Void
+  t.assert(sizeof[OsmRelayPayload]() == 56, "payload 56 bytes")
+  t.assert(sizeof[OsmRelayHandle]() == 8, "relay handle 8 bytes")
+  t.assert(sizeof[OsmCueHandle]() == 8, "cue handle 8 bytes")
+  t.assert(sizeof[OsmBeatHandle]() == 8, "beat handle 8 bytes")
+  t.assert(sizeof[OsmRelayStats]() == 64, "stats 64 bytes")
+  t.assert(sizeof[OsmRelayHub]() == 176760, "hub 176760 bytes")
+  t.assert(osm_relay_capacity() == 128, "128 relays")
+  t.assert(osm_relay_listener_capacity() == 512, "512 listeners")
+  t.assert(osm_relay_queue_capacity() == 256, "256 queued events")
+  t.assert(osm_relay_name_capacity() == 24, "24-byte names")
+  t.assert(osm_cue_capacity() == 256, "256 cues")
+  t.assert(osm_beat_capacity() == 64, "64 beats")
+  t.assert(osm_beat_step_capacity() == 32, "32 steps")
+end
+
+def test_nil_guards() -> Void
+  t.assert(osm_relay_hub_init(nil) == osm_relay_status_null(), "init nil")
+  t.assert(osm_relay_register(nil, "x") == osm_relay_status_null(), "register nil hub")
+  t.assert(osm_relay_find(nil, "x") == osm_relay_status_null(), "find nil hub")
+  t.assert(osm_relay_fire(nil, 0, nil) == osm_relay_status_null(), "fire nil hub")
+  t.assert(osm_relay_post(nil, 0, nil) == osm_relay_status_null(), "post nil hub")
+  t.assert(osm_relay_flush(nil) == osm_relay_status_null(), "flush nil hub")
+  t.assert(osm_relay_hub_update(nil, 0.1.to_f32) == osm_relay_status_null(), "update nil hub")
+  t.assert(osm_relay_listen(nil, 0, &on_log, nil, 0, 0, false, nil) == osm_relay_status_null(), "listen nil hub")
+  t.assert(osm_relay_unlisten(nil, OsmRelayHandle.zero()) == osm_relay_status_null(), "unlisten nil hub")
+  t.assert(osm_cue_after(nil, 1.0.to_f32, &on_cue_log, nil, 0, nil) == osm_relay_status_null(), "cue nil hub")
+  t.assert(osm_beat_create(nil, 0, nil) == osm_relay_status_null(), "beat nil hub")
+  t.assert(osm_relay_hub_stats(nil, nil) == osm_relay_status_null(), "stats nil")
+  t.assert(osm_cue_remaining(nil, OsmCueHandle.zero()) < 0.0.to_f32, "remaining nil")
+  t.assert(!osm_relay_listener_alive(nil, OsmRelayHandle.zero()), "alive nil")
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "ping")
+  t.assert(osm_relay_register(hub, nil) == osm_relay_status_null(), "register nil name")
+  t.assert(osm_relay_listen(hub, r.to_u32, nil, nil, 0, 0, false, nil) == osm_relay_status_null(), "listen nil callback")
+  t.assert(osm_cue_after(hub, 1.0.to_f32, nil, nil, 0, nil) == osm_relay_status_null(), "cue nil callback")
+  t.assert(osm_beat_create(hub, 0, nil) == osm_relay_status_null(), "beat nil out")
+  bh = OsmBeatHandle.zero()
+  t.assert(osm_beat_create(hub, 0, &bh) == 0, "beat create")
+  t.assert(osm_beat_add_call(hub, bh, nil, nil) == osm_relay_status_null(), "beat nil callback")
+  st = OsmRelayStats.zero()
+  t.assert(osm_relay_hub_stats(hub, nil) == osm_relay_status_null(), "stats nil out")
+  t.assert(osm_relay_hub_stats(hub, &st) == 0, "stats ok")
+end
+
+def test_register_and_find() -> Void
+  hub = fresh_hub()
+  a = osm_relay_register(hub, "damage")
+  b = osm_relay_register(hub, "heal")
+  t.assert(a == 0 and b == 1, "ids allocated in order")
+  t.assert(osm_relay_find(hub, "damage") == a, "find damage")
+  t.assert(osm_relay_find(hub, "heal") == b, "find heal")
+  t.assert(osm_relay_find(hub, "dama") == osm_relay_status_not_found(), "prefix is not a match")
+  t.assert(osm_relay_find(hub, "damage2") == osm_relay_status_not_found(), "longer is not a match")
+  t.assert(osm_relay_register(hub, "damage") == osm_relay_status_duplicate(), "duplicate rejected")
+  t.assert(osm_relay_register(hub, "") == osm_relay_status_bad_name(), "empty rejected")
+  t.assert(osm_relay_register(hub, "abcdefghijklmnopqrstuvw") >= 0, "23-byte name ok")
+  t.assert(osm_relay_register(hub, "abcdefghijklmnopqrstuvwx") == osm_relay_status_bad_name(), "24-byte name rejected")
+  t.assert(osm_relay_find(hub, "abcdefghijklmnopqrstuvwxyz") == osm_relay_status_bad_name(), "long find rejected")
+  t.assert(osm_relay_find(hub, "abcdefghijklmnopqrstuvw") == 2, "find 23-byte name")
+  t.assert(osm_relay_listener_count(hub, 3) == osm_relay_status_bad_id(), "unregistered id")
+  t.assert(osm_relay_listener_count(hub, 999) == osm_relay_status_bad_id(), "out of range id")
+  t.assert(osm_relay_fire(hub, 50, nil) == osm_relay_status_bad_id(), "fire unregistered")
+  t.assert(osm_relay_post(hub, 4000, nil) == osm_relay_status_bad_id(), "post out of range")
+end
+
+def test_relay_capacity() -> Void
+  hub = fresh_hub()
+  buf = StaticArray[U8, 24].zero()
+  i: U32 = 0
+  ok = true
+  while i < 128
+    write_name(&buf[0], i)
+    if osm_relay_register(hub, &buf[0]) != i.to_i32 ok = false end
+    i += 1
+  end
+  t.assert(ok, "128 relays registered")
+  write_name(&buf[0], 200)
+  t.assert(osm_relay_register(hub, &buf[0]) == osm_relay_status_full(), "129th relay rejected")
+  write_name(&buf[0], 127)
+  t.assert(osm_relay_find(hub, &buf[0]) == 127, "last relay found")
+end
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+def test_priority_ordering_stable() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "order").to_u32
+  listen(hub, r, &on_log, 1, 0, 0, false)
+  listen(hub, r, &on_log, 2, 0, 10, false)
+  listen(hub, r, &on_log, 3, 0, 0, false)
+  listen(hub, r, &on_log, 4, 0, -5, false)
+  listen(hub, r, &on_log, 5, 0, 10, false)
+  t.assert(osm_relay_listener_count(hub, r) == 5, "five listeners")
+  n = osm_relay_fire(hub, r, nil)
+  t.assert(n == 5, "five invoked")
+  t.assert(g_log_len == 5, "five log entries")
+  t.assert(log_at(0) == 2 and log_at(1) == 5, "priority 10 first, in subscription order")
+  t.assert(log_at(2) == 1 and log_at(3) == 3, "priority 0 next, in subscription order")
+  t.assert(log_at(4) == 4, "negative priority last")
+  t.assert(osm_relay_fire_count(hub, r) == 1, "fire count 1")
+end
+
+def test_one_shot_listener() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "once").to_u32
+  h = listen(hub, r, &on_log, 1, 0, 0, true)
+  listen(hub, r, &on_log, 2, 0, 0, false)
+  t.assert(osm_relay_fire(hub, r, nil) == 2, "both on first fire")
+  t.assert(!osm_relay_listener_alive(hub, h), "one-shot retired")
+  t.assert(osm_relay_fire(hub, r, nil) == 1, "only persistent on second fire")
+  t.assert(g_log_len == 3 and log_at(2) == 2, "persistent listener logged")
+  t.assert(osm_relay_listener_count(hub, r) == 1, "one listener left")
+  t.assert(osm_relay_unlisten(hub, h) == osm_relay_status_stale(), "retired handle stale")
+end
+
+def test_generational_handle_rejection() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "gen").to_u32
+  h1 = listen(hub, r, &on_log, 1, 0, 0, false)
+  t.assert(osm_relay_listener_alive(hub, h1), "h1 alive")
+  t.assert(osm_relay_unlisten(hub, h1) == 0, "unlisten ok")
+  t.assert(osm_relay_unlisten(hub, h1) == osm_relay_status_stale(), "double unlisten stale")
+  h2 = listen(hub, r, &on_log, 2, 0, 0, false)
+  t.assert(h2.slot == h1.slot, "slot reused")
+  t.assert(h2.generation != h1.generation, "generation advanced")
+  t.assert(!osm_relay_listener_alive(hub, h1), "old handle dead")
+  t.assert(osm_relay_unlisten(hub, h1) == osm_relay_status_stale(), "old handle cannot remove new listener")
+  t.assert(osm_relay_listener_alive(hub, h2), "new listener intact")
+  bogus = OsmRelayHandle { slot: 9999, generation: 1 }
+  t.assert(osm_relay_unlisten(hub, bogus) == osm_relay_status_stale(), "out of range slot")
+  zero_gen = OsmRelayHandle { slot: h2.slot, generation: 0 }
+  t.assert(osm_relay_unlisten(hub, zero_gen) == osm_relay_status_stale(), "generation 0 never valid")
+end
+
+def test_unsubscribe_during_dispatch() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "mut").to_u32
+  listen(hub, r, &on_unlisten_b, 1, 0, 10, false)
+  g_handle_b = listen(hub, r, &on_log, 2, 0, 5, false)
+  listen(hub, r, &on_log, 3, 0, 0, false)
+  n = osm_relay_fire(hub, r, nil)
+  t.assert(n == 2, "removed listener skipped")
+  t.assert(g_log_len == 2 and log_at(0) == 1 and log_at(1) == 3, "A then C")
+  t.assert(!osm_relay_listener_alive(hub, g_handle_b), "B removed")
+  t.assert(osm_relay_listener_count(hub, r) == 2, "two remain")
+  reset_log()
+  g_handle_a = listen(hub, r, &on_unlisten_self, 4, 0, 20, false)
+  t.assert(osm_relay_fire(hub, r, nil) == 3, "self-remover runs once")
+  t.assert(log_at(0) == 4, "self-remover ran first")
+  t.assert(osm_relay_fire(hub, r, nil) == 2, "self-remover gone")
+  st = OsmRelayStats.zero()
+  osm_relay_hub_stats(hub, &st)
+  t.assert(st.listener_count == 2, "stats reflect sweep")
+end
+
+def test_subscribe_during_dispatch_deferred() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "grow").to_u32
+  listen(hub, r, &on_subscribe_more, 1, 0, 0, false)
+  t.assert(osm_relay_fire(hub, r, nil) == 1, "new listeners not invoked in current dispatch")
+  t.assert(g_log_len == 1, "only the subscriber ran")
+  t.assert(osm_relay_listener_count(hub, r) == 3, "two listeners added")
+  reset_log()
+  g_sub_done = 1
+  t.assert(osm_relay_fire(hub, r, nil) == 3, "all invoked on next dispatch")
+  t.assert(log_at(0) == 9 and log_at(1) == 1 and log_at(2) == 8, "priority order respected")
+end
+
+def test_payload_sanitize_and_shared() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "pay").to_u32
+  listen(hub, r, &on_mutate, 0, 0, 10, false)
+  listen(hub, r, &on_log, 1, 0, 0, false)
+  nan = 0.0.to_f32 / 0.0.to_f32
+  p = osm_relay_payload_make(42, nan, 99)
+  t.assert(p.reals[0] == 0.0.to_f32, "make sanitizes NaN")
+  p.reals[0] = nan
+  p.ints[1] = 5
+  osm_relay_fire(hub, r, &p)
+  t.assert(g_last_int == 42, "int delivered")
+  t.assert(g_last_sender == 99, "sender delivered")
+  t.assert(g_last_real == 0.0.to_f32, "NaN replaced with zero")
+  t.assert(g_last_int1 == 77, "higher priority annotation visible downstream")
+  t.assert(p.ints[1] == 5, "caller payload untouched")
+  osm_relay_fire(hub, r, nil)
+  t.assert(g_last_int == 0 and g_last_sender == 0, "nil payload is zeroed")
+end
+
+def test_queue_flush_and_overflow() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "q").to_u32
+  listen(hub, r, &on_log_payload_int, 0, 0, 0, false)
+  i: I64 = 0
+  ok = true
+  while i < 256
+    p = osm_relay_payload_make(i, 0.0.to_f32, 0)
+    if osm_relay_post(hub, r, &p) != 0 ok = false end
+    i += 1
+  end
+  t.assert(ok, "256 posts accepted")
+  t.assert(osm_relay_queue_length(hub) == 256, "queue full")
+  t.assert(g_log_len == 0, "posting does not dispatch")
+  extra = osm_relay_payload_make(999, 0.0.to_f32, 0)
+  t.assert(osm_relay_post(hub, r, &extra) == osm_relay_status_queue_full(), "overflow reported")
+  st = OsmRelayStats.zero()
+  osm_relay_hub_stats(hub, &st)
+  t.assert(st.queue_overflows == 1, "overflow counted")
+  t.assert(st.queue_high_water == 256, "high water")
+  t.assert(osm_relay_flush(hub) == 256, "flush dispatches all")
+  in_order = true
+  k: U32 = 0
+  while k < 256
+    if log_at(k) != k.to_i64 in_order = false end
+    k += 1
+  end
+  t.assert(in_order, "flush preserves post order")
+  t.assert(osm_relay_queue_length(hub) == 0, "queue empty")
+  # Ring wrap: post after the head advanced.
+  reset_log()
+  j: I64 = 0
+  while j < 10
+    p2 = osm_relay_payload_make(j + 500, 0.0.to_f32, 0)
+    osm_relay_post(hub, r, &p2)
+    j += 1
+  end
+  t.assert(osm_relay_hub_update(hub, 0.0.to_f32) == 10, "update flushes queue")
+  t.assert(log_at(0) == 500 and log_at(9) == 509, "wrapped order kept")
+end
+
+def test_post_during_flush_defers() -> Void
+  hub = fresh_hub()
+  g_relay_a = osm_relay_register(hub, "a").to_u32
+  g_relay_b = osm_relay_register(hub, "b").to_u32
+  listen(hub, g_relay_a, &on_post_b, 1, 0, 0, false)
+  listen(hub, g_relay_b, &on_log, 2, 0, 0, false)
+  osm_relay_post(hub, g_relay_a, nil)
+  t.assert(osm_relay_flush(hub) == 1, "only pre-existing event flushed")
+  t.assert(g_post_result == 0, "post inside flush accepted")
+  t.assert(osm_relay_queue_length(hub) == 1, "new event waits")
+  t.assert(g_log_len == 1, "b not yet dispatched")
+  t.assert(osm_relay_flush(hub) == 1, "second flush")
+  t.assert(g_log_len == 2 and log_at(1) == 2, "b dispatched next flush")
+end
+
+def test_recursion_depth_guard() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "loop").to_u32
+  listen(hub, r, &on_recurse, 0, 0, 0, false)
+  n = osm_relay_fire(hub, r, nil)
+  t.assert(n == 1, "outer dispatch invoked one listener")
+  t.assert(g_rec_calls == 8, "default depth limit is 8")
+  t.assert(g_rec_last_err == osm_relay_status_depth(), "depth error reported")
+  st = OsmRelayStats.zero()
+  osm_relay_hub_stats(hub, &st)
+  t.assert(st.depth_rejections == 1, "depth rejection counted")
+  t.assert(osm_relay_set_max_depth(hub, 3) == 0, "set depth 3")
+  t.assert(osm_relay_set_max_depth(hub, 0) == osm_relay_status_bad_arg(), "depth 0 rejected")
+  t.assert(osm_relay_set_max_depth(hub, 1000) == osm_relay_status_bad_arg(), "depth too large")
+  g_rec_calls = 0
+  osm_relay_fire(hub, r, nil)
+  t.assert(g_rec_calls == 3, "depth 3 respected")
+  t.assert(osm_relay_fire(hub, r, nil) == 1, "hub usable after guard")
+end
+
+def test_update_reentry_rejected() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "re").to_u32
+  listen(hub, r, &on_reenter, 1, 0, 0, false)
+  osm_relay_post(hub, r, nil)
+  t.assert(osm_relay_hub_update(hub, 0.1.to_f32) == 1, "update flushed one")
+  t.assert(g_reentry_result == osm_relay_status_busy(), "update inside update rejected")
+  t.assert(g_flush_reentry_result == osm_relay_status_busy(), "flush inside flush rejected")
+  nan = 0.0.to_f32 / 0.0.to_f32
+  inf = 1.0.to_f32 / 0.0.to_f32
+  t.assert(osm_relay_hub_update(hub, nan) == osm_relay_status_bad_arg(), "NaN dt rejected")
+  t.assert(osm_relay_hub_update(hub, inf) == osm_relay_status_bad_arg(), "inf dt rejected")
+  t.assert(osm_relay_hub_update(hub, -0.5.to_f32) == osm_relay_status_bad_arg(), "negative dt rejected")
+  t.assert(osm_relay_hub_update(hub, 0.0.to_f32) == 0, "zero dt fine")
+end
+
+def test_owner_cleanup() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "own").to_u32
+  listen(hub, r, &on_log, 1, 7, 0, false)
+  listen(hub, r, &on_log, 2, 8, 0, false)
+  listen(hub, r, &on_log, 3, 7, 0, false)
+  listen(hub, r, &on_log, 4, 0, 0, false)
+  t.assert(osm_relay_unlisten_owner(hub, 0) == osm_relay_status_bad_arg(), "owner 0 rejected")
+  t.assert(osm_relay_unlisten_owner(hub, 7) == 2, "two removed")
+  t.assert(osm_relay_listener_count(hub, r) == 2, "two remain")
+  osm_relay_fire(hub, r, nil)
+  t.assert(g_log_len == 2 and log_at(0) == 2 and log_at(1) == 4, "remaining listeners run")
+  ch = OsmCueHandle.zero()
+  t.assert(osm_cue_every(hub, 1.0.to_f32, 0, &on_cue_log, tag(1), 8, &ch) == 0, "cue owner 8")
+  osm_cue_every(hub, 1.0.to_f32, 0, &on_cue_log, tag(1), 9, nil)
+  bh = OsmBeatHandle.zero()
+  osm_beat_create(hub, 8, &bh)
+  t.assert(osm_relay_hub_release_owner(hub, 0) == osm_relay_status_bad_arg(), "release owner 0 rejected")
+  t.assert(osm_relay_hub_release_owner(hub, 8) == 3, "listener + cue + beat released")
+  t.assert(!osm_cue_alive(hub, ch), "cue gone")
+  t.assert(osm_beat_state(hub, bh) == osm_relay_status_stale(), "beat gone")
+  t.assert(osm_cue_cancel_owner(hub, 9) == 1, "other owner cue cancelled")
+  t.assert(osm_beat_release_owner(hub, 8) == 0, "nothing left")
+end
+
+def test_owner_cleanup_during_dispatch() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "own2").to_u32
+  listen(hub, r, &on_release_owner7, 1, 0, 10, false)
+  listen(hub, r, &on_log, 2, 7, 5, false)
+  listen(hub, r, &on_log, 3, 0, 0, false)
+  listen(hub, r, &on_log, 4, 7, -5, false)
+  t.assert(osm_relay_fire(hub, r, nil) == 2, "owner 7 listeners skipped")
+  t.assert(g_release_result == 2, "two released inside dispatch")
+  t.assert(log_at(0) == 1 and log_at(1) == 3, "only untagged ran")
+  t.assert(osm_relay_listener_count(hub, r) == 2, "count updated")
+  h = listen(hub, r, &on_log, 5, 0, 0, false)
+  t.assert(osm_relay_listener_alive(hub, h), "freed slots reusable")
+end
+
+def test_listener_capacity() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "cap").to_u32
+  first = OsmRelayHandle.zero()
+  i: U32 = 0
+  ok = true
+  while i < 512
+    h = OsmRelayHandle.zero()
+    if osm_relay_listen(hub, r, &on_log, tag(1), 0, (i % 7).to_i32, false, &h) != 0 ok = false end
+    if i == 0 first = h end
+    i += 1
+  end
+  t.assert(ok, "512 listeners")
+  t.assert(osm_relay_listen(hub, r, &on_log, tag(1), 0, 0, false, nil) == osm_relay_status_full(), "513th rejected")
+  st = OsmRelayStats.zero()
+  osm_relay_hub_stats(hub, &st)
+  t.assert(st.listener_rejections == 1, "rejection counted")
+  t.assert(st.listener_count == 512, "512 live")
+  t.assert(osm_relay_fire(hub, r, nil) == 512, "all 512 invoked")
+  t.assert(osm_relay_unlisten(hub, first) == 0, "free one")
+  t.assert(osm_relay_listen(hub, r, &on_log, tag(1), 0, 0, false, nil) == 0, "slot reusable")
+end
+
+# ---------------------------------------------------------------------------
+# Cues
+# ---------------------------------------------------------------------------
+
+def test_cue_one_shot() -> Void
+  hub = fresh_hub()
+  h = OsmCueHandle.zero()
+  t.assert(osm_cue_after(hub, 0.5.to_f32, &on_cue_log, tag(2), 0, &h) == 0, "after ok")
+  t.assert(approx(osm_cue_remaining(hub, h), 0.5.to_f32, 0.0001.to_f32), "remaining 0.5")
+  osm_relay_hub_update(hub, 0.25.to_f32)
+  t.assert(g_log_len == 0, "not yet")
+  t.assert(approx(osm_cue_remaining(hub, h), 0.25.to_f32, 0.0001.to_f32), "remaining 0.25")
+  osm_relay_hub_update(hub, 0.25.to_f32)
+  t.assert(g_log_len == 1 and log_at(0) == 2001, "fired once with index 1")
+  t.assert(!osm_cue_alive(hub, h), "one-shot retired")
+  t.assert(osm_cue_remaining(hub, h) < 0.0.to_f32, "remaining invalid after retire")
+  osm_relay_hub_update(hub, 5.0.to_f32)
+  t.assert(g_log_len == 1, "no further fires")
+  z = OsmCueHandle.zero()
+  t.assert(osm_cue_after(hub, 0.0.to_f32, &on_cue_log, tag(3), 0, &z) == 0, "zero delay accepted")
+  osm_relay_hub_update(hub, 0.0.to_f32)
+  t.assert(g_log_len == 2 and log_at(1) == 3001, "zero delay fires next update")
+end
+
+def test_cue_repeat_count() -> Void
+  hub = fresh_hub()
+  h = OsmCueHandle.zero()
+  t.assert(osm_cue_every(hub, 0.5.to_f32, 3, &on_cue_log, tag(1), 0, &h) == 0, "every ok")
+  k = 0
+  while k < 10
+    osm_relay_hub_update(hub, 0.5.to_f32)
+    k += 1
+  end
+  t.assert(g_log_len == 3, "exactly three fires")
+  t.assert(log_at(0) == 1001 and log_at(1) == 1002 and log_at(2) == 1003, "fire indices 1..3")
+  t.assert(!osm_cue_alive(hub, h), "retired after count")
+  t.assert(osm_cue_every(hub, 0.0.to_f32, 0, &on_cue_log, tag(1), 0, nil) == osm_relay_status_bad_arg(), "zero repeat interval rejected")
+  nan = 0.0.to_f32 / 0.0.to_f32
+  t.assert(osm_cue_every(hub, nan, 0, &on_cue_log, tag(1), 0, nil) == osm_relay_status_bad_arg(), "NaN interval rejected")
+  t.assert(osm_cue_after(hub, -1.0.to_f32, &on_cue_log, tag(1), 0, nil) == osm_relay_status_bad_arg(), "negative delay rejected")
+end
+
+def test_cue_catchup_large_dt() -> Void
+  hub = fresh_hub()
+  h = OsmCueHandle.zero()
+  osm_cue_every(hub, 0.125.to_f32, 0, &on_cue_log, tag(1), 0, &h)
+  osm_relay_hub_update(hub, 1.0.to_f32)
+  t.assert(g_log_len == 8, "large dt fires every elapsed interval")
+  t.assert(log_at(7) == 1008, "indices advance")
+  t.assert(approx(osm_cue_remaining(hub, h), 0.125.to_f32, 0.00001.to_f32), "schedule alignment kept")
+  reset_log()
+  t.assert(osm_cue_set_catchup_cap(hub, 3) == 0, "cap 3")
+  t.assert(osm_cue_set_catchup_cap(hub, 0) == osm_relay_status_bad_arg(), "cap 0 rejected")
+  osm_relay_hub_update(hub, 1.0.to_f32)
+  t.assert(g_log_len == 3, "capped to three fires")
+  st = OsmRelayStats.zero()
+  osm_relay_hub_stats(hub, &st)
+  t.assert(st.cue_drops == 5, "five fires dropped")
+  t.assert(st.cue_fires == 11, "fire total")
+  t.assert(approx(osm_cue_remaining(hub, h), 0.125.to_f32, 0.00001.to_f32), "schedule alignment kept after drop")
+  t.assert(osm_cue_fire_total(hub, h) == 11, "fire total on cue excludes drops")
+  # Counted cue: drops consume the remaining budget and retire the cue.
+  reset_log()
+  c2 = OsmCueHandle.zero()
+  osm_cue_every(hub, 0.125.to_f32, 5, &on_cue_log, tag(2), 0, &c2)
+  osm_relay_hub_update(hub, 1.0.to_f32)
+  t.assert(!osm_cue_alive(hub, c2), "counted cue retired after catch-up drop")
+end
+
+def test_cue_drift_free_many_frames() -> Void
+  hub = fresh_hub()
+  h = OsmCueHandle.zero()
+  osm_cue_every(hub, 0.25.to_f32, 0, &on_cue_log, tag(0), 0, &h)
+  dt = 1.0.to_f32 / 60.0.to_f32
+  k = 0
+  while k < 6000
+    osm_relay_hub_update(hub, dt)
+    k += 1
+  end
+  t.assert(g_log_len == 400, "100 seconds at 0.25s yields 400 fires")
+  t.assert(osm_cue_fire_total(hub, h) == 400, "fire total 400")
+  rem = osm_cue_remaining(hub, h)
+  t.assert(rem > 0.24.to_f32 and rem <= 0.25.to_f32, "schedule stays aligned")
+  # Irregular frame times that sum to exactly 10 seconds.
+  hub2 = fresh_hub()
+  h2 = OsmCueHandle.zero()
+  osm_cue_every(hub2, 0.5.to_f32, 0, &on_cue_log, tag(0), 0, &h2)
+  j = 0
+  while j < 400
+    if j % 2 == 0
+      osm_relay_hub_update(hub2, 0.0078125.to_f32)
+    else
+      osm_relay_hub_update(hub2, 0.04296875.to_f32)
+    end
+    j += 1
+  end
+  t.assert(g_log_len == 20, "irregular frames: 20 fires in 10 seconds")
+end
+
+def test_cue_time_scale_and_ignore() -> Void
+  hub = fresh_hub()
+  a = OsmCueHandle.zero()
+  b = OsmCueHandle.zero()
+  osm_cue_every(hub, 1.0.to_f32, 0, &on_cue_log, tag(1), 0, &a)
+  osm_cue_every(hub, 1.0.to_f32, 0, &on_cue_log, tag(2), 0, &b)
+  t.assert(osm_cue_set_ignore_scale(hub, b, true) == 0, "ignore scale set")
+  t.assert(osm_cue_set_time_scale(hub, 0.5.to_f32) == 0, "scale 0.5")
+  t.assert(osm_cue_time_scale(hub) == 0.5.to_f32, "scale readback")
+  k = 0
+  while k < 10
+    osm_relay_hub_update(hub, 0.25.to_f32)
+    k += 1
+  end
+  t.assert(osm_cue_fire_total(hub, a) == 1, "scaled cue fired once in 1.25 scaled seconds")
+  t.assert(osm_cue_fire_total(hub, b) == 2, "unscaled cue fired twice in 2.5 seconds")
+  osm_cue_set_time_scale(hub, 0.0.to_f32)
+  osm_relay_hub_update(hub, 10.0.to_f32)
+  t.assert(osm_cue_fire_total(hub, a) == 1, "scale 0 freezes scaled cue")
+  t.assert(osm_cue_fire_total(hub, b) == 12, "unscaled cue continues")
+  nan = 0.0.to_f32 / 0.0.to_f32
+  t.assert(osm_cue_set_time_scale(hub, nan) == osm_relay_status_bad_arg(), "NaN scale rejected")
+  t.assert(osm_cue_set_time_scale(hub, -1.0.to_f32) == osm_relay_status_bad_arg(), "negative scale rejected")
+  t.assert(osm_cue_time_scale(hub) == 0.0.to_f32, "scale unchanged after rejection")
+end
+
+def test_cue_pause_resume_restart() -> Void
+  hub = fresh_hub()
+  h = OsmCueHandle.zero()
+  osm_cue_every(hub, 1.0.to_f32, 0, &on_cue_log, tag(1), 0, &h)
+  osm_relay_hub_update(hub, 0.5.to_f32)
+  t.assert(osm_cue_pause(hub, h) == 0, "pause")
+  osm_relay_hub_update(hub, 5.0.to_f32)
+  t.assert(g_log_len == 0, "paused cue does not fire")
+  t.assert(approx(osm_cue_remaining(hub, h), 0.5.to_f32, 0.0001.to_f32), "paused time frozen")
+  t.assert(osm_cue_resume(hub, h) == 0, "resume")
+  osm_relay_hub_update(hub, 0.5.to_f32)
+  t.assert(g_log_len == 1, "fires after resume")
+  osm_relay_hub_update(hub, 0.75.to_f32)
+  t.assert(osm_cue_restart(hub, h) == 0, "restart")
+  t.assert(approx(osm_cue_remaining(hub, h), 1.0.to_f32, 0.0001.to_f32), "restart refills interval")
+  t.assert(osm_cue_fire_total(hub, h) == 0, "restart clears count")
+  osm_relay_hub_update(hub, 0.5.to_f32)
+  t.assert(g_log_len == 1, "restart delayed next fire")
+  osm_relay_hub_update(hub, 0.5.to_f32)
+  t.assert(g_log_len == 2 and log_at(1) == 1001, "fire index restarts at 1")
+end
+
+def test_cue_cancel_and_stale() -> Void
+  hub = fresh_hub()
+  h = OsmCueHandle.zero()
+  osm_cue_every(hub, 1.0.to_f32, 0, &on_cue_log, tag(1), 0, &h)
+  t.assert(osm_cue_cancel(hub, h) == 0, "cancel")
+  t.assert(osm_cue_cancel(hub, h) == osm_relay_status_stale(), "double cancel stale")
+  t.assert(osm_cue_pause(hub, h) == osm_relay_status_stale(), "pause stale")
+  t.assert(osm_cue_resume(hub, h) == osm_relay_status_stale(), "resume stale")
+  t.assert(osm_cue_restart(hub, h) == osm_relay_status_stale(), "restart stale")
+  t.assert(osm_cue_set_ignore_scale(hub, h, true) == osm_relay_status_stale(), "ignore stale")
+  t.assert(osm_cue_fire_total(hub, h) == osm_relay_status_stale(), "fire total stale")
+  h2 = OsmCueHandle.zero()
+  osm_cue_every(hub, 1.0.to_f32, 0, &on_cue_log, tag(2), 0, &h2)
+  t.assert(h2.slot == h.slot and h2.generation != h.generation, "slot reused with new generation")
+  t.assert(osm_cue_cancel(hub, h) == osm_relay_status_stale(), "old handle cannot cancel new cue")
+  t.assert(osm_cue_alive(hub, h2), "new cue alive")
+  bogus = OsmCueHandle { slot: 5000, generation: 1 }
+  t.assert(!osm_cue_alive(hub, bogus), "out of range cue")
+  osm_relay_hub_update(hub, 1.0.to_f32)
+  t.assert(g_log_len == 1 and log_at(0) == 2001, "only new cue fired")
+end
+
+def test_cue_callback_mutations() -> Void
+  hub = fresh_hub()
+  a = OsmCueHandle.zero()
+  osm_cue_every(hub, 0.1.to_f32, 0, &on_cue_cancel_self, tag(1), 0, &a)
+  osm_relay_hub_update(hub, 1.0.to_f32)
+  t.assert(g_log_len == 1, "self-cancel stops catch-up")
+  t.assert(!osm_cue_alive(hub, a), "self-cancelled")
+  reset_log()
+  b = OsmCueHandle.zero()
+  osm_cue_every(hub, 0.25.to_f32, 2, &on_cue_restart_self, tag(2), 0, &b)
+  osm_relay_hub_update(hub, 1.0.to_f32)
+  t.assert(g_log_len == 1, "restart inside callback ends this update's catch-up")
+  t.assert(osm_cue_alive(hub, b), "restarted counted cue not retired")
+  t.assert(osm_cue_fire_total(hub, b) == 0, "restart cleared count")
+  osm_cue_cancel(hub, b)
+  reset_log()
+  s = OsmCueHandle.zero()
+  osm_cue_after(hub, 0.5.to_f32, &on_cue_spawn, tag(3), 0, &s)
+  osm_relay_hub_update(hub, 0.5.to_f32)
+  t.assert(g_cue_spawn_result == 0, "spawn during update accepted")
+  t.assert(g_log_len == 1, "spawned cue does not run in the spawning update")
+  t.assert(osm_cue_alive(hub, g_cue_spawned), "spawned cue alive")
+  osm_relay_hub_update(hub, 0.0.to_f32)
+  t.assert(g_log_len == 2 and log_at(1) == 5001, "spawned cue fires next update")
+end
+
+def test_cue_fires_relay() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "tick").to_u32
+  listen(hub, r, &on_log, 4, 0, 0, false)
+  p = osm_relay_payload_make(11, 2.5.to_f32, 33)
+  h = OsmCueHandle.zero()
+  t.assert(osm_cue_relay(hub, 0.5.to_f32, 2, r, &p, 0, &h) == 0, "relay cue ok")
+  t.assert(osm_cue_relay(hub, 0.5.to_f32, 2, 77, &p, 0, nil) == osm_relay_status_bad_id(), "bad relay id")
+  osm_relay_hub_update(hub, 0.5.to_f32)
+  t.assert(g_log_len == 1 and g_last_int == 11 and g_last_sender == 33, "relay fired with payload")
+  t.assert(g_last_real == 2.5.to_f32, "real delivered")
+  osm_relay_hub_update(hub, 3.0.to_f32)
+  t.assert(g_log_len == 2, "count limit 2")
+  t.assert(!osm_cue_alive(hub, h), "relay cue retired")
+  t.assert(osm_relay_fire_count(hub, r) == 2, "relay fired twice")
+end
+
+def test_cue_capacity() -> Void
+  hub = fresh_hub()
+  i: U32 = 0
+  ok = true
+  last = OsmCueHandle.zero()
+  while i < 256
+    if osm_cue_every(hub, 1.0.to_f32, 0, &on_cue_log, tag(1), 0, &last) != 0 ok = false end
+    i += 1
+  end
+  t.assert(ok, "256 cues")
+  t.assert(osm_cue_after(hub, 1.0.to_f32, &on_cue_log, tag(1), 0, nil) == osm_relay_status_full(), "257th rejected")
+  st = OsmRelayStats.zero()
+  osm_relay_hub_stats(hub, &st)
+  t.assert(st.cue_count == 256, "stats 256 cues")
+  osm_cue_cancel(hub, last)
+  t.assert(osm_cue_after(hub, 1.0.to_f32, &on_cue_log, tag(1), 0, nil) == 0, "slot reusable")
+end
+
+# ---------------------------------------------------------------------------
+# Beats
+# ---------------------------------------------------------------------------
+
+def test_beat_all_step_kinds() -> Void
+  hub = fresh_hub()
+  rr = osm_relay_register(hub, "go").to_u32
+  rs = osm_relay_register(hub, "said").to_u32
+  listen(hub, rs, &on_log, 20, 0, 0, false)
+  bh = OsmBeatHandle.zero()
+  t.assert(osm_beat_create(hub, 55, &bh) == 0, "create")
+  t.assert(osm_beat_add_call(hub, bh, &on_beat_log, tag(1)) == 0, "step 0")
+  t.assert(osm_beat_add_wait(hub, bh, 0.5.to_f32) == 1, "step 1")
+  t.assert(osm_beat_add_call(hub, bh, &on_beat_log, tag(2)) == 2, "step 2")
+  t.assert(osm_beat_add_wait_frames(hub, bh, 2) == 3, "step 3")
+  t.assert(osm_beat_add_call(hub, bh, &on_beat_log, tag(3)) == 4, "step 4")
+  t.assert(osm_beat_add_wait_relay(hub, bh, rr) == 5, "step 5")
+  t.assert(osm_beat_add_fire(hub, bh, rs, 42) == 6, "step 6")
+  t.assert(osm_beat_add_call(hub, bh, &on_beat_log, tag(4)) == 7, "step 7")
+  t.assert(osm_beat_step_count(hub, bh) == 8, "eight steps")
+  t.assert(osm_beat_state(hub, bh) == osm_beat_state_code_idle(), "idle before start")
+  osm_relay_hub_update(hub, 0.25.to_f32)
+  t.assert(g_log_len == 0, "idle beat does nothing")
+  t.assert(osm_beat_start(hub, bh) == 0, "start")
+  t.assert(osm_beat_state(hub, bh) == osm_beat_state_code_running(), "running")
+  osm_relay_hub_update(hub, 0.25.to_f32)
+  t.assert(g_log_len == 1 and log_at(0) == 1, "call ran")
+  t.assert(osm_beat_current_step(hub, bh) == 1, "waiting on seconds")
+  osm_relay_hub_update(hub, 0.25.to_f32)
+  t.assert(g_log_len == 2 and log_at(1) == 2, "wait elapsed and next call ran")
+  t.assert(osm_beat_current_step(hub, bh) == 3, "waiting on frames")
+  osm_relay_hub_update(hub, 0.0.to_f32)
+  t.assert(osm_beat_current_step(hub, bh) == 3, "one frame waited")
+  osm_relay_hub_update(hub, 0.0.to_f32)
+  t.assert(g_log_len == 3 and log_at(2) == 3, "two frames waited")
+  t.assert(osm_beat_current_step(hub, bh) == 5, "waiting on relay")
+  osm_relay_hub_update(hub, 1.0.to_f32)
+  t.assert(osm_beat_current_step(hub, bh) == 5, "still waiting on relay")
+  osm_relay_fire(hub, rr, nil)
+  osm_relay_hub_update(hub, 0.0.to_f32)
+  t.assert(g_log_len == 5, "fire step and final call ran")
+  t.assert(log_at(3) == 20 and log_at(4) == 4, "relay listener before final call")
+  t.assert(g_last_int == 42 and g_last_int1 == bh.slot.to_i64 and g_last_int2 == 6, "fire payload layout")
+  t.assert(g_last_sender == 55, "sender is beat owner")
+  t.assert(osm_beat_state(hub, bh) == osm_beat_state_code_finished(), "finished")
+  t.assert(osm_beat_current_step(hub, bh) == 8, "current equals step count")
+end
+
+def test_beat_wait_carries_leftover_time() -> Void
+  hub = fresh_hub()
+  bh = OsmBeatHandle.zero()
+  osm_beat_create(hub, 0, &bh)
+  osm_beat_add_wait(hub, bh, 0.3.to_f32)
+  osm_beat_add_call(hub, bh, &on_beat_log, tag(1))
+  osm_beat_add_wait(hub, bh, 0.3.to_f32)
+  osm_beat_add_call(hub, bh, &on_beat_log, tag(2))
+  osm_beat_start(hub, bh)
+  osm_relay_hub_update(hub, 1.0.to_f32)
+  t.assert(g_log_len == 2, "one long update runs both waits")
+  t.assert(osm_beat_state(hub, bh) == osm_beat_state_code_finished(), "finished in one update")
+end
+
+def test_beat_loops() -> Void
+  hub = fresh_hub()
+  bh = OsmBeatHandle.zero()
+  osm_beat_create(hub, 0, &bh)
+  osm_beat_add_call(hub, bh, &on_beat_log, tag(1))
+  osm_beat_add_call(hub, bh, &on_beat_log, tag(2))
+  t.assert(osm_beat_add_loop(hub, bh, 1, 1) == 2, "inner loop")
+  t.assert(osm_beat_add_loop(hub, bh, 0, 2) == 3, "outer loop")
+  osm_beat_add_call(hub, bh, &on_beat_log, tag(3))
+  t.assert(osm_beat_add_loop(hub, bh, 9, 1) == osm_relay_status_bad_arg(), "forward target rejected")
+  osm_beat_start(hub, bh)
+  osm_relay_hub_update(hub, 0.0.to_f32)
+  t.assert(g_log_len == 10, "nested loops expand to ten calls")
+  expected = StaticArray[I64, 10].zero()
+  expected[0] = 1; expected[1] = 2; expected[2] = 2
+  expected[3] = 1; expected[4] = 2; expected[5] = 2
+  expected[6] = 1; expected[7] = 2; expected[8] = 2
+  expected[9] = 3
+  ok = true
+  k: U32 = 0
+  while k < 10
+    if log_at(k) != expected[k.to_usize] ok = false end
+    k += 1
+  end
+  t.assert(ok, "nested loop order A B B A B B A B B C")
+  t.assert(osm_beat_state(hub, bh) == osm_beat_state_code_finished(), "finished")
+  reset_log()
+  osm_beat_start(hub, bh)
+  osm_relay_hub_update(hub, 0.0.to_f32)
+  t.assert(g_log_len == 10, "restart re-arms loop counters")
+end
+
+def test_beat_timed_loop_across_updates() -> Void
+  hub = fresh_hub()
+  bh = OsmBeatHandle.zero()
+  osm_beat_create(hub, 0, &bh)
+  osm_beat_add_wait(hub, bh, 0.5.to_f32)
+  osm_beat_add_call(hub, bh, &on_beat_log, tag(1))
+  osm_beat_add_loop(hub, bh, 0, 3)
+  osm_beat_start(hub, bh)
+  k = 0
+  while k < 20
+    osm_relay_hub_update(hub, 0.25.to_f32)
+    k += 1
+  end
+  t.assert(g_log_len == 4, "loop count 3 runs body four times")
+  t.assert(osm_beat_state(hub, bh) == osm_beat_state_code_finished(), "finished")
+end
+
+def test_beat_infinite_loop_guard() -> Void
+  hub = fresh_hub()
+  bh = OsmBeatHandle.zero()
+  osm_beat_create(hub, 0, &bh)
+  osm_beat_add_call(hub, bh, &on_beat_log, tag(1))
+  osm_beat_add_loop(hub, bh, 0, 0)
+  osm_beat_start(hub, bh)
+  osm_relay_hub_update(hub, 0.0.to_f32)
+  t.assert(g_log_len == 128, "step budget bounds zero-time loop")
+  st = OsmRelayStats.zero()
+  osm_relay_hub_stats(hub, &st)
+  t.assert(st.beat_guard_trips == 1, "guard trip counted")
+  t.assert(osm_beat_state(hub, bh) == osm_beat_state_code_running(), "beat keeps running")
+  t.assert(osm_beat_set_step_budget(hub, 10) == 0, "budget 10")
+  t.assert(osm_beat_set_step_budget(hub, 0) == osm_relay_status_bad_arg(), "budget 0 rejected")
+  reset_log()
+  osm_relay_hub_update(hub, 0.0.to_f32)
+  t.assert(g_log_len == 5, "smaller budget")
+  t.assert(osm_beat_stop(hub, bh) == 0, "stop")
+  reset_log()
+  osm_relay_hub_update(hub, 0.0.to_f32)
+  t.assert(g_log_len == 0, "stopped beat idle")
+end
+
+def test_beat_pause_stop_and_callbacks() -> Void
+  hub = fresh_hub()
+  bh = OsmBeatHandle.zero()
+  osm_beat_create(hub, 0, &bh)
+  osm_beat_add_wait(hub, bh, 1.0.to_f32)
+  osm_beat_add_call(hub, bh, &on_beat_log, tag(1))
+  t.assert(osm_beat_pause(hub, bh) == osm_relay_status_bad_state(), "pause idle rejected")
+  osm_beat_start(hub, bh)
+  osm_relay_hub_update(hub, 0.5.to_f32)
+  t.assert(osm_beat_pause(hub, bh) == 0, "pause")
+  t.assert(osm_beat_state(hub, bh) == osm_beat_state_code_paused(), "paused")
+  osm_relay_hub_update(hub, 5.0.to_f32)
+  t.assert(g_log_len == 0, "paused beat frozen")
+  t.assert(osm_beat_resume(hub, bh) == 0, "resume")
+  t.assert(osm_beat_resume(hub, bh) == osm_relay_status_bad_state(), "resume running rejected")
+  osm_relay_hub_update(hub, 0.5.to_f32)
+  t.assert(g_log_len == 1, "resumed and finished")
+  # Callback stopping its own beat.
+  reset_log()
+  b2 = OsmBeatHandle.zero()
+  osm_beat_create(hub, 0, &b2)
+  osm_beat_add_call(hub, b2, &on_beat_stop_self, tag(2))
+  osm_beat_add_call(hub, b2, &on_beat_log, tag(3))
+  osm_beat_start(hub, b2)
+  osm_relay_hub_update(hub, 0.0.to_f32)
+  t.assert(g_log_len == 1 and log_at(0) == 2, "stop inside callback halts beat")
+  t.assert(osm_beat_state(hub, b2) == osm_beat_state_code_idle(), "idle after stop")
+  t.assert(osm_beat_current_step(hub, b2) == 1, "current preserved")
+  # Callback restarting its own beat starts over on the next update.
+  reset_log()
+  b3 = OsmBeatHandle.zero()
+  osm_beat_create(hub, 0, &b3)
+  osm_beat_add_call(hub, b3, &on_beat_log, tag(4))
+  osm_beat_add_call(hub, b3, &on_beat_restart_self, tag(5))
+  osm_beat_start(hub, b3)
+  osm_relay_hub_update(hub, 0.0.to_f32)
+  t.assert(g_beat_start_result == 0, "restart accepted")
+  t.assert(g_log_len == 2, "restart defers to next update")
+  osm_relay_hub_update(hub, 0.0.to_f32)
+  t.assert(g_log_len == 4 and log_at(2) == 4, "beat restarted from step 0")
+  osm_beat_stop(hub, b3)
+  t.assert(osm_beat_release(hub, b3) == 0, "release")
+  t.assert(osm_beat_release(hub, b3) == osm_relay_status_stale(), "double release stale")
+end
+
+def test_beat_invalid_inputs_and_capacity() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "x").to_u32
+  bh = OsmBeatHandle.zero()
+  osm_beat_create(hub, 0, &bh)
+  nan = 0.0.to_f32 / 0.0.to_f32
+  t.assert(osm_beat_add_wait(hub, bh, nan) == osm_relay_status_bad_arg(), "NaN wait")
+  t.assert(osm_beat_add_wait(hub, bh, -1.0.to_f32) == osm_relay_status_bad_arg(), "negative wait")
+  t.assert(osm_beat_add_wait_relay(hub, bh, 90) == osm_relay_status_bad_id(), "bad wait relay")
+  t.assert(osm_beat_add_fire(hub, bh, 90, 0) == osm_relay_status_bad_id(), "bad fire relay")
+  t.assert(osm_beat_add_loop(hub, bh, 0, 1) == osm_relay_status_bad_arg(), "loop on empty beat")
+  i: U32 = 0
+  ok = true
+  while i < 32
+    if osm_beat_add_wait_frames(hub, bh, 0) != i.to_i32 ok = false end
+    i += 1
+  end
+  t.assert(ok, "32 steps")
+  t.assert(osm_beat_add_fire(hub, bh, r, 1) == osm_relay_status_full(), "33rd step rejected")
+  stale = OsmBeatHandle { slot: bh.slot, generation: bh.generation + 1 }
+  t.assert(osm_beat_start(hub, stale) == osm_relay_status_stale(), "wrong generation")
+  t.assert(osm_beat_add_wait(hub, stale, 1.0.to_f32) == osm_relay_status_stale(), "add to stale")
+  far = OsmBeatHandle { slot: 1000, generation: 1 }
+  t.assert(osm_beat_current_step(hub, far) == osm_relay_status_stale(), "out of range beat")
+  n: U32 = 1
+  ok2 = true
+  while n < 64
+    tmp = OsmBeatHandle.zero()
+    if osm_beat_create(hub, 0, &tmp) != 0 ok2 = false end
+    n += 1
+  end
+  t.assert(ok2, "64 beats")
+  extra = OsmBeatHandle.zero()
+  t.assert(osm_beat_create(hub, 0, &extra) == osm_relay_status_full(), "65th beat rejected")
+  osm_beat_release(hub, bh)
+  t.assert(osm_beat_create(hub, 0, &extra) == 0, "freed slot reusable")
+  t.assert(extra.slot == bh.slot and extra.generation != bh.generation, "new generation")
+  t.assert(osm_beat_step_count(hub, extra) == 0, "reused beat is empty")
+end
+
+def test_beat_ignore_scale() -> Void
+  hub = fresh_hub()
+  a = OsmBeatHandle.zero()
+  b = OsmBeatHandle.zero()
+  osm_beat_create(hub, 0, &a)
+  osm_beat_create(hub, 0, &b)
+  osm_beat_add_wait(hub, a, 1.0.to_f32)
+  osm_beat_add_call(hub, a, &on_beat_log, tag(1))
+  osm_beat_add_wait(hub, b, 1.0.to_f32)
+  osm_beat_add_call(hub, b, &on_beat_log, tag(2))
+  t.assert(osm_beat_set_ignore_scale(hub, b, true) == 0, "ignore scale")
+  osm_cue_set_time_scale(hub, 0.25.to_f32)
+  osm_beat_start(hub, a)
+  osm_beat_start(hub, b)
+  osm_relay_hub_update(hub, 1.0.to_f32)
+  t.assert(g_log_len == 1 and log_at(0) == 2, "only unscaled beat finished")
+  osm_relay_hub_update(hub, 3.0.to_f32)
+  t.assert(g_log_len == 2 and log_at(1) == 1, "scaled beat finished after 4 raw seconds")
+end
+
+# ---------------------------------------------------------------------------
+# Stats and determinism
+# ---------------------------------------------------------------------------
+
+def test_stats() -> Void
+  hub = fresh_hub()
+  r = osm_relay_register(hub, "s1").to_u32
+  osm_relay_register(hub, "s2")
+  listen(hub, r, &on_log, 1, 0, 0, false)
+  listen(hub, r, &on_log, 2, 0, 0, false)
+  osm_relay_post(hub, r, nil)
+  osm_cue_every(hub, 1.0.to_f32, 0, &on_cue_log, tag(1), 0, nil)
+  bh = OsmBeatHandle.zero()
+  osm_beat_create(hub, 0, &bh)
+  osm_beat_add_wait(hub, bh, 10.0.to_f32)
+  osm_beat_start(hub, bh)
+  b2 = OsmBeatHandle.zero()
+  osm_beat_create(hub, 0, &b2)
+  st = OsmRelayStats.zero()
+  osm_relay_hub_stats(hub, &st)
+  t.assert(st.relay_count == 2, "two relays")
+  t.assert(st.listener_count == 2, "two listeners")
+  t.assert(st.queue_length == 1, "one queued")
+  t.assert(st.cue_count == 1, "one cue")
+  t.assert(st.beat_count == 2 and st.beat_running == 1, "two beats, one running")
+  t.assert(st.tick == 0, "no updates yet")
+  osm_relay_hub_update(hub, 1.0.to_f32)
+  osm_relay_hub_stats(hub, &st)
+  t.assert(st.tick == 1, "one tick")
+  t.assert(st.queue_length == 0, "queue drained")
+  t.assert(st.cue_fires == 1, "one cue fire")
+  t.assert(st.dispatch_count == 1, "one dispatch")
+end
+
+def run_scenario(hub: Ptr[OsmRelayHub], out: Ptr[I64], out_cap: U32) -> U32
+  reset_log()
+  osm_relay_hub_init(hub)
+  g_hub_ptr = hub
+  r = osm_relay_register(hub, "det").to_u32
+  osm_relay_listen(hub, r, &on_log_payload_int, nil, 0, 3, false, nil)
+  osm_relay_listen(hub, r, &on_log, tag(6), 0, 1, true, nil)
+  osm_cue_every(hub, 0.3.to_f32, 0, &on_cue_log, tag(1), 0, nil)
+  osm_cue_every(hub, 0.7.to_f32, 4, &on_cue_log, tag(2), 0, nil)
+  p = osm_relay_payload_make(123, 0.0.to_f32, 0)
+  osm_cue_relay(hub, 0.45.to_f32, 0, r, &p, 0, nil)
+  bh = OsmBeatHandle.zero()
+  osm_beat_create(hub, 0, &bh)
+  osm_beat_add_wait(hub, bh, 0.2.to_f32)
+  osm_beat_add_call(hub, bh, &on_beat_log, tag(7))
+  osm_beat_add_fire(hub, bh, r, 9)
+  osm_beat_add_loop(hub, bh, 0, 5)
+  osm_beat_start(hub, bh)
+  k = 0
+  while k < 120
+    dt = 0.01.to_f32 + (k % 5).to_f32 * 0.013.to_f32
+    if k % 17 == 0
+      q = osm_relay_payload_make(k.to_i64, 0.0.to_f32, 0)
+      osm_relay_post(hub, r, &q)
+    end
+    osm_relay_hub_update(hub, dt)
+    k += 1
+  end
+  n = g_log_len
+  if n > out_cap n = out_cap end
+  i: U32 = 0
+  while i < n
+    out[i.to_usize] = g_log[i.to_usize]
+    i += 1
+  end
+  n
+end
+
+g_det_a: StaticArray[I64, 1024] = StaticArray[I64, 1024].zero()
+g_det_b: StaticArray[I64, 1024] = StaticArray[I64, 1024].zero()
+
+def test_determinism() -> Void
+  na = run_scenario(&g_hub, &g_det_a[0], 1024)
+  nb = run_scenario(&g_hub2, &g_det_b[0], 1024)
+  t.assert(na > 20, "scenario produced events")
+  t.assert(na == nb, "same event count")
+  same = true
+  i: U32 = 0
+  while i < na
+    if g_det_a[i.to_usize] != g_det_b[i.to_usize] same = false end
+    i += 1
+  end
+  t.assert(same, "identical event sequences")
+  nc = run_scenario(&g_hub, &g_det_b[0], 1024)
+  t.assert(nc == na, "re-init reproduces count")
+end

@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Pure-H (@[nogc], zero-syscall) validators shared by Osmium Engine HV workers.
+# Rejects unsafe relative names, control characters, malformed intent profiles,
+# invalid .osave headers, and malformed Lingua key/value lines.
+
+@[nogc]
+def ogc_is_alnum(b: U8) -> Bool
+  (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9')
+end
+
+@[nogc]
+def ogc_is_name_char(b: U8) -> Bool
+  ogc_is_alnum(b) or b == '_' or b == '-' or b == '.'
+end
+
+@[nogc]
+def ogc_is_safe_text_byte(b: U8) -> Bool
+  (b >= 0x20 and b != 0x7F) or b == '\n' or b == '\r' or b == '\t'
+end
+
+# Single-segment relative filename: 1..64 bytes from [A-Za-z0-9_.-].
+# Rejects leading '.', path separators, and any ".." substring.
+def ogc_validate_rel_name(raw: String) -> Bool
+  if raw.len == 0 or raw.len > 64
+    return false
+  end
+  p = raw.cstr
+  if p[0] == '.'
+    return false
+  end
+  i: Usize = 0
+  prev_dot = false
+  while i < raw.len
+    b = p[i]
+    if !ogc_is_name_char(b)
+      return false
+    end
+    if b == '.' and prev_dot
+      return false
+    end
+    prev_dot = b == '.'
+    i += 1
+  end
+  true
+end
+
+# Printable UTF-8-friendly payload (allows LF, CR, TAB; rejects C0/DEL).
+def ogc_validate_text_body(raw: String, max_len: Usize) -> Bool
+  if raw.len > max_len
+    return false
+  end
+  p = raw.cstr
+  i: Usize = 0
+  while i < raw.len
+    if !ogc_is_safe_text_byte(p[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+# Validates the binary header of an Osmium .osave v1 file (40 bytes minimum).
+# Layout: magic LE "OSAV" (0x5641534F), version U32 (1), reserved/counts bounded.
+# Returns 0 when valid, or a negative code identifying the failing check.
+def ogc_validate_osave_header(data: Slice[U8]) -> I32
+  if data.len < 40
+    return -1
+  end
+  magic = data[0].to_u32 | (data[1].to_u32 << 8) | (data[2].to_u32 << 16) | (data[3].to_u32 << 24)
+  if magic != 0x5641534F
+    return -2
+  end
+  ver = data[4].to_u32 | (data[5].to_u32 << 8) | (data[6].to_u32 << 16) | (data[7].to_u32 << 24)
+  if ver != 1
+    return -3
+  end
+  # Header byte 8..12 holds payload length in LE; cap at 256 MiB.
+  payload_len = data[8].to_u32 | (data[9].to_u32 << 8) | (data[10].to_u32 << 16) | (data[11].to_u32 << 24)
+  if payload_len > 268435456
+    return -4
+  end
+  # Ensure zero-copy checks pass even when only a header slice is inspected.
+  0
+end
+
+# Validates an Osmium plain-text intent profile ("osmintents 1").
+# Enforces the header line, line length cap (256), safe text bytes, and no "..".
+def ogc_validate_intent_profile(raw: String) -> Bool
+  if raw.len == 0 or raw.len > 65536
+    return false
+  end
+  if !ogc_validate_text_body(raw, 65536)
+    return false
+  end
+  p = raw.cstr
+  # Must begin with "osmintents 1" followed by LF, CRLF, or EOF.
+  hdr_len: Usize = 12
+  if raw.len < hdr_len
+    return false
+  end
+  hdr = "osmintents 1".cstr
+  k: Usize = 0
+  while k < hdr_len
+    if p[k] != hdr[k]
+      return false
+    end
+    k += 1
+  end
+  if raw.len > hdr_len and p[hdr_len] != '\n' and p[hdr_len] != '\r'
+    return false
+  end
+  i: Usize = 0
+  line_len: Usize = 0
+  prev_dot = false
+  while i < raw.len
+    b = p[i]
+    if b == '\n'
+      line_len = 0
+      prev_dot = false
+    else
+      line_len += 1
+      if line_len > 256
+        return false
+      end
+      if b == '.' and prev_dot
+        return false
+      end
+      prev_dot = b == '.'
+    end
+    i += 1
+  end
+  true
+end
+
+# Validates Lingua "key = value" pairs text: safe printable bytes, valid keys
+# ([A-Za-z0-9_.-#]), non-empty '=' separator, and balanced '{'/'}' slot braces.
+def ogc_validate_lingua_pairs(raw: String) -> Bool
+  if raw.len > 65536
+    return false
+  end
+  if !ogc_validate_text_body(raw, 65536)
+    return false
+  end
+  p = raw.cstr
+  i: Usize = 0
+  while i < raw.len
+    # Skip leading spaces/tabs on each line.
+    while i < raw.len and (p[i] == ' ' or p[i] == '\t')
+      i += 1
+    end
+    if i >= raw.len
+      break
+    end
+    if p[i] == '\n' or p[i] == '\r'
+      i += 1
+      next
+    end
+    if p[i] == '#'
+      while i < raw.len and p[i] != '\n'
+        i += 1
+      end
+      next
+    end
+    # Parse key up to space/tab/'='.
+    key_len: Usize = 0
+    while i < raw.len and p[i] != '=' and p[i] != ' ' and p[i] != '\t' and p[i] != '\n' and p[i] != '\r'
+      b = p[i]
+      if !ogc_is_name_char(b) and b != '#'
+        return false
+      end
+      key_len += 1
+      i += 1
+    end
+    if key_len == 0 or key_len > 64
+      return false
+    end
+    while i < raw.len and (p[i] == ' ' or p[i] == '\t')
+      i += 1
+    end
+    if i >= raw.len or p[i] != '='
+      return false
+    end
+    i += 1
+    # Check balanced '{'/'}' in the value (allowing '{{' and '}}' escapes).
+    brace_depth: I32 = 0
+    while i < raw.len and p[i] != '\n'
+      b = p[i]
+      if b == '{'
+        if i + 1 < raw.len and p[i + 1] == '{'
+          i += 2
+          next
+        end
+        brace_depth += 1
+        if brace_depth > 1
+          return false
+        end
+      elsif b == '}'
+        if i + 1 < raw.len and p[i + 1] == '}'
+          i += 2
+          next
+        end
+        brace_depth -= 1
+        if brace_depth < 0
+          return false
+        end
+      end
+      i += 1
+    end
+    if brace_depth != 0
+      return false
+    end
+  end
+  true
+end
+
+# Splits "line1\nline2\nrest" into up to two header lines and the remainder.
+def ogc_split_head(data: Slice[U8], out_idx: Ptr[Usize]) -> String
+  start = out_idx.*
+  if start >= data.len
+    return ""
+  end
+  i = start
+  while i < data.len and data[i] != '\n'
+    i += 1
+  end
+  n = i - start
+  if i < data.len
+    out_idx.* = i + 1
+  else
+    out_idx.* = data.len
+  end
+  if n == 0
+    return ""
+  end
+  if data[start + n - 1] == '\r'
+    n -= 1
+  end
+  if n == 0
+    return ""
+  end
+  String.from_bytes(&data[start], n)
+end

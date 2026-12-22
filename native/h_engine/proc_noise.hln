@@ -1,0 +1,1312 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Noise Fields: deterministic seeded PRNG, stateless 2D/3D lattice
+# hashing, value and gradient noise with quintic smoothstep interpolation, periodic
+# tileable 2D noise, fractal layering (fBm, ridged, billow, domain-warped fBm),
+# 2D cellular (Worley) queries, and caller-owned heightfield synthesis, normal
+# extraction, and droplet erosion.
+#
+# Value ranges:
+# - Value noise (2D/3D, periodic 2D): [0.0, 1.0].
+# - Gradient noise (2D/3D, periodic 2D): [-1.0, 1.0].
+# - fBm and domain-warped fBm (2D/3D): [-1.0, 1.0].
+# - Ridged and billow (2D/3D): [0.0, 1.0].
+# - Worley 2D: f1 >= 0.0, f2 >= f1, edge = f2 - f1 >= 0.0.
+# - Heightfield fill_fbm: maps fBm [-1.0, 1.0] into [0.0, 1.0].
+# - Heightfield compute_normal_rgb: unit-length OsmNoiseVec3 normals (+Y up).
+#
+# All runtime functions are @[nogc], allocate zero GC memory, sanitize non-finite
+# floating-point inputs, and operate on caller-owned @[repr(C)] buffers.
+
+extern "C" def osm_noise_sinf(x: F32) -> F32 = "sinf"
+extern "C" def osm_noise_cosf(x: F32) -> F32 = "cosf"
+extern "C" def osm_noise_sqrtf(x: F32) -> F32 = "sqrtf"
+extern "C" def osm_noise_floorf(x: F32) -> F32 = "floorf"
+
+const osm_noise_k_ok: I32 = 0
+const osm_noise_k_err_null: I32 = -1
+const osm_noise_k_err_invalid_dim: I32 = -2
+const osm_noise_k_err_invalid_param: I32 = -3
+const osm_noise_k_err_overflow: I32 = -4
+
+const osm_noise_k_min_octaves: U32 = 1
+const osm_noise_k_max_octaves: U32 = 12
+const osm_noise_k_max_grid_dim: U32 = 4096
+
+# ---------------------------------------------------------------------------
+# Public @[repr(C)] types
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct OsmNoiseVec3
+  x: F32
+  y: F32
+  z: F32
+end
+static_assert(sizeof[OsmNoiseVec3]() == 12, "OsmNoiseVec3 must be 12 bytes")
+
+@[repr(C)]
+struct OsmNoiseRng
+  state: U64
+end
+static_assert(sizeof[OsmNoiseRng]() == 8, "OsmNoiseRng must be 8 bytes")
+
+@[repr(C)]
+struct OsmNoiseParams
+  seed: U64
+  frequency: F32
+  octaves: U32
+  lacunarity: F32
+  gain: F32
+  warp_strength: F32
+  pad0: U32
+end
+static_assert(sizeof[OsmNoiseParams]() == 32, "OsmNoiseParams must be 32 bytes")
+
+@[repr(C)]
+struct OsmNoiseCell2D
+  f1: F32
+  f2: F32
+  edge: F32
+  cell_id: U32
+end
+static_assert(sizeof[OsmNoiseCell2D]() == 16, "OsmNoiseCell2D must be 16 bytes")
+
+@[repr(C)]
+struct OsmNoiseErosionParams
+  seed: U64
+  droplet_count: U32
+  max_steps: U32
+  inertia: F32
+  capacity_factor: F32
+  erosion_rate: F32
+  deposition_rate: F32
+  evaporation_rate: F32
+  gravity: F32
+end
+static_assert(sizeof[OsmNoiseErosionParams]() == 40, "OsmNoiseErosionParams must be 40 bytes")
+
+# ---------------------------------------------------------------------------
+# Public constant getters
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_noise_err_ok() -> I32
+  osm_noise_k_ok
+end
+
+@[nogc]
+def osm_noise_err_null() -> I32
+  osm_noise_k_err_null
+end
+
+@[nogc]
+def osm_noise_err_invalid_dim() -> I32
+  osm_noise_k_err_invalid_dim
+end
+
+@[nogc]
+def osm_noise_err_invalid_param() -> I32
+  osm_noise_k_err_invalid_param
+end
+
+@[nogc]
+def osm_noise_err_overflow() -> I32
+  osm_noise_k_err_overflow
+end
+
+@[nogc]
+def osm_noise_min_octaves() -> U32
+  osm_noise_k_min_octaves
+end
+
+@[nogc]
+def osm_noise_max_octaves() -> U32
+  osm_noise_k_max_octaves
+end
+
+@[nogc]
+def osm_noise_max_grid_dim() -> U32
+  osm_noise_k_max_grid_dim
+end
+
+# ---------------------------------------------------------------------------
+# Internal scalar and math helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def osm_noise_is_finite_f32(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+@[nogc]
+priv def osm_noise_sanitize_f32(x: F32, fallback: F32) -> F32
+  if !osm_noise_is_finite_f32(x)
+    return fallback
+  end
+  x
+end
+
+@[nogc]
+priv def osm_noise_abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32
+    return -x
+  end
+  x
+end
+
+@[nogc]
+priv def osm_noise_min_f32(a: F32, b: F32) -> F32
+  if a < b
+    return a
+  end
+  b
+end
+
+@[nogc]
+priv def osm_noise_max_f32(a: F32, b: F32) -> F32
+  if a > b
+    return a
+  end
+  b
+end
+
+@[nogc]
+priv def osm_noise_clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+@[nogc]
+priv def osm_noise_lerp(a: F32, b: F32, t: F32) -> F32
+  a + (b - a) * t
+end
+
+# Quintic smoothstep: 6t^5 - 15t^4 + 10t^3 with zero 1st and 2nd derivatives at 0 and 1.
+@[nogc]
+priv def osm_noise_fade(t: F32) -> F32
+  t * t * t * (t * (t * 6.0.to_f32 - 15.0.to_f32) + 10.0.to_f32)
+end
+
+# Safe floor to I32 clamped inside [-2^30, +2^30] so neighbor index + 1 never overflows.
+@[nogc]
+priv def osm_noise_floor_i32(x: F32) -> I32
+  s = osm_noise_sanitize_f32(x, 0.0.to_f32)
+  f = osm_noise_floorf(s)
+  c = osm_noise_clamp_f32(f, -1073741824.0.to_f32, 1073741824.0.to_f32)
+  c.to_i32
+end
+
+@[nogc]
+priv def osm_noise_pos_mod(v: I32, period: I32) -> I32
+  r = v % period
+  if r < 0
+    return r + period
+  end
+  r
+end
+
+# SplitMix64 finalizer avalanche function.
+@[nogc]
+priv def osm_noise_splitmix64(x_in: U64) -> U64
+  z = x_in
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+  z ^ (z >> 31)
+end
+
+# Converts a 64-bit hash into a uniform F32 in [0.0, 1.0) using the top 24 bits.
+@[nogc]
+priv def osm_noise_u64_to_f32_01(h: U64) -> F32
+  (h >> 40).to_f32 / 16777216.0.to_f32
+end
+
+# ---------------------------------------------------------------------------
+# Seeded PRNG (SplitMix64)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_noise_rng_from_seed(seed: U64) -> OsmNoiseRng
+  OsmNoiseRng { state: seed }
+end
+
+@[nogc]
+def osm_noise_rng_init(rng_opt: Ptr[OsmNoiseRng]?, seed: U64) -> I32
+  if rng_opt == nil
+    return osm_noise_k_err_null
+  end
+  rng: Ptr[OsmNoiseRng] = rng_opt
+  rng.state = seed
+  osm_noise_k_ok
+end
+
+@[nogc]
+def osm_noise_rng_next_u64(rng_opt: Ptr[OsmNoiseRng]?) -> U64
+  if rng_opt == nil
+    return 0
+  end
+  rng: Ptr[OsmNoiseRng] = rng_opt
+  rng.state = rng.state + 0x9E3779B97F4A7C15
+  osm_noise_splitmix64(rng.state)
+end
+
+@[nogc]
+def osm_noise_rng_next_u32(rng_opt: Ptr[OsmNoiseRng]?) -> U32
+  (osm_noise_rng_next_u64(rng_opt) >> 32).to_u32
+end
+
+@[nogc]
+def osm_noise_rng_next_f32_01(rng_opt: Ptr[OsmNoiseRng]?) -> F32
+  osm_noise_u64_to_f32_01(osm_noise_rng_next_u64(rng_opt))
+end
+
+@[nogc]
+def osm_noise_rng_next_f32_range(rng_opt: Ptr[OsmNoiseRng]?, min_v: F32, max_v: F32) -> F32
+  lo = osm_noise_sanitize_f32(min_v, 0.0.to_f32)
+  hi = osm_noise_sanitize_f32(max_v, lo)
+  if rng_opt == nil
+    return lo
+  end
+  if hi <= lo
+    return lo
+  end
+  u = osm_noise_rng_next_f32_01(rng_opt)
+  res = lo + (hi - lo) * u
+  if !osm_noise_is_finite_f32(res)
+    return lo
+  end
+  osm_noise_clamp_f32(res, lo, hi)
+end
+
+# ---------------------------------------------------------------------------
+# Stateless 2D/3D lattice hash helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_noise_hash_2d(x: I32, y: I32, seed: U64) -> U64
+  ux = bitcast[U32](x).to_u64
+  uy = bitcast[U32](y).to_u64
+  k = seed + ux * 0x9E3779B97F4A7C15 + uy * 0xD2B74407B1CE6E93
+  osm_noise_splitmix64(k)
+end
+
+@[nogc]
+def osm_noise_hash_3d(x: I32, y: I32, z: I32, seed: U64) -> U64
+  ux = bitcast[U32](x).to_u64
+  uy = bitcast[U32](y).to_u64
+  uz = bitcast[U32](z).to_u64
+  k = seed + ux * 0x9E3779B97F4A7C15 + uy * 0xD2B74407B1CE6E93 + uz * 0xA24BAED4963EE407
+  osm_noise_splitmix64(k)
+end
+
+@[nogc]
+def osm_noise_hash_2d_u32(x: I32, y: I32, seed: U64) -> U32
+  (osm_noise_hash_2d(x, y, seed) >> 32).to_u32
+end
+
+@[nogc]
+def osm_noise_hash_3d_u32(x: I32, y: I32, z: I32, seed: U64) -> U32
+  (osm_noise_hash_3d(x, y, z, seed) >> 32).to_u32
+end
+
+@[nogc]
+def osm_noise_hash_2d_f32_01(x: I32, y: I32, seed: U64) -> F32
+  osm_noise_u64_to_f32_01(osm_noise_hash_2d(x, y, seed))
+end
+
+@[nogc]
+def osm_noise_hash_3d_f32_01(x: I32, y: I32, z: I32, seed: U64) -> F32
+  osm_noise_u64_to_f32_01(osm_noise_hash_3d(x, y, z, seed))
+end
+
+# ---------------------------------------------------------------------------
+# Internal normalized gradient dot products
+# ---------------------------------------------------------------------------
+
+# 2D gradient dot product using 16 unit-length directions spaced every 22.5 deg.
+@[nogc]
+priv def osm_noise_grad_dot_2d(h: U64, dx: F32, dy: F32) -> F32
+  idx = (h & 15).to_u32
+  c0: F32 = 1.0.to_f32
+  c1: F32 = 0.92387953.to_f32  # cos(pi/8)
+  c2: F32 = 0.70710678.to_f32  # cos(pi/4)
+  c3: F32 = 0.38268343.to_f32  # cos(3*pi/8)
+  if idx == 0 return c0 * dx end
+  if idx == 1 return c1 * dx + c3 * dy end
+  if idx == 2 return c2 * dx + c2 * dy end
+  if idx == 3 return c3 * dx + c1 * dy end
+  if idx == 4 return c0 * dy end
+  if idx == 5 return -c3 * dx + c1 * dy end
+  if idx == 6 return -c2 * dx + c2 * dy end
+  if idx == 7 return -c1 * dx + c3 * dy end
+  if idx == 8 return -c0 * dx end
+  if idx == 9 return -c1 * dx - c3 * dy end
+  if idx == 10 return -c2 * dx - c2 * dy end
+  if idx == 11 return -c3 * dx - c1 * dy end
+  if idx == 12 return -c0 * dy end
+  if idx == 13 return c3 * dx - c1 * dy end
+  if idx == 14 return c2 * dx - c2 * dy end
+  c1 * dx - c3 * dy
+end
+
+# 3D gradient dot product using 12 unit-length cube-edge directions (scaled by 1/sqrt(2)).
+@[nogc]
+priv def osm_noise_grad_dot_3d(h: U64, dx: F32, dy: F32, dz: F32) -> F32
+  inv_s2: F32 = 0.70710678.to_f32
+  idx = (h % 12).to_u32
+  if idx == 0 return (dx + dy) * inv_s2 end
+  if idx == 1 return (-dx + dy) * inv_s2 end
+  if idx == 2 return (dx - dy) * inv_s2 end
+  if idx == 3 return (-dx - dy) * inv_s2 end
+  if idx == 4 return (dx + dz) * inv_s2 end
+  if idx == 5 return (-dx + dz) * inv_s2 end
+  if idx == 6 return (dx - dz) * inv_s2 end
+  if idx == 7 return (-dx - dz) * inv_s2 end
+  if idx == 8 return (dy + dz) * inv_s2 end
+  if idx == 9 return (-dy + dz) * inv_s2 end
+  if idx == 10 return (dy - dz) * inv_s2 end
+  (-dy - dz) * inv_s2
+end
+
+# ---------------------------------------------------------------------------
+# 2D and 3D value noise (output in [0.0, 1.0]) and gradient noise ([-1.0, 1.0])
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_noise_value_2d(x_in: F32, y_in: F32, seed: U64) -> F32
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  ix = osm_noise_floor_i32(x)
+  iy = osm_noise_floor_i32(y)
+  fx = osm_noise_clamp_f32(x - ix.to_f32, 0.0.to_f32, 1.0.to_f32)
+  fy = osm_noise_clamp_f32(y - iy.to_f32, 0.0.to_f32, 1.0.to_f32)
+
+  u = osm_noise_fade(fx)
+  v = osm_noise_fade(fy)
+
+  v00 = osm_noise_hash_2d_f32_01(ix, iy, seed)
+  v10 = osm_noise_hash_2d_f32_01(ix + 1, iy, seed)
+  v01 = osm_noise_hash_2d_f32_01(ix, iy + 1, seed)
+  v11 = osm_noise_hash_2d_f32_01(ix + 1, iy + 1, seed)
+
+  nx0 = osm_noise_lerp(v00, v10, u)
+  nx1 = osm_noise_lerp(v01, v11, u)
+  osm_noise_clamp_f32(osm_noise_lerp(nx0, nx1, v), 0.0.to_f32, 1.0.to_f32)
+end
+
+@[nogc]
+def osm_noise_value_3d(x_in: F32, y_in: F32, z_in: F32, seed: U64) -> F32
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  z = osm_noise_sanitize_f32(z_in, 0.0.to_f32)
+  ix = osm_noise_floor_i32(x)
+  iy = osm_noise_floor_i32(y)
+  iz = osm_noise_floor_i32(z)
+  fx = osm_noise_clamp_f32(x - ix.to_f32, 0.0.to_f32, 1.0.to_f32)
+  fy = osm_noise_clamp_f32(y - iy.to_f32, 0.0.to_f32, 1.0.to_f32)
+  fz = osm_noise_clamp_f32(z - iz.to_f32, 0.0.to_f32, 1.0.to_f32)
+
+  u = osm_noise_fade(fx)
+  v = osm_noise_fade(fy)
+  w = osm_noise_fade(fz)
+
+  v000 = osm_noise_hash_3d_f32_01(ix, iy, iz, seed)
+  v100 = osm_noise_hash_3d_f32_01(ix + 1, iy, iz, seed)
+  v010 = osm_noise_hash_3d_f32_01(ix, iy + 1, iz, seed)
+  v110 = osm_noise_hash_3d_f32_01(ix + 1, iy + 1, iz, seed)
+  v001 = osm_noise_hash_3d_f32_01(ix, iy, iz + 1, seed)
+  v101 = osm_noise_hash_3d_f32_01(ix + 1, iy, iz + 1, seed)
+  v011 = osm_noise_hash_3d_f32_01(ix, iy + 1, iz + 1, seed)
+  v111 = osm_noise_hash_3d_f32_01(ix + 1, iy + 1, iz + 1, seed)
+
+  x00 = osm_noise_lerp(v000, v100, u)
+  x10 = osm_noise_lerp(v010, v110, u)
+  x01 = osm_noise_lerp(v001, v101, u)
+  x11 = osm_noise_lerp(v011, v111, u)
+
+  y0 = osm_noise_lerp(x00, x10, v)
+  y1 = osm_noise_lerp(x01, x11, v)
+  osm_noise_clamp_f32(osm_noise_lerp(y0, y1, w), 0.0.to_f32, 1.0.to_f32)
+end
+
+# 2D gradient noise using unit gradients, scaled by sqrt(2) and clamped to [-1.0, 1.0].
+@[nogc]
+def osm_noise_gradient_2d(x_in: F32, y_in: F32, seed: U64) -> F32
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  ix = osm_noise_floor_i32(x)
+  iy = osm_noise_floor_i32(y)
+  fx = osm_noise_clamp_f32(x - ix.to_f32, 0.0.to_f32, 1.0.to_f32)
+  fy = osm_noise_clamp_f32(y - iy.to_f32, 0.0.to_f32, 1.0.to_f32)
+
+  u = osm_noise_fade(fx)
+  v = osm_noise_fade(fy)
+
+  d00 = osm_noise_grad_dot_2d(osm_noise_hash_2d(ix, iy, seed), fx, fy)
+  d10 = osm_noise_grad_dot_2d(osm_noise_hash_2d(ix + 1, iy, seed), fx - 1.0.to_f32, fy)
+  d01 = osm_noise_grad_dot_2d(osm_noise_hash_2d(ix, iy + 1, seed), fx, fy - 1.0.to_f32)
+  d11 = osm_noise_grad_dot_2d(osm_noise_hash_2d(ix + 1, iy + 1, seed), fx - 1.0.to_f32, fy - 1.0.to_f32)
+
+  nx0 = osm_noise_lerp(d00, d10, u)
+  nx1 = osm_noise_lerp(d01, d11, u)
+  s2: F32 = 1.41421356.to_f32
+  osm_noise_clamp_f32(osm_noise_lerp(nx0, nx1, v) * s2, -1.0.to_f32, 1.0.to_f32)
+end
+
+# 3D gradient noise using unit cube-edge gradients, scaled by sqrt(2) and clamped to [-1.0, 1.0].
+@[nogc]
+def osm_noise_gradient_3d(x_in: F32, y_in: F32, z_in: F32, seed: U64) -> F32
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  z = osm_noise_sanitize_f32(z_in, 0.0.to_f32)
+  ix = osm_noise_floor_i32(x)
+  iy = osm_noise_floor_i32(y)
+  iz = osm_noise_floor_i32(z)
+  fx = osm_noise_clamp_f32(x - ix.to_f32, 0.0.to_f32, 1.0.to_f32)
+  fy = osm_noise_clamp_f32(y - iy.to_f32, 0.0.to_f32, 1.0.to_f32)
+  fz = osm_noise_clamp_f32(z - iz.to_f32, 0.0.to_f32, 1.0.to_f32)
+
+  u = osm_noise_fade(fx)
+  v = osm_noise_fade(fy)
+  w = osm_noise_fade(fz)
+
+  d000 = osm_noise_grad_dot_3d(osm_noise_hash_3d(ix, iy, iz, seed), fx, fy, fz)
+  d100 = osm_noise_grad_dot_3d(osm_noise_hash_3d(ix + 1, iy, iz, seed), fx - 1.0.to_f32, fy, fz)
+  d010 = osm_noise_grad_dot_3d(osm_noise_hash_3d(ix, iy + 1, iz, seed), fx, fy - 1.0.to_f32, fz)
+  d110 = osm_noise_grad_dot_3d(osm_noise_hash_3d(ix + 1, iy + 1, iz, seed), fx - 1.0.to_f32, fy - 1.0.to_f32, fz)
+  d001 = osm_noise_grad_dot_3d(osm_noise_hash_3d(ix, iy, iz + 1, seed), fx, fy, fz - 1.0.to_f32)
+  d101 = osm_noise_grad_dot_3d(osm_noise_hash_3d(ix + 1, iy, iz + 1, seed), fx - 1.0.to_f32, fy, fz - 1.0.to_f32)
+  d011 = osm_noise_grad_dot_3d(osm_noise_hash_3d(ix, iy + 1, iz + 1, seed), fx, fy - 1.0.to_f32, fz - 1.0.to_f32)
+  d111 = osm_noise_grad_dot_3d(osm_noise_hash_3d(ix + 1, iy + 1, iz + 1, seed), fx - 1.0.to_f32, fy - 1.0.to_f32, fz - 1.0.to_f32)
+
+  x00 = osm_noise_lerp(d000, d100, u)
+  x10 = osm_noise_lerp(d010, d110, u)
+  x01 = osm_noise_lerp(d001, d101, u)
+  x11 = osm_noise_lerp(d011, d111, u)
+
+  y0 = osm_noise_lerp(x00, x10, v)
+  y1 = osm_noise_lerp(x01, x11, v)
+  s2: F32 = 1.41421356.to_f32
+  osm_noise_clamp_f32(osm_noise_lerp(y0, y1, w) * s2, -1.0.to_f32, 1.0.to_f32)
+end
+
+# ---------------------------------------------------------------------------
+# Seamless tileable periodic 2D noise (returns 0.0 if period_x <= 0 or period_y <= 0)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_noise_value_2d_periodic(x_in: F32, y_in: F32, period_x: I32, period_y: I32, seed: U64) -> F32
+  if period_x <= 0 or period_y <= 0
+    return 0.0.to_f32
+  end
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  ix = osm_noise_floor_i32(x)
+  iy = osm_noise_floor_i32(y)
+  fx = osm_noise_clamp_f32(x - ix.to_f32, 0.0.to_f32, 1.0.to_f32)
+  fy = osm_noise_clamp_f32(y - iy.to_f32, 0.0.to_f32, 1.0.to_f32)
+
+  x0 = osm_noise_pos_mod(ix, period_x)
+  y0 = osm_noise_pos_mod(iy, period_y)
+  x1 = osm_noise_pos_mod(x0 + 1, period_x)
+  y1 = osm_noise_pos_mod(y0 + 1, period_y)
+
+  u = osm_noise_fade(fx)
+  v = osm_noise_fade(fy)
+
+  v00 = osm_noise_hash_2d_f32_01(x0, y0, seed)
+  v10 = osm_noise_hash_2d_f32_01(x1, y0, seed)
+  v01 = osm_noise_hash_2d_f32_01(x0, y1, seed)
+  v11 = osm_noise_hash_2d_f32_01(x1, y1, seed)
+
+  nx0 = osm_noise_lerp(v00, v10, u)
+  nx1 = osm_noise_lerp(v01, v11, u)
+  osm_noise_clamp_f32(osm_noise_lerp(nx0, nx1, v), 0.0.to_f32, 1.0.to_f32)
+end
+
+@[nogc]
+def osm_noise_gradient_2d_periodic(x_in: F32, y_in: F32, period_x: I32, period_y: I32, seed: U64) -> F32
+  if period_x <= 0 or period_y <= 0
+    return 0.0.to_f32
+  end
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  ix = osm_noise_floor_i32(x)
+  iy = osm_noise_floor_i32(y)
+  fx = osm_noise_clamp_f32(x - ix.to_f32, 0.0.to_f32, 1.0.to_f32)
+  fy = osm_noise_clamp_f32(y - iy.to_f32, 0.0.to_f32, 1.0.to_f32)
+
+  x0 = osm_noise_pos_mod(ix, period_x)
+  y0 = osm_noise_pos_mod(iy, period_y)
+  x1 = osm_noise_pos_mod(x0 + 1, period_x)
+  y1 = osm_noise_pos_mod(y0 + 1, period_y)
+
+  u = osm_noise_fade(fx)
+  v = osm_noise_fade(fy)
+
+  d00 = osm_noise_grad_dot_2d(osm_noise_hash_2d(x0, y0, seed), fx, fy)
+  d10 = osm_noise_grad_dot_2d(osm_noise_hash_2d(x1, y0, seed), fx - 1.0.to_f32, fy)
+  d01 = osm_noise_grad_dot_2d(osm_noise_hash_2d(x0, y1, seed), fx, fy - 1.0.to_f32)
+  d11 = osm_noise_grad_dot_2d(osm_noise_hash_2d(x1, y1, seed), fx - 1.0.to_f32, fy - 1.0.to_f32)
+
+  nx0 = osm_noise_lerp(d00, d10, u)
+  nx1 = osm_noise_lerp(d01, d11, u)
+  s2: F32 = 1.41421356.to_f32
+  osm_noise_clamp_f32(osm_noise_lerp(nx0, nx1, v) * s2, -1.0.to_f32, 1.0.to_f32)
+end
+
+# ---------------------------------------------------------------------------
+# Fractal layering parameters and evaluation
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_noise_params_default(seed: U64) -> OsmNoiseParams
+  OsmNoiseParams {
+    seed: seed,
+    frequency: 1.0.to_f32,
+    octaves: 4,
+    lacunarity: 2.0.to_f32,
+    gain: 0.5.to_f32,
+    warp_strength: 0.0.to_f32,
+    pad0: 0
+  }
+end
+
+@[nogc]
+priv def osm_noise_load_params(params_opt: Ptr[OsmNoiseParams]?) -> OsmNoiseParams
+  if params_opt == nil
+    return osm_noise_params_default(0)
+  end
+  p: Ptr[OsmNoiseParams] = params_opt
+  oct = p.octaves
+  if oct < osm_noise_k_min_octaves
+    oct = osm_noise_k_min_octaves
+  end
+  if oct > osm_noise_k_max_octaves
+    oct = osm_noise_k_max_octaves
+  end
+  freq = osm_noise_sanitize_f32(p.frequency, 1.0.to_f32)
+  if freq <= 0.0.to_f32
+    freq = 1.0.to_f32
+  end
+  lac = osm_noise_sanitize_f32(p.lacunarity, 2.0.to_f32)
+  if lac <= 0.0.to_f32
+    lac = 2.0.to_f32
+  end
+  g = osm_noise_sanitize_f32(p.gain, 0.5.to_f32)
+  if g < 0.0.to_f32
+    g = 0.0.to_f32
+  end
+  ws = osm_noise_sanitize_f32(p.warp_strength, 0.0.to_f32)
+  if ws < 0.0.to_f32
+    ws = 0.0.to_f32
+  end
+  OsmNoiseParams {
+    seed: p.seed,
+    frequency: freq,
+    octaves: oct,
+    lacunarity: lac,
+    gain: g,
+    warp_strength: ws,
+    pad0: 0
+  }
+end
+
+@[nogc]
+def osm_noise_params_sanitize(params_opt: Ptr[OsmNoiseParams]?) -> I32
+  if params_opt == nil
+    return osm_noise_k_err_null
+  end
+  p: Ptr[OsmNoiseParams] = params_opt
+  clean = osm_noise_load_params(params_opt)
+  p[0] = clean
+  osm_noise_k_ok
+end
+
+@[nogc]
+priv def osm_noise_fbm_2d_raw(x: F32, y: F32, p: OsmNoiseParams) -> F32
+  sum: F32 = 0.0.to_f32
+  amp_sum: F32 = 0.0.to_f32
+  amp: F32 = 1.0.to_f32
+  freq = p.frequency
+  i: U32 = 0
+  while i < p.octaves
+    oct_seed = p.seed + i.to_u64 * 0x9E3779B97F4A7C15
+    sum = sum + osm_noise_gradient_2d(x * freq, y * freq, oct_seed) * amp
+    amp_sum = amp_sum + amp
+    freq = freq * p.lacunarity
+    amp = amp * p.gain
+    if !osm_noise_is_finite_f32(freq) or !osm_noise_is_finite_f32(amp)
+      break
+    end
+    i += 1
+  end
+  if amp_sum <= 0.0.to_f32
+    return 0.0.to_f32
+  end
+  osm_noise_clamp_f32(sum / amp_sum, -1.0.to_f32, 1.0.to_f32)
+end
+
+@[nogc]
+priv def osm_noise_fbm_3d_raw(x: F32, y: F32, z: F32, p: OsmNoiseParams) -> F32
+  sum: F32 = 0.0.to_f32
+  amp_sum: F32 = 0.0.to_f32
+  amp: F32 = 1.0.to_f32
+  freq = p.frequency
+  i: U32 = 0
+  while i < p.octaves
+    oct_seed = p.seed + i.to_u64 * 0x9E3779B97F4A7C15
+    sum = sum + osm_noise_gradient_3d(x * freq, y * freq, z * freq, oct_seed) * amp
+    amp_sum = amp_sum + amp
+    freq = freq * p.lacunarity
+    amp = amp * p.gain
+    if !osm_noise_is_finite_f32(freq) or !osm_noise_is_finite_f32(amp)
+      break
+    end
+    i += 1
+  end
+  if amp_sum <= 0.0.to_f32
+    return 0.0.to_f32
+  end
+  osm_noise_clamp_f32(sum / amp_sum, -1.0.to_f32, 1.0.to_f32)
+end
+
+# Normalized 2D fractal Brownian motion in [-1.0, 1.0].
+@[nogc]
+def osm_noise_fbm_2d(x_in: F32, y_in: F32, params_opt: Ptr[OsmNoiseParams]?) -> F32
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  p = osm_noise_load_params(params_opt)
+  osm_noise_fbm_2d_raw(x, y, p)
+end
+
+# Normalized 3D fractal Brownian motion in [-1.0, 1.0].
+@[nogc]
+def osm_noise_fbm_3d(x_in: F32, y_in: F32, z_in: F32, params_opt: Ptr[OsmNoiseParams]?) -> F32
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  z = osm_noise_sanitize_f32(z_in, 0.0.to_f32)
+  p = osm_noise_load_params(params_opt)
+  osm_noise_fbm_3d_raw(x, y, z, p)
+end
+
+# Normalized 2D ridged multifractal in [0.0, 1.0].
+@[nogc]
+def osm_noise_ridged_2d(x_in: F32, y_in: F32, params_opt: Ptr[OsmNoiseParams]?) -> F32
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  p = osm_noise_load_params(params_opt)
+  sum: F32 = 0.0.to_f32
+  amp_sum: F32 = 0.0.to_f32
+  amp: F32 = 1.0.to_f32
+  freq = p.frequency
+  i: U32 = 0
+  while i < p.octaves
+    oct_seed = p.seed + i.to_u64 * 0x9E3779B97F4A7C15
+    n = osm_noise_gradient_2d(x * freq, y * freq, oct_seed)
+    r = 1.0.to_f32 - osm_noise_abs_f32(n)
+    r = r * r
+    sum = sum + r * amp
+    amp_sum = amp_sum + amp
+    freq = freq * p.lacunarity
+    amp = amp * p.gain
+    if !osm_noise_is_finite_f32(freq) or !osm_noise_is_finite_f32(amp)
+      break
+    end
+    i += 1
+  end
+  if amp_sum <= 0.0.to_f32
+    return 0.0.to_f32
+  end
+  osm_noise_clamp_f32(sum / amp_sum, 0.0.to_f32, 1.0.to_f32)
+end
+
+# Normalized 3D ridged multifractal in [0.0, 1.0].
+@[nogc]
+def osm_noise_ridged_3d(x_in: F32, y_in: F32, z_in: F32, params_opt: Ptr[OsmNoiseParams]?) -> F32
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  z = osm_noise_sanitize_f32(z_in, 0.0.to_f32)
+  p = osm_noise_load_params(params_opt)
+  sum: F32 = 0.0.to_f32
+  amp_sum: F32 = 0.0.to_f32
+  amp: F32 = 1.0.to_f32
+  freq = p.frequency
+  i: U32 = 0
+  while i < p.octaves
+    oct_seed = p.seed + i.to_u64 * 0x9E3779B97F4A7C15
+    n = osm_noise_gradient_3d(x * freq, y * freq, z * freq, oct_seed)
+    r = 1.0.to_f32 - osm_noise_abs_f32(n)
+    r = r * r
+    sum = sum + r * amp
+    amp_sum = amp_sum + amp
+    freq = freq * p.lacunarity
+    amp = amp * p.gain
+    if !osm_noise_is_finite_f32(freq) or !osm_noise_is_finite_f32(amp)
+      break
+    end
+    i += 1
+  end
+  if amp_sum <= 0.0.to_f32
+    return 0.0.to_f32
+  end
+  osm_noise_clamp_f32(sum / amp_sum, 0.0.to_f32, 1.0.to_f32)
+end
+
+# Normalized 2D billow noise in [0.0, 1.0].
+@[nogc]
+def osm_noise_billow_2d(x_in: F32, y_in: F32, params_opt: Ptr[OsmNoiseParams]?) -> F32
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  p = osm_noise_load_params(params_opt)
+  sum: F32 = 0.0.to_f32
+  amp_sum: F32 = 0.0.to_f32
+  amp: F32 = 1.0.to_f32
+  freq = p.frequency
+  i: U32 = 0
+  while i < p.octaves
+    oct_seed = p.seed + i.to_u64 * 0x9E3779B97F4A7C15
+    n = osm_noise_abs_f32(osm_noise_gradient_2d(x * freq, y * freq, oct_seed))
+    sum = sum + n * amp
+    amp_sum = amp_sum + amp
+    freq = freq * p.lacunarity
+    amp = amp * p.gain
+    if !osm_noise_is_finite_f32(freq) or !osm_noise_is_finite_f32(amp)
+      break
+    end
+    i += 1
+  end
+  if amp_sum <= 0.0.to_f32
+    return 0.0.to_f32
+  end
+  osm_noise_clamp_f32(sum / amp_sum, 0.0.to_f32, 1.0.to_f32)
+end
+
+# Normalized 3D billow noise in [0.0, 1.0].
+@[nogc]
+def osm_noise_billow_3d(x_in: F32, y_in: F32, z_in: F32, params_opt: Ptr[OsmNoiseParams]?) -> F32
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  z = osm_noise_sanitize_f32(z_in, 0.0.to_f32)
+  p = osm_noise_load_params(params_opt)
+  sum: F32 = 0.0.to_f32
+  amp_sum: F32 = 0.0.to_f32
+  amp: F32 = 1.0.to_f32
+  freq = p.frequency
+  i: U32 = 0
+  while i < p.octaves
+    oct_seed = p.seed + i.to_u64 * 0x9E3779B97F4A7C15
+    n = osm_noise_abs_f32(osm_noise_gradient_3d(x * freq, y * freq, z * freq, oct_seed))
+    sum = sum + n * amp
+    amp_sum = amp_sum + amp
+    freq = freq * p.lacunarity
+    amp = amp * p.gain
+    if !osm_noise_is_finite_f32(freq) or !osm_noise_is_finite_f32(amp)
+      break
+    end
+    i += 1
+  end
+  if amp_sum <= 0.0.to_f32
+    return 0.0.to_f32
+  end
+  osm_noise_clamp_f32(sum / amp_sum, 0.0.to_f32, 1.0.to_f32)
+end
+
+# Domain-warped 2D fBm in [-1.0, 1.0]. Equals osm_noise_fbm_2d when warp_strength == 0.
+@[nogc]
+def osm_noise_warp_fbm_2d(x_in: F32, y_in: F32, params_opt: Ptr[OsmNoiseParams]?) -> F32
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  p = osm_noise_load_params(params_opt)
+  if p.warp_strength <= 0.0.to_f32
+    return osm_noise_fbm_2d_raw(x, y, p)
+  end
+  px = p
+  px.seed = p.seed + 0x517CC1B727220A95
+  py = p
+  py.seed = p.seed + 0x6C62272E07BB0142
+  wx = osm_noise_fbm_2d_raw(x + 5.2.to_f32, y + 1.3.to_f32, px)
+  wy = osm_noise_fbm_2d_raw(x + 1.7.to_f32, y + 9.2.to_f32, py)
+  osm_noise_fbm_2d_raw(x + wx * p.warp_strength, y + wy * p.warp_strength, p)
+end
+
+# Domain-warped 3D fBm in [-1.0, 1.0]. Equals osm_noise_fbm_3d when warp_strength == 0.
+@[nogc]
+def osm_noise_warp_fbm_3d(x_in: F32, y_in: F32, z_in: F32, params_opt: Ptr[OsmNoiseParams]?) -> F32
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  z = osm_noise_sanitize_f32(z_in, 0.0.to_f32)
+  p = osm_noise_load_params(params_opt)
+  if p.warp_strength <= 0.0.to_f32
+    return osm_noise_fbm_3d_raw(x, y, z, p)
+  end
+  px = p
+  px.seed = p.seed + 0x517CC1B727220A95
+  py = p
+  py.seed = p.seed + 0x6C62272E07BB0142
+  pz = p
+  pz.seed = p.seed + 0x369DEA0F31A53F85
+  wx = osm_noise_fbm_3d_raw(x + 5.2.to_f32, y + 1.3.to_f32, z + 2.8.to_f32, px)
+  wy = osm_noise_fbm_3d_raw(x + 1.7.to_f32, y + 9.2.to_f32, z + 4.1.to_f32, py)
+  wz = osm_noise_fbm_3d_raw(x + 8.3.to_f32, y + 2.9.to_f32, z + 6.4.to_f32, pz)
+  osm_noise_fbm_3d_raw(
+    x + wx * p.warp_strength,
+    y + wy * p.warp_strength,
+    z + wz * p.warp_strength,
+    p
+  )
+end
+
+# ---------------------------------------------------------------------------
+# Cellular (Worley) 2D query
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_noise_worley_2d(x_in: F32, y_in: F32, seed: U64) -> OsmNoiseCell2D
+  x = osm_noise_sanitize_f32(x_in, 0.0.to_f32)
+  y = osm_noise_sanitize_f32(y_in, 0.0.to_f32)
+  ix = osm_noise_floor_i32(x)
+  iy = osm_noise_floor_i32(y)
+  fx = osm_noise_clamp_f32(x - ix.to_f32, 0.0.to_f32, 1.0.to_f32)
+  fy = osm_noise_clamp_f32(y - iy.to_f32, 0.0.to_f32, 1.0.to_f32)
+
+  d1_sq: F32 = 100.0.to_f32
+  d2_sq: F32 = 100.0.to_f32
+  best_id: U32 = 0
+
+  oy: I32 = -1
+  while oy <= 1
+    ox: I32 = -1
+    while ox <= 1
+      cx = ix + ox
+      cy = iy + oy
+      h = osm_noise_hash_2d(cx, cy, seed)
+      jx = osm_noise_u64_to_f32_01(h)
+      jy = osm_noise_u64_to_f32_01(osm_noise_splitmix64(h ^ 0xA5A5A5A5A5A5A5A5))
+      dx = (ox.to_f32 + jx) - fx
+      dy = (oy.to_f32 + jy) - fy
+      dsq = dx * dx + dy * dy
+      if dsq < d1_sq
+        d2_sq = d1_sq
+        d1_sq = dsq
+        best_id = (h >> 32).to_u32
+      else
+        if dsq < d2_sq
+          d2_sq = dsq
+        end
+      end
+      ox += 1
+    end
+    oy += 1
+  end
+
+  f1 = osm_noise_sqrtf(osm_noise_max_f32(d1_sq, 0.0.to_f32))
+  f2 = osm_noise_sqrtf(osm_noise_max_f32(d2_sq, d1_sq))
+  edge = osm_noise_max_f32(f2 - f1, 0.0.to_f32)
+  OsmNoiseCell2D { f1: f1, f2: f2, edge: edge, cell_id: best_id }
+end
+
+# ---------------------------------------------------------------------------
+# Heightfield operations on caller-owned Ptr[F32] buffers (row-major w x h)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def osm_noise_hf_check_dims(w: U32, h: U32) -> I32
+  if w == 0 or h == 0
+    return osm_noise_k_err_invalid_dim
+  end
+  if w > osm_noise_k_max_grid_dim or h > osm_noise_k_max_grid_dim
+    return osm_noise_k_err_overflow
+  end
+  osm_noise_k_ok
+end
+
+# Fills w x h heightfield with fBm mapped from [-1.0, 1.0] into [0.0, 1.0].
+@[nogc]
+def osm_noise_hf_fill_fbm(
+  heights_opt: Ptr[F32]?,
+  w: U32,
+  h: U32,
+  params_opt: Ptr[OsmNoiseParams]?,
+  scale_x_in: F32,
+  scale_y_in: F32,
+  offset_x_in: F32,
+  offset_y_in: F32
+) -> I32
+  if heights_opt == nil
+    return osm_noise_k_err_null
+  end
+  dim_rc = osm_noise_hf_check_dims(w, h)
+  if dim_rc != osm_noise_k_ok
+    return dim_rc
+  end
+  heights: Ptr[F32] = heights_opt
+  p = osm_noise_load_params(params_opt)
+  sx = osm_noise_sanitize_f32(scale_x_in, 1.0.to_f32)
+  sy = osm_noise_sanitize_f32(scale_y_in, 1.0.to_f32)
+  ox = osm_noise_sanitize_f32(offset_x_in, 0.0.to_f32)
+  oy = osm_noise_sanitize_f32(offset_y_in, 0.0.to_f32)
+  inv_w = 1.0.to_f32 / w.to_f32
+  inv_h = 1.0.to_f32 / h.to_f32
+
+  y: U32 = 0
+  while y < h
+    py = oy + (y.to_f32 * inv_h) * sy
+    row = y.to_usize * w.to_usize
+    x: U32 = 0
+    while x < w
+      px = ox + (x.to_f32 * inv_w) * sx
+      v = osm_noise_fbm_2d_raw(px, py, p)
+      heights[row + x.to_usize] = osm_noise_clamp_f32(v * 0.5.to_f32 + 0.5.to_f32, 0.0.to_f32, 1.0.to_f32)
+      x += 1
+    end
+    y += 1
+  end
+  osm_noise_k_ok
+end
+
+# Rescales finite heightfield values into [0.0, 1.0]; flat or all-non-finite grids become 0.0.
+@[nogc]
+def osm_noise_hf_normalize_01(heights_opt: Ptr[F32]?, w: U32, h: U32) -> I32
+  if heights_opt == nil
+    return osm_noise_k_err_null
+  end
+  dim_rc = osm_noise_hf_check_dims(w, h)
+  if dim_rc != osm_noise_k_ok
+    return dim_rc
+  end
+  heights: Ptr[F32] = heights_opt
+  count = w.to_usize * h.to_usize
+
+  found: Bool = false
+  min_v: F32 = 0.0.to_f32
+  max_v: F32 = 0.0.to_f32
+
+  i: Usize = 0
+  while i < count
+    v = heights[i]
+    if osm_noise_is_finite_f32(v)
+      if !found
+        min_v = v
+        max_v = v
+        found = true
+      else
+        if v < min_v min_v = v end
+        if v > max_v max_v = v end
+      end
+    end
+    i += 1
+  end
+
+  span = max_v - min_v
+  if !found or !osm_noise_is_finite_f32(span) or span <= 0.000000000001.to_f32
+    j: Usize = 0
+    while j < count
+      heights[j] = 0.0.to_f32
+      j += 1
+    end
+    return osm_noise_k_ok
+  end
+
+  inv_span = 1.0.to_f32 / span
+  k: Usize = 0
+  while k < count
+    v = heights[k]
+    if !osm_noise_is_finite_f32(v)
+      heights[k] = 0.0.to_f32
+    else
+      heights[k] = osm_noise_clamp_f32((v - min_v) * inv_span, 0.0.to_f32, 1.0.to_f32)
+    end
+    k += 1
+  end
+  osm_noise_k_ok
+end
+
+# Computes unit-length (+Y up) surface normals via central/one-sided finite differences.
+@[nogc]
+def osm_noise_hf_compute_normal_rgb(
+  heights_opt: Ptr[F32]?,
+  w: U32,
+  h: U32,
+  cell_size_in: F32,
+  height_scale_in: F32,
+  out_normals_opt: Ptr[OsmNoiseVec3]?
+) -> I32
+  if heights_opt == nil or out_normals_opt == nil
+    return osm_noise_k_err_null
+  end
+  dim_rc = osm_noise_hf_check_dims(w, h)
+  if dim_rc != osm_noise_k_ok
+    return dim_rc
+  end
+  heights: Ptr[F32] = heights_opt
+  normals: Ptr[OsmNoiseVec3] = out_normals_opt
+
+  cs = osm_noise_sanitize_f32(cell_size_in, 1.0.to_f32)
+  if cs <= 0.00001.to_f32
+    cs = 1.0.to_f32
+  end
+  hs = osm_noise_sanitize_f32(height_scale_in, 1.0.to_f32)
+
+  y: U32 = 0
+  while y < h
+    yu: U32 = 0
+    if y > 0 yu = y - 1 end
+    yd: U32 = y
+    if y + 1 < h yd = y + 1 end
+    span_y = (yd - yu).to_f32 * cs
+    row = y.to_usize * w.to_usize
+    row_u = yu.to_usize * w.to_usize
+    row_d = yd.to_usize * w.to_usize
+
+    x: U32 = 0
+    while x < w
+      xl: U32 = 0
+      if x > 0 xl = x - 1 end
+      xr: U32 = x
+      if x + 1 < w xr = x + 1 end
+      span_x = (xr - xl).to_f32 * cs
+
+      dh_dx: F32 = 0.0.to_f32
+      if span_x > 0.0.to_f32
+        hl = osm_noise_sanitize_f32(heights[row + xl.to_usize], 0.0.to_f32)
+        hr = osm_noise_sanitize_f32(heights[row + xr.to_usize], 0.0.to_f32)
+        dh_dx = ((hr - hl) * hs) / span_x
+      end
+
+      dh_dz: F32 = 0.0.to_f32
+      if span_y > 0.0.to_f32
+        hu = osm_noise_sanitize_f32(heights[row_u + x.to_usize], 0.0.to_f32)
+        hd = osm_noise_sanitize_f32(heights[row_d + x.to_usize], 0.0.to_f32)
+        dh_dz = ((hd - hu) * hs) / span_y
+      end
+
+      nx = -dh_dx
+      ny: F32 = 1.0.to_f32
+      nz = -dh_dz
+      len_sq = nx * nx + ny * ny + nz * nz
+      if !osm_noise_is_finite_f32(len_sq) or len_sq <= 0.000000000001.to_f32
+        normals[row + x.to_usize] = OsmNoiseVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+      else
+        inv_len = 1.0.to_f32 / osm_noise_sqrtf(len_sq)
+        normals[row + x.to_usize] = OsmNoiseVec3 {
+          x: nx * inv_len,
+          y: ny * inv_len,
+          z: nz * inv_len
+        }
+      end
+      x += 1
+    end
+    y += 1
+  end
+  osm_noise_k_ok
+end
+
+# ---------------------------------------------------------------------------
+# Deterministic hydraulic droplet erosion pass
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_noise_erosion_params_default(seed: U64) -> OsmNoiseErosionParams
+  OsmNoiseErosionParams {
+    seed: seed,
+    droplet_count: 256,
+    max_steps: 32,
+    inertia: 0.1.to_f32,
+    capacity_factor: 4.0.to_f32,
+    erosion_rate: 0.3.to_f32,
+    deposition_rate: 0.3.to_f32,
+    evaporation_rate: 0.02.to_f32,
+    gravity: 4.0.to_f32
+  }
+end
+
+@[nogc]
+priv def osm_noise_hf_bilinear_height(heights: Ptr[F32], w: Usize, ix: Usize, iy: Usize, fx: F32, fy: F32) -> F32
+  r0 = iy * w
+  r1 = (iy + 1) * w
+  h00 = heights[r0 + ix]
+  h10 = heights[r0 + ix + 1]
+  h01 = heights[r1 + ix]
+  h11 = heights[r1 + ix + 1]
+  top = h00 * (1.0.to_f32 - fx) + h10 * fx
+  bot = h01 * (1.0.to_f32 - fx) + h11 * fx
+  top * (1.0.to_f32 - fy) + bot * fy
+end
+
+@[nogc]
+def osm_noise_hf_erode_droplets(
+  heights_opt: Ptr[F32]?,
+  w: U32,
+  h: U32,
+  params_opt: Ptr[OsmNoiseErosionParams]?
+) -> I32
+  if heights_opt == nil or params_opt == nil
+    return osm_noise_k_err_null
+  end
+  dim_rc = osm_noise_hf_check_dims(w, h)
+  if dim_rc != osm_noise_k_ok
+    return dim_rc
+  end
+  if w < 2 or h < 2
+    return osm_noise_k_err_invalid_dim
+  end
+  heights: Ptr[F32] = heights_opt
+  p: Ptr[OsmNoiseErosionParams] = params_opt
+
+  wu = w.to_usize
+  hu = h.to_usize
+  count = wu * hu
+
+  # Sanitize any non-finite cells upfront so droplets cannot propagate NaN/Inf.
+  si: Usize = 0
+  while si < count
+    if !osm_noise_is_finite_f32(heights[si])
+      heights[si] = 0.0.to_f32
+    end
+    si += 1
+  end
+
+  if p.droplet_count == 0 or p.max_steps == 0
+    return osm_noise_k_ok
+  end
+
+  inertia = osm_noise_clamp_f32(osm_noise_sanitize_f32(p.inertia, 0.1.to_f32), 0.0.to_f32, 1.0.to_f32)
+  cap_factor = osm_noise_max_f32(osm_noise_sanitize_f32(p.capacity_factor, 4.0.to_f32), 0.0.to_f32)
+  erode_rate = osm_noise_clamp_f32(osm_noise_sanitize_f32(p.erosion_rate, 0.3.to_f32), 0.0.to_f32, 1.0.to_f32)
+  deposit_rate = osm_noise_clamp_f32(osm_noise_sanitize_f32(p.deposition_rate, 0.3.to_f32), 0.0.to_f32, 1.0.to_f32)
+  evap_rate = osm_noise_clamp_f32(osm_noise_sanitize_f32(p.evaporation_rate, 0.02.to_f32), 0.0.to_f32, 1.0.to_f32)
+  gravity = osm_noise_max_f32(osm_noise_sanitize_f32(p.gravity, 4.0.to_f32), 0.0.to_f32)
+
+  min_slope: F32 = 0.01.to_f32
+  max_x: F32 = (w - 1).to_f32
+  max_y: F32 = (h - 1).to_f32
+  spawn_max_x: F32 = max_x - 0.001.to_f32
+  spawn_max_y: F32 = max_y - 0.001.to_f32
+
+  rng = osm_noise_rng_from_seed(p.seed)
+
+  d: U32 = 0
+  while d < p.droplet_count
+    px = osm_noise_rng_next_f32_01(&rng) * spawn_max_x
+    py = osm_noise_rng_next_f32_01(&rng) * spawn_max_y
+    dir_x: F32 = 0.0.to_f32
+    dir_y: F32 = 0.0.to_f32
+    speed: F32 = 1.0.to_f32
+    water: F32 = 1.0.to_f32
+    sediment: F32 = 0.0.to_f32
+
+    step: U32 = 0
+    while step < p.max_steps
+      ix_i = osm_noise_floor_i32(px)
+      iy_i = osm_noise_floor_i32(py)
+      if ix_i < 0 or iy_i < 0 or ix_i >= (w - 1).to_i32 or iy_i >= (h - 1).to_i32
+        break
+      end
+      ix = ix_i.to_usize
+      iy = iy_i.to_usize
+      fx = osm_noise_clamp_f32(px - ix_i.to_f32, 0.0.to_f32, 1.0.to_f32)
+      fy = osm_noise_clamp_f32(py - iy_i.to_f32, 0.0.to_f32, 1.0.to_f32)
+
+      r0 = iy * wu
+      r1 = (iy + 1) * wu
+      h00 = heights[r0 + ix]
+      h10 = heights[r0 + ix + 1]
+      h01 = heights[r1 + ix]
+      h11 = heights[r1 + ix + 1]
+
+      gx = (h10 - h00) * (1.0.to_f32 - fy) + (h11 - h01) * fy
+      gy = (h01 - h00) * (1.0.to_f32 - fx) + (h11 - h10) * fx
+      h_old = (h00 * (1.0.to_f32 - fx) + h10 * fx) * (1.0.to_f32 - fy) + (h01 * (1.0.to_f32 - fx) + h11 * fx) * fy
+
+      dir_x = dir_x * inertia - gx * (1.0.to_f32 - inertia)
+      dir_y = dir_y * inertia - gy * (1.0.to_f32 - inertia)
+      dlen = osm_noise_sqrtf(dir_x * dir_x + dir_y * dir_y)
+      if !osm_noise_is_finite_f32(dlen) or dlen < 0.000001.to_f32
+        break
+      end
+      dir_x = dir_x / dlen
+      dir_y = dir_y / dlen
+
+      nx = px + dir_x
+      ny = py + dir_y
+      if !osm_noise_is_finite_f32(nx) or !osm_noise_is_finite_f32(ny)
+        break
+      end
+      if nx < 0.0.to_f32 or nx >= max_x or ny < 0.0.to_f32 or ny >= max_y
+        break
+      end
+
+      nix_i = osm_noise_floor_i32(nx)
+      niy_i = osm_noise_floor_i32(ny)
+      if nix_i < 0 or niy_i < 0 or nix_i >= (w - 1).to_i32 or niy_i >= (h - 1).to_i32
+        break
+      end
+      nfx = osm_noise_clamp_f32(nx - nix_i.to_f32, 0.0.to_f32, 1.0.to_f32)
+      nfy = osm_noise_clamp_f32(ny - niy_i.to_f32, 0.0.to_f32, 1.0.to_f32)
+      h_new = osm_noise_hf_bilinear_height(heights, wu, nix_i.to_usize, niy_i.to_usize, nfx, nfy)
+
+      delta_h = h_new - h_old
+      if !osm_noise_is_finite_f32(delta_h)
+        break
+      end
+
+      slope = osm_noise_max_f32(-delta_h, min_slope)
+      capacity = slope * speed * water * cap_factor
+
+      w00 = (1.0.to_f32 - fx) * (1.0.to_f32 - fy)
+      w10 = fx * (1.0.to_f32 - fy)
+      w01 = (1.0.to_f32 - fx) * fy
+      w11 = fx * fy
+
+      if sediment > capacity or delta_h > 0.0.to_f32
+        amount: F32 = 0.0.to_f32
+        if delta_h > 0.0.to_f32
+          amount = osm_noise_min_f32(delta_h, sediment)
+        else
+          amount = (sediment - capacity) * deposit_rate
+        end
+        amount = osm_noise_clamp_f32(amount, 0.0.to_f32, sediment)
+        if osm_noise_is_finite_f32(amount) and amount > 0.0.to_f32
+          sediment = sediment - amount
+          heights[r0 + ix] = heights[r0 + ix] + amount * w00
+          heights[r0 + ix + 1] = heights[r0 + ix + 1] + amount * w10
+          heights[r1 + ix] = heights[r1 + ix] + amount * w01
+          heights[r1 + ix + 1] = heights[r1 + ix + 1] + amount * w11
+        end
+      else
+        erode_raw = osm_noise_min_f32((capacity - sediment) * erode_rate, -delta_h)
+        erode_amt = osm_noise_max_f32(erode_raw, 0.0.to_f32)
+        if osm_noise_is_finite_f32(erode_amt) and erode_amt > 0.0.to_f32
+          heights[r0 + ix] = heights[r0 + ix] - erode_amt * w00
+          heights[r0 + ix + 1] = heights[r0 + ix + 1] - erode_amt * w10
+          heights[r1 + ix] = heights[r1 + ix] - erode_amt * w01
+          heights[r1 + ix + 1] = heights[r1 + ix + 1] - erode_amt * w11
+          sediment = sediment + erode_amt
+        end
+      end
+
+      v_sq = speed * speed - delta_h * gravity
+      if !osm_noise_is_finite_f32(v_sq) or v_sq <= 0.0.to_f32
+        speed = 0.0.to_f32
+      else
+        speed = osm_noise_sqrtf(v_sq)
+      end
+
+      water = water * (1.0.to_f32 - evap_rate)
+      px = nx
+      py = ny
+      if !osm_noise_is_finite_f32(water) or water < 0.001.to_f32
+        break
+      end
+      step += 1
+    end
+    d += 1
+  end
+  osm_noise_k_ok
+end

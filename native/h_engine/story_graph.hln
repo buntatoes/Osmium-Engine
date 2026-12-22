@@ -1,0 +1,2725 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Story Graph: branching narrative and dialogue runtime in @[nogc] H.
+#
+# A Story Graph holds up to 256 Cards (line, choice, gate, signal, end) backed by
+# a fixed 16 KiB UTF-8 text pool and optional Lingua key identifiers. A caller-owned
+# OsmStoryCursor executes the graph with a 64-slot hashed Token board (I64, Bool,
+# F32), conditional choice filtering, queued gameplay signal tags, UTF-8-safe
+# typewriter reveal with punctuation pause multipliers, a Journal (256-bit visited
+# bitset and 64-entry history ring), graph validation, and versioned binary
+# snapshot/restore ('OSTR', version 1, IEEE CRC32) for embedding in .osave files.
+#
+# Every runtime function is @[nogc], performs zero heap allocation, sanitizes
+# non-finite floats, and returns I32 status codes (0 or count on success, negative
+# on error). Zero external libc dependencies.
+
+const st_max_cards: U32 = 256
+const st_max_choices: U32 = 8
+const st_max_tokens: U32 = 64
+const st_history_cap: U32 = 64
+const st_signal_cap: U32 = 64
+const st_text_pool_cap: U32 = 16384
+const st_max_auto_steps: U32 = 256
+const st_no_card: I32 = -1
+
+const st_snapshot_magic: U32 = 0x5254534F
+const st_snapshot_version: U32 = 1
+const st_snapshot_hdr_size: U32 = 32
+const st_snapshot_crc_size: U32 = 4
+const st_snapshot_fixed_body: U32 = 72
+const st_snapshot_hist_entry_size: U32 = 8
+const st_snapshot_tok_entry_size: U32 = 24
+const st_snapshot_max_size: U32 = 2156
+
+const st_card_none: U8 = 0
+const st_card_line: U8 = 1
+const st_card_choice: U8 = 2
+const st_card_gate: U8 = 3
+const st_card_signal: U8 = 4
+const st_card_end: U8 = 5
+
+const st_tok_unset: U8 = 0
+const st_tok_i64: U8 = 1
+const st_tok_bool: U8 = 2
+const st_tok_f32: U8 = 3
+
+const st_cond_always: U8 = 0
+const st_cond_eq: U8 = 1
+const st_cond_ne: U8 = 2
+const st_cond_lt: U8 = 3
+const st_cond_le: U8 = 4
+const st_cond_gt: U8 = 5
+const st_cond_ge: U8 = 6
+const st_cond_is_set: U8 = 7
+const st_cond_is_unset: U8 = 8
+
+const st_mut_none: U8 = 0
+const st_mut_set: U8 = 1
+const st_mut_add: U8 = 2
+const st_mut_toggle: U8 = 3
+const st_mut_clear: U8 = 4
+
+const st_ok: I32 = 0
+const st_err_null: I32 = -1
+const st_err_range: I32 = -2
+const st_err_full: I32 = -3
+const st_err_empty: I32 = -4
+const st_err_not_found: I32 = -5
+const st_err_bad_kind: I32 = -6
+const st_err_bad_op: I32 = -7
+const st_err_type_mismatch: I32 = -8
+const st_err_locked: I32 = -9
+const st_err_finished: I32 = -10
+const st_err_no_start: I32 = -11
+const st_err_dangling_target: I32 = -12
+const st_err_bad_choice_count: I32 = -13
+const st_err_bad_text: I32 = -14
+const st_err_step_limit: I32 = -15
+const st_err_queue_full: I32 = -16
+const st_err_corrupt: I32 = -17
+const st_err_version: I32 = -18
+const st_err_buffer_small: I32 = -19
+const st_err_non_finite: I32 = -20
+const st_err_invalid_state: I32 = -21
+
+const st_fnv_offset: U64 = 0xCBF29CE484222325
+const st_fnv_prime: U64 = 0x00000100000001B3
+const st_i64_max: I64 = 9223372036854775807
+const st_i64_min: I64 = -9223372036854775807 - 1
+
+# ---------------------------------------------------------------------------
+# Public data layout
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct OsmStoryCondition
+  token_hash: U64
+  i_val: I64
+  f_val: F32
+  op: U8
+  val_kind: U8
+  pad0: U16
+end
+static_assert(sizeof[OsmStoryCondition]() == 24, "OsmStoryCondition must be 24 bytes")
+
+@[repr(C)]
+struct OsmStoryMutation
+  token_hash: U64
+  i_val: I64
+  f_val: F32
+  op: U8
+  val_kind: U8
+  pad0: U16
+end
+static_assert(sizeof[OsmStoryMutation]() == 24, "OsmStoryMutation must be 24 bytes")
+
+@[repr(C)]
+struct OsmStoryChoice
+  cond: OsmStoryCondition
+  mutation: OsmStoryMutation
+  key_id: U64
+  text_off: U32
+  text_len: U32
+  target_card: I32
+  flags: U32
+end
+static_assert(sizeof[OsmStoryChoice]() == 72, "OsmStoryChoice must be 72 bytes")
+
+@[repr(C)]
+struct OsmStoryCard
+  entry_mut: OsmStoryMutation
+  cond: OsmStoryCondition
+  key_id: U64
+  signal_value: I64
+  signal_tag: U32
+  mood_id: U32
+  speaker_off: U32
+  speaker_len: U32
+  text_off: U32
+  text_len: U32
+  next_card: I32
+  alt_card: I32
+  kind: U8
+  choice_count: U8
+  pad0: U16
+  pad1: U32
+  choices: StaticArray[OsmStoryChoice, 8]
+end
+static_assert(sizeof[OsmStoryCard]() == 680, "OsmStoryCard must be 680 bytes")
+
+@[repr(C)]
+struct OsmStoryGraph
+  start_card: I32
+  card_count: U32
+  text_used: U32
+  pad0: U32
+  cards: StaticArray[OsmStoryCard, 256]
+  text_pool: StaticArray[U8, 16384]
+end
+static_assert(sizeof[OsmStoryGraph]() == 190480, "OsmStoryGraph must be 190480 bytes")
+
+@[repr(C)]
+struct OsmStoryToken
+  hash: U64
+  i_val: I64
+  f_val: F32
+  kind: U8
+  is_set: U8
+  b_val: U8
+  active: U8
+end
+static_assert(sizeof[OsmStoryToken]() == 24, "OsmStoryToken must be 24 bytes")
+
+@[repr(C)]
+struct OsmStoryHistoryEntry
+  card_id: I32
+  choice_id: I32
+end
+static_assert(sizeof[OsmStoryHistoryEntry]() == 8, "OsmStoryHistoryEntry must be 8 bytes")
+
+@[repr(C)]
+struct OsmStorySignal
+  tag: U32
+  card_id: I32
+  value: I64
+end
+static_assert(sizeof[OsmStorySignal]() == 16, "OsmStorySignal must be 16 bytes")
+
+@[repr(C)]
+struct OsmStoryRevealConfig
+  chars_per_sec: F32
+  pause_period: F32
+  pause_exclaim: F32
+  pause_question: F32
+  pause_comma: F32
+  pause_semicolon: F32
+  pause_colon: F32
+  pad0: F32
+end
+static_assert(sizeof[OsmStoryRevealConfig]() == 32, "OsmStoryRevealConfig must be 32 bytes")
+
+@[repr(C)]
+struct OsmStoryChoiceView
+  key_id: U64
+  choice_index: I32
+  filtered_index: I32
+  target_card: I32
+  text_off: U32
+  text_len: U32
+  locked: U8
+  pad0: StaticArray[U8, 3]
+end
+static_assert(sizeof[OsmStoryChoiceView]() == 32, "OsmStoryChoiceView must be 32 bytes")
+
+@[repr(C)]
+struct OsmStoryValidationError
+  code: I32
+  card_id: I32
+  choice_index: I32
+  target_id: I32
+end
+static_assert(sizeof[OsmStoryValidationError]() == 16, "OsmStoryValidationError must be 16 bytes")
+
+@[repr(C)]
+struct OsmStoryCursor
+  reveal_accum: F64
+  history_total: U64
+  reveal_cfg: OsmStoryRevealConfig
+  current_card: I32
+  token_count: U32
+  history_write: U32
+  history_count: U32
+  signal_head: U32
+  signal_tail: U32
+  signal_count: U32
+  signal_dropped: U32
+  reveal_bytes: U32
+  reveal_chars: U32
+  reveal_total_bytes: U32
+  reveal_prev_byte: U32
+  reveal_done: U8
+  finished: U8
+  auto_step: U8
+  pad0: U8
+  pad1: U32
+  visited: StaticArray[U32, 8]
+  tokens: StaticArray[OsmStoryToken, 64]
+  history: StaticArray[OsmStoryHistoryEntry, 64]
+  signals: StaticArray[OsmStorySignal, 64]
+end
+static_assert(sizeof[OsmStoryCursor]() == 3208, "OsmStoryCursor must be 3208 bytes")
+
+# ---------------------------------------------------------------------------
+# Public constant getters
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_story_max_cards() -> U32 st_max_cards end
+@[nogc]
+def osm_story_max_choices() -> U32 st_max_choices end
+@[nogc]
+def osm_story_max_tokens() -> U32 st_max_tokens end
+@[nogc]
+def osm_story_history_cap() -> U32 st_history_cap end
+@[nogc]
+def osm_story_signal_cap() -> U32 st_signal_cap end
+@[nogc]
+def osm_story_text_pool_cap() -> U32 st_text_pool_cap end
+@[nogc]
+def osm_story_no_card() -> I32 st_no_card end
+@[nogc]
+def osm_story_snapshot_magic() -> U32 st_snapshot_magic end
+@[nogc]
+def osm_story_snapshot_version() -> U32 st_snapshot_version end
+@[nogc]
+def osm_story_snapshot_max_size() -> U32 st_snapshot_max_size end
+
+@[nogc]
+def osm_story_card_none() -> U8 st_card_none end
+@[nogc]
+def osm_story_card_line() -> U8 st_card_line end
+@[nogc]
+def osm_story_card_choice() -> U8 st_card_choice end
+@[nogc]
+def osm_story_card_gate() -> U8 st_card_gate end
+@[nogc]
+def osm_story_card_signal() -> U8 st_card_signal end
+@[nogc]
+def osm_story_card_end() -> U8 st_card_end end
+
+@[nogc]
+def osm_story_tok_unset() -> U8 st_tok_unset end
+@[nogc]
+def osm_story_tok_i64() -> U8 st_tok_i64 end
+@[nogc]
+def osm_story_tok_bool() -> U8 st_tok_bool end
+@[nogc]
+def osm_story_tok_f32() -> U8 st_tok_f32 end
+
+@[nogc]
+def osm_story_cond_always() -> U8 st_cond_always end
+@[nogc]
+def osm_story_cond_eq() -> U8 st_cond_eq end
+@[nogc]
+def osm_story_cond_ne() -> U8 st_cond_ne end
+@[nogc]
+def osm_story_cond_lt() -> U8 st_cond_lt end
+@[nogc]
+def osm_story_cond_le() -> U8 st_cond_le end
+@[nogc]
+def osm_story_cond_gt() -> U8 st_cond_gt end
+@[nogc]
+def osm_story_cond_ge() -> U8 st_cond_ge end
+@[nogc]
+def osm_story_cond_is_set() -> U8 st_cond_is_set end
+@[nogc]
+def osm_story_cond_is_unset() -> U8 st_cond_is_unset end
+
+@[nogc]
+def osm_story_mut_none() -> U8 st_mut_none end
+@[nogc]
+def osm_story_mut_set() -> U8 st_mut_set end
+@[nogc]
+def osm_story_mut_add() -> U8 st_mut_add end
+@[nogc]
+def osm_story_mut_toggle() -> U8 st_mut_toggle end
+@[nogc]
+def osm_story_mut_clear() -> U8 st_mut_clear end
+
+@[nogc]
+def osm_story_ok() -> I32 st_ok end
+@[nogc]
+def osm_story_err_null() -> I32 st_err_null end
+@[nogc]
+def osm_story_err_range() -> I32 st_err_range end
+@[nogc]
+def osm_story_err_full() -> I32 st_err_full end
+@[nogc]
+def osm_story_err_empty() -> I32 st_err_empty end
+@[nogc]
+def osm_story_err_not_found() -> I32 st_err_not_found end
+@[nogc]
+def osm_story_err_bad_kind() -> I32 st_err_bad_kind end
+@[nogc]
+def osm_story_err_bad_op() -> I32 st_err_bad_op end
+@[nogc]
+def osm_story_err_type_mismatch() -> I32 st_err_type_mismatch end
+@[nogc]
+def osm_story_err_locked() -> I32 st_err_locked end
+@[nogc]
+def osm_story_err_finished() -> I32 st_err_finished end
+@[nogc]
+def osm_story_err_no_start() -> I32 st_err_no_start end
+@[nogc]
+def osm_story_err_dangling_target() -> I32 st_err_dangling_target end
+@[nogc]
+def osm_story_err_bad_choice_count() -> I32 st_err_bad_choice_count end
+@[nogc]
+def osm_story_err_bad_text() -> I32 st_err_bad_text end
+@[nogc]
+def osm_story_err_step_limit() -> I32 st_err_step_limit end
+@[nogc]
+def osm_story_err_queue_full() -> I32 st_err_queue_full end
+@[nogc]
+def osm_story_err_corrupt() -> I32 st_err_corrupt end
+@[nogc]
+def osm_story_err_version() -> I32 st_err_version end
+@[nogc]
+def osm_story_err_buffer_small() -> I32 st_err_buffer_small end
+@[nogc]
+def osm_story_err_non_finite() -> I32 st_err_non_finite end
+@[nogc]
+def osm_story_err_invalid_state() -> I32 st_err_invalid_state end
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def st_is_finite_f32(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+@[nogc]
+priv def st_is_finite_f64(x: F64) -> Bool
+  (x == x) and ((x - x) == 0.0)
+end
+
+@[nogc]
+priv def st_sanitize_f32(x: F32, fallback: F32) -> F32
+  if !st_is_finite_f32(x)
+    return fallback
+  end
+  x
+end
+
+@[nogc]
+priv def st_sanitize_f64(x: F64, fallback: F64) -> F64
+  if !st_is_finite_f64(x)
+    return fallback
+  end
+  x
+end
+
+@[nogc]
+priv def st_sat_add_i64(a: I64, b: I64) -> I64
+  if b > 0 and a > st_i64_max - b
+    return st_i64_max
+  end
+  if b < 0 and a < st_i64_min - b
+    return st_i64_min
+  end
+  a + b
+end
+
+@[nogc]
+priv def st_cstr_len(s: Ptr[U8]?) -> U32
+  if s == nil return 0 end
+  p: Ptr[U8] = s
+  i: U32 = 0
+  while i < st_text_pool_cap and p[i.to_usize] != 0
+    i += 1
+  end
+  i
+end
+
+@[nogc]
+priv def st_copy_bytes(dst: Ptr[U8], src: Ptr[U8], n: U32) -> Void
+  i: U32 = 0
+  while i < n
+    dst[i.to_usize] = src[i.to_usize]
+    i += 1
+  end
+end
+
+@[nogc]
+priv def st_zero_card(card: Ptr[OsmStoryCard]) -> Void
+  card.entry_mut = OsmStoryMutation.zero()
+  card.cond = OsmStoryCondition.zero()
+  card.key_id = 0
+  card.signal_value = 0
+  card.signal_tag = 0
+  card.mood_id = 0
+  card.speaker_off = 0
+  card.speaker_len = 0
+  card.text_off = 0
+  card.text_len = 0
+  card.next_card = st_no_card
+  card.alt_card = st_no_card
+  card.kind = st_card_none
+  card.choice_count = 0
+  card.pad0 = 0
+  card.pad1 = 0
+  i: Usize = 0
+  while i < 8
+    card.choices[i] = OsmStoryChoice.zero()
+    card.choices[i].target_card = st_no_card
+    i += 1
+  end
+end
+
+@[nogc]
+priv def st_valid_card_id(g: Ptr[OsmStoryGraph], card_id: I32) -> Bool
+  if card_id < 0 return false end
+  if card_id.to_u32 >= g.card_count return false end
+  g.cards[card_id.to_usize].kind != st_card_none
+end
+
+@[nogc]
+priv def st_text_range_ok(g: Ptr[OsmStoryGraph], off: U32, len: U32) -> Bool
+  if g.text_used > st_text_pool_cap return false end
+  if off > g.text_used return false end
+  len <= (g.text_used - off)
+end
+
+@[nogc]
+priv def st_set_val_err(out_err: Ptr[OsmStoryValidationError]?, code: I32, card_id: I32, choice_idx: I32, target_id: I32) -> I32
+  if out_err != nil
+    e: Ptr[OsmStoryValidationError] = out_err
+    e.code = code
+    e.card_id = card_id
+    e.choice_index = choice_idx
+    e.target_id = target_id
+  end
+  code
+end
+
+@[nogc]
+priv def st_write_u32_le(buf: Ptr[U8], off: U32, v: U32) -> Void
+  i = off.to_usize
+  buf[i] = (v & 0xFF).to_u8
+  buf[i + 1] = ((v >> 8) & 0xFF).to_u8
+  buf[i + 2] = ((v >> 16) & 0xFF).to_u8
+  buf[i + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+priv def st_write_u64_le(buf: Ptr[U8], off: U32, v: U64) -> Void
+  st_write_u32_le(buf, off, (v & 0xFFFFFFFF).to_u32)
+  st_write_u32_le(buf, off + 4, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+@[nogc]
+priv def st_read_u32_le(buf: Ptr[U8], off: U32) -> U32
+  i = off.to_usize
+  b0 = buf[i].to_u32
+  b1 = buf[i + 1].to_u32
+  b2 = buf[i + 2].to_u32
+  b3 = buf[i + 3].to_u32
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+@[nogc]
+priv def st_read_u64_le(buf: Ptr[U8], off: U32) -> U64
+  lo = st_read_u32_le(buf, off).to_u64
+  hi = st_read_u32_le(buf, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+# Tableless IEEE 802.3 CRC32 (polynomial 0xEDB88320, matches save_system.hln).
+@[nogc]
+priv def st_crc32(buf: Ptr[U8], len: U32) -> U32
+  crc: U32 = 0xFFFFFFFF
+  i: U32 = 0
+  while i < len
+    crc = crc ^ buf[i.to_usize].to_u32
+    b: U32 = 0
+    while b < 8
+      if (crc & 1) != 0
+        crc = (crc >> 1) ^ 0xEDB88320
+      else
+        crc = crc >> 1
+      end
+      b += 1
+    end
+    i += 1
+  end
+  crc ^ 0xFFFFFFFF
+end
+
+# Returns the byte length (1..4) of the UTF-8 code point at `pos`.
+# Never advances past `total_len` and falls back to 1 byte on malformed bytes.
+@[nogc]
+priv def st_utf8_step(ptr: Ptr[U8], pos: U32, total_len: U32) -> U32
+  if pos >= total_len return 0 end
+  rem = total_len - pos
+  b0 = ptr[pos.to_usize]
+  if b0 < 0x80
+    return 1
+  end
+  seq: U32 = 0
+  if (b0 & 0xE0) == 0xC0
+    seq = 2
+  elsif (b0 & 0xF0) == 0xE0
+    seq = 3
+  elsif (b0 & 0xF8) == 0xF0
+    seq = 4
+  else
+    return 1
+  end
+  if seq > rem
+    return rem
+  end
+  k: U32 = 1
+  while k < seq
+    bk = ptr[(pos + k).to_usize]
+    if (bk & 0xC0) != 0x80
+      return 1
+    end
+    k += 1
+  end
+  seq
+end
+
+@[nogc]
+priv def st_pause_mult(cfg: Ptr[OsmStoryRevealConfig], prev_cp: U32) -> F64
+  raw: F32 = 1.0.to_f32
+  if prev_cp == 46
+    raw = cfg.pause_period
+  elsif prev_cp == 33
+    raw = cfg.pause_exclaim
+  elsif prev_cp == 63
+    raw = cfg.pause_question
+  elsif prev_cp == 44
+    raw = cfg.pause_comma
+  elsif prev_cp == 59
+    raw = cfg.pause_semicolon
+  elsif prev_cp == 58
+    raw = cfg.pause_colon
+  end
+  m = st_sanitize_f32(raw, 1.0.to_f32)
+  if m < 1.0.to_f32
+    m = 1.0.to_f32
+  end
+  m.to_f64
+end
+
+@[nogc]
+priv def st_mark_visited(c: Ptr[OsmStoryCursor], card_id: I32) -> Void
+  if card_id < 0 or card_id.to_u32 >= st_max_cards return end
+  idx = card_id.to_u32
+  word = (idx >> 5).to_usize
+  bit: U32 = 1 << (idx & 31)
+  c.visited[word] = c.visited[word] | bit
+end
+
+@[nogc]
+priv def st_record_history(c: Ptr[OsmStoryCursor], card_id: I32, choice_id: I32) -> Void
+  w = (c.history_write % st_history_cap).to_usize
+  c.history[w].card_id = card_id
+  c.history[w].choice_id = choice_id
+  c.history_write = (c.history_write + 1) % st_history_cap
+  if c.history_count < st_history_cap
+    c.history_count += 1
+  end
+  c.history_total += 1
+end
+
+@[nogc]
+priv def st_reset_reveal(c: Ptr[OsmStoryCursor], text_len: U32) -> Void
+  c.reveal_bytes = 0
+  c.reveal_chars = 0
+  c.reveal_total_bytes = text_len
+  c.reveal_accum = 0.0
+  c.reveal_prev_byte = 0
+  if text_len == 0
+    c.reveal_done = 1
+  else
+    c.reveal_done = 0
+  end
+end
+
+@[nogc]
+priv def st_find_token_slot(c: Ptr[OsmStoryCursor], token_hash: U64) -> I32
+  i: U32 = 0
+  while i < c.token_count and i < st_max_tokens
+    t = &c.tokens[i.to_usize]
+    if t.active != 0 and t.hash == token_hash
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+priv def st_get_or_alloc_token(c: Ptr[OsmStoryCursor], token_hash: U64) -> I32
+  existing = st_find_token_slot(c, token_hash)
+  if existing >= 0
+    return existing
+  end
+  if c.token_count >= st_max_tokens
+    ri: U32 = 0
+    while ri < st_max_tokens
+      rt = &c.tokens[ri.to_usize]
+      if rt.active == 0 or rt.is_set == 0
+        rt.hash = token_hash
+        rt.i_val = 0
+        rt.f_val = 0.0.to_f32
+        rt.kind = st_tok_unset
+        rt.is_set = 0
+        rt.b_val = 0
+        rt.active = 1
+        return ri.to_i32
+      end
+      ri += 1
+    end
+    return st_err_full
+  end
+  slot = c.token_count
+  t = &c.tokens[slot.to_usize]
+  t.hash = token_hash
+  t.i_val = 0
+  t.f_val = 0.0.to_f32
+  t.kind = st_tok_unset
+  t.is_set = 0
+  t.b_val = 0
+  t.active = 1
+  c.token_count += 1
+  slot.to_i32
+end
+
+@[nogc]
+priv def st_eval_cond_raw(c: Ptr[OsmStoryCursor], cond: Ptr[OsmStoryCondition]) -> Bool
+  op = cond.op
+  if op == st_cond_always
+    return true
+  end
+  slot = st_find_token_slot(c, cond.token_hash)
+  if op == st_cond_is_unset
+    if slot < 0 return true end
+    return c.tokens[slot.to_usize].is_set == 0
+  end
+  if op == st_cond_is_set
+    if slot < 0 return false end
+    return c.tokens[slot.to_usize].is_set != 0
+  end
+  if slot < 0 or c.tokens[slot.to_usize].is_set == 0
+    return op == st_cond_ne
+  end
+  t = &c.tokens[slot.to_usize]
+  ck = cond.val_kind
+
+  if t.kind == st_tok_bool or ck == st_tok_bool
+    if t.kind != st_tok_bool or ck != st_tok_bool
+      return op == st_cond_ne
+    end
+    lhs: I64 = 0
+    rhs: I64 = 0
+    if t.b_val != 0 lhs = 1 end
+    if cond.i_val != 0 rhs = 1 end
+    if op == st_cond_eq return lhs == rhs end
+    if op == st_cond_ne return lhs != rhs end
+    if op == st_cond_lt return lhs < rhs end
+    if op == st_cond_le return lhs <= rhs end
+    if op == st_cond_gt return lhs > rhs end
+    if op == st_cond_ge return lhs >= rhs end
+    return false
+  end
+
+  if t.kind == st_tok_f32 or ck == st_tok_f32
+    if ck == st_tok_f32 and !st_is_finite_f32(cond.f_val)
+      return false
+    end
+    if t.kind == st_tok_f32 and !st_is_finite_f32(t.f_val)
+      return false
+    end
+    lf: F64 = 0.0
+    rf: F64 = 0.0
+    if t.kind == st_tok_f32
+      lf = t.f_val.to_f64
+    else
+      lf = t.i_val.to_f64
+    end
+    if ck == st_tok_f32
+      rf = cond.f_val.to_f64
+    else
+      rf = cond.i_val.to_f64
+    end
+    if op == st_cond_eq return lf == rf end
+    if op == st_cond_ne return lf != rf end
+    if op == st_cond_lt return lf < rf end
+    if op == st_cond_le return lf <= rf end
+    if op == st_cond_gt return lf > rf end
+    if op == st_cond_ge return lf >= rf end
+    return false
+  end
+
+  # I64 vs I64
+  li = t.i_val
+  ri = cond.i_val
+  if op == st_cond_eq return li == ri end
+  if op == st_cond_ne return li != ri end
+  if op == st_cond_lt return li < ri end
+  if op == st_cond_le return li <= ri end
+  if op == st_cond_gt return li > ri end
+  if op == st_cond_ge return li >= ri end
+  false
+end
+
+@[nogc]
+priv def st_apply_mut_raw(c: Ptr[OsmStoryCursor], m: Ptr[OsmStoryMutation]) -> I32
+  op = m.op
+  if op == st_mut_none
+    return st_ok
+  end
+  if op == st_mut_clear
+    slot = st_find_token_slot(c, m.token_hash)
+    if slot < 0
+      return st_ok
+    end
+    t = &c.tokens[slot.to_usize]
+    t.i_val = 0
+    t.f_val = 0.0.to_f32
+    t.b_val = 0
+    t.kind = st_tok_unset
+    t.is_set = 0
+    return st_ok
+  end
+  if op == st_mut_set
+    if m.val_kind == st_tok_f32 and !st_is_finite_f32(m.f_val)
+      return st_err_non_finite
+    end
+    if m.val_kind != st_tok_i64 and m.val_kind != st_tok_bool and m.val_kind != st_tok_f32
+      return st_err_bad_kind
+    end
+    slot = st_get_or_alloc_token(c, m.token_hash)
+    if slot < 0 return slot end
+    t = &c.tokens[slot.to_usize]
+    t.kind = m.val_kind
+    t.is_set = 1
+    if m.val_kind == st_tok_i64
+      t.i_val = m.i_val
+      t.f_val = 0.0.to_f32
+      t.b_val = 0
+    elsif m.val_kind == st_tok_bool
+      t.i_val = 0
+      t.f_val = 0.0.to_f32
+      if m.i_val != 0
+        t.b_val = 1
+      else
+        t.b_val = 0
+      end
+    else
+      t.i_val = 0
+      t.f_val = m.f_val
+      t.b_val = 0
+    end
+    return st_ok
+  end
+  if op == st_mut_add
+    if m.val_kind == st_tok_f32
+      if !st_is_finite_f32(m.f_val)
+        return st_err_non_finite
+      end
+      slot = st_get_or_alloc_token(c, m.token_hash)
+      if slot < 0 return slot end
+      t = &c.tokens[slot.to_usize]
+      if t.is_set == 0
+        t.kind = st_tok_f32
+        t.is_set = 1
+        t.f_val = m.f_val
+        t.i_val = 0
+        t.b_val = 0
+        return st_ok
+      end
+      if t.kind != st_tok_f32
+        return st_err_type_mismatch
+      end
+      nf = t.f_val + m.f_val
+      if !st_is_finite_f32(nf)
+        return st_err_non_finite
+      end
+      t.f_val = nf
+      return st_ok
+    end
+    if m.val_kind == st_tok_i64
+      slot = st_get_or_alloc_token(c, m.token_hash)
+      if slot < 0 return slot end
+      t = &c.tokens[slot.to_usize]
+      if t.is_set == 0
+        t.kind = st_tok_i64
+        t.is_set = 1
+        t.i_val = m.i_val
+        t.f_val = 0.0.to_f32
+        t.b_val = 0
+        return st_ok
+      end
+      if t.kind != st_tok_i64
+        return st_err_type_mismatch
+      end
+      t.i_val = st_sat_add_i64(t.i_val, m.i_val)
+      return st_ok
+    end
+    return st_err_type_mismatch
+  end
+  if op == st_mut_toggle
+    slot = st_get_or_alloc_token(c, m.token_hash)
+    if slot < 0 return slot end
+    t = &c.tokens[slot.to_usize]
+    if t.is_set == 0
+      t.kind = st_tok_bool
+      t.is_set = 1
+      t.b_val = 1
+      t.i_val = 0
+      t.f_val = 0.0.to_f32
+      return st_ok
+    end
+    if t.kind != st_tok_bool
+      return st_err_type_mismatch
+    end
+    if t.b_val == 0
+      t.b_val = 1
+    else
+      t.b_val = 0
+    end
+    return st_ok
+  end
+  st_err_bad_op
+end
+
+@[nogc]
+priv def st_push_signal_raw(c: Ptr[OsmStoryCursor], tag: U32, card_id: I32, value: I64) -> I32
+  if c.signal_count >= st_signal_cap
+    c.signal_dropped += 1
+    return st_err_queue_full
+  end
+  idx = (c.signal_tail % st_signal_cap).to_usize
+  c.signals[idx].tag = tag
+  c.signals[idx].card_id = card_id
+  c.signals[idx].value = value
+  c.signal_tail = (c.signal_tail + 1) % st_signal_cap
+  c.signal_count += 1
+  st_ok
+end
+
+@[nogc]
+priv def st_enter_card(c: Ptr[OsmStoryCursor], g: Ptr[OsmStoryGraph], start_id: I32) -> I32
+  cid = start_id
+  steps: U32 = 0
+  while steps < st_max_auto_steps
+    if !st_valid_card_id(g, cid)
+      return st_err_dangling_target
+    end
+    card = &g.cards[cid.to_usize]
+    c.current_card = cid
+    c.finished = 0
+    st_mark_visited(c, cid)
+    if card.entry_mut.op != st_mut_none
+      _ = st_apply_mut_raw(c, &card.entry_mut)
+    end
+    st_reset_reveal(c, card.text_len)
+
+    if card.kind == st_card_line
+      st_record_history(c, cid, -1)
+      return st_ok
+    end
+    if card.kind == st_card_choice
+      # Choice history entry (cid, choice_idx) is recorded on selection.
+      return st_ok
+    end
+    if card.kind == st_card_end
+      st_record_history(c, cid, -1)
+      c.finished = 1
+      return st_ok
+    end
+    if card.kind == st_card_gate
+      if c.auto_step == 0
+        return st_ok
+      end
+      st_record_history(c, cid, -1)
+      if st_eval_cond_raw(c, &card.cond)
+        cid = card.next_card
+      else
+        cid = card.alt_card
+      end
+      steps += 1
+    elsif card.kind == st_card_signal
+      if c.auto_step == 0
+        return st_ok
+      end
+      st_record_history(c, cid, -1)
+      _ = st_push_signal_raw(c, card.signal_tag, cid, card.signal_value)
+      if card.next_card == st_no_card
+        c.finished = 1
+        return st_ok
+      end
+      cid = card.next_card
+      steps += 1
+    else
+      return st_err_bad_kind
+    end
+  end
+  st_err_step_limit
+end
+
+@[nogc]
+priv def st_advance_reveal_raw(c: Ptr[OsmStoryCursor], text_ptr: Ptr[U8]?, text_len: U32, dt_in: F32) -> I32
+  prev_total = c.reveal_total_bytes
+  c.reveal_total_bytes = text_len
+  if text_len == 0
+    c.reveal_bytes = 0
+    c.reveal_chars = 0
+    c.reveal_accum = 0.0
+    c.reveal_prev_byte = 0
+    c.reveal_done = 1
+    return st_ok
+  end
+  if text_ptr == nil
+    return st_err_null
+  end
+  if prev_total == 0 and c.reveal_bytes == 0
+    c.reveal_done = 0
+  end
+  if c.reveal_done != 0
+    return st_ok
+  end
+  p: Ptr[U8] = text_ptr
+  cps = st_sanitize_f32(c.reveal_cfg.chars_per_sec, 0.0.to_f32)
+  if cps <= 0.0.to_f32
+    # Instant reveal when rate is zero or negative.
+    pos = c.reveal_bytes
+    while pos < text_len
+      step = st_utf8_step(p, pos, text_len)
+      if step == 0 break end
+      pos += step
+      c.reveal_chars += 1
+    end
+    c.reveal_bytes = pos
+    c.reveal_accum = 0.0
+    c.reveal_prev_byte = 0
+    c.reveal_done = 1
+    return st_ok
+  end
+
+  dt_f32 = st_sanitize_f32(dt_in, 0.0.to_f32)
+  if dt_f32 < 0.0.to_f32
+    dt_f32 = 0.0.to_f32
+  end
+  base_dt: F64 = 1.0 / cps.to_f64
+  eps: F64 = 0.000000001
+  c.reveal_accum = st_sanitize_f64(c.reveal_accum, 0.0) + dt_f32.to_f64
+
+  while c.reveal_bytes < text_len
+    mult = st_pause_mult(&c.reveal_cfg, c.reveal_prev_byte)
+    cost = base_dt * mult
+    if c.reveal_accum + eps < cost
+      break
+    end
+    c.reveal_accum -= cost
+    if c.reveal_accum < 0.0
+      c.reveal_accum = 0.0
+    end
+    step = st_utf8_step(p, c.reveal_bytes, text_len)
+    if step == 0 break end
+    lead = p[c.reveal_bytes.to_usize]
+    c.reveal_bytes += step
+    c.reveal_chars += 1
+    if step == 1 and lead < 0x80
+      c.reveal_prev_byte = lead.to_u32
+    else
+      c.reveal_prev_byte = 0
+    end
+  end
+
+  if c.reveal_bytes >= text_len
+    c.reveal_bytes = text_len
+    c.reveal_accum = 0.0
+    c.reveal_prev_byte = 0
+    c.reveal_done = 1
+  end
+  st_ok
+end
+
+@[nogc]
+priv def st_intern_raw(g: Ptr[OsmStoryGraph], data: Ptr[U8]?, len: U32, out_off: Ptr[U32]?, out_len: Ptr[U32]?) -> I32
+  if len == 0
+    if out_off != nil
+      o: Ptr[U32] = out_off
+      o[0] = 0
+    end
+    if out_len != nil
+      l: Ptr[U32] = out_len
+      l[0] = 0
+    end
+    return st_ok
+  end
+  if data == nil
+    return st_err_null
+  end
+  if g.text_used > st_text_pool_cap or len > (st_text_pool_cap - g.text_used)
+    return st_err_full
+  end
+  off = g.text_used
+  src: Ptr[U8] = data
+  dst: Ptr[U8] = &g.text_pool[off.to_usize]
+  st_copy_bytes(dst, src, len)
+  g.text_used += len
+  if out_off != nil
+    o: Ptr[U32] = out_off
+    o[0] = off
+  end
+  if out_len != nil
+    l: Ptr[U32] = out_len
+    l[0] = len
+  end
+  st_ok
+end
+
+@[nogc]
+priv def st_alloc_card(g: Ptr[OsmStoryGraph], kind: U8, out_id: Ptr[I32]?) -> I32
+  if g.card_count >= st_max_cards
+    return st_err_full
+  end
+  id = g.card_count.to_i32
+  st_zero_card(&g.cards[id.to_usize])
+  g.cards[id.to_usize].kind = kind
+  g.card_count += 1
+  if out_id != nil
+    p: Ptr[I32] = out_id
+    p[0] = id
+  end
+  st_ok
+end
+
+# ---------------------------------------------------------------------------
+# Hashing and condition / mutation builders
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_story_hash_bytes(data: Ptr[U8]?, len: U32) -> U64
+  h: U64 = st_fnv_offset
+  if data == nil or len == 0
+    return h
+  end
+  p: Ptr[U8] = data
+  i: U32 = 0
+  while i < len
+    h = h ^ p[i.to_usize].to_u64
+    h = h * st_fnv_prime
+    i += 1
+  end
+  h
+end
+
+@[nogc]
+def osm_story_hash_cstr(text: Ptr[U8]?) -> U64
+  if text == nil return st_fnv_offset end
+  len = st_cstr_len(text)
+  osm_story_hash_bytes(text, len)
+end
+
+@[nogc]
+def osm_story_cond_make_always() -> OsmStoryCondition
+  OsmStoryCondition.zero()
+end
+
+@[nogc]
+def osm_story_cond_make_i64(token_hash: U64, op: U8, value: I64) -> OsmStoryCondition
+  OsmStoryCondition {
+    token_hash: token_hash,
+    i_val: value,
+    f_val: 0.0.to_f32,
+    op: op,
+    val_kind: st_tok_i64,
+    pad0: 0
+  }
+end
+
+@[nogc]
+def osm_story_cond_make_bool(token_hash: U64, op: U8, value: Bool) -> OsmStoryCondition
+  iv: I64 = 0
+  if value iv = 1 end
+  OsmStoryCondition {
+    token_hash: token_hash,
+    i_val: iv,
+    f_val: 0.0.to_f32,
+    op: op,
+    val_kind: st_tok_bool,
+    pad0: 0
+  }
+end
+
+@[nogc]
+def osm_story_cond_make_f32(token_hash: U64, op: U8, value: F32) -> OsmStoryCondition
+  OsmStoryCondition {
+    token_hash: token_hash,
+    i_val: 0,
+    f_val: value,
+    op: op,
+    val_kind: st_tok_f32,
+    pad0: 0
+  }
+end
+
+@[nogc]
+def osm_story_cond_make_flag(token_hash: U64, op: U8) -> OsmStoryCondition
+  OsmStoryCondition {
+    token_hash: token_hash,
+    i_val: 0,
+    f_val: 0.0.to_f32,
+    op: op,
+    val_kind: st_tok_unset,
+    pad0: 0
+  }
+end
+
+@[nogc]
+def osm_story_mut_make_none() -> OsmStoryMutation
+  OsmStoryMutation.zero()
+end
+
+@[nogc]
+def osm_story_mut_make_i64(token_hash: U64, op: U8, value: I64) -> OsmStoryMutation
+  OsmStoryMutation {
+    token_hash: token_hash,
+    i_val: value,
+    f_val: 0.0.to_f32,
+    op: op,
+    val_kind: st_tok_i64,
+    pad0: 0
+  }
+end
+
+@[nogc]
+def osm_story_mut_make_bool(token_hash: U64, op: U8, value: Bool) -> OsmStoryMutation
+  iv: I64 = 0
+  if value iv = 1 end
+  OsmStoryMutation {
+    token_hash: token_hash,
+    i_val: iv,
+    f_val: 0.0.to_f32,
+    op: op,
+    val_kind: st_tok_bool,
+    pad0: 0
+  }
+end
+
+@[nogc]
+def osm_story_mut_make_f32(token_hash: U64, op: U8, value: F32) -> OsmStoryMutation
+  OsmStoryMutation {
+    token_hash: token_hash,
+    i_val: 0,
+    f_val: value,
+    op: op,
+    val_kind: st_tok_f32,
+    pad0: 0
+  }
+end
+
+@[nogc]
+def osm_story_mut_make_op(token_hash: U64, op: U8) -> OsmStoryMutation
+  OsmStoryMutation {
+    token_hash: token_hash,
+    i_val: 0,
+    f_val: 0.0.to_f32,
+    op: op,
+    val_kind: st_tok_unset,
+    pad0: 0
+  }
+end
+
+# ---------------------------------------------------------------------------
+# Graph authoring API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_story_graph_init(graph: Ptr[OsmStoryGraph]?) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  g.start_card = st_no_card
+  g.card_count = 0
+  g.text_used = 0
+  g.pad0 = 0
+  i: Usize = 0
+  while i < st_max_cards.to_usize
+    st_zero_card(&g.cards[i])
+    i += 1
+  end
+  st_ok
+end
+
+@[nogc]
+def osm_story_graph_set_start(graph: Ptr[OsmStoryGraph]?, card_id: I32) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  if !st_valid_card_id(g, card_id)
+    return st_err_range
+  end
+  g.start_card = card_id
+  st_ok
+end
+
+@[nogc]
+def osm_story_graph_intern_text(
+  graph: Ptr[OsmStoryGraph]?,
+  text: Ptr[U8]?,
+  len: U32,
+  out_off: Ptr[U32]?,
+  out_len: Ptr[U32]?
+) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  st_intern_raw(g, text, len, out_off, out_len)
+end
+
+@[nogc]
+def osm_story_graph_intern_cstr(
+  graph: Ptr[OsmStoryGraph]?,
+  text: Ptr[U8]?,
+  out_off: Ptr[U32]?,
+  out_len: Ptr[U32]?
+) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  len = st_cstr_len(text)
+  st_intern_raw(g, text, len, out_off, out_len)
+end
+
+@[nogc]
+def osm_story_graph_add_line_bytes(
+  graph: Ptr[OsmStoryGraph]?,
+  speaker: Ptr[U8]?,
+  speaker_len: U32,
+  text: Ptr[U8]?,
+  text_len: U32,
+  key_id: U64,
+  mood_id: U32,
+  next_card: I32,
+  out_card_id: Ptr[I32]?
+) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  sp_off: U32 = 0
+  sp_len: U32 = 0
+  tx_off: U32 = 0
+  tx_len: U32 = 0
+  rc = st_intern_raw(g, speaker, speaker_len, &sp_off, &sp_len)
+  if rc != st_ok return rc end
+  rc = st_intern_raw(g, text, text_len, &tx_off, &tx_len)
+  if rc != st_ok
+    g.text_used -= sp_len
+    return rc
+  end
+  id: I32 = 0
+  rc = st_alloc_card(g, st_card_line, &id)
+  if rc != st_ok
+    g.text_used -= sp_len + tx_len
+    return rc
+  end
+  card = &g.cards[id.to_usize]
+  card.speaker_off = sp_off
+  card.speaker_len = sp_len
+  card.text_off = tx_off
+  card.text_len = tx_len
+  card.key_id = key_id
+  card.mood_id = mood_id
+  card.next_card = next_card
+  if out_card_id != nil
+    p: Ptr[I32] = out_card_id
+    p[0] = id
+  end
+  st_ok
+end
+
+@[nogc]
+def osm_story_graph_add_line(
+  graph: Ptr[OsmStoryGraph]?,
+  speaker: Ptr[U8]?,
+  text: Ptr[U8]?,
+  key_id: U64,
+  mood_id: U32,
+  next_card: I32,
+  out_card_id: Ptr[I32]?
+) -> I32
+  osm_story_graph_add_line_bytes(
+    graph,
+    speaker,
+    st_cstr_len(speaker),
+    text,
+    st_cstr_len(text),
+    key_id,
+    mood_id,
+    next_card,
+    out_card_id
+  )
+end
+
+@[nogc]
+def osm_story_graph_add_choice_card(
+  graph: Ptr[OsmStoryGraph]?,
+  speaker: Ptr[U8]?,
+  prompt: Ptr[U8]?,
+  key_id: U64,
+  mood_id: U32,
+  out_card_id: Ptr[I32]?
+) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  sp_off: U32 = 0
+  sp_len: U32 = 0
+  tx_off: U32 = 0
+  tx_len: U32 = 0
+  rc = st_intern_raw(g, speaker, st_cstr_len(speaker), &sp_off, &sp_len)
+  if rc != st_ok return rc end
+  rc = st_intern_raw(g, prompt, st_cstr_len(prompt), &tx_off, &tx_len)
+  if rc != st_ok
+    g.text_used -= sp_len
+    return rc
+  end
+  id: I32 = 0
+  rc = st_alloc_card(g, st_card_choice, &id)
+  if rc != st_ok
+    g.text_used -= sp_len + tx_len
+    return rc
+  end
+  card = &g.cards[id.to_usize]
+  card.speaker_off = sp_off
+  card.speaker_len = sp_len
+  card.text_off = tx_off
+  card.text_len = tx_len
+  card.key_id = key_id
+  card.mood_id = mood_id
+  if out_card_id != nil
+    p: Ptr[I32] = out_card_id
+    p[0] = id
+  end
+  st_ok
+end
+
+@[nogc]
+def osm_story_graph_add_choice_option(
+  graph: Ptr[OsmStoryGraph]?,
+  card_id: I32,
+  text: Ptr[U8]?,
+  key_id: U64,
+  target_card: I32,
+  cond: Ptr[OsmStoryCondition]?,
+  mutation: Ptr[OsmStoryMutation]?,
+  out_choice_idx: Ptr[I32]?
+) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  if !st_valid_card_id(g, card_id)
+    return st_err_range
+  end
+  card = &g.cards[card_id.to_usize]
+  if card.kind != st_card_choice
+    return st_err_bad_kind
+  end
+  if card.choice_count.to_u32 >= st_max_choices
+    return st_err_full
+  end
+  tx_off: U32 = 0
+  tx_len: U32 = 0
+  rc = st_intern_raw(g, text, st_cstr_len(text), &tx_off, &tx_len)
+  if rc != st_ok return rc end
+  idx = card.choice_count.to_usize
+  ch = &card.choices[idx]
+  ch.text_off = tx_off
+  ch.text_len = tx_len
+  ch.key_id = key_id
+  ch.target_card = target_card
+  ch.flags = 0
+  if cond != nil
+    cp: Ptr[OsmStoryCondition] = cond
+    ch.cond = cp[0]
+  else
+    ch.cond = OsmStoryCondition.zero()
+  end
+  if mutation != nil
+    mp: Ptr[OsmStoryMutation] = mutation
+    ch.mutation = mp[0]
+  else
+    ch.mutation = OsmStoryMutation.zero()
+  end
+  card.choice_count += 1
+  if out_choice_idx != nil
+    p: Ptr[I32] = out_choice_idx
+    p[0] = idx.to_i32
+  end
+  st_ok
+end
+
+@[nogc]
+def osm_story_graph_add_gate(
+  graph: Ptr[OsmStoryGraph]?,
+  cond: Ptr[OsmStoryCondition]?,
+  true_card: I32,
+  false_card: I32,
+  out_card_id: Ptr[I32]?
+) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  id: I32 = 0
+  rc = st_alloc_card(g, st_card_gate, &id)
+  if rc != st_ok return rc end
+  card = &g.cards[id.to_usize]
+  if cond != nil
+    cp: Ptr[OsmStoryCondition] = cond
+    card.cond = cp[0]
+  end
+  card.next_card = true_card
+  card.alt_card = false_card
+  if out_card_id != nil
+    p: Ptr[I32] = out_card_id
+    p[0] = id
+  end
+  st_ok
+end
+
+@[nogc]
+def osm_story_graph_add_signal(
+  graph: Ptr[OsmStoryGraph]?,
+  tag: U32,
+  value: I64,
+  next_card: I32,
+  out_card_id: Ptr[I32]?
+) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  id: I32 = 0
+  rc = st_alloc_card(g, st_card_signal, &id)
+  if rc != st_ok return rc end
+  card = &g.cards[id.to_usize]
+  card.signal_tag = tag
+  card.signal_value = value
+  card.next_card = next_card
+  if out_card_id != nil
+    p: Ptr[I32] = out_card_id
+    p[0] = id
+  end
+  st_ok
+end
+
+@[nogc]
+def osm_story_graph_add_end(
+  graph: Ptr[OsmStoryGraph]?,
+  speaker: Ptr[U8]?,
+  text: Ptr[U8]?,
+  key_id: U64,
+  mood_id: U32,
+  out_card_id: Ptr[I32]?
+) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  sp_off: U32 = 0
+  sp_len: U32 = 0
+  tx_off: U32 = 0
+  tx_len: U32 = 0
+  rc = st_intern_raw(g, speaker, st_cstr_len(speaker), &sp_off, &sp_len)
+  if rc != st_ok return rc end
+  rc = st_intern_raw(g, text, st_cstr_len(text), &tx_off, &tx_len)
+  if rc != st_ok
+    g.text_used -= sp_len
+    return rc
+  end
+  id: I32 = 0
+  rc = st_alloc_card(g, st_card_end, &id)
+  if rc != st_ok
+    g.text_used -= sp_len + tx_len
+    return rc
+  end
+  card = &g.cards[id.to_usize]
+  card.speaker_off = sp_off
+  card.speaker_len = sp_len
+  card.text_off = tx_off
+  card.text_len = tx_len
+  card.key_id = key_id
+  card.mood_id = mood_id
+  if out_card_id != nil
+    p: Ptr[I32] = out_card_id
+    p[0] = id
+  end
+  st_ok
+end
+
+@[nogc]
+def osm_story_graph_set_next(graph: Ptr[OsmStoryGraph]?, card_id: I32, next_card: I32) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  if !st_valid_card_id(g, card_id)
+    return st_err_range
+  end
+  card = &g.cards[card_id.to_usize]
+  if card.kind != st_card_line and card.kind != st_card_signal and card.kind != st_card_gate
+    return st_err_bad_kind
+  end
+  card.next_card = next_card
+  st_ok
+end
+
+@[nogc]
+def osm_story_graph_set_gate_targets(graph: Ptr[OsmStoryGraph]?, card_id: I32, true_card: I32, false_card: I32) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  if !st_valid_card_id(g, card_id)
+    return st_err_range
+  end
+  card = &g.cards[card_id.to_usize]
+  if card.kind != st_card_gate
+    return st_err_bad_kind
+  end
+  card.next_card = true_card
+  card.alt_card = false_card
+  st_ok
+end
+
+@[nogc]
+def osm_story_graph_set_choice_target(graph: Ptr[OsmStoryGraph]?, card_id: I32, choice_idx: I32, target_card: I32) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  if !st_valid_card_id(g, card_id)
+    return st_err_range
+  end
+  card = &g.cards[card_id.to_usize]
+  if card.kind != st_card_choice
+    return st_err_bad_kind
+  end
+  if choice_idx < 0 or choice_idx.to_u32 >= card.choice_count.to_u32
+    return st_err_range
+  end
+  card.choices[choice_idx.to_usize].target_card = target_card
+  st_ok
+end
+
+@[nogc]
+def osm_story_graph_set_entry_mutation(graph: Ptr[OsmStoryGraph]?, card_id: I32, mutation: Ptr[OsmStoryMutation]?) -> I32
+  if graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  if !st_valid_card_id(g, card_id)
+    return st_err_range
+  end
+  card = &g.cards[card_id.to_usize]
+  if mutation != nil
+    mp: Ptr[OsmStoryMutation] = mutation
+    card.entry_mut = mp[0]
+  else
+    card.entry_mut = OsmStoryMutation.zero()
+  end
+  st_ok
+end
+
+@[nogc]
+def osm_story_graph_get_card(graph: Ptr[OsmStoryGraph]?, card_id: I32) -> Ptr[OsmStoryCard]?
+  if graph == nil return nil end
+  g: Ptr[OsmStoryGraph] = graph
+  if !st_valid_card_id(g, card_id) return nil end
+  &g.cards[card_id.to_usize]
+end
+
+@[nogc]
+def osm_story_graph_text_slice(graph: Ptr[OsmStoryGraph]?, off: U32, len: U32) -> Ptr[U8]?
+  if graph == nil return nil end
+  g: Ptr[OsmStoryGraph] = graph
+  if !st_text_range_ok(g, off, len) return nil end
+  &g.text_pool[off.to_usize]
+end
+
+# ---------------------------------------------------------------------------
+# Validator
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_story_validate(graph: Ptr[OsmStoryGraph]?, out_err: Ptr[OsmStoryValidationError]?) -> I32
+  _ = st_set_val_err(out_err, st_ok, -1, -1, -1)
+  if graph == nil
+    return st_set_val_err(out_err, st_err_null, -1, -1, -1)
+  end
+  g: Ptr[OsmStoryGraph] = graph
+  if g.card_count > st_max_cards
+    return st_set_val_err(out_err, st_err_range, -1, -1, -1)
+  end
+  if g.text_used > st_text_pool_cap
+    return st_set_val_err(out_err, st_err_bad_text, -1, -1, -1)
+  end
+  if g.card_count == 0 or g.start_card == st_no_card
+    return st_set_val_err(out_err, st_err_no_start, -1, -1, g.start_card)
+  end
+  if !st_valid_card_id(g, g.start_card)
+    return st_set_val_err(out_err, st_err_dangling_target, g.start_card, -1, g.start_card)
+  end
+
+  i: U32 = 0
+  while i < g.card_count
+    cid = i.to_i32
+    card = &g.cards[i.to_usize]
+    k = card.kind
+    if k == st_card_none or k > st_card_end
+      return st_set_val_err(out_err, st_err_bad_kind, cid, -1, -1)
+    end
+    if card.entry_mut.op > st_mut_clear
+      return st_set_val_err(out_err, st_err_bad_op, cid, -1, -1)
+    end
+    if !st_text_range_ok(g, card.speaker_off, card.speaker_len)
+      return st_set_val_err(out_err, st_err_bad_text, cid, -1, -1)
+    end
+    if !st_text_range_ok(g, card.text_off, card.text_len)
+      return st_set_val_err(out_err, st_err_bad_text, cid, -1, -1)
+    end
+
+    if k == st_card_line
+      if card.next_card != st_no_card and !st_valid_card_id(g, card.next_card)
+        return st_set_val_err(out_err, st_err_dangling_target, cid, -1, card.next_card)
+      end
+    elsif k == st_card_choice
+      cc = card.choice_count.to_u32
+      if cc == 0 or cc > st_max_choices
+        return st_set_val_err(out_err, st_err_bad_choice_count, cid, -1, -1)
+      end
+      j: U32 = 0
+      while j < cc
+        ch = &card.choices[j.to_usize]
+        if !st_text_range_ok(g, ch.text_off, ch.text_len)
+          return st_set_val_err(out_err, st_err_bad_text, cid, j.to_i32, -1)
+        end
+        if ch.cond.op > st_cond_is_unset or ch.mutation.op > st_mut_clear
+          return st_set_val_err(out_err, st_err_bad_op, cid, j.to_i32, -1)
+        end
+        if !st_valid_card_id(g, ch.target_card)
+          return st_set_val_err(out_err, st_err_dangling_target, cid, j.to_i32, ch.target_card)
+        end
+        j += 1
+      end
+    elsif k == st_card_gate
+      if card.cond.op > st_cond_is_unset
+        return st_set_val_err(out_err, st_err_bad_op, cid, -1, -1)
+      end
+      if !st_valid_card_id(g, card.next_card)
+        return st_set_val_err(out_err, st_err_dangling_target, cid, -1, card.next_card)
+      end
+      if !st_valid_card_id(g, card.alt_card)
+        return st_set_val_err(out_err, st_err_dangling_target, cid, -1, card.alt_card)
+      end
+    elsif k == st_card_signal
+      if card.next_card != st_no_card and !st_valid_card_id(g, card.next_card)
+        return st_set_val_err(out_err, st_err_dangling_target, cid, -1, card.next_card)
+      end
+    end
+    i += 1
+  end
+  st_ok
+end
+
+# ---------------------------------------------------------------------------
+# Cursor initialization and Token board API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_story_reveal_default_config() -> OsmStoryRevealConfig
+  OsmStoryRevealConfig {
+    chars_per_sec: 40.0.to_f32,
+    pause_period: 6.0.to_f32,
+    pause_exclaim: 6.0.to_f32,
+    pause_question: 6.0.to_f32,
+    pause_comma: 3.0.to_f32,
+    pause_semicolon: 4.0.to_f32,
+    pause_colon: 4.0.to_f32,
+    pad0: 0.0.to_f32
+  }
+end
+
+@[nogc]
+def osm_story_cursor_init(cursor: Ptr[OsmStoryCursor]?) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  c.reveal_accum = 0.0
+  c.history_total = 0
+  c.reveal_cfg = osm_story_reveal_default_config()
+  c.current_card = st_no_card
+  c.token_count = 0
+  c.history_write = 0
+  c.history_count = 0
+  c.signal_head = 0
+  c.signal_tail = 0
+  c.signal_count = 0
+  c.signal_dropped = 0
+  c.reveal_bytes = 0
+  c.reveal_chars = 0
+  c.reveal_total_bytes = 0
+  c.reveal_prev_byte = 0
+  c.reveal_done = 1
+  c.finished = 0
+  c.auto_step = 1
+  c.pad0 = 0
+  c.pad1 = 0
+  i: Usize = 0
+  while i < 8
+    c.visited[i] = 0
+    i += 1
+  end
+  i = 0
+  while i < st_max_tokens.to_usize
+    c.tokens[i] = OsmStoryToken.zero()
+    i += 1
+  end
+  i = 0
+  while i < st_history_cap.to_usize
+    c.history[i] = OsmStoryHistoryEntry { card_id: st_no_card, choice_id: -1 }
+    i += 1
+  end
+  i = 0
+  while i < st_signal_cap.to_usize
+    c.signals[i] = OsmStorySignal.zero()
+    i += 1
+  end
+  st_ok
+end
+
+@[nogc]
+def osm_story_cursor_set_auto_step(cursor: Ptr[OsmStoryCursor]?, enabled: U8) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  if enabled != 0
+    c.auto_step = 1
+  else
+    c.auto_step = 0
+  end
+  st_ok
+end
+
+@[nogc]
+def osm_story_token_set_i64(cursor: Ptr[OsmStoryCursor]?, token_hash: U64, value: I64) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  m = osm_story_mut_make_i64(token_hash, st_mut_set, value)
+  st_apply_mut_raw(c, &m)
+end
+
+@[nogc]
+def osm_story_token_set_bool(cursor: Ptr[OsmStoryCursor]?, token_hash: U64, value: Bool) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  m = osm_story_mut_make_bool(token_hash, st_mut_set, value)
+  st_apply_mut_raw(c, &m)
+end
+
+@[nogc]
+def osm_story_token_set_f32(cursor: Ptr[OsmStoryCursor]?, token_hash: U64, value: F32) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  m = osm_story_mut_make_f32(token_hash, st_mut_set, value)
+  st_apply_mut_raw(c, &m)
+end
+
+@[nogc]
+def osm_story_token_add_i64(cursor: Ptr[OsmStoryCursor]?, token_hash: U64, delta: I64) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  m = osm_story_mut_make_i64(token_hash, st_mut_add, delta)
+  st_apply_mut_raw(c, &m)
+end
+
+@[nogc]
+def osm_story_token_add_f32(cursor: Ptr[OsmStoryCursor]?, token_hash: U64, delta: F32) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  m = osm_story_mut_make_f32(token_hash, st_mut_add, delta)
+  st_apply_mut_raw(c, &m)
+end
+
+@[nogc]
+def osm_story_token_toggle(cursor: Ptr[OsmStoryCursor]?, token_hash: U64) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  m = osm_story_mut_make_op(token_hash, st_mut_toggle)
+  st_apply_mut_raw(c, &m)
+end
+
+@[nogc]
+def osm_story_token_clear(cursor: Ptr[OsmStoryCursor]?, token_hash: U64) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  m = osm_story_mut_make_op(token_hash, st_mut_clear)
+  st_apply_mut_raw(c, &m)
+end
+
+@[nogc]
+def osm_story_token_get_i64(cursor: Ptr[OsmStoryCursor]?, token_hash: U64, out_val: Ptr[I64]?) -> I32
+  if cursor == nil or out_val == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  slot = st_find_token_slot(c, token_hash)
+  if slot < 0 return st_err_not_found end
+  t = &c.tokens[slot.to_usize]
+  if t.is_set == 0 return st_err_not_found end
+  if t.kind != st_tok_i64 return st_err_type_mismatch end
+  o: Ptr[I64] = out_val
+  o[0] = t.i_val
+  st_ok
+end
+
+@[nogc]
+def osm_story_token_get_bool(cursor: Ptr[OsmStoryCursor]?, token_hash: U64, out_val: Ptr[U8]?) -> I32
+  if cursor == nil or out_val == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  slot = st_find_token_slot(c, token_hash)
+  if slot < 0 return st_err_not_found end
+  t = &c.tokens[slot.to_usize]
+  if t.is_set == 0 return st_err_not_found end
+  if t.kind != st_tok_bool return st_err_type_mismatch end
+  o: Ptr[U8] = out_val
+  o[0] = t.b_val
+  st_ok
+end
+
+@[nogc]
+def osm_story_token_get_f32(cursor: Ptr[OsmStoryCursor]?, token_hash: U64, out_val: Ptr[F32]?) -> I32
+  if cursor == nil or out_val == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  slot = st_find_token_slot(c, token_hash)
+  if slot < 0 return st_err_not_found end
+  t = &c.tokens[slot.to_usize]
+  if t.is_set == 0 return st_err_not_found end
+  if t.kind != st_tok_f32 return st_err_type_mismatch end
+  o: Ptr[F32] = out_val
+  o[0] = t.f_val
+  st_ok
+end
+
+@[nogc]
+def osm_story_token_is_set(cursor: Ptr[OsmStoryCursor]?, token_hash: U64) -> Bool
+  if cursor == nil return false end
+  c: Ptr[OsmStoryCursor] = cursor
+  slot = st_find_token_slot(c, token_hash)
+  if slot < 0 return false end
+  c.tokens[slot.to_usize].is_set != 0
+end
+
+@[nogc]
+def osm_story_token_get_kind(cursor: Ptr[OsmStoryCursor]?, token_hash: U64) -> U8
+  if cursor == nil return st_tok_unset end
+  c: Ptr[OsmStoryCursor] = cursor
+  slot = st_find_token_slot(c, token_hash)
+  if slot < 0 return st_tok_unset end
+  c.tokens[slot.to_usize].kind
+end
+
+@[nogc]
+def osm_story_token_eval(cursor: Ptr[OsmStoryCursor]?, cond: Ptr[OsmStoryCondition]?) -> Bool
+  if cursor == nil or cond == nil return false end
+  c: Ptr[OsmStoryCursor] = cursor
+  cp: Ptr[OsmStoryCondition] = cond
+  st_eval_cond_raw(c, cp)
+end
+
+@[nogc]
+def osm_story_token_apply(cursor: Ptr[OsmStoryCursor]?, mutation: Ptr[OsmStoryMutation]?) -> I32
+  if cursor == nil or mutation == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  mp: Ptr[OsmStoryMutation] = mutation
+  st_apply_mut_raw(c, mp)
+end
+
+# ---------------------------------------------------------------------------
+# Runtime cursor flow API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_story_cursor_start(cursor: Ptr[OsmStoryCursor]?, graph: Ptr[OsmStoryGraph]?, card_id: I32) -> I32
+  if cursor == nil or graph == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  g: Ptr[OsmStoryGraph] = graph
+  st_enter_card(c, g, card_id)
+end
+
+@[nogc]
+def osm_story_cursor_start_default(cursor: Ptr[OsmStoryCursor]?, graph: Ptr[OsmStoryGraph]?) -> I32
+  if cursor == nil or graph == nil return st_err_null end
+  g: Ptr[OsmStoryGraph] = graph
+  if g.start_card == st_no_card return st_err_no_start end
+  osm_story_cursor_start(cursor, graph, g.start_card)
+end
+
+@[nogc]
+def osm_story_cursor_advance(cursor: Ptr[OsmStoryCursor]?, graph: Ptr[OsmStoryGraph]?) -> I32
+  if cursor == nil or graph == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  g: Ptr[OsmStoryGraph] = graph
+  if c.finished != 0 return st_err_finished end
+  if !st_valid_card_id(g, c.current_card)
+    return st_err_invalid_state
+  end
+  card = &g.cards[c.current_card.to_usize]
+  if card.kind == st_card_line
+    if card.next_card == st_no_card
+      c.finished = 1
+      return st_ok
+    end
+    return st_enter_card(c, g, card.next_card)
+  end
+  if card.kind == st_card_gate
+    st_record_history(c, c.current_card, -1)
+    if st_eval_cond_raw(c, &card.cond)
+      return st_enter_card(c, g, card.next_card)
+    end
+    return st_enter_card(c, g, card.alt_card)
+  end
+  if card.kind == st_card_signal
+    st_record_history(c, c.current_card, -1)
+    _ = st_push_signal_raw(c, card.signal_tag, c.current_card, card.signal_value)
+    if card.next_card == st_no_card
+      c.finished = 1
+      return st_ok
+    end
+    return st_enter_card(c, g, card.next_card)
+  end
+  if card.kind == st_card_end
+    c.finished = 1
+    return st_err_finished
+  end
+  st_err_invalid_state
+end
+
+@[nogc]
+def osm_story_cursor_list_choices(
+  cursor: Ptr[OsmStoryCursor]?,
+  graph: Ptr[OsmStoryGraph]?,
+  include_locked: U8,
+  out_views: Ptr[OsmStoryChoiceView]?,
+  max_views: U32,
+  out_count: Ptr[U32]?
+) -> I32
+  if out_count != nil
+    oc: Ptr[U32] = out_count
+    oc[0] = 0
+  end
+  if cursor == nil or graph == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  g: Ptr[OsmStoryGraph] = graph
+  if !st_valid_card_id(g, c.current_card)
+    return st_err_invalid_state
+  end
+  card = &g.cards[c.current_card.to_usize]
+  if card.kind != st_card_choice
+    return st_ok
+  end
+  cc = card.choice_count.to_u32
+  if cc > st_max_choices cc = st_max_choices end
+  vis_idx: I32 = 0
+  written: U32 = 0
+  i: U32 = 0
+  while i < cc
+    ch = &card.choices[i.to_usize]
+    unlocked = st_eval_cond_raw(c, &ch.cond)
+    if unlocked or include_locked != 0
+      f_idx: I32 = -1
+      lck: U8 = 1
+      if unlocked
+        f_idx = vis_idx
+        vis_idx += 1
+        lck = 0
+      end
+      if out_views != nil and written < max_views
+        ov: Ptr[OsmStoryChoiceView] = out_views
+        ov[written.to_usize] = OsmStoryChoiceView {
+          key_id: ch.key_id,
+          choice_index: i.to_i32,
+          filtered_index: f_idx,
+          target_card: ch.target_card,
+          text_off: ch.text_off,
+          text_len: ch.text_len,
+          locked: lck,
+          pad0: StaticArray[U8, 3].zero()
+        }
+      end
+      written += 1
+    end
+    i += 1
+  end
+  if out_count != nil
+    oc: Ptr[U32] = out_count
+    oc[0] = written
+  end
+  st_ok
+end
+
+@[nogc]
+def osm_story_cursor_choose(cursor: Ptr[OsmStoryCursor]?, graph: Ptr[OsmStoryGraph]?, filtered_index: I32) -> I32
+  if cursor == nil or graph == nil return st_err_null end
+  if filtered_index < 0 return st_err_range end
+  c: Ptr[OsmStoryCursor] = cursor
+  g: Ptr[OsmStoryGraph] = graph
+  if c.finished != 0 return st_err_finished end
+  if !st_valid_card_id(g, c.current_card)
+    return st_err_invalid_state
+  end
+  cid = c.current_card
+  card = &g.cards[cid.to_usize]
+  if card.kind != st_card_choice
+    return st_err_invalid_state
+  end
+  cc = card.choice_count.to_u32
+  if cc > st_max_choices cc = st_max_choices end
+  vis_idx: I32 = 0
+  i: U32 = 0
+  while i < cc
+    ch = &card.choices[i.to_usize]
+    if st_eval_cond_raw(c, &ch.cond)
+      if vis_idx == filtered_index
+        st_record_history(c, cid, i.to_i32)
+        if ch.mutation.op != st_mut_none
+          _ = st_apply_mut_raw(c, &ch.mutation)
+        end
+        if ch.target_card == st_no_card
+          c.finished = 1
+          return st_ok
+        end
+        return st_enter_card(c, g, ch.target_card)
+      end
+      vis_idx += 1
+    end
+    i += 1
+  end
+  st_err_range
+end
+
+@[nogc]
+def osm_story_cursor_choose_raw(cursor: Ptr[OsmStoryCursor]?, graph: Ptr[OsmStoryGraph]?, choice_index: I32) -> I32
+  if cursor == nil or graph == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  g: Ptr[OsmStoryGraph] = graph
+  if c.finished != 0 return st_err_finished end
+  if !st_valid_card_id(g, c.current_card)
+    return st_err_invalid_state
+  end
+  cid = c.current_card
+  card = &g.cards[cid.to_usize]
+  if card.kind != st_card_choice
+    return st_err_invalid_state
+  end
+  if choice_index < 0 or choice_index.to_u32 >= card.choice_count.to_u32
+    return st_err_range
+  end
+  ch = &card.choices[choice_index.to_usize]
+  if !st_eval_cond_raw(c, &ch.cond)
+    return st_err_locked
+  end
+  st_record_history(c, cid, choice_index)
+  if ch.mutation.op != st_mut_none
+    _ = st_apply_mut_raw(c, &ch.mutation)
+  end
+  if ch.target_card == st_no_card
+    c.finished = 1
+    return st_ok
+  end
+  st_enter_card(c, g, ch.target_card)
+end
+
+@[nogc]
+def osm_story_cursor_current_id(cursor: Ptr[OsmStoryCursor]?) -> I32
+  if cursor == nil return st_no_card end
+  c: Ptr[OsmStoryCursor] = cursor
+  c.current_card
+end
+
+@[nogc]
+def osm_story_cursor_current_card(cursor: Ptr[OsmStoryCursor]?, graph: Ptr[OsmStoryGraph]?) -> Ptr[OsmStoryCard]?
+  if cursor == nil or graph == nil return nil end
+  c: Ptr[OsmStoryCursor] = cursor
+  osm_story_graph_get_card(graph, c.current_card)
+end
+
+@[nogc]
+def osm_story_cursor_is_finished(cursor: Ptr[OsmStoryCursor]?) -> Bool
+  if cursor == nil return true end
+  c: Ptr[OsmStoryCursor] = cursor
+  c.finished != 0
+end
+
+# ---------------------------------------------------------------------------
+# Signal queue API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_story_signal_push(cursor: Ptr[OsmStoryCursor]?, tag: U32, card_id: I32, value: I64) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  st_push_signal_raw(c, tag, card_id, value)
+end
+
+@[nogc]
+def osm_story_signal_count(cursor: Ptr[OsmStoryCursor]?) -> U32
+  if cursor == nil return 0 end
+  c: Ptr[OsmStoryCursor] = cursor
+  c.signal_count
+end
+
+@[nogc]
+def osm_story_signal_dropped(cursor: Ptr[OsmStoryCursor]?) -> U32
+  if cursor == nil return 0 end
+  c: Ptr[OsmStoryCursor] = cursor
+  c.signal_dropped
+end
+
+@[nogc]
+def osm_story_signal_pop(cursor: Ptr[OsmStoryCursor]?, out_sig: Ptr[OsmStorySignal]?) -> I32
+  if cursor == nil or out_sig == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  if c.signal_count == 0
+    return st_err_empty
+  end
+  idx = (c.signal_head % st_signal_cap).to_usize
+  os: Ptr[OsmStorySignal] = out_sig
+  os[0] = c.signals[idx]
+  c.signal_head = (c.signal_head + 1) % st_signal_cap
+  c.signal_count -= 1
+  st_ok
+end
+
+@[nogc]
+def osm_story_signal_drain(cursor: Ptr[OsmStoryCursor]?, out_buf: Ptr[OsmStorySignal]?, max_count: U32) -> I32
+  if cursor == nil return st_err_null end
+  if max_count == 0 return 0 end
+  if out_buf == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  ob: Ptr[OsmStorySignal] = out_buf
+  drained: U32 = 0
+  while drained < max_count and c.signal_count > 0
+    idx = (c.signal_head % st_signal_cap).to_usize
+    ob[drained.to_usize] = c.signals[idx]
+    c.signal_head = (c.signal_head + 1) % st_signal_cap
+    c.signal_count -= 1
+    drained += 1
+  end
+  drained.to_i32
+end
+
+@[nogc]
+def osm_story_signal_clear(cursor: Ptr[OsmStoryCursor]?) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  c.signal_head = 0
+  c.signal_tail = 0
+  c.signal_count = 0
+  c.signal_dropped = 0
+  st_ok
+end
+
+# ---------------------------------------------------------------------------
+# Typewriter reveal API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_story_reveal_set_config(cursor: Ptr[OsmStoryCursor]?, cfg: Ptr[OsmStoryRevealConfig]?) -> I32
+  if cursor == nil or cfg == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  p: Ptr[OsmStoryRevealConfig] = cfg
+  c.reveal_cfg = OsmStoryRevealConfig {
+    chars_per_sec: st_sanitize_f32(p.chars_per_sec, 40.0.to_f32),
+    pause_period: st_sanitize_f32(p.pause_period, 6.0.to_f32),
+    pause_exclaim: st_sanitize_f32(p.pause_exclaim, 6.0.to_f32),
+    pause_question: st_sanitize_f32(p.pause_question, 6.0.to_f32),
+    pause_comma: st_sanitize_f32(p.pause_comma, 3.0.to_f32),
+    pause_semicolon: st_sanitize_f32(p.pause_semicolon, 4.0.to_f32),
+    pause_colon: st_sanitize_f32(p.pause_colon, 4.0.to_f32),
+    pad0: 0.0.to_f32
+  }
+  st_ok
+end
+
+@[nogc]
+def osm_story_reveal_get_config(cursor: Ptr[OsmStoryCursor]?, out_cfg: Ptr[OsmStoryRevealConfig]?) -> I32
+  if cursor == nil or out_cfg == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  o: Ptr[OsmStoryRevealConfig] = out_cfg
+  o[0] = c.reveal_cfg
+  st_ok
+end
+
+@[nogc]
+def osm_story_reveal_reset(cursor: Ptr[OsmStoryCursor]?, text_len: U32) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  st_reset_reveal(c, text_len)
+  st_ok
+end
+
+@[nogc]
+def osm_story_advance_reveal_text(cursor: Ptr[OsmStoryCursor]?, text: Ptr[U8]?, text_len: U32, dt: F32) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  st_advance_reveal_raw(c, text, text_len, dt)
+end
+
+@[nogc]
+def osm_story_advance_reveal(cursor: Ptr[OsmStoryCursor]?, graph: Ptr[OsmStoryGraph]?, dt: F32) -> I32
+  if cursor == nil or graph == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  g: Ptr[OsmStoryGraph] = graph
+  if !st_valid_card_id(g, c.current_card)
+    return st_err_invalid_state
+  end
+  card = &g.cards[c.current_card.to_usize]
+  if !st_text_range_ok(g, card.text_off, card.text_len)
+    return st_err_bad_text
+  end
+  if card.text_len == 0
+    return st_advance_reveal_raw(c, nil, 0, dt)
+  end
+  st_advance_reveal_raw(c, &g.text_pool[card.text_off.to_usize], card.text_len, dt)
+end
+
+@[nogc]
+def osm_story_skip_reveal_text(cursor: Ptr[OsmStoryCursor]?, text: Ptr[U8]?, text_len: U32) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  c.reveal_total_bytes = text_len
+  if text_len == 0
+    c.reveal_bytes = 0
+    c.reveal_chars = 0
+    c.reveal_accum = 0.0
+    c.reveal_prev_byte = 0
+    c.reveal_done = 1
+    return st_ok
+  end
+  if text == nil return st_err_null end
+  p: Ptr[U8] = text
+  pos = c.reveal_bytes
+  if pos > text_len
+    pos = 0
+    c.reveal_chars = 0
+  end
+  while pos < text_len
+    step = st_utf8_step(p, pos, text_len)
+    if step == 0 break end
+    pos += step
+    c.reveal_chars += 1
+  end
+  c.reveal_bytes = text_len
+  c.reveal_accum = 0.0
+  c.reveal_prev_byte = 0
+  c.reveal_done = 1
+  st_ok
+end
+
+@[nogc]
+def osm_story_skip_reveal(cursor: Ptr[OsmStoryCursor]?, graph: Ptr[OsmStoryGraph]?) -> I32
+  if cursor == nil or graph == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  g: Ptr[OsmStoryGraph] = graph
+  if !st_valid_card_id(g, c.current_card)
+    return st_err_invalid_state
+  end
+  card = &g.cards[c.current_card.to_usize]
+  if !st_text_range_ok(g, card.text_off, card.text_len)
+    return st_err_bad_text
+  end
+  if card.text_len == 0
+    return osm_story_skip_reveal_text(c, nil, 0)
+  end
+  osm_story_skip_reveal_text(c, &g.text_pool[card.text_off.to_usize], card.text_len)
+end
+
+@[nogc]
+def osm_story_reveal_complete(cursor: Ptr[OsmStoryCursor]?) -> Bool
+  if cursor == nil return true end
+  c: Ptr[OsmStoryCursor] = cursor
+  c.reveal_done != 0
+end
+
+@[nogc]
+def osm_story_reveal_bytes(cursor: Ptr[OsmStoryCursor]?) -> U32
+  if cursor == nil return 0 end
+  c: Ptr[OsmStoryCursor] = cursor
+  c.reveal_bytes
+end
+
+@[nogc]
+def osm_story_reveal_chars(cursor: Ptr[OsmStoryCursor]?) -> U32
+  if cursor == nil return 0 end
+  c: Ptr[OsmStoryCursor] = cursor
+  c.reveal_chars
+end
+
+# ---------------------------------------------------------------------------
+# Journal API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_story_journal_is_visited(cursor: Ptr[OsmStoryCursor]?, card_id: I32) -> Bool
+  if cursor == nil or card_id < 0 or card_id.to_u32 >= st_max_cards
+    return false
+  end
+  c: Ptr[OsmStoryCursor] = cursor
+  idx = card_id.to_u32
+  word = (idx >> 5).to_usize
+  bit: U32 = 1 << (idx & 31)
+  (c.visited[word] & bit) != 0
+end
+
+@[nogc]
+def osm_story_journal_visited_count(cursor: Ptr[OsmStoryCursor]?) -> U32
+  if cursor == nil return 0 end
+  c: Ptr[OsmStoryCursor] = cursor
+  total: U32 = 0
+  w: Usize = 0
+  while w < 8
+    v = c.visited[w]
+    while v != 0
+      v = v & (v - 1)
+      total += 1
+    end
+    w += 1
+  end
+  total
+end
+
+@[nogc]
+def osm_story_journal_history_count(cursor: Ptr[OsmStoryCursor]?) -> U32
+  if cursor == nil return 0 end
+  c: Ptr[OsmStoryCursor] = cursor
+  c.history_count
+end
+
+@[nogc]
+def osm_story_journal_history_total(cursor: Ptr[OsmStoryCursor]?) -> U64
+  if cursor == nil return 0 end
+  c: Ptr[OsmStoryCursor] = cursor
+  c.history_total
+end
+
+# Reads entry `index` in chronological order (0 = oldest retained, count - 1 = newest).
+@[nogc]
+def osm_story_journal_history_get(
+  cursor: Ptr[OsmStoryCursor]?,
+  index: U32,
+  out_entry: Ptr[OsmStoryHistoryEntry]?
+) -> I32
+  if cursor == nil or out_entry == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  if index >= c.history_count
+    return st_err_range
+  end
+  slot: U32 = 0
+  if c.history_count < st_history_cap
+    slot = index
+  else
+    slot = (c.history_write + index) % st_history_cap
+  end
+  oe: Ptr[OsmStoryHistoryEntry] = out_entry
+  oe[0] = c.history[slot.to_usize]
+  st_ok
+end
+
+@[nogc]
+def osm_story_journal_history_last(
+  cursor: Ptr[OsmStoryCursor]?,
+  out_entry: Ptr[OsmStoryHistoryEntry]?
+) -> I32
+  if cursor == nil or out_entry == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  if c.history_count == 0
+    return st_err_empty
+  end
+  osm_story_journal_history_get(c, c.history_count - 1, out_entry)
+end
+
+@[nogc]
+def osm_story_journal_clear(cursor: Ptr[OsmStoryCursor]?) -> I32
+  if cursor == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  i: Usize = 0
+  while i < 8
+    c.visited[i] = 0
+    i += 1
+  end
+  i = 0
+  while i < st_history_cap.to_usize
+    c.history[i] = OsmStoryHistoryEntry { card_id: st_no_card, choice_id: -1 }
+    i += 1
+  end
+  c.history_write = 0
+  c.history_count = 0
+  c.history_total = 0
+  st_ok
+end
+
+# ---------------------------------------------------------------------------
+# Binary snapshot / restore ('OSTR' v1 + IEEE CRC32)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_story_snapshot_size(cursor: Ptr[OsmStoryCursor]?) -> U32
+  if cursor == nil return 0 end
+  c: Ptr[OsmStoryCursor] = cursor
+  tc = c.token_count
+  if tc > st_max_tokens tc = st_max_tokens end
+  hc = c.history_count
+  if hc > st_history_cap hc = st_history_cap end
+  body = st_snapshot_fixed_body + hc * st_snapshot_hist_entry_size + tc * st_snapshot_tok_entry_size
+  st_snapshot_hdr_size + body + st_snapshot_crc_size
+end
+
+@[nogc]
+def osm_story_snapshot(
+  cursor: Ptr[OsmStoryCursor]?,
+  out_buf: Ptr[U8]?,
+  buf_cap: U32,
+  out_len: Ptr[U32]?
+) -> I32
+  if cursor == nil or out_buf == nil return st_err_null end
+  c: Ptr[OsmStoryCursor] = cursor
+  tc = c.token_count
+  hc = c.history_count
+  if tc > st_max_tokens or hc > st_history_cap
+    return st_err_invalid_state
+  end
+  body = st_snapshot_fixed_body + hc * st_snapshot_hist_entry_size + tc * st_snapshot_tok_entry_size
+  total = st_snapshot_hdr_size + body + st_snapshot_crc_size
+  if buf_cap < total
+    if out_len != nil
+      ol: Ptr[U32] = out_len
+      ol[0] = total
+    end
+    return st_err_buffer_small
+  end
+  buf: Ptr[U8] = out_buf
+
+  # Header (32 bytes)
+  st_write_u32_le(buf, 0, st_snapshot_magic)
+  st_write_u32_le(buf, 4, st_snapshot_version)
+  st_write_u32_le(buf, 8, body)
+  st_write_u32_le(buf, 12, 0)
+  st_write_u32_le(buf, 16, tc)
+  st_write_u32_le(buf, 20, hc)
+  st_write_u32_le(buf, 24, c.current_card.to_u32)
+  st_write_u32_le(buf, 28, 0)
+
+  off: U32 = st_snapshot_hdr_size
+
+  # Visited bitset (32 bytes)
+  w: Usize = 0
+  while w < 8
+    st_write_u32_le(buf, off, c.visited[w])
+    off += 4
+    w += 1
+  end
+
+  # Reveal + cursor flags (28 bytes)
+  st_write_u32_le(buf, off, c.reveal_bytes); off += 4
+  st_write_u32_le(buf, off, c.reveal_chars); off += 4
+  st_write_u32_le(buf, off, c.reveal_total_bytes); off += 4
+  st_write_u64_le(buf, off, bitcast[U64](st_sanitize_f64(c.reveal_accum, 0.0))); off += 8
+  st_write_u32_le(buf, off, c.reveal_prev_byte); off += 4
+  buf[off.to_usize] = c.reveal_done; off += 1
+  buf[off.to_usize] = c.finished; off += 1
+  buf[off.to_usize] = c.auto_step; off += 1
+  buf[off.to_usize] = 0; off += 1
+
+  # History metadata (12 bytes)
+  st_write_u32_le(buf, off, c.history_write); off += 4
+  st_write_u64_le(buf, off, c.history_total); off += 8
+
+  # History entries oldest -> newest (hc * 8 bytes)
+  hi: U32 = 0
+  while hi < hc
+    slot: U32 = 0
+    if hc < st_history_cap
+      slot = hi
+    else
+      slot = (c.history_write + hi) % st_history_cap
+    end
+    e = &c.history[slot.to_usize]
+    st_write_u32_le(buf, off, e.card_id.to_u32); off += 4
+    st_write_u32_le(buf, off, e.choice_id.to_u32); off += 4
+    hi += 1
+  end
+
+  # Tokens (tc * 24 bytes)
+  ti: U32 = 0
+  while ti < tc
+    t = &c.tokens[ti.to_usize]
+    st_write_u64_le(buf, off, t.hash); off += 8
+    st_write_u64_le(buf, off, t.i_val.to_u64); off += 8
+    f_clean = st_sanitize_f32(t.f_val, 0.0.to_f32)
+    st_write_u32_le(buf, off, bitcast[U32](f_clean)); off += 4
+    buf[off.to_usize] = t.kind; off += 1
+    buf[off.to_usize] = t.is_set; off += 1
+    buf[off.to_usize] = t.b_val; off += 1
+    buf[off.to_usize] = t.active; off += 1
+    ti += 1
+  end
+
+  crc = st_crc32(buf, off)
+  st_write_u32_le(buf, off, crc)
+  off += st_snapshot_crc_size
+
+  if out_len != nil
+    ol: Ptr[U32] = out_len
+    ol[0] = off
+  end
+  st_ok
+end
+
+@[nogc]
+def osm_story_restore(
+  cursor: Ptr[OsmStoryCursor]?,
+  buf_in: Ptr[U8]?,
+  buf_len: U32
+) -> I32
+  if cursor == nil or buf_in == nil return st_err_null end
+  min_len = st_snapshot_hdr_size + st_snapshot_fixed_body + st_snapshot_crc_size
+  if buf_len < min_len
+    return st_err_buffer_small
+  end
+  buf: Ptr[U8] = buf_in
+
+  magic = st_read_u32_le(buf, 0)
+  if magic != st_snapshot_magic
+    return st_err_corrupt
+  end
+  ver = st_read_u32_le(buf, 4)
+  if ver != st_snapshot_version
+    return st_err_version
+  end
+  body = st_read_u32_le(buf, 8)
+  tc = st_read_u32_le(buf, 16)
+  hc = st_read_u32_le(buf, 20)
+  cur_card = st_read_u32_le(buf, 24).to_i32
+
+  if tc > st_max_tokens or hc > st_history_cap
+    return st_err_corrupt
+  end
+  expected_body = st_snapshot_fixed_body + hc * st_snapshot_hist_entry_size + tc * st_snapshot_tok_entry_size
+  if body != expected_body
+    return st_err_corrupt
+  end
+  total = st_snapshot_hdr_size + body + st_snapshot_crc_size
+  if buf_len < total
+    return st_err_buffer_small
+  end
+  crc_stored = st_read_u32_le(buf, st_snapshot_hdr_size + body)
+  crc_calc = st_crc32(buf, st_snapshot_hdr_size + body)
+  if crc_stored != crc_calc
+    return st_err_corrupt
+  end
+  if cur_card < st_no_card or cur_card >= st_max_cards.to_i32
+    return st_err_corrupt
+  end
+
+  # Pass 1: validate every field before mutating cursor (atomic restore).
+  off: U32 = st_snapshot_hdr_size + 32
+  r_bytes = st_read_u32_le(buf, off); off += 4
+  r_chars = st_read_u32_le(buf, off); off += 4
+  r_total = st_read_u32_le(buf, off); off += 4
+  r_accum = bitcast[F64](st_read_u64_le(buf, off)); off += 8
+  r_prev = st_read_u32_le(buf, off); off += 4
+  r_done = buf[off.to_usize]; off += 1
+  r_fin = buf[off.to_usize]; off += 1
+  r_auto = buf[off.to_usize]; off += 1
+  off += 1
+
+  if r_bytes > r_total or r_bytes > st_text_pool_cap or r_total > st_text_pool_cap
+    return st_err_corrupt
+  end
+  if !st_is_finite_f64(r_accum) or r_accum < 0.0
+    return st_err_corrupt
+  end
+  if r_done > 1 or r_fin > 1 or r_auto > 1
+    return st_err_corrupt
+  end
+
+  h_write = st_read_u32_le(buf, off); off += 4
+  h_total = st_read_u64_le(buf, off); off += 8
+  if h_write >= st_history_cap
+    return st_err_corrupt
+  end
+
+  hi: U32 = 0
+  while hi < hc
+    h_cid = st_read_u32_le(buf, off).to_i32; off += 4
+    h_chid = st_read_u32_le(buf, off).to_i32; off += 4
+    if h_cid < st_no_card or h_cid >= st_max_cards.to_i32
+      return st_err_corrupt
+    end
+    if h_chid < -1 or h_chid >= st_max_choices.to_i32
+      return st_err_corrupt
+    end
+    hi += 1
+  end
+
+  tok_base = off
+  ti: U32 = 0
+  while ti < tc
+    off += 16
+    f_val = bitcast[F32](st_read_u32_le(buf, off)); off += 4
+    t_kind = buf[off.to_usize]; off += 1
+    t_set = buf[off.to_usize]; off += 1
+    t_b = buf[off.to_usize]; off += 1
+    t_act = buf[off.to_usize]; off += 1
+    if t_kind > st_tok_f32 or t_set > 1 or t_b > 1 or t_act > 1
+      return st_err_corrupt
+    end
+    if t_kind == st_tok_f32 and !st_is_finite_f32(f_val)
+      return st_err_corrupt
+    end
+    ti += 1
+  end
+
+  # Pass 2: commit validated state.
+  c: Ptr[OsmStoryCursor] = cursor
+  c.current_card = cur_card
+  c.reveal_bytes = r_bytes
+  c.reveal_chars = r_chars
+  c.reveal_total_bytes = r_total
+  c.reveal_accum = r_accum
+  c.reveal_prev_byte = r_prev
+  c.reveal_done = r_done
+  c.finished = r_fin
+  c.auto_step = r_auto
+
+  voff: U32 = st_snapshot_hdr_size
+  w: Usize = 0
+  while w < 8
+    c.visited[w] = st_read_u32_le(buf, voff)
+    voff += 4
+    w += 1
+  end
+
+  hoff: U32 = st_snapshot_hdr_size + st_snapshot_fixed_body
+  i: Usize = 0
+  while i < st_history_cap.to_usize
+    c.history[i] = OsmStoryHistoryEntry { card_id: st_no_card, choice_id: -1 }
+    i += 1
+  end
+  hi = 0
+  while hi < hc
+    h_cid = st_read_u32_le(buf, hoff).to_i32; hoff += 4
+    h_chid = st_read_u32_le(buf, hoff).to_i32; hoff += 4
+    c.history[hi.to_usize].card_id = h_cid
+    c.history[hi.to_usize].choice_id = h_chid
+    hi += 1
+  end
+  c.history_count = hc
+  c.history_write = hc % st_history_cap
+  c.history_total = h_total
+
+  i = 0
+  while i < st_max_tokens.to_usize
+    c.tokens[i] = OsmStoryToken.zero()
+    i += 1
+  end
+  toff = tok_base
+  ti = 0
+  while ti < tc
+    t = &c.tokens[ti.to_usize]
+    t.hash = st_read_u64_le(buf, toff); toff += 8
+    t.i_val = st_read_u64_le(buf, toff).to_i64; toff += 8
+    t.f_val = bitcast[F32](st_read_u32_le(buf, toff)); toff += 4
+    t.kind = buf[toff.to_usize]; toff += 1
+    t.is_set = buf[toff.to_usize]; toff += 1
+    t.b_val = buf[toff.to_usize]; toff += 1
+    t.active = buf[toff.to_usize]; toff += 1
+    ti += 1
+  end
+  c.token_count = tc
+
+  # Clear transient signal queue on restore so stale pre-load signals do not replay.
+  c.signal_head = 0
+  c.signal_tail = 0
+  c.signal_count = 0
+  c.signal_dropped = 0
+
+  st_ok
+end

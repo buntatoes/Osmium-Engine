@@ -1,0 +1,261 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Pure-H host test harness spawning Osmium Engine's dual-plane HV workers
+# (osmium_agent_guard and osmium_content_guard) via std/hv_host.
+
+import "std/hv_host" as host
+
+def push_str(buf: Array[U8], s: String) -> Void
+  p = s.cstr
+  i: Usize = 0
+  while i < s.len
+    buf.push(p[i])
+    i += 1
+  end
+end
+
+def bytes_eq(data: Slice[U8], start: Usize, expected: String) -> Bool
+  if data.len < start + expected.len
+    return false
+  end
+  ep = expected.cstr
+  i: Usize = 0
+  while i < expected.len
+    if data[start + i] != ep[i]
+      return false
+    end
+    i += 1
+  end
+  data.len == start + expected.len
+end
+
+def send_expect(
+  w: Ptr[host.HostWorker],
+  mtype: U32,
+  payload: Slice[U8],
+  expect_type: U32,
+  expect_ok: Bool,
+  expect_msg: String,
+  label: String
+) -> I32
+  sr = w.send(mtype, payload)
+  match sr
+  when .err(msg)
+    puts("FAIL [#{label}]: send: #{msg}")
+    return 1
+  when .ok(_)
+  end
+  rr = w.recv()
+  match rr
+  when .err(msg)
+    puts("FAIL [#{label}]: recv: #{msg}")
+    return 1
+  when .ok(fr)
+    if fr.msg_type != expect_type
+      puts("FAIL [#{label}]: msg_type=#{fr.msg_type} expected=#{expect_type}")
+      return 1
+    end
+    if fr.data.len < 1
+      puts("FAIL [#{label}]: empty response")
+      return 1
+    end
+    status = fr.data[0]
+    if expect_ok and status != 0
+      puts("FAIL [#{label}]: expected ok, got status=#{status}")
+      return 1
+    end
+    if !expect_ok and status == 0
+      puts("FAIL [#{label}]: expected rejection, got ok")
+      return 1
+    end
+    if expect_msg.len > 0 and !bytes_eq(fr.data.as_slice, 1, expect_msg)
+      puts("FAIL [#{label}]: response text mismatch")
+      return 1
+    end
+  end
+  0
+end
+
+def test_agent_guard(bin_path: String) -> I32
+  wr = host.spawn(bin_path, "")
+  match wr
+  when .err(msg)
+    puts("FAIL [agent spawn]: #{msg}")
+    return 10
+  when .ok(w_init)
+    w = w_init
+
+    p1 = Array[U8].new()
+    push_str(p1, "inspect\narena.osmium.json\n")
+    if send_expect(&w, 1, p1.as_slice, 2, true, "OK:inspect:arena.osmium.json", "agent_inspect") != 0
+      _ = w.close()
+      return 11
+    end
+
+    p2 = Array[U8].new()
+    push_str(p2, "validate_scene\ncavern.osmium.json\n{\"entities\":4}")
+    if send_expect(&w, 1, p2.as_slice, 2, true, "OK:validate_scene:cavern.osmium.json:14", "agent_validate") != 0
+      _ = w.close()
+      return 12
+    end
+
+    p3 = Array[U8].new()
+    push_str(p3, "write_report\nagent_report.txt\nstatus=ok\nentities=4\n")
+    if send_expect(&w, 1, p3.as_slice, 2, true, "OK:write_report:agent_report.txt", "agent_write_report") != 0
+      _ = w.close()
+      return 13
+    end
+
+    p4 = Array[U8].new()
+    push_str(p4, "exec_shell\nreport.txt\nbad")
+    if send_expect(&w, 1, p4.as_slice, 2, false, "ERR", "agent_reject_unknown_cmd") != 0
+      _ = w.close()
+      return 14
+    end
+
+    p5 = Array[U8].new()
+    push_str(p5, "write_report\n../escape.txt\nbad")
+    if send_expect(&w, 1, p5.as_slice, 2, false, "ERR", "agent_reject_traversal_name") != 0
+      _ = w.close()
+      return 15
+    end
+
+    p6 = Array[U8].new()
+    push_str(p6, "write_report\nctrl.txt\nok")
+    p6.push(0x07)
+    if send_expect(&w, 1, p6.as_slice, 2, false, "ERR", "agent_reject_control_byte") != 0
+      _ = w.close()
+      return 16
+    end
+
+    bye = Array[U8].new()
+    if send_expect(&w, 99, bye.as_slice, 100, true, "BYE", "agent_shutdown") != 0
+      _ = w.close()
+      return 17
+    end
+
+    ec = w.close()
+    if ec != 0
+      puts("FAIL [agent exit]: #{ec}")
+      return 18
+    end
+  end
+  puts("AGENT_GUARD_HOST_OK")
+  0
+end
+
+def make_osave_hdr(magic: U32, version: U32, payload_len: U32) -> Array[U8]
+  b = Array[U8].new()
+  i: Usize = 0
+  while i < 40
+    b.push(0)
+    i += 1
+  end
+  b[0] = (magic & 0xFF).to_u8
+  b[1] = ((magic >> 8) & 0xFF).to_u8
+  b[2] = ((magic >> 16) & 0xFF).to_u8
+  b[3] = ((magic >> 24) & 0xFF).to_u8
+  b[4] = (version & 0xFF).to_u8
+  b[5] = ((version >> 8) & 0xFF).to_u8
+  b[6] = ((version >> 16) & 0xFF).to_u8
+  b[7] = ((version >> 24) & 0xFF).to_u8
+  b[8] = (payload_len & 0xFF).to_u8
+  b[9] = ((payload_len >> 8) & 0xFF).to_u8
+  b[10] = ((payload_len >> 16) & 0xFF).to_u8
+  b[11] = ((payload_len >> 24) & 0xFF).to_u8
+  b
+end
+
+def test_content_guard(bin_path: String) -> I32
+  wr = host.spawn(bin_path, "")
+  match wr
+  when .err(msg)
+    puts("FAIL [content spawn]: #{msg}")
+    return 20
+  when .ok(w_init)
+    w = w_init
+
+    c1 = Array[U8].new()
+    push_str(c1, "imported_intents.txt\nosmintents 1\nintent jump button zone radial 0.1 0.9 press 0.5 buffer 0.1 pad any\n")
+    if send_expect(&w, 10, c1.as_slice, 20, true, "OK:intents:imported_intents.txt", "content_valid_intents") != 0
+      _ = w.close()
+      return 21
+    end
+
+    c2 = Array[U8].new()
+    push_str(c2, "bad_intents.txt\nnot_a_header 1\n")
+    if send_expect(&w, 10, c2.as_slice, 20, false, "ERR", "content_reject_bad_header") != 0
+      _ = w.close()
+      return 22
+    end
+
+    c3 = Array[U8].new()
+    push_str(c3, "dotdot_intents.txt\nosmintents 1\nintent .. button\n")
+    if send_expect(&w, 10, c3.as_slice, 20, false, "ERR", "content_reject_dotdot_profile") != 0
+      _ = w.close()
+      return 23
+    end
+
+    ok_save = make_osave_hdr(0x5641534F, 1, 1024)
+    if send_expect(&w, 11, ok_save.as_slice, 21, true, "OK:osave", "content_valid_osave") != 0
+      _ = w.close()
+      return 24
+    end
+
+    bad_magic = make_osave_hdr(0x12345678, 1, 1024)
+    if send_expect(&w, 11, bad_magic.as_slice, 21, false, "BAD_OSAVE", "content_reject_bad_magic") != 0
+      _ = w.close()
+      return 25
+    end
+
+    bad_ver = make_osave_hdr(0x5641534F, 99, 1024)
+    if send_expect(&w, 11, bad_ver.as_slice, 21, false, "BAD_OSAVE", "content_reject_bad_ver") != 0
+      _ = w.close()
+      return 26
+    end
+
+    short_save = Array[U8].new()
+    short_save.push(0x4F)
+    short_save.push(0x53)
+    if send_expect(&w, 11, short_save.as_slice, 21, false, "BAD_OSAVE", "content_reject_short_osave") != 0
+      _ = w.close()
+      return 27
+    end
+
+    l1 = Array[U8].new()
+    push_str(l1, "imported_en.pairs\n# greetings\nhello = Hello {name}\nliteral = {{braces}}\n")
+    if send_expect(&w, 12, l1.as_slice, 22, true, "OK:lingua:imported_en.pairs", "content_valid_lingua") != 0
+      _ = w.close()
+      return 28
+    end
+
+    l2 = Array[U8].new()
+    push_str(l2, "bad_en.pairs\nbroken = Hello {name\n")
+    if send_expect(&w, 12, l2.as_slice, 22, false, "ERR", "content_reject_unbalanced_slot") != 0
+      _ = w.close()
+      return 29
+    end
+
+    bye = Array[U8].new()
+    if send_expect(&w, 99, bye.as_slice, 100, true, "BYE", "content_shutdown") != 0
+      _ = w.close()
+      return 30
+    end
+
+    ec = w.close()
+    if ec != 0
+      puts("FAIL [content exit]: #{ec}")
+      return 31
+    end
+  end
+  puts("CONTENT_GUARD_HOST_OK")
+  0
+end
+
+def main() -> I32
+  rc1 = test_agent_guard("build/bin/osmium_agent_guard")
+  if rc1 != 0 return rc1 end
+  rc2 = test_content_guard("build/bin/osmium_content_guard")
+  if rc2 != 0 return rc2 end
+  0
+end

@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Dual-Plane HV Content Import Guard.
+# Validates untrusted intent profiles ("osmintents 1"), .osave v1 headers, and
+# Lingua key/value tables inside a kernel-sandboxed Target worker, staging
+# approved text imports under /tmp/osmium_hv_stage/ via EffectMode.staged.
+
+import "std/hv" as hv
+import "osmium_guard_core" as ogc
+
+@[sanitizer]
+def sanitize_intent_profile(raw: String~net_untrusted) -> Result[String~trusted, HvErr]
+  if ogc.ogc_validate_intent_profile(raw)
+    return Result[String~trusted, HvErr].ok(raw.declassify_trusted)
+  end
+  Result[String~trusted, HvErr].err(HvErr.sanitize_rejected)
+end
+
+@[sanitizer]
+def sanitize_lingua_pairs(raw: String~net_untrusted) -> Result[String~trusted, HvErr]
+  if ogc.ogc_validate_lingua_pairs(raw)
+    return Result[String~trusted, HvErr].ok(raw.declassify_trusted)
+  end
+  Result[String~trusted, HvErr].err(HvErr.sanitize_rejected)
+end
+
+@[sanitizer]
+def sanitize_rel_file(raw: String~net_untrusted) -> Result[String~trusted, HvErr]
+  if ogc.ogc_validate_rel_name(raw)
+    return Result[String~trusted, HvErr].ok(raw.declassify_trusted)
+  end
+  Result[String~trusted, HvErr].err(HvErr.sanitize_rejected)
+end
+
+meta OsmiumContentWarden
+  on Event.ipc_burst(jitter_ms, rate_hz) do |ev|
+    if ev.jitter_ms < 0.25 and ev.rate_hz > 500
+      return Action.throttle(ms: 25)
+    end
+    Action.allow
+  end
+
+  on Event.residual_exceeded(cid, res_bits) do |ev|
+    return Action.step_up_auth(ev.cid, CausalAuth.live_human)
+  end
+
+  on Event.entropy_spike(cid, delta) do |ev|
+    return Action.revoke(ev.cid, reason: "Blocked high-entropy content import")
+  end
+
+  on Event.intent_violation(cid, intent_id, dca_state) do |ev|
+    return Action.abort("DCA call-sequence violation in Osmium content guard")
+  end
+end
+
+@[max_branch_bits(0)]
+@[max_residual_bits(0)]
+def stage_intent_profile(name_raw: String~net_untrusted, body_raw: String~net_untrusted) -> Result[String, HvErr]
+  safe_name = sanitize_rel_file(name_raw)?
+  safe_body = sanitize_intent_profile(body_raw)?
+  with_intent(
+    label: "osmium_import_intents",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/osmium_hv_stage/",
+    max_ops: 1,
+    max_entropy_delta: 5.5,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    Fs.write(ctx, "/tmp/osmium_hv_stage/#{safe_name}", safe_body)?
+    commit_intent(ctx)?
+  end
+  Result[String, HvErr].ok("OK:intents:#{safe_name}")
+end
+
+@[max_branch_bits(0)]
+@[max_residual_bits(0)]
+def stage_lingua_pairs(name_raw: String~net_untrusted, body_raw: String~net_untrusted) -> Result[String, HvErr]
+  safe_name = sanitize_rel_file(name_raw)?
+  safe_body = sanitize_lingua_pairs(body_raw)?
+  with_intent(
+    label: "osmium_import_lingua",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/osmium_hv_stage/",
+    max_ops: 1,
+    max_entropy_delta: 5.5,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    Fs.write(ctx, "/tmp/osmium_hv_stage/#{safe_name}", safe_body)?
+    commit_intent(ctx)?
+  end
+  Result[String, HvErr].ok("OK:lingua:#{safe_name}")
+end
+
+def reply_status(mtype: U32, status: U8, msg: String) -> Void
+  out = Array[U8].new()
+  out.push(status)
+  mp = msg.cstr
+  i: Usize = 0
+  while i < msg.len
+    out.push(mp[i])
+    i += 1
+  end
+  _ = hv.host_send(mtype, out.as_slice)
+end
+
+def main() -> I32
+  if brk.hv_os_probe_ambient_open("/etc/passwd") == 0
+    return 60
+  end
+  if brk.hv_os_probe_ambient_socket() == 0
+    return 61
+  end
+
+  running = true
+  while running
+    mtype: U32 = 0
+    rr = hv.host_recv(&mtype)
+    match rr
+    when .err(_)
+      return 62
+    when .ok(data)
+      if mtype == 99
+        reply_status(100, 0, "BYE")
+        running = false
+      elsif mtype == 10
+        idx: Usize = 0
+        name_s = ogc.ogc_split_head(data.as_slice, &idx)
+        body_s = ""
+        if idx < data.len
+          body_s = String.from_bytes(&data[idx], data.len - idx)
+        end
+        res = stage_intent_profile(name_s, body_s)
+        match res
+        when .ok(msg)
+          reply_status(20, 0, msg)
+        when .err(e)
+          reply_status(20, e.to_u16.to_u8, "ERR")
+        end
+      elsif mtype == 11
+        rc = ogc.ogc_validate_osave_header(data.as_slice)
+        if rc == 0
+          reply_status(21, 0, "OK:osave")
+        else
+          reply_status(21, HvErr.sanitize_rejected.to_u16.to_u8, "BAD_OSAVE")
+        end
+      elsif mtype == 12
+        idx: Usize = 0
+        name_s = ogc.ogc_split_head(data.as_slice, &idx)
+        body_s = ""
+        if idx < data.len
+          body_s = String.from_bytes(&data[idx], data.len - idx)
+        end
+        res = stage_lingua_pairs(name_s, body_s)
+        match res
+        when .ok(msg)
+          reply_status(22, 0, msg)
+        when .err(e)
+          reply_status(22, e.to_u16.to_u8, "ERR")
+        end
+      else
+        reply_status(20, HvErr.invalid_argument.to_u16.to_u8, "BAD_MSG")
+      end
+    end
+  end
+  0
+end

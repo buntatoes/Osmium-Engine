@@ -1,0 +1,1782 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Camera Director managing generational camera shots,
+# priority selection, eased pose blending, follow rigs with dead-zone and
+# velocity look-ahead, lock-on tracking, Catmull-Rom dolly rails, and
+# deterministic trauma shake mixing in @[nogc] H.
+#
+# Coordinate conventions (matching math_3d.hln):
+# - Right-handed world space, +Y up, camera looks down local -Z.
+# - Orientation quaternions are unit length; local -Z is the view ray.
+
+import "math_3d"
+
+extern "C" def osm_cdir_expf(x: F32) -> F32 = "expf"
+
+const cdir_max_shots: U32 = 32
+const cdir_max_rail_knots: U32 = 16
+const cdir_invalid_slot: U32 = 4294967295
+
+const cdir_fov_min_deg: F32 = 10.0.to_f32
+const cdir_fov_max_deg: F32 = 150.0.to_f32
+const cdir_default_fov_deg: F32 = 60.0.to_f32
+const cdir_default_near_z: F32 = 0.1.to_f32
+const cdir_default_far_z: F32 = 1000.0.to_f32
+const cdir_min_near_z: F32 = 0.001.to_f32
+const cdir_min_far_gap: F32 = 0.01.to_f32
+
+const cdir_mode_fixed: U32 = 0
+const cdir_mode_follow: U32 = 1
+const cdir_mode_lock_on: U32 = 2
+const cdir_mode_rail: U32 = 3
+
+const cdir_easing_linear: U32 = 0
+const cdir_easing_smoothstep: U32 = 1
+const cdir_easing_cubic_in_out: U32 = 2
+const cdir_easing_exp_damp: U32 = 3
+
+const cdir_rail_clamp: U8 = 0
+const cdir_rail_loop: U8 = 1
+
+const cdir_ok: I32 = 0
+const cdir_err_null: I32 = -1
+const cdir_err_full: I32 = -2
+const cdir_err_invalid_handle: I32 = -3
+const cdir_err_invalid_arg: I32 = -4
+const cdir_err_rail_full: I32 = -5
+
+# Generational handle identifying a camera shot slot.
+@[repr(C)]
+struct OsmCdirHandle
+  slot: U32
+  generation: U32
+end
+static_assert(sizeof[OsmCdirHandle]() == 8, "OsmCdirHandle must be 8 bytes")
+
+# Composed camera pose written by the director each update.
+@[repr(C)]
+struct OsmCdirPose
+  position: OsmiumVec3
+  orientation: OsmiumQuat
+  fov_deg: F32
+  near_z: F32
+  far_z: F32
+  active_shot: OsmCdirHandle
+  blending_weight: F32
+  pad0: F32
+end
+static_assert(sizeof[OsmCdirPose]() == 56, "OsmCdirPose must be 56 bytes")
+
+# Follow-rig configuration: offset, velocity look-ahead, dead-zone box, damping.
+@[repr(C)]
+struct OsmCdirFollowParams
+  target_pos: OsmiumVec3
+  offset: OsmiumVec3
+  target_vel: OsmiumVec3
+  dead_zone_half: OsmiumVec3
+  look_ahead_factor: F32
+  look_ahead_max: F32
+  damping_rate: F32
+  look_at_target: U8
+  pad0: StaticArray[U8, 3]
+end
+static_assert(sizeof[OsmCdirFollowParams]() == 64, "OsmCdirFollowParams must be 64 bytes")
+
+# Lock-on orientation tracking configuration.
+@[repr(C)]
+struct OsmCdirLockOnParams
+  focus_point: OsmiumVec3
+  up_hint: OsmiumVec3
+  vertical_bias: F32
+  damping_rate: F32
+end
+static_assert(sizeof[OsmCdirLockOnParams]() == 32, "OsmCdirLockOnParams must be 32 bytes")
+
+# Single knot along a dolly rail path with optional look target.
+@[repr(C)]
+struct OsmCdirRailKnot
+  position: OsmiumVec3
+  look_target: OsmiumVec3
+  has_look_target: U8
+  pad0: StaticArray[U8, 3]
+end
+static_assert(sizeof[OsmCdirRailKnot]() == 28, "OsmCdirRailKnot must be 28 bytes")
+
+# Dolly rail configuration holding up to 16 knots.
+@[repr(C)]
+struct OsmCdirRailParams
+  knots: StaticArray[OsmCdirRailKnot, 16]
+  up_hint: OsmiumVec3
+  knot_count: U32
+  t: F32
+  speed: F32
+  auto_advance: U8
+  loop_mode: U8
+  use_catmull_rom: U8
+  pad0: U8
+end
+static_assert(sizeof[OsmCdirRailParams]() == 476, "OsmCdirRailParams must be 476 bytes")
+
+# Stored camera shot descriptor and per-shot rig state.
+@[repr(C)]
+struct OsmCdirShot
+  generation: U32
+  priority: I32
+  mode: U32
+  easing: U32
+  position: OsmiumVec3
+  orientation: OsmiumQuat
+  fov_deg: F32
+  near_z: F32
+  far_z: F32
+  blend_duration: F32
+  follow_anchor: OsmiumVec3
+  follow: OsmCdirFollowParams
+  lock_on: OsmCdirLockOnParams
+  rail: OsmCdirRailParams
+  occupied: U8
+  active: U8
+  follow_initialized: U8
+  pad0: U8
+end
+static_assert(sizeof[OsmCdirShot]() == 648, "OsmCdirShot must be 648 bytes")
+
+# Trauma shake mixer state producing deterministic multi-frequency deltas.
+@[repr(C)]
+struct OsmCdirShakeState
+  max_offset: OsmiumVec3
+  max_angle_rad: OsmiumVec3
+  last_offset: OsmiumVec3
+  last_angles: OsmiumVec3
+  trauma: F32
+  decay_rate: F32
+  base_freq: F32
+  time: F32
+  seed: U32
+  pad0: U32
+end
+static_assert(sizeof[OsmCdirShakeState]() == 72, "OsmCdirShakeState must be 72 bytes")
+
+# Caller-owned camera director instance holding all shots, blend state, and shake.
+@[repr(C)]
+struct OsmCdirDirector
+  shots: StaticArray[OsmCdirShot, 32]
+  shake: OsmCdirShakeState
+  blend_from: OsmCdirPose
+  unshaken_pose: OsmCdirPose
+  output_pose: OsmCdirPose
+  active_handle: OsmCdirHandle
+  shot_count: U32
+  blend_easing: U32
+  blend_elapsed: F32
+  blend_duration: F32
+  blend_active: U8
+  has_pose: U8
+  pad0: StaticArray[U8, 2]
+end
+static_assert(sizeof[OsmCdirDirector]() == 21004, "OsmCdirDirector must be 21004 bytes")
+
+# ---------------------------------------------------------------------------
+# Public constant getters
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_cdir_max_shots() -> U32
+  cdir_max_shots
+end
+
+@[nogc]
+def osm_cdir_max_rail_knots() -> U32
+  cdir_max_rail_knots
+end
+
+@[nogc]
+def osm_cdir_fov_min_deg() -> F32
+  cdir_fov_min_deg
+end
+
+@[nogc]
+def osm_cdir_fov_max_deg() -> F32
+  cdir_fov_max_deg
+end
+
+@[nogc]
+def osm_cdir_mode_fixed() -> U32
+  cdir_mode_fixed
+end
+
+@[nogc]
+def osm_cdir_mode_follow() -> U32
+  cdir_mode_follow
+end
+
+@[nogc]
+def osm_cdir_mode_lock_on() -> U32
+  cdir_mode_lock_on
+end
+
+@[nogc]
+def osm_cdir_mode_rail() -> U32
+  cdir_mode_rail
+end
+
+@[nogc]
+def osm_cdir_easing_linear() -> U32
+  cdir_easing_linear
+end
+
+@[nogc]
+def osm_cdir_easing_smoothstep() -> U32
+  cdir_easing_smoothstep
+end
+
+@[nogc]
+def osm_cdir_easing_cubic_in_out() -> U32
+  cdir_easing_cubic_in_out
+end
+
+@[nogc]
+def osm_cdir_easing_exp_damp() -> U32
+  cdir_easing_exp_damp
+end
+
+@[nogc]
+def osm_cdir_rail_clamp() -> U8
+  cdir_rail_clamp
+end
+
+@[nogc]
+def osm_cdir_rail_loop() -> U8
+  cdir_rail_loop
+end
+
+@[nogc]
+def osm_cdir_ok() -> I32
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_err_null() -> I32
+  cdir_err_null
+end
+
+@[nogc]
+def osm_cdir_err_full() -> I32
+  cdir_err_full
+end
+
+@[nogc]
+def osm_cdir_err_invalid_handle() -> I32
+  cdir_err_invalid_handle
+end
+
+@[nogc]
+def osm_cdir_err_invalid_arg() -> I32
+  cdir_err_invalid_arg
+end
+
+@[nogc]
+def osm_cdir_err_rail_full() -> I32
+  cdir_err_rail_full
+end
+
+@[nogc]
+def osm_cdir_invalid_handle() -> OsmCdirHandle
+  OsmCdirHandle { slot: cdir_invalid_slot, generation: 0 }
+end
+
+# ---------------------------------------------------------------------------
+# Internal sanitization and math helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def cdir_is_finite(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+@[nogc]
+priv def cdir_san(x: F32, fallback: F32) -> F32
+  if !cdir_is_finite(x)
+    return fallback
+  end
+  x
+end
+
+@[nogc]
+priv def cdir_san_v3(v: OsmiumVec3, fallback: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 {
+    x: cdir_san(v.x, fallback.x),
+    y: cdir_san(v.y, fallback.y),
+    z: cdir_san(v.z, fallback.z)
+  }
+end
+
+@[nogc]
+priv def cdir_quat_identity() -> OsmiumQuat
+  OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+end
+
+@[nogc]
+priv def cdir_san_quat(q: OsmiumQuat, fallback: OsmiumQuat) -> OsmiumQuat
+  if !cdir_is_finite(q.x) or !cdir_is_finite(q.y) or !cdir_is_finite(q.z) or !cdir_is_finite(q.w)
+    return osm_quat_normalize(fallback)
+  end
+  len_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+  if !cdir_is_finite(len_sq) or len_sq < 0.000000000001.to_f32
+    return osm_quat_normalize(fallback)
+  end
+  osm_quat_normalize(q)
+end
+
+@[nogc]
+priv def cdir_v3_add(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+priv def cdir_v3_sub(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+priv def cdir_v3_scale(a: OsmiumVec3, s: F32) -> OsmiumVec3
+  OsmiumVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+priv def cdir_v3_lerp(a: OsmiumVec3, b: OsmiumVec3, t: F32) -> OsmiumVec3
+  OsmiumVec3 {
+    x: a.x + (b.x - a.x) * t,
+    y: a.y + (b.y - a.y) * t,
+    z: a.z + (b.z - a.z) * t
+  }
+end
+
+@[nogc]
+priv def cdir_clamp_len(v: OsmiumVec3, max_len: F32) -> OsmiumVec3
+  if max_len <= 0.0.to_f32
+    return OsmiumVec3.zero()
+  end
+  len_sq = osm_vec3_dot(v, v)
+  if !cdir_is_finite(len_sq) or len_sq <= 0.0.to_f32
+    return OsmiumVec3.zero()
+  end
+  max_sq = max_len * max_len
+  if len_sq <= max_sq
+    return v
+  end
+  inv = max_len / osm_sqrtf(len_sq)
+  cdir_v3_scale(v, inv)
+end
+
+@[nogc]
+priv def cdir_damp_alpha(rate: F32, dt: F32) -> F32
+  if !cdir_is_finite(rate) or rate <= 0.0.to_f32
+    return 1.0.to_f32
+  end
+  if !cdir_is_finite(dt) or dt <= 0.0.to_f32
+    return 0.0.to_f32
+  end
+  k = rate * dt
+  if k >= 50.0.to_f32
+    return 1.0.to_f32
+  end
+  osm_f32_clamp(1.0.to_f32 - osm_cdir_expf(-k), 0.0.to_f32, 1.0.to_f32)
+end
+
+@[nogc]
+priv def cdir_clamp_fov(fov_deg: F32) -> F32
+  osm_f32_clamp(cdir_san(fov_deg, cdir_default_fov_deg), cdir_fov_min_deg, cdir_fov_max_deg)
+end
+
+@[nogc]
+priv def cdir_san_near(near_z: F32) -> F32
+  osm_f32_max(cdir_san(near_z, cdir_default_near_z), cdir_min_near_z)
+end
+
+@[nogc]
+priv def cdir_san_far(far_z: F32, near_z: F32) -> F32
+  osm_f32_max(cdir_san(far_z, cdir_default_far_z), near_z + cdir_min_far_gap)
+end
+
+@[nogc]
+priv def cdir_wrap01(t: F32) -> F32
+  s = cdir_san(t, 0.0.to_f32)
+  r = s - osm_floorf(s)
+  if r < 0.0.to_f32
+    r = r + 1.0.to_f32
+  end
+  if r >= 1.0.to_f32
+    r = 0.0.to_f32
+  end
+  r
+end
+
+@[nogc]
+priv def cdir_catmull_rom_f32(p0: F32, p1: F32, p2: F32, p3: F32, u: F32) -> F32
+  u2 = u * u
+  u3 = u2 * u
+  a = 2.0.to_f32 * p1
+  b = (-p0 + p2) * u
+  c = (2.0.to_f32 * p0 - 5.0.to_f32 * p1 + 4.0.to_f32 * p2 - p3) * u2
+  d = (-p0 + 3.0.to_f32 * p1 - 3.0.to_f32 * p2 + p3) * u3
+  0.5.to_f32 * (a + b + c + d)
+end
+
+@[nogc]
+priv def cdir_catmull_rom_v3(p0: OsmiumVec3, p1: OsmiumVec3, p2: OsmiumVec3, p3: OsmiumVec3, u: F32) -> OsmiumVec3
+  OsmiumVec3 {
+    x: cdir_catmull_rom_f32(p0.x, p1.x, p2.x, p3.x, u),
+    y: cdir_catmull_rom_f32(p0.y, p1.y, p2.y, p3.y, u),
+    z: cdir_catmull_rom_f32(p0.z, p1.z, p2.z, p3.z, u)
+  }
+end
+
+@[nogc]
+priv def cdir_next_gen(gen: U32) -> U32
+  if gen == 0 or gen == 4294967295
+    return 1
+  end
+  gen + 1
+end
+
+@[nogc]
+priv def cdir_handles_eq(a: OsmCdirHandle, b: OsmCdirHandle) -> Bool
+  (a.slot == b.slot) and (a.generation == b.generation)
+end
+
+@[nogc]
+priv def cdir_resolve_slot(dir: Ptr[OsmCdirDirector], handle: OsmCdirHandle) -> I32
+  if handle.slot >= cdir_max_shots or handle.generation == 0
+    return -1
+  end
+  idx: Usize = handle.slot.to_usize
+  if dir.shots[idx].occupied == 0 or dir.shots[idx].generation != handle.generation
+    return -1
+  end
+  handle.slot.to_i32
+end
+
+# ---------------------------------------------------------------------------
+# Default constructors
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_cdir_default_follow_params() -> OsmCdirFollowParams
+  OsmCdirFollowParams {
+    target_pos: OsmiumVec3.zero(),
+    offset: OsmiumVec3 { x: 0.0.to_f32, y: 2.0.to_f32, z: 6.0.to_f32 },
+    target_vel: OsmiumVec3.zero(),
+    dead_zone_half: OsmiumVec3.zero(),
+    look_ahead_factor: 0.0.to_f32,
+    look_ahead_max: 0.0.to_f32,
+    damping_rate: 8.0.to_f32,
+    look_at_target: 1,
+    pad0: StaticArray[U8, 3].zero()
+  }
+end
+
+@[nogc]
+def osm_cdir_default_lock_on_params() -> OsmCdirLockOnParams
+  OsmCdirLockOnParams {
+    focus_point: OsmiumVec3.zero(),
+    up_hint: OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 },
+    vertical_bias: 0.0.to_f32,
+    damping_rate: 10.0.to_f32
+  }
+end
+
+@[nogc]
+def osm_cdir_default_rail_params() -> OsmCdirRailParams
+  OsmCdirRailParams {
+    knots: StaticArray[OsmCdirRailKnot, 16].zero(),
+    up_hint: OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 },
+    knot_count: 0,
+    t: 0.0.to_f32,
+    speed: 0.0.to_f32,
+    auto_advance: 0,
+    loop_mode: cdir_rail_clamp,
+    use_catmull_rom: 1,
+    pad0: 0
+  }
+end
+
+@[nogc]
+def osm_cdir_default_shake_state() -> OsmCdirShakeState
+  OsmCdirShakeState {
+    max_offset: OsmiumVec3 { x: 0.15.to_f32, y: 0.15.to_f32, z: 0.05.to_f32 },
+    max_angle_rad: OsmiumVec3 { x: 0.04.to_f32, y: 0.04.to_f32, z: 0.06.to_f32 },
+    last_offset: OsmiumVec3.zero(),
+    last_angles: OsmiumVec3.zero(),
+    trauma: 0.0.to_f32,
+    decay_rate: 1.5.to_f32,
+    base_freq: 14.0.to_f32,
+    time: 0.0.to_f32,
+    seed: 1,
+    pad0: 0
+  }
+end
+
+@[nogc]
+def osm_cdir_default_pose() -> OsmCdirPose
+  OsmCdirPose {
+    position: OsmiumVec3.zero(),
+    orientation: cdir_quat_identity(),
+    fov_deg: cdir_default_fov_deg,
+    near_z: cdir_default_near_z,
+    far_z: cdir_default_far_z,
+    active_shot: osm_cdir_invalid_handle(),
+    blending_weight: 0.0.to_f32,
+    pad0: 0.0.to_f32
+  }
+end
+
+# ---------------------------------------------------------------------------
+# Easing and look-at helpers
+# ---------------------------------------------------------------------------
+
+# Evaluates a normalized blend easing curve on [0, 1].
+@[nogc]
+def osm_cdir_eval_easing(curve: U32, t_in: F32) -> F32
+  t = osm_f32_clamp(cdir_san(t_in, 0.0.to_f32), 0.0.to_f32, 1.0.to_f32)
+  if t <= 0.0.to_f32
+    return 0.0.to_f32
+  end
+  if t >= 1.0.to_f32
+    return 1.0.to_f32
+  end
+  if curve == cdir_easing_smoothstep
+    return t * t * (3.0.to_f32 - 2.0.to_f32 * t)
+  end
+  if curve == cdir_easing_cubic_in_out
+    if t < 0.5.to_f32
+      return 4.0.to_f32 * t * t * t
+    end
+    u = -2.0.to_f32 * t + 2.0.to_f32
+    return 1.0.to_f32 - (u * u * u) * 0.5.to_f32
+  end
+  if curve == cdir_easing_exp_damp
+    k = 5.0.to_f32
+    denom = 1.0.to_f32 - osm_cdir_expf(-k)
+    return osm_f32_clamp((1.0.to_f32 - osm_cdir_expf(-k * t)) / denom, 0.0.to_f32, 1.0.to_f32)
+  end
+  t
+end
+
+# Builds a unit quaternion orienting local -Z from pos toward target.
+# Returns sanitized fallback when target coincides with pos or inputs are invalid.
+@[nogc]
+def osm_cdir_quat_look_at(
+  pos: OsmiumVec3,
+  target: OsmiumVec3,
+  up_hint: OsmiumVec3,
+  fallback: OsmiumQuat
+) -> OsmiumQuat
+  fb = cdir_san_quat(fallback, cdir_quat_identity())
+  p = cdir_san_v3(pos, OsmiumVec3.zero())
+  tgt = cdir_san_v3(target, p)
+  diff = cdir_v3_sub(tgt, p)
+  len_sq = osm_vec3_dot(diff, diff)
+  if !cdir_is_finite(len_sq) or len_sq < 0.0000000001.to_f32
+    return fb
+  end
+  inv_len = 1.0.to_f32 / osm_sqrtf(len_sq)
+  fwd = cdir_v3_scale(diff, inv_len)
+  up_default = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  up_ref = osm_vec3_normalize(cdir_san_v3(up_hint, up_default), up_default)
+  if osm_fabsf(osm_vec3_dot(fwd, up_ref)) > 0.995.to_f32
+    alt = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 1.0.to_f32 }
+    if osm_fabsf(osm_vec3_dot(fwd, alt)) > 0.995.to_f32
+      alt = OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+    end
+    up_ref = alt
+  end
+  out_q = cdir_quat_identity()
+  osmium_h_quat_from_forward_up(&fwd, &up_ref, &out_q)
+  cdir_san_quat(out_q, fb)
+end
+
+# ---------------------------------------------------------------------------
+# Director lifecycle
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def cdir_clear_shot(slot: Ptr[OsmCdirShot], gen: U32) -> Void
+  slot.generation = gen
+  slot.priority = 0
+  slot.mode = cdir_mode_fixed
+  slot.easing = cdir_easing_smoothstep
+  slot.position = OsmiumVec3.zero()
+  slot.orientation = cdir_quat_identity()
+  slot.fov_deg = cdir_default_fov_deg
+  slot.near_z = cdir_default_near_z
+  slot.far_z = cdir_default_far_z
+  slot.blend_duration = 0.0.to_f32
+  slot.follow_anchor = OsmiumVec3.zero()
+  slot.follow = osm_cdir_default_follow_params()
+  slot.lock_on = osm_cdir_default_lock_on_params()
+  slot.rail = osm_cdir_default_rail_params()
+  slot.occupied = 0
+  slot.active = 0
+  slot.follow_initialized = 0
+  slot.pad0 = 0
+end
+
+# Initializes a caller-owned director instance with default shake and empty shots.
+@[nogc]
+def osm_cdir_init(dir: Ptr[OsmCdirDirector]?) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  i: Usize = 0
+  while i < cdir_max_shots.to_usize
+    cdir_clear_shot(&d.shots[i], 1)
+    i += 1
+  end
+  d.shake = osm_cdir_default_shake_state()
+  base = osm_cdir_default_pose()
+  d.blend_from = base
+  d.unshaken_pose = base
+  d.output_pose = base
+  d.active_handle = osm_cdir_invalid_handle()
+  d.shot_count = 0
+  d.blend_easing = cdir_easing_linear
+  d.blend_elapsed = 0.0.to_f32
+  d.blend_duration = 0.0.to_f32
+  d.blend_active = 0
+  d.has_pose = 0
+  d.pad0 = StaticArray[U8, 2].zero()
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_reset(dir: Ptr[OsmCdirDirector]?) -> I32
+  osm_cdir_init(dir)
+end
+
+# ---------------------------------------------------------------------------
+# Shot management
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_cdir_create_shot(
+  dir: Ptr[OsmCdirDirector]?,
+  priority: I32,
+  mode: U32,
+  out_handle: Ptr[OsmCdirHandle]?
+) -> I32
+  if dir == nil or out_handle == nil
+    return cdir_err_null
+  end
+  if mode > cdir_mode_rail
+    return cdir_err_invalid_arg
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  oh: Ptr[OsmCdirHandle] = out_handle
+  i: Usize = 0
+  while i < cdir_max_shots.to_usize
+    if d.shots[i].occupied == 0
+      gen = d.shots[i].generation
+      if gen == 0
+        gen = 1
+      end
+      cdir_clear_shot(&d.shots[i], gen)
+      d.shots[i].occupied = 1
+      d.shots[i].active = 1
+      d.shots[i].priority = priority
+      d.shots[i].mode = mode
+      d.shot_count += 1
+      oh.* = OsmCdirHandle { slot: i.to_u32, generation: gen }
+      return cdir_ok
+    end
+    i += 1
+  end
+  oh.* = osm_cdir_invalid_handle()
+  cdir_err_full
+end
+
+@[nogc]
+def osm_cdir_destroy_shot(dir: Ptr[OsmCdirDirector]?, handle: OsmCdirHandle) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  u: Usize = idx.to_usize
+  next_g = cdir_next_gen(d.shots[u].generation)
+  cdir_clear_shot(&d.shots[u], next_g)
+  if d.shot_count > 0
+    d.shot_count -= 1
+  end
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_shot_is_valid(dir: Ptr[OsmCdirDirector]?, handle: OsmCdirHandle) -> Bool
+  if dir == nil
+    return false
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  cdir_resolve_slot(d, handle) >= 0
+end
+
+@[nogc]
+def osm_cdir_shot_count(dir: Ptr[OsmCdirDirector]?) -> U32
+  if dir == nil
+    return 0
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  d.shot_count
+end
+
+@[nogc]
+def osm_cdir_set_shot_active(dir: Ptr[OsmCdirDirector]?, handle: OsmCdirHandle, active: U8) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  if active != 0
+    d.shots[idx.to_usize].active = 1
+  else
+    d.shots[idx.to_usize].active = 0
+  end
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_set_shot_priority(dir: Ptr[OsmCdirDirector]?, handle: OsmCdirHandle, priority: I32) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  d.shots[idx.to_usize].priority = priority
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_set_shot_mode(dir: Ptr[OsmCdirDirector]?, handle: OsmCdirHandle, mode: U32) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  if mode > cdir_mode_rail
+    return cdir_err_invalid_arg
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  d.shots[idx.to_usize].mode = mode
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_set_shot_pose(
+  dir: Ptr[OsmCdirDirector]?,
+  handle: OsmCdirHandle,
+  pos: OsmiumVec3,
+  rot: OsmiumQuat
+) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  u: Usize = idx.to_usize
+  d.shots[u].position = cdir_san_v3(pos, d.shots[u].position)
+  d.shots[u].orientation = cdir_san_quat(rot, d.shots[u].orientation)
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_set_shot_lens(
+  dir: Ptr[OsmCdirDirector]?,
+  handle: OsmCdirHandle,
+  fov_deg: F32,
+  near_z: F32,
+  far_z: F32
+) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  u: Usize = idx.to_usize
+  n = cdir_san_near(near_z)
+  f = cdir_san_far(far_z, n)
+  d.shots[u].fov_deg = cdir_clamp_fov(fov_deg)
+  d.shots[u].near_z = n
+  d.shots[u].far_z = f
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_set_shot_blend(
+  dir: Ptr[OsmCdirDirector]?,
+  handle: OsmCdirHandle,
+  duration_sec: F32,
+  easing: U32
+) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  if easing > cdir_easing_exp_damp
+    return cdir_err_invalid_arg
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  u: Usize = idx.to_usize
+  d.shots[u].blend_duration = osm_f32_max(cdir_san(duration_sec, 0.0.to_f32), 0.0.to_f32)
+  d.shots[u].easing = easing
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_get_shot_pose(
+  dir: Ptr[OsmCdirDirector]?,
+  handle: OsmCdirHandle,
+  out_pos: Ptr[OsmiumVec3]?,
+  out_rot: Ptr[OsmiumQuat]?
+) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  u: Usize = idx.to_usize
+  if out_pos != nil
+    op: Ptr[OsmiumVec3] = out_pos
+    op.* = d.shots[u].position
+  end
+  if out_rot != nil
+    orq: Ptr[OsmiumQuat] = out_rot
+    orq.* = d.shots[u].orientation
+  end
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_get_shot_fov(
+  dir: Ptr[OsmCdirDirector]?,
+  handle: OsmCdirHandle,
+  out_fov_deg: Ptr[F32]?
+) -> I32
+  if dir == nil or out_fov_deg == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  of: Ptr[F32] = out_fov_deg
+  of.* = d.shots[idx.to_usize].fov_deg
+  cdir_ok
+end
+
+# ---------------------------------------------------------------------------
+# Follow rig API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_cdir_set_follow(
+  dir: Ptr[OsmCdirDirector]?,
+  handle: OsmCdirHandle,
+  params: Ptr[OsmCdirFollowParams]?
+) -> I32
+  if dir == nil or params == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  p: Ptr[OsmCdirFollowParams] = params
+  u: Usize = idx.to_usize
+  z = OsmiumVec3.zero()
+  dz = cdir_san_v3(p.dead_zone_half, z)
+  d.shots[u].follow = OsmCdirFollowParams {
+    target_pos: cdir_san_v3(p.target_pos, z),
+    offset: cdir_san_v3(p.offset, z),
+    target_vel: cdir_san_v3(p.target_vel, z),
+    dead_zone_half: OsmiumVec3 {
+      x: osm_f32_max(dz.x, 0.0.to_f32),
+      y: osm_f32_max(dz.y, 0.0.to_f32),
+      z: osm_f32_max(dz.z, 0.0.to_f32)
+    },
+    look_ahead_factor: osm_f32_max(cdir_san(p.look_ahead_factor, 0.0.to_f32), 0.0.to_f32),
+    look_ahead_max: osm_f32_max(cdir_san(p.look_ahead_max, 0.0.to_f32), 0.0.to_f32),
+    damping_rate: osm_f32_max(cdir_san(p.damping_rate, 0.0.to_f32), 0.0.to_f32),
+    look_at_target: p.look_at_target,
+    pad0: StaticArray[U8, 3].zero()
+  }
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_update_follow_target(
+  dir: Ptr[OsmCdirDirector]?,
+  handle: OsmCdirHandle,
+  target_pos: OsmiumVec3,
+  target_vel: OsmiumVec3
+) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  u: Usize = idx.to_usize
+  d.shots[u].follow.target_pos = cdir_san_v3(target_pos, d.shots[u].follow.target_pos)
+  d.shots[u].follow.target_vel = cdir_san_v3(target_vel, OsmiumVec3.zero())
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_reset_follow_anchor(
+  dir: Ptr[OsmCdirDirector]?,
+  handle: OsmCdirHandle,
+  anchor: OsmiumVec3
+) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  u: Usize = idx.to_usize
+  a = cdir_san_v3(anchor, d.shots[u].follow.target_pos)
+  d.shots[u].follow_anchor = a
+  d.shots[u].follow_initialized = 1
+  d.shots[u].position = cdir_v3_add(a, d.shots[u].follow.offset)
+  cdir_ok
+end
+
+# ---------------------------------------------------------------------------
+# Lock-on API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_cdir_set_lock_on(
+  dir: Ptr[OsmCdirDirector]?,
+  handle: OsmCdirHandle,
+  params: Ptr[OsmCdirLockOnParams]?
+) -> I32
+  if dir == nil or params == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  p: Ptr[OsmCdirLockOnParams] = params
+  u: Usize = idx.to_usize
+  up_def = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  d.shots[u].lock_on = OsmCdirLockOnParams {
+    focus_point: cdir_san_v3(p.focus_point, OsmiumVec3.zero()),
+    up_hint: osm_vec3_normalize(cdir_san_v3(p.up_hint, up_def), up_def),
+    vertical_bias: cdir_san(p.vertical_bias, 0.0.to_f32),
+    damping_rate: osm_f32_max(cdir_san(p.damping_rate, 0.0.to_f32), 0.0.to_f32)
+  }
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_update_lock_on_focus(
+  dir: Ptr[OsmCdirDirector]?,
+  handle: OsmCdirHandle,
+  focus_point: OsmiumVec3
+) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  u: Usize = idx.to_usize
+  d.shots[u].lock_on.focus_point = cdir_san_v3(focus_point, d.shots[u].lock_on.focus_point)
+  cdir_ok
+end
+
+# ---------------------------------------------------------------------------
+# Rail API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_cdir_set_rail(
+  dir: Ptr[OsmCdirDirector]?,
+  handle: OsmCdirHandle,
+  params: Ptr[OsmCdirRailParams]?
+) -> I32
+  if dir == nil or params == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  p: Ptr[OsmCdirRailParams] = params
+  count = p.knot_count
+  if count > cdir_max_rail_knots
+    count = cdir_max_rail_knots
+  end
+  u: Usize = idx.to_usize
+  up_def = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  d.shots[u].rail.up_hint = osm_vec3_normalize(cdir_san_v3(p.up_hint, up_def), up_def)
+  d.shots[u].rail.knot_count = count
+  if p.loop_mode == cdir_rail_loop
+    d.shots[u].rail.loop_mode = cdir_rail_loop
+    d.shots[u].rail.t = cdir_wrap01(p.t)
+  else
+    d.shots[u].rail.loop_mode = cdir_rail_clamp
+    d.shots[u].rail.t = osm_f32_clamp(cdir_san(p.t, 0.0.to_f32), 0.0.to_f32, 1.0.to_f32)
+  end
+  d.shots[u].rail.speed = cdir_san(p.speed, 0.0.to_f32)
+  auto_adv: U8 = 0
+  if p.auto_advance != 0 auto_adv = 1 end
+  use_cr: U8 = 0
+  if p.use_catmull_rom != 0 use_cr = 1 end
+  d.shots[u].rail.auto_advance = auto_adv
+  d.shots[u].rail.use_catmull_rom = use_cr
+  d.shots[u].rail.pad0 = 0
+  k: Usize = 0
+  while k < count.to_usize
+    src = p.knots[k]
+    hl: U8 = 0
+    if src.has_look_target != 0 hl = 1 end
+    d.shots[u].rail.knots[k] = OsmCdirRailKnot {
+      position: cdir_san_v3(src.position, OsmiumVec3.zero()),
+      look_target: cdir_san_v3(src.look_target, OsmiumVec3.zero()),
+      has_look_target: hl,
+      pad0: StaticArray[U8, 3].zero()
+    }
+    k += 1
+  end
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_rail_clear_knots(dir: Ptr[OsmCdirDirector]?, handle: OsmCdirHandle) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  u: Usize = idx.to_usize
+  d.shots[u].rail.knot_count = 0
+  d.shots[u].rail.t = 0.0.to_f32
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_rail_add_knot(
+  dir: Ptr[OsmCdirDirector]?,
+  handle: OsmCdirHandle,
+  pos: OsmiumVec3,
+  look_target: OsmiumVec3,
+  has_look_target: U8
+) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  u: Usize = idx.to_usize
+  c = d.shots[u].rail.knot_count
+  if c >= cdir_max_rail_knots
+    return cdir_err_rail_full
+  end
+  hl: U8 = 0
+  if has_look_target != 0 hl = 1 end
+  d.shots[u].rail.knots[c.to_usize] = OsmCdirRailKnot {
+    position: cdir_san_v3(pos, OsmiumVec3.zero()),
+    look_target: cdir_san_v3(look_target, OsmiumVec3.zero()),
+    has_look_target: hl,
+    pad0: StaticArray[U8, 3].zero()
+  }
+  d.shots[u].rail.knot_count = c + 1
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_rail_set_progress(dir: Ptr[OsmCdirDirector]?, handle: OsmCdirHandle, t: F32) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  u: Usize = idx.to_usize
+  if d.shots[u].rail.loop_mode == cdir_rail_loop
+    d.shots[u].rail.t = cdir_wrap01(t)
+  else
+    d.shots[u].rail.t = osm_f32_clamp(cdir_san(t, 0.0.to_f32), 0.0.to_f32, 1.0.to_f32)
+  end
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_rail_get_progress(
+  dir: Ptr[OsmCdirDirector]?,
+  handle: OsmCdirHandle,
+  out_t: Ptr[F32]?
+) -> I32
+  if dir == nil or out_t == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  ot: Ptr[F32] = out_t
+  ot.* = d.shots[idx.to_usize].rail.t
+  cdir_ok
+end
+
+# Samples a dolly rail at normalized progress t using uniform linear or Catmull-Rom interpolation.
+@[nogc]
+def osm_cdir_rail_sample(
+  rail: Ptr[OsmCdirRailParams]?,
+  t_in: F32,
+  out_pos: Ptr[OsmiumVec3]?,
+  out_look: Ptr[OsmiumVec3]?,
+  out_has_look: Ptr[U8]?
+) -> I32
+  if rail == nil
+    return cdir_err_null
+  end
+  r: Ptr[OsmCdirRailParams] = rail
+  n = r.knot_count
+  if n == 0
+    return cdir_err_invalid_arg
+  end
+  if n > cdir_max_rail_knots
+    n = cdir_max_rail_knots
+  end
+  if n == 1
+    if out_pos != nil
+      op: Ptr[OsmiumVec3] = out_pos
+      op.* = r.knots[0].position
+    end
+    if out_look != nil
+      ol: Ptr[OsmiumVec3] = out_look
+      ol.* = r.knots[0].look_target
+    end
+    if out_has_look != nil
+      oh: Ptr[U8] = out_has_look
+      oh.* = r.knots[0].has_look_target
+    end
+    return cdir_ok
+  end
+
+  i0: Usize = 0
+  i1: Usize = 0
+  i2: Usize = 0
+  i3: Usize = 0
+  u: F32 = 0.0.to_f32
+  if r.loop_mode == cdir_rail_loop
+    tt = cdir_wrap01(t_in)
+    scaled = tt * n.to_f32
+    seg_f = osm_floorf(scaled)
+    seg = seg_f.to_u32
+    if seg >= n
+      seg = n - 1
+    end
+    u = scaled - seg_f
+    i1 = seg.to_usize
+    i0 = ((seg + n - 1) % n).to_usize
+    i2 = ((seg + 1) % n).to_usize
+    i3 = ((seg + 2) % n).to_usize
+  else
+    tt = osm_f32_clamp(cdir_san(t_in, 0.0.to_f32), 0.0.to_f32, 1.0.to_f32)
+    segs = n - 1
+    scaled = tt * segs.to_f32
+    seg_f = osm_floorf(scaled)
+    seg = seg_f.to_u32
+    if seg >= segs
+      seg = segs - 1
+      u = 1.0.to_f32
+    else
+      u = scaled - seg_f
+    end
+    i1 = seg.to_usize
+    i2 = (seg + 1).to_usize
+    if seg > 0
+      i0 = (seg - 1).to_usize
+    else
+      i0 = 0
+    end
+    if seg + 2 < n
+      i3 = (seg + 2).to_usize
+    else
+      i3 = (n - 1).to_usize
+    end
+  end
+
+  pos = OsmiumVec3.zero()
+  if r.use_catmull_rom != 0
+    pos = cdir_catmull_rom_v3(
+      r.knots[i0].position,
+      r.knots[i1].position,
+      r.knots[i2].position,
+      r.knots[i3].position,
+      u
+    )
+  else
+    pos = cdir_v3_lerp(r.knots[i1].position, r.knots[i2].position, u)
+  end
+
+  has_look: U8 = 0
+  look = OsmiumVec3.zero()
+  h0 = r.knots[i0].has_look_target != 0
+  h1 = r.knots[i1].has_look_target != 0
+  h2 = r.knots[i2].has_look_target != 0
+  h3 = r.knots[i3].has_look_target != 0
+  if h1 and h2
+    has_look = 1
+    if r.use_catmull_rom != 0 and h0 and h3
+      look = cdir_catmull_rom_v3(
+        r.knots[i0].look_target,
+        r.knots[i1].look_target,
+        r.knots[i2].look_target,
+        r.knots[i3].look_target,
+        u
+      )
+    else
+      look = cdir_v3_lerp(r.knots[i1].look_target, r.knots[i2].look_target, u)
+    end
+  elsif h1
+    has_look = 1
+    look = r.knots[i1].look_target
+  elsif h2
+    has_look = 1
+    look = r.knots[i2].look_target
+  end
+
+  if out_pos != nil
+    op: Ptr[OsmiumVec3] = out_pos
+    op.* = cdir_san_v3(pos, r.knots[i1].position)
+  end
+  if out_look != nil
+    ol: Ptr[OsmiumVec3] = out_look
+    ol.* = cdir_san_v3(look, OsmiumVec3.zero())
+  end
+  if out_has_look != nil
+    oh: Ptr[U8] = out_has_look
+    oh.* = has_look
+  end
+  cdir_ok
+end
+
+# ---------------------------------------------------------------------------
+# Internal per-shot stepping
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def cdir_step_follow(shot: Ptr[OsmCdirShot], dt: F32) -> Void
+  f = shot.follow
+  lead = cdir_clamp_len(cdir_v3_scale(f.target_vel, f.look_ahead_factor), f.look_ahead_max)
+  goal_focus = cdir_v3_add(f.target_pos, lead)
+
+  if shot.follow_initialized == 0
+    shot.follow_anchor = f.target_pos
+    shot.follow_initialized = 1
+  end
+
+  cur = shot.follow_anchor
+  shift = OsmiumVec3.zero()
+
+  dx = goal_focus.x - cur.x
+  if dx > f.dead_zone_half.x
+    shift.x = dx - f.dead_zone_half.x
+  elsif dx < -f.dead_zone_half.x
+    shift.x = dx + f.dead_zone_half.x
+  end
+
+  dy = goal_focus.y - cur.y
+  if dy > f.dead_zone_half.y
+    shift.y = dy - f.dead_zone_half.y
+  elsif dy < -f.dead_zone_half.y
+    shift.y = dy + f.dead_zone_half.y
+  end
+
+  dz = goal_focus.z - cur.z
+  if dz > f.dead_zone_half.z
+    shift.z = dz - f.dead_zone_half.z
+  elsif dz < -f.dead_zone_half.z
+    shift.z = dz + f.dead_zone_half.z
+  end
+
+  desired_anchor = cdir_v3_add(cur, shift)
+  alpha = cdir_damp_alpha(f.damping_rate, dt)
+  next_anchor = cdir_v3_lerp(cur, desired_anchor, alpha)
+  shot.follow_anchor = cdir_san_v3(next_anchor, cur)
+  shot.position = cdir_san_v3(cdir_v3_add(shot.follow_anchor, f.offset), shot.position)
+
+  if f.look_at_target != 0
+    up_def = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+    shot.orientation = osm_cdir_quat_look_at(shot.position, shot.follow_anchor, up_def, shot.orientation)
+  end
+end
+
+@[nogc]
+priv def cdir_step_lock_on(shot: Ptr[OsmCdirShot], dt: F32) -> Void
+  lo = shot.lock_on
+  focus = OsmiumVec3 {
+    x: lo.focus_point.x,
+    y: lo.focus_point.y + lo.vertical_bias,
+    z: lo.focus_point.z
+  }
+  desired_q = osm_cdir_quat_look_at(shot.position, focus, lo.up_hint, shot.orientation)
+  alpha = cdir_damp_alpha(lo.damping_rate, dt)
+  if alpha >= 1.0.to_f32
+    shot.orientation = desired_q
+  elsif alpha > 0.0.to_f32
+    shot.orientation = osm_quat_normalize(osm_quat_slerp(shot.orientation, desired_q, alpha))
+  end
+end
+
+@[nogc]
+priv def cdir_step_rail(shot: Ptr[OsmCdirShot], dt: F32) -> Void
+  if shot.rail.auto_advance != 0 and dt > 0.0.to_f32
+    next_t = shot.rail.t + shot.rail.speed * dt
+    if shot.rail.loop_mode == cdir_rail_loop
+      shot.rail.t = cdir_wrap01(next_t)
+    else
+      shot.rail.t = osm_f32_clamp(cdir_san(next_t, shot.rail.t), 0.0.to_f32, 1.0.to_f32)
+    end
+  end
+  if shot.rail.knot_count == 0
+    return
+  end
+  pos = shot.position
+  look = OsmiumVec3.zero()
+  has_look: U8 = 0
+  rc = osm_cdir_rail_sample(&shot.rail, shot.rail.t, &pos, &look, &has_look)
+  if rc == cdir_ok
+    shot.position = cdir_san_v3(pos, shot.position)
+    if has_look != 0
+      shot.orientation = osm_cdir_quat_look_at(shot.position, look, shot.rail.up_hint, shot.orientation)
+    end
+  end
+end
+
+@[nogc]
+priv def cdir_pose_from_shot(shot: Ptr[OsmCdirShot], handle: OsmCdirHandle, blend_w: F32) -> OsmCdirPose
+  OsmCdirPose {
+    position: shot.position,
+    orientation: cdir_san_quat(shot.orientation, cdir_quat_identity()),
+    fov_deg: cdir_clamp_fov(shot.fov_deg),
+    near_z: cdir_san_near(shot.near_z),
+    far_z: cdir_san_far(shot.far_z, cdir_san_near(shot.near_z)),
+    active_shot: handle,
+    blending_weight: osm_f32_clamp(cdir_san(blend_w, 1.0.to_f32), 0.0.to_f32, 1.0.to_f32),
+    pad0: 0.0.to_f32
+  }
+end
+
+@[nogc]
+priv def cdir_select_top_shot(dir: Ptr[OsmCdirDirector]) -> I32
+  best_idx: I32 = -1
+  best_prio: I32 = 0
+  i: Usize = 0
+  while i < cdir_max_shots.to_usize
+    if dir.shots[i].occupied != 0 and dir.shots[i].active != 0
+      prio = dir.shots[i].priority
+      if best_idx < 0 or prio > best_prio
+        best_idx = i.to_i32
+        best_prio = prio
+      end
+    end
+    i += 1
+  end
+  best_idx
+end
+
+# ---------------------------------------------------------------------------
+# Trauma shake mixer
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def cdir_shake_channel(t: F32, base_freq: F32, seed: U32, ch: U32) -> F32
+  freq_mults: StaticArray[F32, 6] = [
+    1.0.to_f32, 1.17.to_f32, 0.89.to_f32,
+    1.09.to_f32, 0.93.to_f32, 1.27.to_f32
+  ]
+  phase_seed = ((seed ^ (ch * 2654435761)) % 1024).to_f32 * 0.0173.to_f32
+  ch_phase = (ch.to_f32 + 1.0.to_f32) * 1.9183.to_f32
+  p = phase_seed + ch_phase + t * base_freq * freq_mults[ch.to_usize]
+  s1 = osm_sinf(p) * 0.55.to_f32
+  s2 = osm_sinf(p * 1.73205.to_f32 + 1.31.to_f32) * 0.30.to_f32
+  s3 = osm_sinf(p * 2.61803.to_f32 + 2.77.to_f32) * 0.15.to_f32
+  osm_f32_clamp(s1 + s2 + s3, -1.0.to_f32, 1.0.to_f32)
+end
+
+@[nogc]
+def osm_cdir_shake_configure(
+  dir: Ptr[OsmCdirDirector]?,
+  max_offset: OsmiumVec3,
+  max_angle_rad: OsmiumVec3,
+  decay_rate: F32,
+  base_freq: F32,
+  seed: U32
+) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  z = OsmiumVec3.zero()
+  mo = cdir_san_v3(max_offset, z)
+  ma = cdir_san_v3(max_angle_rad, z)
+  d.shake.max_offset = OsmiumVec3 {
+    x: osm_f32_max(mo.x, 0.0.to_f32),
+    y: osm_f32_max(mo.y, 0.0.to_f32),
+    z: osm_f32_max(mo.z, 0.0.to_f32)
+  }
+  d.shake.max_angle_rad = OsmiumVec3 {
+    x: osm_f32_max(ma.x, 0.0.to_f32),
+    y: osm_f32_max(ma.y, 0.0.to_f32),
+    z: osm_f32_max(ma.z, 0.0.to_f32)
+  }
+  d.shake.decay_rate = osm_f32_max(cdir_san(decay_rate, 0.0.to_f32), 0.0.to_f32)
+  d.shake.base_freq = osm_f32_max(cdir_san(base_freq, 0.0.to_f32), 0.0.to_f32)
+  d.shake.seed = seed
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_add_trauma(dir: Ptr[OsmCdirDirector]?, amount: F32) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  add = osm_f32_max(cdir_san(amount, 0.0.to_f32), 0.0.to_f32)
+  d.shake.trauma = osm_f32_clamp(d.shake.trauma + add, 0.0.to_f32, 1.0.to_f32)
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_get_trauma(dir: Ptr[OsmCdirDirector]?) -> F32
+  if dir == nil
+    return 0.0.to_f32
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  d.shake.trauma
+end
+
+@[nogc]
+def osm_cdir_reset_shake(dir: Ptr[OsmCdirDirector]?) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  d.shake.trauma = 0.0.to_f32
+  d.shake.time = 0.0.to_f32
+  d.shake.last_offset = OsmiumVec3.zero()
+  d.shake.last_angles = OsmiumVec3.zero()
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_get_last_shake(
+  dir: Ptr[OsmCdirDirector]?,
+  out_offset: Ptr[OsmiumVec3]?,
+  out_angles: Ptr[OsmiumVec3]?
+) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  if out_offset != nil
+    oo: Ptr[OsmiumVec3] = out_offset
+    oo.* = d.shake.last_offset
+  end
+  if out_angles != nil
+    oa: Ptr[OsmiumVec3] = out_angles
+    oa.* = d.shake.last_angles
+  end
+  cdir_ok
+end
+
+@[nogc]
+priv def cdir_apply_shake(dir: Ptr[OsmCdirDirector], dt: F32) -> Void
+  if dt > 0.0.to_f32
+    dir.shake.time = dir.shake.time + dt
+    if dir.shake.time > 10000.0.to_f32
+      dir.shake.time = dir.shake.time - 10000.0.to_f32
+    end
+    dir.shake.trauma = osm_f32_clamp(dir.shake.trauma - dir.shake.decay_rate * dt, 0.0.to_f32, 1.0.to_f32)
+  end
+
+  base = dir.unshaken_pose
+  trauma = osm_f32_clamp(cdir_san(dir.shake.trauma, 0.0.to_f32), 0.0.to_f32, 1.0.to_f32)
+  if trauma <= 0.0.to_f32
+    dir.shake.last_offset = OsmiumVec3.zero()
+    dir.shake.last_angles = OsmiumVec3.zero()
+    dir.output_pose = base
+    return
+  end
+
+  intensity = trauma * trauma
+  t = dir.shake.time
+  freq = dir.shake.base_freq
+  seed = dir.shake.seed
+
+  ox = cdir_shake_channel(t, freq, seed, 0) * dir.shake.max_offset.x * intensity
+  oy = cdir_shake_channel(t, freq, seed, 1) * dir.shake.max_offset.y * intensity
+  oz = cdir_shake_channel(t, freq, seed, 2) * dir.shake.max_offset.z * intensity
+  local_off = OsmiumVec3 { x: ox, y: oy, z: oz }
+
+  pitch = cdir_shake_channel(t, freq, seed, 3) * dir.shake.max_angle_rad.x * intensity
+  yaw = cdir_shake_channel(t, freq, seed, 4) * dir.shake.max_angle_rad.y * intensity
+  roll = cdir_shake_channel(t, freq, seed, 5) * dir.shake.max_angle_rad.z * intensity
+  angles = OsmiumVec3 { x: pitch, y: yaw, z: roll }
+
+  dir.shake.last_offset = local_off
+  dir.shake.last_angles = angles
+
+  base_q = cdir_san_quat(base.orientation, cdir_quat_identity())
+  q_shake = cdir_quat_identity()
+  osmium_h_quat_from_euler(pitch, yaw, roll, &q_shake)
+  world_off = osm_quat_rotate_vec3(base_q, local_off)
+
+  dir.output_pose = OsmCdirPose {
+    position: cdir_v3_add(base.position, world_off),
+    orientation: cdir_san_quat(osm_quat_mul(base_q, q_shake), base_q),
+    fov_deg: base.fov_deg,
+    near_z: base.near_z,
+    far_z: base.far_z,
+    active_shot: base.active_shot,
+    blending_weight: base.blending_weight,
+    pad0: 0.0.to_f32
+  }
+end
+
+# ---------------------------------------------------------------------------
+# Cut commands and per-frame update
+# ---------------------------------------------------------------------------
+
+# Immediately cancels any in-progress blend and snaps to the highest-priority active shot.
+@[nogc]
+def osm_cdir_cut_to_top(dir: Ptr[OsmCdirDirector]?) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  top_idx = cdir_select_top_shot(d)
+  if top_idx < 0
+    return cdir_err_invalid_handle
+  end
+  u: Usize = top_idx.to_usize
+  h = OsmCdirHandle { slot: top_idx.to_u32, generation: d.shots[u].generation }
+  d.active_handle = h
+  d.blend_active = 0
+  d.blend_elapsed = 0.0.to_f32
+  d.blend_duration = 0.0.to_f32
+  pose = cdir_pose_from_shot(&d.shots[u], h, 1.0.to_f32)
+  d.blend_from = pose
+  d.unshaken_pose = pose
+  d.has_pose = 1
+  cdir_apply_shake(d, 0.0.to_f32)
+  cdir_ok
+end
+
+# Activates the given shot and immediately snaps the director pose to it with no blend.
+@[nogc]
+def osm_cdir_cut_to_shot(dir: Ptr[OsmCdirDirector]?, handle: OsmCdirHandle) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  idx = cdir_resolve_slot(d, handle)
+  if idx < 0
+    return cdir_err_invalid_handle
+  end
+  u: Usize = idx.to_usize
+  d.shots[u].active = 1
+  d.active_handle = handle
+  d.blend_active = 0
+  d.blend_elapsed = 0.0.to_f32
+  d.blend_duration = 0.0.to_f32
+  pose = cdir_pose_from_shot(&d.shots[u], handle, 1.0.to_f32)
+  d.blend_from = pose
+  d.unshaken_pose = pose
+  d.has_pose = 1
+  cdir_apply_shake(d, 0.0.to_f32)
+  cdir_ok
+end
+
+# Steps active shots, resolves priority, blends transitions, mixes trauma shake,
+# and writes the final pose to out_pose when non-nil.
+@[nogc]
+def osm_cdir_update(
+  dir: Ptr[OsmCdirDirector]?,
+  dt_in: F32,
+  out_pose: Ptr[OsmCdirPose]?
+) -> I32
+  if dir == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  dt = osm_f32_max(cdir_san(dt_in, 0.0.to_f32), 0.0.to_f32)
+
+  # Step every active shot rig so warm targets stay coherent across cuts and blends.
+  i: Usize = 0
+  while i < cdir_max_shots.to_usize
+    if d.shots[i].occupied != 0 and d.shots[i].active != 0
+      mode = d.shots[i].mode
+      if mode == cdir_mode_follow
+        cdir_step_follow(&d.shots[i], dt)
+      elsif mode == cdir_mode_lock_on
+        cdir_step_lock_on(&d.shots[i], dt)
+      elsif mode == cdir_mode_rail
+        cdir_step_rail(&d.shots[i], dt)
+      end
+    end
+    i += 1
+  end
+
+  top_idx = cdir_select_top_shot(d)
+  if top_idx < 0
+    d.active_handle = osm_cdir_invalid_handle()
+    d.blend_active = 0
+    d.blend_elapsed = 0.0.to_f32
+    d.blend_duration = 0.0.to_f32
+    d.unshaken_pose.active_shot = osm_cdir_invalid_handle()
+    d.unshaken_pose.blending_weight = 0.0.to_f32
+    cdir_apply_shake(d, dt)
+    if out_pose != nil
+      op: Ptr[OsmCdirPose] = out_pose
+      op.* = d.output_pose
+    end
+    return cdir_ok
+  end
+
+  tu: Usize = top_idx.to_usize
+  top_handle = OsmCdirHandle { slot: top_idx.to_u32, generation: d.shots[tu].generation }
+
+  if !cdir_handles_eq(top_handle, d.active_handle)
+    dur = osm_f32_max(cdir_san(d.shots[tu].blend_duration, 0.0.to_f32), 0.0.to_f32)
+    d.active_handle = top_handle
+    if d.has_pose == 0 or dur <= 0.0.to_f32
+      d.blend_active = 0
+      d.blend_elapsed = 0.0.to_f32
+      d.blend_duration = 0.0.to_f32
+      snap = cdir_pose_from_shot(&d.shots[tu], top_handle, 1.0.to_f32)
+      d.blend_from = snap
+      d.unshaken_pose = snap
+      d.has_pose = 1
+    else
+      d.blend_from = d.unshaken_pose
+      d.blend_elapsed = 0.0.to_f32
+      d.blend_duration = dur
+      d.blend_easing = d.shots[tu].easing
+      d.blend_active = 1
+    end
+  end
+
+  target_pose = cdir_pose_from_shot(&d.shots[tu], top_handle, 1.0.to_f32)
+  if d.blend_active != 0
+    d.blend_elapsed = d.blend_elapsed + dt
+    raw_t = osm_f32_clamp(d.blend_elapsed / d.blend_duration, 0.0.to_f32, 1.0.to_f32)
+    w = osm_cdir_eval_easing(d.blend_easing, raw_t)
+    from_p = d.blend_from
+    near_b = cdir_san_near(from_p.near_z + (target_pose.near_z - from_p.near_z) * w)
+    far_b = cdir_san_far(from_p.far_z + (target_pose.far_z - from_p.far_z) * w, near_b)
+    d.unshaken_pose = OsmCdirPose {
+      position: cdir_v3_lerp(from_p.position, target_pose.position, w),
+      orientation: osm_quat_normalize(osm_quat_slerp(from_p.orientation, target_pose.orientation, w)),
+      fov_deg: cdir_clamp_fov(from_p.fov_deg + (target_pose.fov_deg - from_p.fov_deg) * w),
+      near_z: near_b,
+      far_z: far_b,
+      active_shot: top_handle,
+      blending_weight: w,
+      pad0: 0.0.to_f32
+    }
+    if raw_t >= 1.0.to_f32
+      d.blend_active = 0
+      d.unshaken_pose = target_pose
+    end
+  else
+    d.unshaken_pose = target_pose
+  end
+  d.has_pose = 1
+
+  cdir_apply_shake(d, dt)
+  if out_pose != nil
+    op: Ptr[OsmCdirPose] = out_pose
+    op.* = d.output_pose
+  end
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_get_pose(dir: Ptr[OsmCdirDirector]?, out_pose: Ptr[OsmCdirPose]?) -> I32
+  if dir == nil or out_pose == nil
+    return cdir_err_null
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  op: Ptr[OsmCdirPose] = out_pose
+  op.* = d.output_pose
+  cdir_ok
+end
+
+@[nogc]
+def osm_cdir_get_active_shot(dir: Ptr[OsmCdirDirector]?) -> OsmCdirHandle
+  if dir == nil
+    return osm_cdir_invalid_handle()
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  d.active_handle
+end
+
+@[nogc]
+def osm_cdir_is_blending(dir: Ptr[OsmCdirDirector]?) -> Bool
+  if dir == nil
+    return false
+  end
+  d: Ptr[OsmCdirDirector] = dir
+  d.blend_active != 0
+end

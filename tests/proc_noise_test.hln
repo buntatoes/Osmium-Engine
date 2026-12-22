@@ -1,0 +1,767 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit and numerical tests for native/h_engine/proc_noise.hln (Noise Fields).
+
+import "std/test" as t
+import "proc_noise" as pn
+
+extern "C" def test_pn_sqrtf(x: F32) -> F32 = "sqrtf"
+
+def is_finite_f32(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32
+    return -x
+  end
+  x
+end
+
+def make_nan() -> F32
+  z: F32 = 0.0.to_f32
+  z / z
+end
+
+def make_pos_inf() -> F32
+  one: F32 = 1.0.to_f32
+  z: F32 = 0.0.to_f32
+  one / z
+end
+
+def make_neg_inf() -> F32
+  one: F32 = -1.0.to_f32
+  z: F32 = 0.0.to_f32
+  one / z
+end
+
+def test_struct_layouts_and_constants() -> Void
+  t.assert(sizeof[pn.OsmNoiseVec3]() == 12, "OsmNoiseVec3 size is 12 bytes")
+  t.assert(sizeof[pn.OsmNoiseRng]() == 8, "OsmNoiseRng size is 8 bytes")
+  t.assert(sizeof[pn.OsmNoiseParams]() == 32, "OsmNoiseParams size is 32 bytes")
+  t.assert(sizeof[pn.OsmNoiseCell2D]() == 16, "OsmNoiseCell2D size is 16 bytes")
+  t.assert(sizeof[pn.OsmNoiseErosionParams]() == 40, "OsmNoiseErosionParams size is 40 bytes")
+  t.assert_eq_i64(pn.osm_noise_err_ok().to_i64, 0, "ok error code is 0")
+  t.assert(pn.osm_noise_err_null() < 0, "null error code negative")
+  t.assert(pn.osm_noise_err_invalid_dim() < 0, "invalid_dim error code negative")
+  t.assert(pn.osm_noise_err_invalid_param() < 0, "invalid_param error code negative")
+  t.assert(pn.osm_noise_err_overflow() < 0, "overflow error code negative")
+  t.assert_eq_i64(pn.osm_noise_min_octaves().to_i64, 1, "min octaves is 1")
+  t.assert_eq_i64(pn.osm_noise_max_octaves().to_i64, 12, "max octaves is 12")
+  t.assert_eq_i64(pn.osm_noise_max_grid_dim().to_i64, 4096, "max grid dim is 4096")
+end
+
+def test_rng_determinism_and_seed_divergence() -> Void
+  r1 = pn.osm_noise_rng_from_seed(123456789)
+  r2 = pn.OsmNoiseRng { state: 0 }
+  t.assert_eq_i64(pn.osm_noise_rng_init(&r2, 123456789).to_i64, 0, "rng init ok")
+  r3 = pn.osm_noise_rng_from_seed(123456790)
+
+  diff_count: I32 = 0
+  i: I32 = 0
+  while i < 64
+    a = pn.osm_noise_rng_next_u64(&r1)
+    b = pn.osm_noise_rng_next_u64(&r2)
+    c = pn.osm_noise_rng_next_u64(&r3)
+    t.assert(a == b, "identical seeds yield identical u64 sequence")
+    if a != c
+      diff_count += 1
+    end
+    i += 1
+  end
+  t.assert(diff_count == 64, "neighboring seeds diverge immediately")
+
+  # Verify u32 stream matches deterministic replay.
+  u1 = pn.osm_noise_rng_from_seed(42)
+  u2 = pn.osm_noise_rng_from_seed(42)
+  j: I32 = 0
+  while j < 32
+    t.assert(pn.osm_noise_rng_next_u32(&u1) == pn.osm_noise_rng_next_u32(&u2), "u32 deterministic")
+    j += 1
+  end
+end
+
+def test_rng_distribution_and_range() -> Void
+  rng = pn.osm_noise_rng_from_seed(0xC0FFEE42)
+  buckets: StaticArray[I32, 4] = [0, 0, 0, 0]
+  sum: F32 = 0.0.to_f32
+  n: I32 = 2000
+  i: I32 = 0
+  while i < n
+    v = pn.osm_noise_rng_next_f32_01(&rng)
+    t.assert(is_finite_f32(v), "f32_01 finite")
+    t.assert(v >= 0.0.to_f32 and v < 1.0.to_f32, "f32_01 in [0, 1)")
+    sum = sum + v
+    b = (v * 4.0.to_f32).to_i32
+    if b >= 0 and b < 4
+      buckets[b.to_usize] = buckets[b.to_usize] + 1
+    end
+    i += 1
+  end
+  mean = sum / n.to_f32
+  t.assert(mean > 0.45.to_f32 and mean < 0.55.to_f32, "mean near 0.5")
+  bi: Usize = 0
+  while bi < 4
+    t.assert(buckets[bi] > 350 and buckets[bi] < 650, "quartile buckets reasonably uniform")
+    bi += 1
+  end
+
+  # Range helper checks.
+  lo: F32 = -7.5.to_f32
+  hi: F32 = 12.25.to_f32
+  k: I32 = 0
+  while k < 256
+    rv = pn.osm_noise_rng_next_f32_range(&rng, lo, hi)
+    t.assert(is_finite_f32(rv), "range value finite")
+    t.assert(rv >= lo and rv <= hi, "range value within [lo, hi]")
+    k += 1
+  end
+end
+
+def test_rng_null_and_invalid_ranges() -> Void
+  t.assert_eq_i64(pn.osm_noise_rng_init(nil, 7).to_i64, pn.osm_noise_err_null().to_i64, "rng init nil")
+  t.assert(pn.osm_noise_rng_next_u64(nil) == 0, "next_u64 nil returns 0")
+  t.assert(pn.osm_noise_rng_next_u32(nil) == 0, "next_u32 nil returns 0")
+  t.assert(pn.osm_noise_rng_next_f32_01(nil) == 0.0.to_f32, "next_f32_01 nil returns 0")
+  t.assert(pn.osm_noise_rng_next_f32_range(nil, 3.0.to_f32, 9.0.to_f32) == 3.0.to_f32, "range nil returns min")
+
+  rng = pn.osm_noise_rng_from_seed(99)
+  t.assert(pn.osm_noise_rng_next_f32_range(&rng, 5.0.to_f32, 2.0.to_f32) == 5.0.to_f32, "reversed range returns min")
+  t.assert(pn.osm_noise_rng_next_f32_range(&rng, 4.0.to_f32, 4.0.to_f32) == 4.0.to_f32, "equal range returns min")
+  nan = make_nan()
+  r_nan = pn.osm_noise_rng_next_f32_range(&rng, nan, 10.0.to_f32)
+  t.assert(is_finite_f32(r_nan) and r_nan >= 0.0.to_f32 and r_nan <= 10.0.to_f32, "nan min sanitized")
+  r_nan2 = pn.osm_noise_rng_next_f32_range(&rng, 2.0.to_f32, nan)
+  t.assert(r_nan2 == 2.0.to_f32, "nan max falls back to lo")
+end
+
+def test_lattice_hash_2d_3d_properties() -> Void
+  t.assert(pn.osm_noise_hash_2d(3, -5, 17) == pn.osm_noise_hash_2d(3, -5, 17), "hash_2d deterministic")
+  t.assert(pn.osm_noise_hash_2d(3, -5, 17) != pn.osm_noise_hash_2d(3, -5, 18), "hash_2d seed sensitive")
+  t.assert(pn.osm_noise_hash_2d(3, -5, 17) != pn.osm_noise_hash_2d(-5, 3, 17), "hash_2d order sensitive")
+  t.assert(pn.osm_noise_hash_3d(1, 2, -3, 99) == pn.osm_noise_hash_3d(1, 2, -3, 99), "hash_3d deterministic")
+  t.assert(pn.osm_noise_hash_3d(1, 2, -3, 99) != pn.osm_noise_hash_3d(1, -3, 2, 99), "hash_3d order sensitive")
+  t.assert(pn.osm_noise_hash_2d_u32(7, 8, 5) == (pn.osm_noise_hash_2d(7, 8, 5) >> 32).to_u32, "hash_2d_u32 high bits")
+  t.assert(pn.osm_noise_hash_3d_u32(7, 8, 9, 5) == (pn.osm_noise_hash_3d(7, 8, 9, 5) >> 32).to_u32, "hash_3d_u32 high bits")
+
+  i: I32 = -10
+  while i < 10
+    f2 = pn.osm_noise_hash_2d_f32_01(i, i * 2 - 3, 777)
+    f3 = pn.osm_noise_hash_3d_f32_01(i, -i, i + 4, 777)
+    t.assert(is_finite_f32(f2) and f2 >= 0.0.to_f32 and f2 < 1.0.to_f32, "hash_2d_f32_01 bounds")
+    t.assert(is_finite_f32(f3) and f3 >= 0.0.to_f32 and f3 < 1.0.to_f32, "hash_3d_f32_01 bounds")
+    i += 1
+  end
+end
+
+def test_value_2d_bounds_and_continuity() -> Void
+  seed: U64 = 1001
+  min_v: F32 = 1.0.to_f32
+  max_v: F32 = 0.0.to_f32
+  y: I32 = -12
+  while y < 12
+    x: I32 = -12
+    while x < 12
+      px = x.to_f32 * 0.37.to_f32
+      py = y.to_f32 * 0.41.to_f32
+      v = pn.osm_noise_value_2d(px, py, seed)
+      t.assert(is_finite_f32(v), "value_2d finite")
+      t.assert(v >= 0.0.to_f32 and v <= 1.0.to_f32, "value_2d in [0, 1]")
+      if v < min_v min_v = v end
+      if v > max_v max_v = v end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert(max_v - min_v > 0.5.to_f32, "value_2d spans significant range")
+
+  # Continuity across lattice boundaries.
+  eps: F32 = 0.001.to_f32
+  a = pn.osm_noise_value_2d(2.0.to_f32 - eps, 1.0.to_f32, seed)
+  b = pn.osm_noise_value_2d(2.0.to_f32 + eps, 1.0.to_f32, seed)
+  t.assert(abs_f32(a - b) < 0.01.to_f32, "value_2d continuous across integer seam")
+end
+
+def test_value_3d_bounds_and_continuity() -> Void
+  seed: U64 = 2002
+  min_v: F32 = 1.0.to_f32
+  max_v: F32 = 0.0.to_f32
+  z: I32 = -4
+  while z < 4
+    y: I32 = -4
+    while y < 4
+      x: I32 = -4
+      while x < 4
+        v = pn.osm_noise_value_3d(x.to_f32 * 0.45.to_f32, y.to_f32 * 0.53.to_f32, z.to_f32 * 0.61.to_f32, seed)
+        t.assert(is_finite_f32(v) and v >= 0.0.to_f32 and v <= 1.0.to_f32, "value_3d in [0, 1]")
+        if v < min_v min_v = v end
+        if v > max_v max_v = v end
+        x += 1
+      end
+      y += 1
+    end
+    z += 1
+  end
+  t.assert(max_v - min_v > 0.4.to_f32, "value_3d varies across domain")
+
+  eps: F32 = 0.001.to_f32
+  a = pn.osm_noise_value_3d(1.0.to_f32, 3.0.to_f32 - eps, -2.0.to_f32, seed)
+  b = pn.osm_noise_value_3d(1.0.to_f32, 3.0.to_f32 + eps, -2.0.to_f32, seed)
+  t.assert(abs_f32(a - b) < 0.01.to_f32, "value_3d continuous across integer seam")
+end
+
+def test_gradient_2d_bounds_and_continuity() -> Void
+  seed: U64 = 3003
+  min_v: F32 = 1.0.to_f32
+  max_v: F32 = -1.0.to_f32
+  y: I32 = -16
+  while y < 16
+    x: I32 = -16
+    while x < 16
+      v = pn.osm_noise_gradient_2d(x.to_f32 * 0.29.to_f32, y.to_f32 * 0.33.to_f32, seed)
+      t.assert(is_finite_f32(v) and v >= -1.0.to_f32 and v <= 1.0.to_f32, "gradient_2d in [-1, 1]")
+      if v < min_v min_v = v end
+      if v > max_v max_v = v end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert(min_v < -0.2.to_f32 and max_v > 0.2.to_f32, "gradient_2d spans negative and positive")
+
+  # At exact integer lattice corners, gradient noise is 0.
+  t.assert(abs_f32(pn.osm_noise_gradient_2d(3.0.to_f32, -4.0.to_f32, seed)) < 0.00001.to_f32, "gradient_2d zero at integer corner")
+
+  eps: F32 = 0.001.to_f32
+  a = pn.osm_noise_gradient_2d(4.0.to_f32 - eps, 1.35.to_f32, seed)
+  b = pn.osm_noise_gradient_2d(4.0.to_f32 + eps, 1.35.to_f32, seed)
+  t.assert(abs_f32(a - b) < 0.01.to_f32, "gradient_2d continuous across seam")
+end
+
+def test_gradient_3d_bounds_and_continuity() -> Void
+  seed: U64 = 4004
+  min_v: F32 = 1.0.to_f32
+  max_v: F32 = -1.0.to_f32
+  z: I32 = -4
+  while z < 4
+    y: I32 = -4
+    while y < 4
+      x: I32 = -4
+      while x < 4
+        v = pn.osm_noise_gradient_3d(x.to_f32 * 0.37.to_f32, y.to_f32 * 0.43.to_f32, z.to_f32 * 0.51.to_f32, seed)
+        t.assert(is_finite_f32(v) and v >= -1.0.to_f32 and v <= 1.0.to_f32, "gradient_3d in [-1, 1]")
+        if v < min_v min_v = v end
+        if v > max_v max_v = v end
+        x += 1
+      end
+      y += 1
+    end
+    z += 1
+  end
+  t.assert(min_v < -0.15.to_f32 and max_v > 0.15.to_f32, "gradient_3d spans negative and positive")
+  t.assert(abs_f32(pn.osm_noise_gradient_3d(-2.0.to_f32, 5.0.to_f32, 1.0.to_f32, seed)) < 0.00001.to_f32, "gradient_3d zero at corner")
+
+  eps: F32 = 0.001.to_f32
+  a = pn.osm_noise_gradient_3d(1.25.to_f32, 2.0.to_f32 - eps, -1.75.to_f32, seed)
+  b = pn.osm_noise_gradient_3d(1.25.to_f32, 2.0.to_f32 + eps, -1.75.to_f32, seed)
+  t.assert(abs_f32(a - b) < 0.01.to_f32, "gradient_3d continuous across seam")
+end
+
+def test_noise_negative_and_large_coords() -> Void
+  huge: F32 = 1000000000000.0.to_f32
+  v2 = pn.osm_noise_value_2d(-huge, huge, 7)
+  g2 = pn.osm_noise_gradient_2d(huge, -huge, 7)
+  v3 = pn.osm_noise_value_3d(-huge, 0.0.to_f32, huge, 7)
+  g3 = pn.osm_noise_gradient_3d(huge, huge, -huge, 7)
+  t.assert(is_finite_f32(v2) and v2 >= 0.0.to_f32 and v2 <= 1.0.to_f32, "value_2d huge safe")
+  t.assert(is_finite_f32(g2) and g2 >= -1.0.to_f32 and g2 <= 1.0.to_f32, "gradient_2d huge safe")
+  t.assert(is_finite_f32(v3) and v3 >= 0.0.to_f32 and v3 <= 1.0.to_f32, "value_3d huge safe")
+  t.assert(is_finite_f32(g3) and g3 >= -1.0.to_f32 and g3 <= 1.0.to_f32, "gradient_3d huge safe")
+end
+
+def test_periodic_value_2d_exact_seam_wrap() -> Void
+  px_i: I32 = 8
+  py_i: I32 = 6
+  seed: U64 = 5555
+  i: I32 = 0
+  while i < 16
+    x = i.to_f32 * 0.5.to_f32
+    y = i.to_f32 * 0.25.to_f32
+    a = pn.osm_noise_value_2d_periodic(x, y, px_i, py_i, seed)
+    bx = pn.osm_noise_value_2d_periodic(x + px_i.to_f32, y, px_i, py_i, seed)
+    by = pn.osm_noise_value_2d_periodic(x, y + py_i.to_f32, px_i, py_i, seed)
+    bxy = pn.osm_noise_value_2d_periodic(x + px_i.to_f32, y + py_i.to_f32, px_i, py_i, seed)
+    bneg = pn.osm_noise_value_2d_periodic(x - px_i.to_f32, y - py_i.to_f32, px_i, py_i, seed)
+    t.assert(is_finite_f32(a) and a >= 0.0.to_f32 and a <= 1.0.to_f32, "periodic value in [0, 1]")
+    t.assert(a == bx, "periodic value exact wrap X")
+    t.assert(a == by, "periodic value exact wrap Y")
+    t.assert(a == bxy, "periodic value exact wrap XY")
+    t.assert(a == bneg, "periodic value exact negative wrap")
+    i += 1
+  end
+end
+
+def test_periodic_gradient_2d_exact_seam_wrap() -> Void
+  px_i: I32 = 8
+  py_i: I32 = 8
+  seed: U64 = 6666
+  i: I32 = 0
+  while i < 16
+    x = i.to_f32 * 0.5.to_f32
+    y = i.to_f32 * 0.25.to_f32
+    a = pn.osm_noise_gradient_2d_periodic(x, y, px_i, py_i, seed)
+    bx = pn.osm_noise_gradient_2d_periodic(x + px_i.to_f32, y, px_i, py_i, seed)
+    by = pn.osm_noise_gradient_2d_periodic(x, y + py_i.to_f32, px_i, py_i, seed)
+    bxy = pn.osm_noise_gradient_2d_periodic(x + px_i.to_f32, y + py_i.to_f32, px_i, py_i, seed)
+    bneg = pn.osm_noise_gradient_2d_periodic(x - px_i.to_f32, y - py_i.to_f32, px_i, py_i, seed)
+    t.assert(is_finite_f32(a) and a >= -1.0.to_f32 and a <= 1.0.to_f32, "periodic grad in [-1, 1]")
+    t.assert(a == bx, "periodic grad exact wrap X")
+    t.assert(a == by, "periodic grad exact wrap Y")
+    t.assert(a == bxy, "periodic grad exact wrap XY")
+    t.assert(a == bneg, "periodic grad exact negative wrap")
+    i += 1
+  end
+end
+
+def test_periodic_invalid_period_safe() -> Void
+  t.assert(pn.osm_noise_value_2d_periodic(1.2.to_f32, 3.4.to_f32, 0, 4, 1) == 0.0.to_f32, "periodic value zero px")
+  t.assert(pn.osm_noise_value_2d_periodic(1.2.to_f32, 3.4.to_f32, 4, -2, 1) == 0.0.to_f32, "periodic value neg py")
+  t.assert(pn.osm_noise_gradient_2d_periodic(1.2.to_f32, 3.4.to_f32, 0, 4, 1) == 0.0.to_f32, "periodic grad zero px")
+  t.assert(pn.osm_noise_gradient_2d_periodic(1.2.to_f32, 3.4.to_f32, 4, -2, 1) == 0.0.to_f32, "periodic grad neg py")
+end
+
+def test_fbm_2d_3d_bounds_and_octave_effect() -> Void
+  p1 = pn.osm_noise_params_default(42)
+  p1.octaves = 1
+  p6 = pn.osm_noise_params_default(42)
+  p6.octaves = 6
+
+  diff_2d: I32 = 0
+  diff_3d: I32 = 0
+  i: I32 = 0
+  while i < 64
+    x = i.to_f32 * 0.23.to_f32 - 3.1.to_f32
+    y = i.to_f32 * 0.19.to_f32 + 0.7.to_f32
+    z = i.to_f32 * 0.13.to_f32 - 1.4.to_f32
+    a2 = pn.osm_noise_fbm_2d(x, y, &p1)
+    b2 = pn.osm_noise_fbm_2d(x, y, &p6)
+    a3 = pn.osm_noise_fbm_3d(x, y, z, &p1)
+    b3 = pn.osm_noise_fbm_3d(x, y, z, &p6)
+    t.assert(is_finite_f32(a2) and a2 >= -1.0.to_f32 and a2 <= 1.0.to_f32, "fbm_2d 1 oct bounds")
+    t.assert(is_finite_f32(b2) and b2 >= -1.0.to_f32 and b2 <= 1.0.to_f32, "fbm_2d 6 oct bounds")
+    t.assert(is_finite_f32(a3) and a3 >= -1.0.to_f32 and a3 <= 1.0.to_f32, "fbm_3d 1 oct bounds")
+    t.assert(is_finite_f32(b3) and b3 >= -1.0.to_f32 and b3 <= 1.0.to_f32, "fbm_3d 6 oct bounds")
+    if abs_f32(a2 - b2) > 0.0001.to_f32 diff_2d += 1 end
+    if abs_f32(a3 - b3) > 0.0001.to_f32 diff_3d += 1 end
+    i += 1
+  end
+  t.assert(diff_2d > 40, "adding octaves changes fbm_2d output")
+  t.assert(diff_3d > 40, "adding octaves changes fbm_3d output")
+end
+
+def test_ridged_2d_3d_bounds_and_octave_effect() -> Void
+  p1 = pn.osm_noise_params_default(101)
+  p1.octaves = 1
+  p5 = pn.osm_noise_params_default(101)
+  p5.octaves = 5
+
+  diff_2d: I32 = 0
+  diff_3d: I32 = 0
+  i: I32 = 0
+  while i < 64
+    x = i.to_f32 * 0.21.to_f32
+    y = i.to_f32 * 0.31.to_f32
+    z = i.to_f32 * 0.17.to_f32
+    r1_2 = pn.osm_noise_ridged_2d(x, y, &p1)
+    r5_2 = pn.osm_noise_ridged_2d(x, y, &p5)
+    r1_3 = pn.osm_noise_ridged_3d(x, y, z, &p1)
+    r5_3 = pn.osm_noise_ridged_3d(x, y, z, &p5)
+    t.assert(is_finite_f32(r1_2) and r1_2 >= 0.0.to_f32 and r1_2 <= 1.0.to_f32, "ridged_2d 1 oct bounds")
+    t.assert(is_finite_f32(r5_2) and r5_2 >= 0.0.to_f32 and r5_2 <= 1.0.to_f32, "ridged_2d 5 oct bounds")
+    t.assert(is_finite_f32(r1_3) and r1_3 >= 0.0.to_f32 and r1_3 <= 1.0.to_f32, "ridged_3d 1 oct bounds")
+    t.assert(is_finite_f32(r5_3) and r5_3 >= 0.0.to_f32 and r5_3 <= 1.0.to_f32, "ridged_3d 5 oct bounds")
+    if abs_f32(r1_2 - r5_2) > 0.0001.to_f32 diff_2d += 1 end
+    if abs_f32(r1_3 - r5_3) > 0.0001.to_f32 diff_3d += 1 end
+    i += 1
+  end
+  t.assert(diff_2d > 40, "adding octaves changes ridged_2d")
+  t.assert(diff_3d > 40, "adding octaves changes ridged_3d")
+end
+
+def test_billow_2d_3d_bounds_and_octave_effect() -> Void
+  p1 = pn.osm_noise_params_default(202)
+  p1.octaves = 1
+  p5 = pn.osm_noise_params_default(202)
+  p5.octaves = 5
+
+  diff_2d: I32 = 0
+  diff_3d: I32 = 0
+  i: I32 = 0
+  while i < 64
+    x = i.to_f32 * 0.27.to_f32
+    y = i.to_f32 * 0.17.to_f32
+    z = i.to_f32 * 0.23.to_f32
+    b1_2 = pn.osm_noise_billow_2d(x, y, &p1)
+    b5_2 = pn.osm_noise_billow_2d(x, y, &p5)
+    b1_3 = pn.osm_noise_billow_3d(x, y, z, &p1)
+    b5_3 = pn.osm_noise_billow_3d(x, y, z, &p5)
+    t.assert(is_finite_f32(b1_2) and b1_2 >= 0.0.to_f32 and b1_2 <= 1.0.to_f32, "billow_2d 1 oct bounds")
+    t.assert(is_finite_f32(b5_2) and b5_2 >= 0.0.to_f32 and b5_2 <= 1.0.to_f32, "billow_2d 5 oct bounds")
+    t.assert(is_finite_f32(b1_3) and b1_3 >= 0.0.to_f32 and b1_3 <= 1.0.to_f32, "billow_3d 1 oct bounds")
+    t.assert(is_finite_f32(b5_3) and b5_3 >= 0.0.to_f32 and b5_3 <= 1.0.to_f32, "billow_3d 5 oct bounds")
+    if abs_f32(b1_2 - b5_2) > 0.0001.to_f32 diff_2d += 1 end
+    if abs_f32(b1_3 - b5_3) > 0.0001.to_f32 diff_3d += 1 end
+    i += 1
+  end
+  t.assert(diff_2d > 40, "adding octaves changes billow_2d")
+  t.assert(diff_3d > 40, "adding octaves changes billow_3d")
+end
+
+def test_warp_fbm_2d_3d_bounds_and_zero_matches_fbm() -> Void
+  p0 = pn.osm_noise_params_default(303)
+  p0.warp_strength = 0.0.to_f32
+  pw = p0
+  pw.warp_strength = 1.5.to_f32
+
+  diff_2d: I32 = 0
+  diff_3d: I32 = 0
+  i: I32 = 0
+  while i < 40
+    x = i.to_f32 * 0.31.to_f32
+    y = i.to_f32 * 0.23.to_f32
+    z = i.to_f32 * 0.19.to_f32
+    f2 = pn.osm_noise_fbm_2d(x, y, &p0)
+    w0_2 = pn.osm_noise_warp_fbm_2d(x, y, &p0)
+    ww_2 = pn.osm_noise_warp_fbm_2d(x, y, &pw)
+    t.assert(f2 == w0_2, "warp_fbm_2d with 0 strength matches fbm_2d")
+    t.assert(is_finite_f32(ww_2) and ww_2 >= -1.0.to_f32 and ww_2 <= 1.0.to_f32, "warp_fbm_2d bounded")
+    if abs_f32(f2 - ww_2) > 0.001.to_f32 diff_2d += 1 end
+
+    f3 = pn.osm_noise_fbm_3d(x, y, z, &p0)
+    w0_3 = pn.osm_noise_warp_fbm_3d(x, y, z, &p0)
+    ww_3 = pn.osm_noise_warp_fbm_3d(x, y, z, &pw)
+    t.assert(f3 == w0_3, "warp_fbm_3d with 0 strength matches fbm_3d")
+    t.assert(is_finite_f32(ww_3) and ww_3 >= -1.0.to_f32 and ww_3 <= 1.0.to_f32, "warp_fbm_3d bounded")
+    if abs_f32(f3 - ww_3) > 0.001.to_f32 diff_3d += 1 end
+    i += 1
+  end
+  t.assert(diff_2d > 25, "nonzero warp strength alters warp_fbm_2d")
+  t.assert(diff_3d > 25, "nonzero warp strength alters warp_fbm_3d")
+end
+
+def test_params_sanitize_and_null_handling() -> Void
+  t.assert_eq_i64(pn.osm_noise_params_sanitize(nil).to_i64, pn.osm_noise_err_null().to_i64, "sanitize nil")
+  bad = pn.OsmNoiseParams {
+    seed: 77,
+    frequency: make_nan(),
+    octaves: 99,
+    lacunarity: -1.0.to_f32,
+    gain: make_pos_inf(),
+    warp_strength: -3.0.to_f32,
+    pad0: 0
+  }
+  t.assert_eq_i64(pn.osm_noise_params_sanitize(&bad).to_i64, 0, "sanitize ok")
+  t.assert(bad.octaves == pn.osm_noise_max_octaves(), "octaves clamped to 12")
+  t.assert(bad.frequency == 1.0.to_f32, "nan freq -> 1.0")
+  t.assert(bad.lacunarity == 2.0.to_f32, "neg lacunarity -> 2.0")
+  t.assert(bad.gain == 0.5.to_f32, "inf gain -> 0.5")
+  t.assert(bad.warp_strength == 0.0.to_f32, "neg warp -> 0.0")
+
+  zero_oct = pn.osm_noise_params_default(7)
+  zero_oct.octaves = 0
+  t.assert_eq_i64(pn.osm_noise_params_sanitize(&zero_oct).to_i64, 0, "sanitize zero oct ok")
+  t.assert(zero_oct.octaves == 1, "zero oct clamped to 1")
+
+  # Passing nil params to fractal functions falls back safely without crash.
+  t.assert(is_finite_f32(pn.osm_noise_fbm_2d(0.5.to_f32, 0.5.to_f32, nil)), "fbm_2d nil safe")
+  t.assert(is_finite_f32(pn.osm_noise_fbm_3d(0.5.to_f32, 0.5.to_f32, 0.5.to_f32, nil)), "fbm_3d nil safe")
+  t.assert(is_finite_f32(pn.osm_noise_ridged_2d(0.5.to_f32, 0.5.to_f32, nil)), "ridged_2d nil safe")
+  t.assert(is_finite_f32(pn.osm_noise_ridged_3d(0.5.to_f32, 0.5.to_f32, 0.5.to_f32, nil)), "ridged_3d nil safe")
+  t.assert(is_finite_f32(pn.osm_noise_billow_2d(0.5.to_f32, 0.5.to_f32, nil)), "billow_2d nil safe")
+  t.assert(is_finite_f32(pn.osm_noise_billow_3d(0.5.to_f32, 0.5.to_f32, 0.5.to_f32, nil)), "billow_3d nil safe")
+  t.assert(is_finite_f32(pn.osm_noise_warp_fbm_2d(0.5.to_f32, 0.5.to_f32, nil)), "warp_fbm_2d nil safe")
+  t.assert(is_finite_f32(pn.osm_noise_warp_fbm_3d(0.5.to_f32, 0.5.to_f32, 0.5.to_f32, nil)), "warp_fbm_3d nil safe")
+end
+
+def test_worley_2d_invariants_and_determinism() -> Void
+  seed: U64 = 8080
+  y: I32 = -8
+  while y < 8
+    x: I32 = -8
+    while x < 8
+      px = x.to_f32 * 0.43.to_f32
+      py = y.to_f32 * 0.37.to_f32
+      c1 = pn.osm_noise_worley_2d(px, py, seed)
+      c2 = pn.osm_noise_worley_2d(px, py, seed)
+      t.assert(is_finite_f32(c1.f1) and is_finite_f32(c1.f2) and is_finite_f32(c1.edge), "worley finite")
+      t.assert(c1.f1 >= 0.0.to_f32, "worley f1 >= 0")
+      t.assert(c1.f2 >= c1.f1, "worley f2 >= f1")
+      t.assert(c1.edge >= 0.0.to_f32, "worley edge >= 0")
+      t.assert(abs_f32(c1.edge - (c1.f2 - c1.f1)) < 0.00001.to_f32, "worley edge == f2 - f1")
+      t.assert(c1.f1 == c2.f1 and c1.f2 == c2.f2 and c1.cell_id == c2.cell_id, "worley deterministic")
+      x += 1
+    end
+    y += 1
+  end
+end
+
+def test_worley_2d_cell_id_varies_across_space() -> Void
+  c0 = pn.osm_noise_worley_2d(0.5.to_f32, 0.5.to_f32, 909)
+  distinct: I32 = 0
+  i: I32 = 1
+  while i < 16
+    ci = pn.osm_noise_worley_2d(i.to_f32 * 1.5.to_f32, 0.5.to_f32, 909)
+    if ci.cell_id != c0.cell_id
+      distinct += 1
+    end
+    i += 1
+  end
+  t.assert(distinct > 10, "worley cell_id changes across cells")
+end
+
+def test_hf_fill_fbm_and_normalize_01() -> Void
+  buf: StaticArray[F32, 1024] = StaticArray[F32, 1024].zero()
+  buf2: StaticArray[F32, 1024] = StaticArray[F32, 1024].zero()
+  p = pn.osm_noise_params_default(1337)
+  p.octaves = 5
+  t.assert_eq_i64(pn.osm_noise_hf_fill_fbm(&buf[0], 32, 32, &p, 4.0.to_f32, 4.0.to_f32, 0.5.to_f32, -1.2.to_f32).to_i64, 0, "fill ok")
+  t.assert_eq_i64(pn.osm_noise_hf_fill_fbm(&buf2[0], 32, 32, &p, 4.0.to_f32, 4.0.to_f32, 0.5.to_f32, -1.2.to_f32).to_i64, 0, "fill2 ok")
+
+  i: Usize = 0
+  while i < 1024
+    t.assert(is_finite_f32(buf[i]) and buf[i] >= 0.0.to_f32 and buf[i] <= 1.0.to_f32, "filled height in [0,1]")
+    t.assert(buf[i] == buf2[i], "fill deterministic")
+    i += 1
+  end
+
+  t.assert_eq_i64(pn.osm_noise_hf_normalize_01(&buf[0], 32, 32).to_i64, 0, "normalize ok")
+  min_v: F32 = 1.0.to_f32
+  max_v: F32 = 0.0.to_f32
+  j: Usize = 0
+  while j < 1024
+    t.assert(buf[j] >= 0.0.to_f32 and buf[j] <= 1.0.to_f32, "normalized in [0,1]")
+    if buf[j] < min_v min_v = buf[j] end
+    if buf[j] > max_v max_v = buf[j] end
+    j += 1
+  end
+  t.assert(abs_f32(min_v) < 0.0001.to_f32, "normalized min is 0")
+  t.assert(abs_f32(max_v - 1.0.to_f32) < 0.0001.to_f32, "normalized max is 1")
+end
+
+def test_hf_normalize_flat_and_nan_safe() -> Void
+  flat: StaticArray[F32, 16] = StaticArray[F32, 16].zero()
+  fi: Usize = 0
+  while fi < 16
+    flat[fi] = 5.0.to_f32
+    fi += 1
+  end
+  t.assert_eq_i64(pn.osm_noise_hf_normalize_01(&flat[0], 4, 4).to_i64, 0, "normalize flat ok")
+  i: Usize = 0
+  while i < 16
+    t.assert(flat[i] == 0.0.to_f32, "flat normalized to 0")
+    i += 1
+  end
+
+  mixed: StaticArray[F32, 4] = [2.0.to_f32, 10.0.to_f32, make_nan(), make_pos_inf()]
+  t.assert_eq_i64(pn.osm_noise_hf_normalize_01(&mixed[0], 2, 2).to_i64, 0, "normalize mixed nan ok")
+  t.assert(abs_f32(mixed[0] - 0.0.to_f32) < 0.0001.to_f32, "mixed min mapped to 0")
+  t.assert(abs_f32(mixed[1] - 1.0.to_f32) < 0.0001.to_f32, "mixed max mapped to 1")
+  t.assert(mixed[2] == 0.0.to_f32 and mixed[3] == 0.0.to_f32, "non-finite replaced with 0")
+end
+
+def test_hf_normals_unit_length_and_slope_direction() -> Void
+  w: U32 = 16
+  h: U32 = 16
+  ramp: StaticArray[F32, 256] = StaticArray[F32, 256].zero()
+  normals: StaticArray[pn.OsmNoiseVec3, 256] = StaticArray[pn.OsmNoiseVec3, 256].zero()
+  # Rising linearly in +X with slope 1.0 -> normal should be (-1/sqrt(2), 1/sqrt(2), 0).
+  y: U32 = 0
+  while y < h
+    x: U32 = 0
+    while x < w
+      ramp[(y * w + x).to_usize] = x.to_f32
+      x += 1
+    end
+    y += 1
+  end
+  t.assert_eq_i64(pn.osm_noise_hf_compute_normal_rgb(&ramp[0], w, h, 1.0.to_f32, 1.0.to_f32, &normals[0]).to_i64, 0, "normals ok")
+
+  inv_s2: F32 = 0.70710678.to_f32
+  i: Usize = 0
+  while i < 256
+    n = normals[i]
+    t.assert(is_finite_f32(n.x) and is_finite_f32(n.y) and is_finite_f32(n.z), "normal finite")
+    len = test_pn_sqrtf(n.x * n.x + n.y * n.y + n.z * n.z)
+    t.assert(abs_f32(len - 1.0.to_f32) < 0.0001.to_f32, "normal unit length")
+    t.assert(abs_f32(n.x + inv_s2) < 0.001.to_f32, "slope normal x = -1/sqrt(2)")
+    t.assert(abs_f32(n.y - inv_s2) < 0.001.to_f32, "slope normal y = +1/sqrt(2)")
+    t.assert(abs_f32(n.z) < 0.001.to_f32, "slope normal z = 0")
+    i += 1
+  end
+end
+
+def test_hf_normals_flat_1d_and_nan_safe() -> Void
+  one: StaticArray[F32, 1] = [make_nan()]
+  n_one: StaticArray[pn.OsmNoiseVec3, 1] = [pn.OsmNoiseVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }]
+  t.assert_eq_i64(pn.osm_noise_hf_compute_normal_rgb(&one[0], 1, 1, 0.0.to_f32, make_nan(), &n_one[0]).to_i64, 0, "1x1 normal ok")
+  t.assert(n_one[0].x == 0.0.to_f32 and n_one[0].y == 1.0.to_f32 and n_one[0].z == 0.0.to_f32, "1x1 normal is +Y")
+end
+
+def test_hf_erode_smooths_peak_and_bounds_safe() -> Void
+  w: U32 = 32
+  h: U32 = 32
+  grid: StaticArray[F32, 1024] = StaticArray[F32, 1024].zero()
+  y: U32 = 0
+  while y < h
+    x: U32 = 0
+    while x < w
+      dx = x.to_f32 - 15.5.to_f32
+      dy = y.to_f32 - 15.5.to_f32
+      dist = test_pn_sqrtf(dx * dx + dy * dy)
+      ht = 1.0.to_f32 - dist / 16.0.to_f32
+      if ht < 0.0.to_f32 ht = 0.0.to_f32 end
+      grid[(y * w + x).to_usize] = ht
+      x += 1
+    end
+    y += 1
+  end
+
+  peak_before: F32 = 0.0.to_f32
+  sum_before: F32 = 0.0.to_f32
+  i: Usize = 0
+  while i < 1024
+    if grid[i] > peak_before peak_before = grid[i] end
+    sum_before = sum_before + grid[i]
+    i += 1
+  end
+
+  ep = pn.osm_noise_erosion_params_default(777)
+  ep.droplet_count = 1500
+  ep.max_steps = 40
+  t.assert_eq_i64(pn.osm_noise_hf_erode_droplets(&grid[0], w, h, &ep).to_i64, 0, "erode cone ok")
+
+  peak_after: F32 = 0.0.to_f32
+  sum_after: F32 = 0.0.to_f32
+  changed: I32 = 0
+  j: Usize = 0
+  while j < 1024
+    t.assert(is_finite_f32(grid[j]), "eroded heights finite")
+    if grid[j] > peak_after peak_after = grid[j] end
+    sum_after = sum_after + grid[j]
+    if grid[j] > 0.0.to_f32 changed += 1 end
+    j += 1
+  end
+  t.assert(peak_after <= peak_before + 0.001.to_f32, "erosion does not spike peak above initial")
+  t.assert(sum_after <= sum_before + 0.01.to_f32, "erosion does not create unbounded mass")
+  t.assert(sum_after >= sum_before * 0.5.to_f32, "erosion preserves bulk terrain volume")
+  t.assert(changed > 100, "terrain remains populated")
+end
+
+def test_hf_erode_flat_unchanged_and_determinism() -> Void
+  flat: StaticArray[F32, 64] = StaticArray[F32, 64].zero()
+  fi: Usize = 0
+  while fi < 64
+    flat[fi] = 0.5.to_f32
+    fi += 1
+  end
+  ep = pn.osm_noise_erosion_params_default(123)
+  ep.droplet_count = 128
+  t.assert_eq_i64(pn.osm_noise_hf_erode_droplets(&flat[0], 8, 8, &ep).to_i64, 0, "erode flat ok")
+  i: Usize = 0
+  while i < 64
+    t.assert(flat[i] == 0.5.to_f32, "flat grid unchanged by erosion")
+    i += 1
+  end
+
+  a: StaticArray[F32, 256] = StaticArray[F32, 256].zero()
+  b: StaticArray[F32, 256] = StaticArray[F32, 256].zero()
+  np = pn.osm_noise_params_default(55)
+  _ = pn.osm_noise_hf_fill_fbm(&a[0], 16, 16, &np, 3.0.to_f32, 3.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  _ = pn.osm_noise_hf_fill_fbm(&b[0], 16, 16, &np, 3.0.to_f32, 3.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  ep2 = pn.osm_noise_erosion_params_default(999)
+  ep2.droplet_count = 200
+  t.assert_eq_i64(pn.osm_noise_hf_erode_droplets(&a[0], 16, 16, &ep2).to_i64, 0, "erode a ok")
+  t.assert_eq_i64(pn.osm_noise_hf_erode_droplets(&b[0], 16, 16, &ep2).to_i64, 0, "erode b ok")
+  k: Usize = 0
+  while k < 256
+    t.assert(a[k] == b[k], "erosion deterministic across runs")
+    k += 1
+  end
+end
+
+def test_hf_erode_nan_and_extreme_params_safe() -> Void
+  grid: StaticArray[F32, 64] = StaticArray[F32, 64].zero()
+  fi: Usize = 0
+  while fi < 64
+    grid[fi] = 0.5.to_f32
+    fi += 1
+  end
+  grid[10] = make_nan()
+  grid[25] = make_pos_inf()
+  grid[40] = make_neg_inf()
+  ep = pn.OsmNoiseErosionParams {
+    seed: 1,
+    droplet_count: 64,
+    max_steps: 16,
+    inertia: make_nan(),
+    capacity_factor: -5.0.to_f32,
+    erosion_rate: 9.0.to_f32,
+    deposition_rate: -1.0.to_f32,
+    evaporation_rate: make_pos_inf(),
+    gravity: make_neg_inf()
+  }
+  t.assert_eq_i64(pn.osm_noise_hf_erode_droplets(&grid[0], 8, 8, &ep).to_i64, 0, "erode bad params ok")
+  i: Usize = 0
+  while i < 64
+    t.assert(is_finite_f32(grid[i]), "erode sanitizes nan/inf cells")
+    i += 1
+  end
+end
+
+def test_hf_invalid_inputs_nil_zero_overflow() -> Void
+  buf: StaticArray[F32, 16] = StaticArray[F32, 16].zero()
+  norms: StaticArray[pn.OsmNoiseVec3, 16] = StaticArray[pn.OsmNoiseVec3, 16].zero()
+  np = pn.osm_noise_params_default(1)
+  ep = pn.osm_noise_erosion_params_default(1)
+
+  t.assert_eq_i64(pn.osm_noise_hf_fill_fbm(nil, 4, 4, &np, 1.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32).to_i64, pn.osm_noise_err_null().to_i64, "fill nil")
+  t.assert_eq_i64(pn.osm_noise_hf_fill_fbm(&buf[0], 0, 4, &np, 1.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32).to_i64, pn.osm_noise_err_invalid_dim().to_i64, "fill zero w")
+  t.assert_eq_i64(pn.osm_noise_hf_fill_fbm(&buf[0], 5000, 4, &np, 1.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32).to_i64, pn.osm_noise_err_overflow().to_i64, "fill overflow w")
+
+  t.assert_eq_i64(pn.osm_noise_hf_normalize_01(nil, 4, 4).to_i64, pn.osm_noise_err_null().to_i64, "norm nil")
+  t.assert_eq_i64(pn.osm_noise_hf_normalize_01(&buf[0], 4, 0).to_i64, pn.osm_noise_err_invalid_dim().to_i64, "norm zero h")
+  t.assert_eq_i64(pn.osm_noise_hf_normalize_01(&buf[0], 4, 5000).to_i64, pn.osm_noise_err_overflow().to_i64, "norm overflow h")
+
+  t.assert_eq_i64(pn.osm_noise_hf_compute_normal_rgb(nil, 4, 4, 1.0.to_f32, 1.0.to_f32, &norms[0]).to_i64, pn.osm_noise_err_null().to_i64, "normals nil heights")
+  t.assert_eq_i64(pn.osm_noise_hf_compute_normal_rgb(&buf[0], 4, 4, 1.0.to_f32, 1.0.to_f32, nil).to_i64, pn.osm_noise_err_null().to_i64, "normals nil out")
+  t.assert_eq_i64(pn.osm_noise_hf_compute_normal_rgb(&buf[0], 0, 4, 1.0.to_f32, 1.0.to_f32, &norms[0]).to_i64, pn.osm_noise_err_invalid_dim().to_i64, "normals zero w")
+
+  t.assert_eq_i64(pn.osm_noise_hf_erode_droplets(nil, 4, 4, &ep).to_i64, pn.osm_noise_err_null().to_i64, "erode nil heights")
+  t.assert_eq_i64(pn.osm_noise_hf_erode_droplets(&buf[0], 4, 4, nil).to_i64, pn.osm_noise_err_null().to_i64, "erode nil params")
+  t.assert_eq_i64(pn.osm_noise_hf_erode_droplets(&buf[0], 1, 4, &ep).to_i64, pn.osm_noise_err_invalid_dim().to_i64, "erode w<2")
+  t.assert_eq_i64(pn.osm_noise_hf_erode_droplets(&buf[0], 5000, 4, &ep).to_i64, pn.osm_noise_err_overflow().to_i64, "erode overflow")
+end
+
+def test_nan_and_inf_coordinate_inputs() -> Void
+  nan = make_nan()
+  pinf = make_pos_inf()
+  ninf = make_neg_inf()
+  p = pn.osm_noise_params_default(11)
+  p.warp_strength = 1.0.to_f32
+
+  t.assert(is_finite_f32(pn.osm_noise_value_2d(nan, pinf, 1)), "value_2d nan/inf")
+  t.assert(is_finite_f32(pn.osm_noise_value_3d(nan, pinf, ninf, 1)), "value_3d nan/inf")
+  t.assert(is_finite_f32(pn.osm_noise_gradient_2d(ninf, nan, 1)), "gradient_2d nan/inf")
+  t.assert(is_finite_f32(pn.osm_noise_gradient_3d(pinf, nan, ninf, 1)), "gradient_3d nan/inf")
+  t.assert(is_finite_f32(pn.osm_noise_value_2d_periodic(nan, pinf, 4, 4, 1)), "periodic value nan/inf")
+  t.assert(is_finite_f32(pn.osm_noise_gradient_2d_periodic(ninf, nan, 4, 4, 1)), "periodic grad nan/inf")
+  t.assert(is_finite_f32(pn.osm_noise_fbm_2d(nan, pinf, &p)), "fbm_2d nan/inf")
+  t.assert(is_finite_f32(pn.osm_noise_fbm_3d(nan, pinf, ninf, &p)), "fbm_3d nan/inf")
+  t.assert(is_finite_f32(pn.osm_noise_ridged_2d(nan, pinf, &p)), "ridged_2d nan/inf")
+  t.assert(is_finite_f32(pn.osm_noise_ridged_3d(nan, pinf, ninf, &p)), "ridged_3d nan/inf")
+  t.assert(is_finite_f32(pn.osm_noise_billow_2d(nan, pinf, &p)), "billow_2d nan/inf")
+  t.assert(is_finite_f32(pn.osm_noise_billow_3d(nan, pinf, ninf, &p)), "billow_3d nan/inf")
+  t.assert(is_finite_f32(pn.osm_noise_warp_fbm_2d(nan, pinf, &p)), "warp_fbm_2d nan/inf")
+  t.assert(is_finite_f32(pn.osm_noise_warp_fbm_3d(nan, pinf, ninf, &p)), "warp_fbm_3d nan/inf")
+  c = pn.osm_noise_worley_2d(nan, ninf, 1)
+  t.assert(is_finite_f32(c.f1) and is_finite_f32(c.f2) and is_finite_f32(c.edge), "worley nan/inf")
+end

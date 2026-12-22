@@ -110,6 +110,24 @@ def find_hlc() -> Result[String, String]
   Result[String, String].err("could not locate 'hlc' H compiler in PATH or ~/.local/bin/hlc\nhint: install H compiler from https://h-lang.dev (https://github.com/hlangdev/h-lang) and add it to PATH")
 end
 
+def find_hvc_opt() -> String?
+  cands = ["hvc"]
+  if is_windows() cands = ["hvc.exe", "hvc"] end
+  found = bytes_io.find_on_path(cands)
+  if found != nil
+    return found
+  end
+  home_opt = env.home_dir()
+  if home_opt != nil
+    hm: String = home_opt
+    rel_h = ".local/bin/hvc"
+    if is_windows() rel_h = ".local/bin/hvc.exe" end
+    loc = path.join(hm, rel_h)
+    if fs.is_file(loc) return loc end
+  end
+  nil
+end
+
 def find_glsl_compiler() -> String?
   cands = ["glslc", "glslangValidator", "glslang"]
   if is_windows() cands = ["glslc.exe", "glslangValidator.exe", "glslang.exe"] end
@@ -566,6 +584,7 @@ def cmd_doctor(repo_root: String) -> Result[Bool, String]
   hlc_cands = ["hlc"]
   if is_windows() hlc_cands = ["hlc.exe", "hlc"] end
   hlc_opt = bytes_io.find_on_path(hlc_cands)
+  hvc_opt = find_hvc_opt()
   cc_opt = find_cc()
   gl_opt = find_glsl_compiler()
 
@@ -574,6 +593,7 @@ def cmd_doctor(repo_root: String) -> Result[Bool, String]
   out_ln("repo_root  : #{repo_root}")
   out_ln("os / arch  : #{env.os_name()} / #{env.arch_name()}")
   out_ln("hlc        : #{hlc_opt ?? "MISSING (install H toolchain)"}")
+  out_ln("hvc        : #{hvc_opt ?? "not installed (optional; required for HV sandboxed workers)"}")
   out_ln("linker(cc) : #{cc_opt ?? "MISSING (install clang/gcc or MSVC)"}")
   out_ln("spirv_glsl : #{gl_opt ?? "not installed (optional for headless tests; required for windowed Vulkan)"}")
 
@@ -1035,6 +1055,10 @@ def cmd_test(repo_root: String) -> Result[Bool, String]
   _ = run_tool(hlc, ["test", "-I", path.join(repo_root, "native/h_engine"), path.join(repo_root, "tests/nav_grid_2d_test.hln")])?
   _ = run_tool(hlc, ["test", "-I", path.join(repo_root, "native/h_engine"), path.join(repo_root, "tests/lingua_test.hln")])?
   _ = run_tool(hlc, ["test", "-I", path.join(repo_root, "native/h_sdk"), "-I", path.join(repo_root, "native/h_engine"), path.join(repo_root, "tests/osmium_gameplay_test.hln")])?
+  _ = run_tool(hlc, ["test", "-I", path.join(repo_root, "native/h_engine"), path.join(repo_root, "tests/story_graph_test.hln")])?
+  _ = run_tool(hlc, ["test", "-I", path.join(repo_root, "native/h_engine"), path.join(repo_root, "tests/replay_tape_test.hln")])?
+  _ = run_tool(hlc, ["test", "-I", path.join(repo_root, "native/h_engine"), path.join(repo_root, "tests/proc_noise_test.hln")])?
+  _ = run_tool(hlc, ["test", "-I", path.join(repo_root, "native/h_engine"), path.join(repo_root, "tests/camera_director_test.hln")])?
 
   ed_test = path.join(repo_root, "tests/osmium_editor_test.hln")
   if fs.is_file(ed_test)
@@ -1074,5 +1098,45 @@ def cmd_test(repo_root: String) -> Result[Bool, String]
     return Result[Bool, String].err("test: missing '#{nt_bin}' after build")
   end
   _ = run_tool(nt_bin, Array[String].new())?
+
+  hvc_opt = find_hvc_opt()
+  hv_script = path.join(repo_root, "tests/hv_workers_test.sh")
+  if !is_windows() and hvc_opt != nil and fs.is_file(hv_script)
+    _ = run_tool("bash", [hv_script])?
+  end
+  Result[Bool, String].ok(true)
+end
+
+def cmd_build_hv(repo_root: String) -> Result[Bool, String]
+  hvc_opt = find_hvc_opt()
+  if hvc_opt == nil
+    return Result[Bool, String].err("build-hv: could not locate 'hvc' HV compiler in PATH or ~/.local/bin/hvc")
+  end
+  hvc: String = hvc_opt
+  hv_dir = path.join(repo_root, "native/hv_workers")
+  bdir = native_bin_dir(repo_root)
+  _ = bytes_io.mkdir_p(bdir)?
+  workers = ["osmium_agent_guard", "osmium_content_guard", "osmium_hv_selftest"]
+  i: Usize = 0
+  while i < workers.len
+    name = workers[i]
+    src = path.join(hv_dir, "#{name}.hlv")
+    out_bin = path.join(bdir, "#{name}#{exe_suffix()}")
+    _ = run_tool(hvc, ["check", src, "-I", hv_dir, "--policy=strict"])?
+    _ = run_tool(hvc, ["build", src, "-I", hv_dir, "--attest", "--policy=strict", "-o", out_bin])?
+    _ = run_tool(hvc, ["inspect-bc", out_bin])?
+    out_ln("Built and verified HV worker -> #{out_bin}")
+    i += 1
+  end
+
+  hlc = find_hlc()?
+  hv_share = path.join(path.dirname(path.dirname(hvc)), "share/hv-lang")
+  hv_obj = path.join(hv_share, "lib/hv_os.o")
+  hv_cli_src = path.join(hv_dir, "osmium_hv_cli.hln")
+  if fs.is_file(hv_obj) and fs.is_file(hv_cli_src)
+    hv_cli_out = path.join(bdir, "osmium_hv_cli#{exe_suffix()}")
+    _ = run_tool(hlc, ["-O2", "-I", hv_share, hv_cli_src, hv_obj, "-o", hv_cli_out])?
+    out_ln("Built HV host CLI -> #{hv_cli_out}")
+  end
   Result[Bool, String].ok(true)
 end

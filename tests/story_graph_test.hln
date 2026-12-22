@@ -1,0 +1,856 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit tests for native/h_engine/story_graph.hln: linear and branching dialogue,
+# choice filtering and locked flags, token board types/conditions/mutations, gate
+# routing, signal queue drain/overflow, UTF-8 typewriter reveal with punctuation
+# pauses and skip, journal visited bitset and history ring wrap, validator errors,
+# OSTR v1 binary snapshot/restore round-trip and corruption rejection, capacity
+# limits, nil/invalid inputs, and determinism.
+
+import "std/test" as t
+import "story_graph" as sg
+
+g_graph: sg.OsmStoryGraph = sg.OsmStoryGraph.zero()
+g_graph2: sg.OsmStoryGraph = sg.OsmStoryGraph.zero()
+g_cur: sg.OsmStoryCursor = sg.OsmStoryCursor.zero()
+g_cur2: sg.OsmStoryCursor = sg.OsmStoryCursor.zero()
+g_snap: StaticArray[U8, 2560] = StaticArray[U8, 2560].zero()
+g_snap2: StaticArray[U8, 2560] = StaticArray[U8, 2560].zero()
+
+def fresh() -> Void
+  t.assert(sg.osm_story_graph_init(&g_graph) == sg.osm_story_ok(), "graph init ok")
+  t.assert(sg.osm_story_cursor_init(&g_cur) == sg.osm_story_ok(), "cursor init ok")
+end
+
+def bytes_eq(p: Ptr[U8]?, n: U32, expected: Ptr[U8]) -> Bool
+  if p == nil return false end
+  ptr: Ptr[U8] = p
+  i: U32 = 0
+  while i < n
+    if expected[i.to_usize] == 0 return false end
+    if ptr[i.to_usize] != expected[i.to_usize] return false end
+    i += 1
+  end
+  expected[n.to_usize] == 0
+end
+
+def cstr_len(s: Ptr[U8]) -> U32
+  i: U32 = 0
+  while s[i.to_usize] != 0
+    i += 1
+  end
+  i
+end
+
+# Returns true iff byte offset `pos` is a valid UTF-8 code-point boundary in `buf[0..len)`.
+def is_utf8_boundary(buf: Ptr[U8], len: U32, pos: U32) -> Bool
+  if pos == 0 or pos == len return true end
+  if pos > len return false end
+  b = buf[pos.to_usize]
+  # Continuation bytes have bit pattern 10xxxxxx (0x80..0xBF).
+  (b & 0xC0) != 0x80
+end
+
+def make_nan_f32() -> F32
+  bitcast[F32](0x7FC00000.to_u32)
+end
+
+def make_inf_f32() -> F32
+  bitcast[F32](0x7F800000.to_u32)
+end
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+def test_struct_sizes_and_constants() -> Void
+  t.assert(sizeof[sg.OsmStoryCondition]() == 24, "OsmStoryCondition is 24 bytes")
+  t.assert(sizeof[sg.OsmStoryMutation]() == 24, "OsmStoryMutation is 24 bytes")
+  t.assert(sizeof[sg.OsmStoryChoice]() == 72, "OsmStoryChoice is 72 bytes")
+  t.assert(sizeof[sg.OsmStoryCard]() == 680, "OsmStoryCard is 680 bytes")
+  t.assert(sizeof[sg.OsmStoryGraph]() == 190480, "OsmStoryGraph is 190480 bytes")
+  t.assert(sizeof[sg.OsmStoryToken]() == 24, "OsmStoryToken is 24 bytes")
+  t.assert(sizeof[sg.OsmStoryHistoryEntry]() == 8, "OsmStoryHistoryEntry is 8 bytes")
+  t.assert(sizeof[sg.OsmStorySignal]() == 16, "OsmStorySignal is 16 bytes")
+  t.assert(sizeof[sg.OsmStoryRevealConfig]() == 32, "OsmStoryRevealConfig is 32 bytes")
+  t.assert(sizeof[sg.OsmStoryChoiceView]() == 32, "OsmStoryChoiceView is 32 bytes")
+  t.assert(sizeof[sg.OsmStoryValidationError]() == 16, "OsmStoryValidationError is 16 bytes")
+  t.assert(sizeof[sg.OsmStoryCursor]() == 3208, "OsmStoryCursor is 3208 bytes")
+  t.assert(sg.osm_story_max_cards() == 256, "max cards 256")
+  t.assert(sg.osm_story_max_choices() == 8, "max choices 8")
+  t.assert(sg.osm_story_max_tokens() == 64, "max tokens 64")
+  t.assert(sg.osm_story_history_cap() == 64, "history cap 64")
+  t.assert(sg.osm_story_text_pool_cap() == 16384, "text pool 16 KiB")
+  t.assert(sg.osm_story_snapshot_magic() == 0x5254534F, "magic OSTR")
+  t.assert(sg.osm_story_snapshot_version() == 1, "version 1")
+  t.assert(sg.osm_story_snapshot_max_size() == 2156, "snapshot max size 2156")
+end
+
+def test_linear_dialogue_and_text_slices() -> Void
+  fresh()
+  c0: I32 = -1
+  c1: I32 = -1
+  c2: I32 = -1
+  t.assert(sg.osm_story_graph_add_line(&g_graph, "Guide", "Welcome traveler.", 101, 2, -1, &c0) == 0, "add c0")
+  t.assert(sg.osm_story_graph_add_line(&g_graph, "Guide", "Mind the bridge.", 102, 5, -1, &c1) == 0, "add c1")
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "Guide", "Safe travels.", 103, 1, &c2) == 0, "add end")
+  t.assert(sg.osm_story_graph_set_next(&g_graph, c0, c1) == 0, "link c0->c1")
+  t.assert(sg.osm_story_graph_set_next(&g_graph, c1, c2) == 0, "link c1->c2")
+  t.assert(sg.osm_story_graph_set_start(&g_graph, c0) == 0, "set start")
+
+  verr = sg.OsmStoryValidationError.zero()
+  t.assert(sg.osm_story_validate(&g_graph, &verr) == 0, "linear graph valid")
+
+  t.assert(sg.osm_story_cursor_start_default(&g_cur, &g_graph) == 0, "start default")
+  t.assert(sg.osm_story_cursor_current_id(&g_cur) == c0, "at c0")
+  t.assert(!sg.osm_story_cursor_is_finished(&g_cur), "not finished at c0")
+
+  card_opt = sg.osm_story_cursor_current_card(&g_cur, &g_graph)
+  t.assert(card_opt != nil, "current card non-nil")
+  if card_opt != nil
+    card: Ptr[sg.OsmStoryCard] = card_opt
+    t.assert(card.kind == sg.osm_story_card_line(), "c0 kind line")
+    t.assert(card.key_id == 101, "c0 key id 101")
+    t.assert(card.mood_id == 2, "c0 mood id 2")
+    sp = sg.osm_story_graph_text_slice(&g_graph, card.speaker_off, card.speaker_len)
+    tx = sg.osm_story_graph_text_slice(&g_graph, card.text_off, card.text_len)
+    t.assert(bytes_eq(sp, card.speaker_len, "Guide"), "speaker Guide")
+    t.assert(bytes_eq(tx, card.text_len, "Welcome traveler."), "text match")
+  end
+
+  t.assert(sg.osm_story_cursor_advance(&g_cur, &g_graph) == 0, "advance to c1")
+  t.assert(sg.osm_story_cursor_current_id(&g_cur) == c1, "at c1")
+  t.assert(sg.osm_story_cursor_advance(&g_cur, &g_graph) == 0, "advance to end")
+  t.assert(sg.osm_story_cursor_current_id(&g_cur) == c2, "at c2")
+  t.assert(sg.osm_story_cursor_is_finished(&g_cur), "finished at end card")
+  t.assert(sg.osm_story_cursor_advance(&g_cur, &g_graph) == sg.osm_story_err_finished(), "advance past end errors")
+
+  # Verify line with no_card also finishes cleanly.
+  fresh()
+  only: I32 = -1
+  t.assert(sg.osm_story_graph_add_line(&g_graph, "Narrator", "Done.", 0, 0, sg.osm_story_no_card(), &only) == 0, "add single line")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, only) == 0, "start single line")
+  t.assert(sg.osm_story_cursor_advance(&g_cur, &g_graph) == 0, "advance single line to finish")
+  t.assert(sg.osm_story_cursor_is_finished(&g_cur), "finished after no_card")
+end
+
+def test_branching_choice_and_history_choice_id() -> Void
+  fresh()
+  ch_card: I32 = -1
+  left_end: I32 = -1
+  right_end: I32 = -1
+  t.assert(sg.osm_story_graph_add_choice_card(&g_graph, "Clerk", "Which corridor?", 200, 0, &ch_card) == 0, "add choice card")
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "Clerk", "West hall.", 201, 0, &left_end) == 0, "add left")
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "Clerk", "East hall.", 202, 0, &right_end) == 0, "add right")
+  t.assert(sg.osm_story_graph_add_choice_option(&g_graph, ch_card, "Go west", 301, left_end, nil, nil, nil) == 0, "opt 0")
+  t.assert(sg.osm_story_graph_add_choice_option(&g_graph, ch_card, "Go east", 302, right_end, nil, nil, nil) == 0, "opt 1")
+  t.assert(sg.osm_story_graph_set_start(&g_graph, ch_card) == 0, "start at choice")
+
+  t.assert(sg.osm_story_cursor_start_default(&g_cur, &g_graph) == 0, "start")
+  t.assert(sg.osm_story_cursor_choose(&g_cur, &g_graph, 1) == 0, "choose east")
+  t.assert(sg.osm_story_cursor_current_id(&g_cur) == right_end, "landed at right_end")
+  t.assert(sg.osm_story_cursor_is_finished(&g_cur), "finished")
+
+  t.assert(sg.osm_story_journal_history_count(&g_cur) == 2, "history has choice + end")
+  e0 = sg.OsmStoryHistoryEntry.zero()
+  e1 = sg.OsmStoryHistoryEntry.zero()
+  t.assert(sg.osm_story_journal_history_get(&g_cur, 0, &e0) == 0, "get hist 0")
+  t.assert(sg.osm_story_journal_history_get(&g_cur, 1, &e1) == 0, "get hist 1")
+  t.assert(e0.card_id == ch_card and e0.choice_id == 1, "hist 0 records (ch_card, 1)")
+  t.assert(e1.card_id == right_end and e1.choice_id == -1, "hist 1 records (right_end, -1)")
+end
+
+def test_choice_filtering_and_locked_flag() -> Void
+  fresh()
+  tok_key = sg.osm_story_hash_cstr("has_pass")
+  tok_rep = sg.osm_story_hash_cstr("reputation")
+
+  ch_card: I32 = -1
+  e_pub: I32 = -1
+  e_vip: I32 = -1
+  e_sec: I32 = -1
+  t.assert(sg.osm_story_graph_add_choice_card(&g_graph, "Guard", "State your business.", 0, 0, &ch_card) == 0, "add choice")
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "Guard", "Public wing.", 0, 0, &e_pub) == 0, "pub")
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "Guard", "VIP lounge.", 0, 0, &e_vip) == 0, "vip")
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "Guard", "Vault.", 0, 0, &e_sec) == 0, "sec")
+
+  c_pass = sg.osm_story_cond_make_bool(tok_key, sg.osm_story_cond_eq(), true)
+  c_rep = sg.osm_story_cond_make_i64(tok_rep, sg.osm_story_cond_ge(), 10)
+  t.assert(sg.osm_story_graph_add_choice_option(&g_graph, ch_card, "VIP pass", 10, e_vip, &c_pass, nil, nil) == 0, "opt 0 locked")
+  t.assert(sg.osm_story_graph_add_choice_option(&g_graph, ch_card, "Public", 11, e_pub, nil, nil, nil) == 0, "opt 1 open")
+  t.assert(sg.osm_story_graph_add_choice_option(&g_graph, ch_card, "Vault", 12, e_sec, &c_rep, nil, nil) == 0, "opt 2 open when rep>=10")
+
+  t.assert(sg.osm_story_token_set_bool(&g_cur, tok_key, false) == 0, "pass false")
+  t.assert(sg.osm_story_token_set_i64(&g_cur, tok_rep, 12) == 0, "rep 12")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, ch_card) == 0, "start")
+
+  views: StaticArray[sg.OsmStoryChoiceView, 8] = StaticArray[sg.OsmStoryChoiceView, 8].zero()
+  cnt: U32 = 0
+
+  # Filtered list excludes locked opt 0; indices shift to 0 (raw 1), 1 (raw 2).
+  t.assert(sg.osm_story_cursor_list_choices(&g_cur, &g_graph, 0, &views[0], 8, &cnt) == 0, "list filtered")
+  t.assert(cnt == 2, "2 unlocked choices")
+  t.assert(views[0].choice_index == 1 and views[0].filtered_index == 0 and views[0].locked == 0, "view 0 maps to raw 1")
+  t.assert(views[1].choice_index == 2 and views[1].filtered_index == 1 and views[1].locked == 0, "view 1 maps to raw 2")
+
+  # Include-locked list shows all 3 choices with locked flag on opt 0.
+  t.assert(sg.osm_story_cursor_list_choices(&g_cur, &g_graph, 1, &views[0], 8, &cnt) == 0, "list include locked")
+  t.assert(cnt == 3, "3 total choices")
+  t.assert(views[0].choice_index == 0 and views[0].filtered_index == -1 and views[0].locked == 1, "raw 0 locked")
+  t.assert(views[1].choice_index == 1 and views[1].filtered_index == 0 and views[1].locked == 0, "raw 1 unlocked")
+  t.assert(views[2].choice_index == 2 and views[2].filtered_index == 1 and views[2].locked == 0, "raw 2 unlocked")
+
+  # choose_raw rejects locked choice.
+  t.assert(sg.osm_story_cursor_choose_raw(&g_cur, &g_graph, 0) == sg.osm_story_err_locked(), "raw 0 locked error")
+
+  # choose(1) picks second unlocked choice -> raw 2 (Vault).
+  t.assert(sg.osm_story_cursor_choose(&g_cur, &g_graph, 1) == 0, "choose filtered 1")
+  t.assert(sg.osm_story_cursor_current_id(&g_cur) == e_sec, "landed at Vault")
+  last = sg.OsmStoryHistoryEntry.zero()
+  t.assert(sg.osm_story_journal_history_get(&g_cur, 0, &last) == 0, "hist 0")
+  t.assert(last.choice_id == 2, "history stores raw choice index 2")
+end
+
+def test_token_board_types_and_mutations() -> Void
+  fresh()
+  h_i = sg.osm_story_hash_cstr("coins")
+  h_b = sg.osm_story_hash_cstr("lamp")
+  h_f = sg.osm_story_hash_cstr("trust")
+
+  # Unset checks
+  t.assert(!sg.osm_story_token_is_set(&g_cur, h_i), "coins initially unset")
+  t.assert(sg.osm_story_token_get_kind(&g_cur, h_i) == sg.osm_story_tok_unset(), "kind unset")
+
+  # Add I64 on unset initializes from 0
+  iv: I64 = 0
+  t.assert(sg.osm_story_token_add_i64(&g_cur, h_i, 25) == 0, "add i64 unset")
+  t.assert(sg.osm_story_token_get_i64(&g_cur, h_i, &iv) == 0 and iv == 25, "coins == 25")
+  t.assert(sg.osm_story_token_add_i64(&g_cur, h_i, -10) == 0, "add negative")
+  t.assert(sg.osm_story_token_get_i64(&g_cur, h_i, &iv) == 0 and iv == 15, "coins == 15")
+
+  # I64 saturation
+  t.assert(sg.osm_story_token_set_i64(&g_cur, h_i, 9223372036854775800) == 0, "set near max")
+  t.assert(sg.osm_story_token_add_i64(&g_cur, h_i, 100) == 0, "sat add")
+  t.assert(sg.osm_story_token_get_i64(&g_cur, h_i, &iv) == 0 and iv == 9223372036854775807, "clamped at I64 max")
+
+  # Bool toggle from unset -> true -> false -> true
+  bv: U8 = 0
+  t.assert(sg.osm_story_token_toggle(&g_cur, h_b) == 0, "toggle unset")
+  t.assert(sg.osm_story_token_get_bool(&g_cur, h_b, &bv) == 0 and bv == 1, "lamp true")
+  t.assert(sg.osm_story_token_toggle(&g_cur, h_b) == 0, "toggle true->false")
+  t.assert(sg.osm_story_token_get_bool(&g_cur, h_b, &bv) == 0 and bv == 0, "lamp false")
+
+  # F32 set and add
+  fv: F32 = 0.0.to_f32
+  t.assert(sg.osm_story_token_set_f32(&g_cur, h_f, 1.25.to_f32) == 0, "set f32")
+  t.assert(sg.osm_story_token_add_f32(&g_cur, h_f, 0.5.to_f32) == 0, "add f32")
+  t.assert(sg.osm_story_token_get_f32(&g_cur, h_f, &fv) == 0 and abs_f32(fv - 1.75.to_f32) < 0.0001.to_f32, "trust 1.75")
+
+  # Type mismatch checks
+  t.assert(sg.osm_story_token_get_i64(&g_cur, h_b, &iv) == sg.osm_story_err_type_mismatch(), "bool read as i64")
+  t.assert(sg.osm_story_token_toggle(&g_cur, h_i) == sg.osm_story_err_type_mismatch(), "toggle i64 errors")
+  t.assert(sg.osm_story_token_add_f32(&g_cur, h_i, 1.0.to_f32) == sg.osm_story_err_type_mismatch(), "add f32 to i64 errors")
+
+  # Clear resets token
+  t.assert(sg.osm_story_token_clear(&g_cur, h_i) == 0, "clear coins")
+  t.assert(!sg.osm_story_token_is_set(&g_cur, h_i), "coins cleared")
+  t.assert(sg.osm_story_token_get_i64(&g_cur, h_i, &iv) == sg.osm_story_err_not_found(), "cleared read not_found")
+end
+
+def test_token_conditions_all_ops() -> Void
+  fresh()
+  hi = sg.osm_story_hash_cstr("score")
+  hb = sg.osm_story_hash_cstr("flag")
+  hf = sg.osm_story_hash_cstr("ratio")
+  hu = sg.osm_story_hash_cstr("missing")
+
+  t.assert(sg.osm_story_token_set_i64(&g_cur, hi, 10) == 0, "score=10")
+  t.assert(sg.osm_story_token_set_bool(&g_cur, hb, true) == 0, "flag=true")
+  t.assert(sg.osm_story_token_set_f32(&g_cur, hf, 2.5.to_f32) == 0, "ratio=2.5")
+
+  ca = sg.osm_story_cond_make_always()
+  t.assert(sg.osm_story_token_eval(&g_cur, &ca), "always true")
+
+  c1 = sg.osm_story_cond_make_flag(hi, sg.osm_story_cond_is_set())
+  c2 = sg.osm_story_cond_make_flag(hu, sg.osm_story_cond_is_unset())
+  c3 = sg.osm_story_cond_make_flag(hi, sg.osm_story_cond_is_unset())
+  c4 = sg.osm_story_cond_make_flag(hu, sg.osm_story_cond_is_set())
+  t.assert(sg.osm_story_token_eval(&g_cur, &c1), "score is_set")
+  t.assert(sg.osm_story_token_eval(&g_cur, &c2), "missing is_unset")
+  t.assert(!sg.osm_story_token_eval(&g_cur, &c3), "score not is_unset")
+  t.assert(!sg.osm_story_token_eval(&g_cur, &c4), "missing not is_set")
+
+  eq = sg.osm_story_cond_make_i64(hi, sg.osm_story_cond_eq(), 10)
+  ne = sg.osm_story_cond_make_i64(hi, sg.osm_story_cond_ne(), 11)
+  lt = sg.osm_story_cond_make_i64(hi, sg.osm_story_cond_lt(), 11)
+  le = sg.osm_story_cond_make_i64(hi, sg.osm_story_cond_le(), 10)
+  gt = sg.osm_story_cond_make_i64(hi, sg.osm_story_cond_gt(), 9)
+  ge = sg.osm_story_cond_make_i64(hi, sg.osm_story_cond_ge(), 10)
+  t.assert(sg.osm_story_token_eval(&g_cur, &eq), "10 == 10")
+  t.assert(sg.osm_story_token_eval(&g_cur, &ne), "10 != 11")
+  t.assert(sg.osm_story_token_eval(&g_cur, &lt), "10 < 11")
+  t.assert(sg.osm_story_token_eval(&g_cur, &le), "10 <= 10")
+  t.assert(sg.osm_story_token_eval(&g_cur, &gt), "10 > 9")
+  t.assert(sg.osm_story_token_eval(&g_cur, &ge), "10 >= 10")
+
+  # Unset token: ne true, eq/lt/gt false
+  une = sg.osm_story_cond_make_i64(hu, sg.osm_story_cond_ne(), 5)
+  ueq = sg.osm_story_cond_make_i64(hu, sg.osm_story_cond_eq(), 0)
+  ult = sg.osm_story_cond_make_i64(hu, sg.osm_story_cond_lt(), 5)
+  t.assert(sg.osm_story_token_eval(&g_cur, &une), "unset ne 5 true")
+  t.assert(!sg.osm_story_token_eval(&g_cur, &ueq), "unset eq 0 false")
+  t.assert(!sg.osm_story_token_eval(&g_cur, &ult), "unset lt 5 false")
+
+  # Bool and F32 comparisons
+  be = sg.osm_story_cond_make_bool(hb, sg.osm_story_cond_eq(), true)
+  bn = sg.osm_story_cond_make_bool(hb, sg.osm_story_cond_ne(), false)
+  fg = sg.osm_story_cond_make_f32(hf, sg.osm_story_cond_gt(), 2.0.to_f32)
+  fl = sg.osm_story_cond_make_f32(hf, sg.osm_story_cond_lt(), 3.0.to_f32)
+  fnan = sg.osm_story_cond_make_f32(hf, sg.osm_story_cond_eq(), make_nan_f32())
+  t.assert(sg.osm_story_token_eval(&g_cur, &be), "flag == true")
+  t.assert(sg.osm_story_token_eval(&g_cur, &bn), "flag != false")
+  t.assert(sg.osm_story_token_eval(&g_cur, &fg), "2.5 > 2.0")
+  t.assert(sg.osm_story_token_eval(&g_cur, &fl), "2.5 < 3.0")
+  t.assert(!sg.osm_story_token_eval(&g_cur, &fnan), "NaN cond false")
+end
+
+def test_card_entry_and_choice_mutations() -> Void
+  fresh()
+  h_gold = sg.osm_story_hash_cstr("gold")
+  h_met = sg.osm_story_hash_cstr("met_smith")
+
+  start_c: I32 = -1
+  choice_c: I32 = -1
+  gate_c: I32 = -1
+  rich_end: I32 = -1
+  poor_end: I32 = -1
+
+  t.assert(sg.osm_story_graph_add_line(&g_graph, "Smith", "Hello.", 0, 0, -1, &start_c) == 0, "start")
+  t.assert(sg.osm_story_graph_add_choice_card(&g_graph, "Smith", "Buy blade?", 0, 0, &choice_c) == 0, "choice")
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "Smith", "Still rich.", 0, 0, &rich_end) == 0, "rich")
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "Smith", "Spent up.", 0, 0, &poor_end) == 0, "poor")
+
+  gcond = sg.osm_story_cond_make_i64(h_gold, sg.osm_story_cond_ge(), 50)
+  t.assert(sg.osm_story_graph_add_gate(&g_graph, &gcond, rich_end, poor_end, &gate_c) == 0, "gate")
+
+  m_entry = sg.osm_story_mut_make_bool(h_met, sg.osm_story_mut_set(), true)
+  t.assert(sg.osm_story_graph_set_entry_mutation(&g_graph, start_c, &m_entry) == 0, "set entry mut")
+  t.assert(sg.osm_story_graph_set_next(&g_graph, start_c, choice_c) == 0, "start->choice")
+
+  m_buy = sg.osm_story_mut_make_i64(h_gold, sg.osm_story_mut_add(), -60)
+  t.assert(sg.osm_story_graph_add_choice_option(&g_graph, choice_c, "Buy (-60)", 0, gate_c, nil, &m_buy, nil) == 0, "buy opt")
+  t.assert(sg.osm_story_graph_add_choice_option(&g_graph, choice_c, "Leave", 0, gate_c, nil, nil, nil) == 0, "leave opt")
+
+  t.assert(sg.osm_story_token_set_i64(&g_cur, h_gold, 80) == 0, "start gold 80")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, start_c) == 0, "enter start")
+  met_v: U8 = 0
+  t.assert(sg.osm_story_token_get_bool(&g_cur, h_met, &met_v) == 0 and met_v == 1, "entry mut applied")
+
+  t.assert(sg.osm_story_cursor_advance(&g_cur, &g_graph) == 0, "advance to choice")
+  t.assert(sg.osm_story_cursor_choose(&g_cur, &g_graph, 0) == 0, "choose buy")
+  gold_v: I64 = 0
+  t.assert(sg.osm_story_token_get_i64(&g_cur, h_gold, &gold_v) == 0 and gold_v == 20, "gold 80-60=20")
+  t.assert(sg.osm_story_cursor_current_id(&g_cur) == poor_end, "gate saw mutated gold and routed to poor_end")
+end
+
+def test_gate_routing_auto_and_manual() -> Void
+  fresh()
+  h_key = sg.osm_story_hash_cstr("key")
+  g_c: I32 = -1
+  t_c: I32 = -1
+  f_c: I32 = -1
+  cond = sg.osm_story_cond_make_bool(h_key, sg.osm_story_cond_eq(), true)
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "Door", "Unlocked.", 0, 0, &t_c) == 0, "true end")
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "Door", "Locked.", 0, 0, &f_c) == 0, "false end")
+  t.assert(sg.osm_story_graph_add_gate(&g_graph, &cond, t_c, f_c, &g_c) == 0, "gate")
+
+  # Auto-step routes straight to false branch
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, g_c) == 0, "auto start gate false")
+  t.assert(sg.osm_story_cursor_current_id(&g_cur) == f_c, "routed false")
+  t.assert(sg.osm_story_journal_is_visited(&g_cur, g_c), "gate visited")
+  t.assert(sg.osm_story_journal_is_visited(&g_cur, f_c), "false branch visited")
+
+  # Manual step stops on gate before advancing
+  t.assert(sg.osm_story_cursor_init(&g_cur) == 0, "reinit cursor")
+  t.assert(sg.osm_story_cursor_set_auto_step(&g_cur, 0) == 0, "manual mode")
+  t.assert(sg.osm_story_token_set_bool(&g_cur, h_key, true) == 0, "set key true")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, g_c) == 0, "manual start gate")
+  t.assert(sg.osm_story_cursor_current_id(&g_cur) == g_c, "stopped on gate")
+  t.assert(sg.osm_story_cursor_advance(&g_cur, &g_graph) == 0, "manual advance gate")
+  t.assert(sg.osm_story_cursor_current_id(&g_cur) == t_c, "routed true")
+end
+
+def test_gate_cycle_step_limit() -> Void
+  fresh()
+  g0: I32 = -1
+  g1: I32 = -1
+  ca = sg.osm_story_cond_make_always()
+  t.assert(sg.osm_story_graph_add_gate(&g_graph, &ca, 1, 1, &g0) == 0, "g0")
+  t.assert(sg.osm_story_graph_add_gate(&g_graph, &ca, 0, 0, &g1) == 0, "g1")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, g0) == sg.osm_story_err_step_limit(), "cycle hits step limit")
+end
+
+def test_signal_queue_drain_and_overflow() -> Void
+  fresh()
+  s0: I32 = -1
+  s1: I32 = -1
+  e0: I32 = -1
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "Sys", "Done.", 0, 0, &e0) == 0, "end")
+  t.assert(sg.osm_story_graph_add_signal(&g_graph, 42, -999, e0, &s1) == 0, "sig 1")
+  t.assert(sg.osm_story_graph_add_signal(&g_graph, 7, 1234567890123, s1, &s0) == 0, "sig 0")
+
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, s0) == 0, "start signal chain")
+  t.assert(sg.osm_story_cursor_current_id(&g_cur) == e0, "auto-stepped past signals to end")
+  t.assert(sg.osm_story_signal_count(&g_cur) == 2, "2 signals queued")
+
+  popped = sg.OsmStorySignal.zero()
+  t.assert(sg.osm_story_signal_pop(&g_cur, &popped) == 0, "pop sig 0")
+  t.assert(popped.tag == 7 and popped.card_id == s0 and popped.value == 1234567890123, "sig 0 payload")
+
+  out: StaticArray[sg.OsmStorySignal, 4] = StaticArray[sg.OsmStorySignal, 4].zero()
+  drained = sg.osm_story_signal_drain(&g_cur, &out[0], 4)
+  t.assert(drained == 1, "drained remaining 1")
+  t.assert(out[0].tag == 42 and out[0].card_id == s1 and out[0].value == -999, "sig 1 payload")
+  t.assert(sg.osm_story_signal_count(&g_cur) == 0, "queue empty")
+  t.assert(sg.osm_story_signal_pop(&g_cur, &popped) == sg.osm_story_err_empty(), "pop empty errors")
+
+  # Signal with no_card finishes cursor
+  s_end: I32 = -1
+  t.assert(sg.osm_story_graph_add_signal(&g_graph, 99, 1, sg.osm_story_no_card(), &s_end) == 0, "sig end")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, s_end) == 0, "start sig end")
+  t.assert(sg.osm_story_cursor_is_finished(&g_cur), "sig no_card finishes")
+  t.assert(sg.osm_story_signal_clear(&g_cur) == 0, "clear queue")
+
+  # Overflow behavior
+  i: U32 = 0
+  while i < sg.osm_story_signal_cap()
+    t.assert(sg.osm_story_signal_push(&g_cur, i, 0, i.to_i64) == 0, "fill queue")
+    i += 1
+  end
+  t.assert(sg.osm_story_signal_push(&g_cur, 999, 0, 0) == sg.osm_story_err_queue_full(), "overflow errors")
+  t.assert(sg.osm_story_signal_dropped(&g_cur) == 1, "dropped count 1")
+  t.assert(sg.osm_story_signal_count(&g_cur) == sg.osm_story_signal_cap(), "count capped")
+end
+
+def test_typewriter_reveal_ascii_and_punctuation() -> Void
+  fresh()
+  c0: I32 = -1
+  t.assert(sg.osm_story_graph_add_line(&g_graph, "A", "Hi. Ok!", 0, 0, -1, &c0) == 0, "line")
+  cfg = sg.OsmStoryRevealConfig {
+    chars_per_sec: 10.0.to_f32,
+    pause_period: 5.0.to_f32,
+    pause_exclaim: 4.0.to_f32,
+    pause_question: 4.0.to_f32,
+    pause_comma: 3.0.to_f32,
+    pause_semicolon: 3.0.to_f32,
+    pause_colon: 3.0.to_f32,
+    pad0: 0.0.to_f32
+  }
+  t.assert(sg.osm_story_reveal_set_config(&g_cur, &cfg) == 0, "set cfg")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, c0) == 0, "start")
+  t.assert(!sg.osm_story_reveal_complete(&g_cur), "not complete initially")
+
+  # 0.3s -> 'H', 'i', '.' revealed (bytes == 3)
+  t.assert(sg.osm_story_advance_reveal(&g_cur, &g_graph, 0.3.to_f32) == 0, "step 0.3")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur) == 3, "revealed 'Hi.'")
+  t.assert(sg.osm_story_reveal_chars(&g_cur) == 3, "3 chars")
+
+  # Period imposes 5 * 0.1s = 0.5s pause before ' '
+  t.assert(sg.osm_story_advance_reveal(&g_cur, &g_graph, 0.4.to_f32) == 0, "step 0.4 paused")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur) == 3, "still paused after '.'")
+  t.assert(sg.osm_story_advance_reveal(&g_cur, &g_graph, 0.1.to_f32) == 0, "step 0.1 unpause")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur) == 4, "revealed space after period")
+
+  # Remaining "Ok!" takes 0.3s
+  t.assert(sg.osm_story_advance_reveal(&g_cur, &g_graph, 0.3.to_f32) == 0, "finish line")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur) == 7, "all 7 bytes revealed")
+  t.assert(sg.osm_story_reveal_complete(&g_cur), "complete at final char without trailing stall")
+
+  # Verify comma, semicolon, colon, question pauses via advance_reveal_text
+  p_txt: Ptr[U8] = "a,b;c:d?e"
+  p_len = cstr_len(p_txt)
+  t.assert(sg.osm_story_cursor_init(&g_cur) == 0, "reset")
+  t.assert(sg.osm_story_reveal_set_config(&g_cur, &cfg) == 0, "set cfg again")
+  t.assert(sg.osm_story_advance_reveal_text(&g_cur, p_txt, p_len, 0.2.to_f32) == 0, "a,")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur) == 2, "at comma")
+  t.assert(sg.osm_story_advance_reveal_text(&g_cur, p_txt, p_len, 0.2.to_f32) == 0, "still paused at comma")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur) == 2, "comma holds 0.3s")
+  t.assert(sg.osm_story_advance_reveal_text(&g_cur, p_txt, p_len, 0.1.to_f32) == 0, "release comma")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur) == 3, "revealed 'b'")
+end
+
+def test_typewriter_reveal_utf8_multibyte() -> Void
+  fresh()
+  # "aé日😀b": 'a'(1) + 'é'(2) + '日'(3) + '😀'(4) + 'b'(1) = 11 bytes, 5 code points
+  utf8: StaticArray[U8, 11] = [
+    0x61,
+    0xC3, 0xA9,
+    0xE6, 0x97, 0xA5,
+    0xF0, 0x9F, 0x98, 0x80,
+    0x62
+  ]
+  c0: I32 = -1
+  t.assert(sg.osm_story_graph_add_line_bytes(&g_graph, "U", 1, &utf8[0], 11, 0, 0, -1, &c0) == 0, "add utf8 line")
+  cfg = sg.osm_story_reveal_default_config()
+  cfg.chars_per_sec = 20.0.to_f32
+  t.assert(sg.osm_story_reveal_set_config(&g_cur, &cfg) == 0, "cfg")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, c0) == 0, "start")
+
+  steps: U32 = 0
+  while !sg.osm_story_reveal_complete(&g_cur) and steps < 50
+    t.assert(sg.osm_story_advance_reveal(&g_cur, &g_graph, 0.017.to_f32) == 0, "tick")
+    rb = sg.osm_story_reveal_bytes(&g_cur)
+    t.assert(is_utf8_boundary(&utf8[0], 11, rb), "never splits UTF-8 sequence")
+    steps += 1
+  end
+  t.assert(sg.osm_story_reveal_complete(&g_cur), "utf8 reveal completes")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur) == 11, "11 bytes")
+  t.assert(sg.osm_story_reveal_chars(&g_cur) == 5, "5 Unicode code points")
+end
+
+def test_typewriter_reveal_skip_and_edge_rates() -> Void
+  fresh()
+  c0: I32 = -1
+  t.assert(sg.osm_story_graph_add_line(&g_graph, "A", "Skip this text.", 0, 0, -1, &c0) == 0, "line")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, c0) == 0, "start")
+  t.assert(sg.osm_story_advance_reveal(&g_cur, &g_graph, -5.0.to_f32) == 0, "negative dt ignored")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur) == 0, "still 0 after negative dt")
+  t.assert(sg.osm_story_advance_reveal(&g_cur, &g_graph, make_nan_f32()) == 0, "NaN dt ignored")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur) == 0, "still 0 after NaN dt")
+  t.assert(sg.osm_story_advance_reveal(&g_cur, &g_graph, make_inf_f32()) == 0, "Inf dt ignored")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur) == 0, "still 0 after Inf dt")
+
+  t.assert(sg.osm_story_skip_reveal(&g_cur, &g_graph) == 0, "skip")
+  t.assert(sg.osm_story_reveal_complete(&g_cur), "complete after skip")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur) == 15, "15 bytes")
+  t.assert(sg.osm_story_reveal_chars(&g_cur) == 15, "15 chars")
+
+  # Rate <= 0 reveals instantly
+  cfg = sg.osm_story_reveal_default_config()
+  cfg.chars_per_sec = 0.0.to_f32
+  t.assert(sg.osm_story_reveal_set_config(&g_cur, &cfg) == 0, "zero rate")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, c0) == 0, "restart")
+  t.assert(sg.osm_story_advance_reveal(&g_cur, &g_graph, 0.0.to_f32) == 0, "instant reveal")
+  t.assert(sg.osm_story_reveal_complete(&g_cur), "complete immediately")
+end
+
+def test_journal_visited_bitset_and_ring_wrap() -> Void
+  fresh()
+  i: U32 = 0
+  while i < 256
+    id: I32 = -1
+    t.assert(sg.osm_story_graph_add_line(&g_graph, "N", "x", 0, 0, -1, &id) == 0, "add card")
+    i += 1
+  end
+
+  # Visit bitset word boundary cards: 0, 31, 32, 63, 255
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, 0) == 0, "visit 0")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, 31) == 0, "visit 31")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, 32) == 0, "visit 32")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, 63) == 0, "visit 63")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, 255) == 0, "visit 255")
+  t.assert(sg.osm_story_journal_visited_count(&g_cur) == 5, "5 unique visited")
+  t.assert(sg.osm_story_journal_is_visited(&g_cur, 0), "0 visited")
+  t.assert(sg.osm_story_journal_is_visited(&g_cur, 31), "31 visited")
+  t.assert(sg.osm_story_journal_is_visited(&g_cur, 32), "32 visited")
+  t.assert(sg.osm_story_journal_is_visited(&g_cur, 63), "63 visited")
+  t.assert(sg.osm_story_journal_is_visited(&g_cur, 255), "255 visited")
+  t.assert(!sg.osm_story_journal_is_visited(&g_cur, 33), "33 unvisited")
+
+  # Wrap the 64-entry history ring with 80 total visits (cards 0..79)
+  t.assert(sg.osm_story_journal_clear(&g_cur) == 0, "clear journal")
+  t.assert(sg.osm_story_journal_visited_count(&g_cur) == 0, "visited cleared")
+  k: I32 = 0
+  while k < 80
+    t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, k) == 0, "visit ring card")
+    k += 1
+  end
+  t.assert(sg.osm_story_journal_history_count(&g_cur) == 64, "ring capped at 64")
+  t.assert(sg.osm_story_journal_history_total(&g_cur) == 80, "total recorded 80")
+
+  oldest = sg.OsmStoryHistoryEntry.zero()
+  newest = sg.OsmStoryHistoryEntry.zero()
+  t.assert(sg.osm_story_journal_history_get(&g_cur, 0, &oldest) == 0, "get oldest")
+  t.assert(sg.osm_story_journal_history_last(&g_cur, &newest) == 0, "get newest")
+  t.assert(oldest.card_id == 16, "oldest retained is card 16")
+  t.assert(newest.card_id == 79, "newest retained is card 79")
+  t.assert(sg.osm_story_journal_history_get(&g_cur, 64, &newest) == sg.osm_story_err_range(), "oob history index")
+end
+
+def test_validator_valid_and_errors() -> Void
+  fresh()
+  verr = sg.OsmStoryValidationError.zero()
+
+  # Empty graph -> no start
+  t.assert(sg.osm_story_validate(&g_graph, &verr) == sg.osm_story_err_no_start(), "empty no start")
+
+  # Start not set
+  c0: I32 = -1
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "A", "End.", 0, 0, &c0) == 0, "end")
+  t.assert(sg.osm_story_validate(&g_graph, &verr) == sg.osm_story_err_no_start(), "unset start")
+
+  # Valid once start is set
+  t.assert(sg.osm_story_graph_set_start(&g_graph, c0) == 0, "set start")
+  t.assert(sg.osm_story_validate(&g_graph, &verr) == 0, "valid end graph")
+
+  # Dangling line target
+  bad_line: I32 = -1
+  t.assert(sg.osm_story_graph_add_line(&g_graph, "A", "Bad.", 0, 0, 99, &bad_line) == 0, "bad line")
+  t.assert(sg.osm_story_validate(&g_graph, &verr) == sg.osm_story_err_dangling_target(), "dangling line")
+  t.assert(verr.card_id == bad_line and verr.target_id == 99, "reports offending line card and target")
+  t.assert(sg.osm_story_graph_set_next(&g_graph, bad_line, c0) == 0, "fix line")
+
+  # Empty choice card
+  ch: I32 = -1
+  t.assert(sg.osm_story_graph_add_choice_card(&g_graph, "A", "Pick?", 0, 0, &ch) == 0, "empty choice")
+  t.assert(sg.osm_story_validate(&g_graph, &verr) == sg.osm_story_err_bad_choice_count(), "0 choices rejected")
+  t.assert(verr.card_id == ch, "reports offending choice card")
+
+  # Dangling choice target
+  t.assert(sg.osm_story_graph_add_choice_option(&g_graph, ch, "Oops", 0, 77, nil, nil, nil) == 0, "dangling opt")
+  t.assert(sg.osm_story_validate(&g_graph, &verr) == sg.osm_story_err_dangling_target(), "dangling choice target")
+  t.assert(verr.card_id == ch and verr.choice_index == 0 and verr.target_id == 77, "reports choice index and target")
+  t.assert(sg.osm_story_graph_set_choice_target(&g_graph, ch, 0, c0) == 0, "fix choice")
+
+  # Dangling gate false target
+  gt: I32 = -1
+  gc = sg.osm_story_cond_make_always()
+  t.assert(sg.osm_story_graph_add_gate(&g_graph, &gc, c0, 55, &gt) == 0, "bad gate")
+  t.assert(sg.osm_story_validate(&g_graph, &verr) == sg.osm_story_err_dangling_target(), "dangling gate")
+  t.assert(verr.card_id == gt and verr.target_id == 55, "reports gate target")
+  t.assert(sg.osm_story_graph_set_gate_targets(&g_graph, gt, c0, bad_line) == 0, "fix gate")
+  t.assert(sg.osm_story_validate(&g_graph, &verr) == 0, "all fixed valid")
+end
+
+def test_snapshot_restore_roundtrip() -> Void
+  fresh()
+  h_i = sg.osm_story_hash_cstr("debt")
+  h_b = sg.osm_story_hash_cstr("ally")
+  h_f = sg.osm_story_hash_cstr("karma")
+
+  c0: I32 = -1
+  c1: I32 = -1
+  t.assert(sg.osm_story_graph_add_line(&g_graph, "A", "Hello, world!", 0, 0, -1, &c0) == 0, "c0")
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "A", "Bye.", 0, 0, &c1) == 0, "c1")
+  t.assert(sg.osm_story_graph_set_next(&g_graph, c0, c1) == 0, "link")
+
+  t.assert(sg.osm_story_token_set_i64(&g_cur, h_i, -42000) == 0, "neg i64")
+  t.assert(sg.osm_story_token_set_bool(&g_cur, h_b, true) == 0, "bool true")
+  t.assert(sg.osm_story_token_set_f32(&g_cur, h_f, -3.5.to_f32) == 0, "neg f32")
+
+  # Queue a transient signal to confirm restore clears it
+  t.assert(sg.osm_story_signal_push(&g_cur, 12, 0, 99) == 0, "push transient sig")
+
+  # Build > 64 history entries to test wrapped ring serialization
+  i: U32 = 0
+  while i < 70
+    t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, c0) == 0, "step history")
+    i += 1
+  end
+
+  # Advance typewriter reveal mid-line
+  cfg = sg.osm_story_reveal_default_config()
+  cfg.chars_per_sec = 10.0.to_f32
+  t.assert(sg.osm_story_reveal_set_config(&g_cur, &cfg) == 0, "cfg")
+  t.assert(sg.osm_story_advance_reveal(&g_cur, &g_graph, 0.35.to_f32) == 0, "mid reveal")
+  pre_bytes = sg.osm_story_reveal_bytes(&g_cur)
+  pre_chars = sg.osm_story_reveal_chars(&g_cur)
+  t.assert(pre_bytes == 3, "mid-line bytes == 3")
+
+  snap_len: U32 = 0
+  t.assert(sg.osm_story_snapshot(&g_cur, &g_snap[0], 2560, &snap_len) == 0, "snapshot ok")
+  t.assert(snap_len == sg.osm_story_snapshot_size(&g_cur), "snapshot size exact")
+  t.assert(snap_len <= sg.osm_story_snapshot_max_size(), "within max size")
+
+  # Verify OSTR magic bytes at offset 0
+  t.assert(g_snap[0] == 0x4F and g_snap[1] == 0x53 and g_snap[2] == 0x54 and g_snap[3] == 0x52, "OSTR magic")
+
+  # Restore into fresh cursor
+  t.assert(sg.osm_story_cursor_init(&g_cur2) == 0, "init cur2")
+  t.assert(sg.osm_story_reveal_set_config(&g_cur2, &cfg) == 0, "cfg cur2")
+  t.assert(sg.osm_story_restore(&g_cur2, &g_snap[0], snap_len) == 0, "restore ok")
+
+  t.assert(sg.osm_story_cursor_current_id(&g_cur2) == c0, "current card restored")
+  t.assert(sg.osm_story_journal_is_visited(&g_cur2, c0), "visited restored")
+  t.assert(sg.osm_story_journal_history_count(&g_cur2) == 64, "history count 64")
+  t.assert(sg.osm_story_journal_history_total(&g_cur2) == 70, "history total 70")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur2) == pre_bytes, "reveal bytes restored")
+  t.assert(sg.osm_story_reveal_chars(&g_cur2) == pre_chars, "reveal chars restored")
+  t.assert(sg.osm_story_signal_count(&g_cur2) == 0, "transient signal cleared on restore")
+
+  ri: I64 = 0
+  rb: U8 = 0
+  rf: F32 = 0.0.to_f32
+  t.assert(sg.osm_story_token_get_i64(&g_cur2, h_i, &ri) == 0 and ri == -42000, "neg i64 restored")
+  t.assert(sg.osm_story_token_get_bool(&g_cur2, h_b, &rb) == 0 and rb == 1, "bool restored")
+  t.assert(sg.osm_story_token_get_f32(&g_cur2, h_f, &rf) == 0 and rf == -3.5.to_f32, "f32 restored")
+
+  # Continuing reveal from both cursors must match exactly (sub-char accumulator preserved)
+  t.assert(sg.osm_story_advance_reveal(&g_cur, &g_graph, 0.06.to_f32) == 0, "cur advance")
+  t.assert(sg.osm_story_advance_reveal(&g_cur2, &g_graph, 0.06.to_f32) == 0, "cur2 advance")
+  t.assert(sg.osm_story_reveal_bytes(&g_cur) == sg.osm_story_reveal_bytes(&g_cur2), "reveal accum preserved")
+end
+
+def test_snapshot_corruption_rejection() -> Void
+  fresh()
+  h_a = sg.osm_story_hash_cstr("a")
+  t.assert(sg.osm_story_token_set_i64(&g_cur, h_a, 777) == 0, "set a")
+  snap_len: U32 = 0
+  t.assert(sg.osm_story_snapshot(&g_cur, &g_snap[0], 2560, &snap_len) == 0, "snap ok")
+
+  # Buffer too small on snapshot
+  need: U32 = 0
+  t.assert(sg.osm_story_snapshot(&g_cur, &g_snap2[0], 16, &need) == sg.osm_story_err_buffer_small(), "snap too small")
+  t.assert(need == snap_len, "reports needed size")
+
+  # Prepare untouched target cursor with sentinel token
+  h_s = sg.osm_story_hash_cstr("sentinel")
+  t.assert(sg.osm_story_cursor_init(&g_cur2) == 0, "init cur2")
+  t.assert(sg.osm_story_token_set_i64(&g_cur2, h_s, 1234) == 0, "sentinel")
+
+  # Truncated buffer
+  t.assert(sg.osm_story_restore(&g_cur2, &g_snap[0], snap_len - 1) == sg.osm_story_err_buffer_small(), "truncated rejected")
+
+  # Bad magic
+  g_snap2 = g_snap
+  g_snap2[0] = 0x58
+  t.assert(sg.osm_story_restore(&g_cur2, &g_snap2[0], snap_len) == sg.osm_story_err_corrupt(), "bad magic rejected")
+
+  # Bad version
+  g_snap2 = g_snap
+  g_snap2[4] = 99
+  t.assert(sg.osm_story_restore(&g_cur2, &g_snap2[0], snap_len) == sg.osm_story_err_version(), "bad version rejected")
+
+  # Flipped payload byte (CRC mismatch)
+  g_snap2 = g_snap
+  g_snap2[40] = g_snap2[40] ^ 0x01
+  t.assert(sg.osm_story_restore(&g_cur2, &g_snap2[0], snap_len) == sg.osm_story_err_corrupt(), "payload bitflip rejected")
+
+  # Flipped CRC byte
+  g_snap2 = g_snap
+  g_snap2[(snap_len - 1).to_usize] = g_snap2[(snap_len - 1).to_usize] ^ 0x80
+  t.assert(sg.osm_story_restore(&g_cur2, &g_snap2[0], snap_len) == sg.osm_story_err_corrupt(), "crc bitflip rejected")
+
+  # Confirm atomic restore did not clobber cur2
+  sv: I64 = 0
+  t.assert(sg.osm_story_token_get_i64(&g_cur2, h_s, &sv) == 0 and sv == 1234, "sentinel untouched")
+  t.assert(!sg.osm_story_token_is_set(&g_cur2, h_a), "partial token not applied")
+end
+
+def test_capacity_limits() -> Void
+  fresh()
+  # Max 256 cards
+  i: U32 = 0
+  while i < 256
+    id: I32 = -1
+    t.assert(sg.osm_story_graph_add_end(&g_graph, "S", "x", 0, 0, &id) == 0, "add card")
+    i += 1
+  end
+  extra: I32 = -1
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "S", "x", 0, 0, &extra) == sg.osm_story_err_full(), "257th card rejected")
+
+  # Max 8 choices per card
+  fresh()
+  ch: I32 = -1
+  e0: I32 = -1
+  t.assert(sg.osm_story_graph_add_choice_card(&g_graph, "S", "P", 0, 0, &ch) == 0, "choice card")
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "S", "E", 0, 0, &e0) == 0, "end")
+  j: U32 = 0
+  while j < 8
+    t.assert(sg.osm_story_graph_add_choice_option(&g_graph, ch, "o", 0, e0, nil, nil, nil) == 0, "add opt")
+    j += 1
+  end
+  t.assert(sg.osm_story_graph_add_choice_option(&g_graph, ch, "o", 0, e0, nil, nil, nil) == sg.osm_story_err_full(), "9th opt rejected")
+
+  # Max 64 tokens + slot reuse after clear
+  k: U64 = 1
+  while k <= 64
+    t.assert(sg.osm_story_token_set_i64(&g_cur, k, k.to_i64) == 0, "fill token")
+    k += 1
+  end
+  t.assert(sg.osm_story_token_set_i64(&g_cur, 999, 1) == sg.osm_story_err_full(), "65th token rejected")
+  t.assert(sg.osm_story_token_clear(&g_cur, 10) == 0, "clear token 10")
+  t.assert(sg.osm_story_token_set_i64(&g_cur, 999, 42) == 0, "reclaimed slot for token 999")
+
+  # 16 KiB text pool overflow
+  fresh()
+  big: StaticArray[U8, 4096] = StaticArray[U8, 4096].zero()
+  off: U32 = 0
+  ln: U32 = 0
+  b: U32 = 0
+  while b < 4
+    t.assert(sg.osm_story_graph_intern_text(&g_graph, &big[0], 4096, &off, &ln) == 0, "intern 4 KiB")
+    b += 1
+  end
+  t.assert(sg.osm_story_graph_intern_text(&g_graph, &big[0], 1, &off, &ln) == sg.osm_story_err_full(), "pool overflow rejected")
+end
+
+def test_nil_and_invalid_inputs() -> Void
+  fresh()
+  t.assert(sg.osm_story_graph_init(nil) == sg.osm_story_err_null(), "nil graph init")
+  t.assert(sg.osm_story_cursor_init(nil) == sg.osm_story_err_null(), "nil cursor init")
+  t.assert(sg.osm_story_validate(nil, nil) == sg.osm_story_err_null(), "nil validate")
+  t.assert(sg.osm_story_cursor_start(nil, &g_graph, 0) == sg.osm_story_err_null(), "nil cursor start")
+  t.assert(sg.osm_story_cursor_start(&g_cur, nil, 0) == sg.osm_story_err_null(), "nil graph start")
+  t.assert(sg.osm_story_cursor_advance(nil, &g_graph) == sg.osm_story_err_null(), "nil advance")
+  t.assert(sg.osm_story_cursor_choose(&g_cur, &g_graph, -1) == sg.osm_story_err_range(), "negative choose index")
+  t.assert(sg.osm_story_snapshot(nil, &g_snap[0], 2560, nil) == sg.osm_story_err_null(), "nil snap cursor")
+  t.assert(sg.osm_story_snapshot(&g_cur, nil, 2560, nil) == sg.osm_story_err_null(), "nil snap buf")
+  t.assert(sg.osm_story_restore(nil, &g_snap[0], 2560) == sg.osm_story_err_null(), "nil restore cursor")
+  t.assert(sg.osm_story_restore(&g_cur, nil, 2560) == sg.osm_story_err_null(), "nil restore buf")
+
+  # Non-finite float rejected on token set
+  hf = sg.osm_story_hash_cstr("badf")
+  t.assert(sg.osm_story_token_set_f32(&g_cur, hf, make_nan_f32()) == sg.osm_story_err_non_finite(), "NaN set rejected")
+  t.assert(sg.osm_story_token_set_f32(&g_cur, hf, make_inf_f32()) == sg.osm_story_err_non_finite(), "Inf set rejected")
+
+  # Wrong verb for card kind
+  l0: I32 = -1
+  ch0: I32 = -1
+  e0: I32 = -1
+  t.assert(sg.osm_story_graph_add_line(&g_graph, "A", "Hi", 0, 0, -1, &l0) == 0, "line")
+  t.assert(sg.osm_story_graph_add_choice_card(&g_graph, "A", "Q", 0, 0, &ch0) == 0, "choice")
+  t.assert(sg.osm_story_graph_add_end(&g_graph, "A", "E", 0, 0, &e0) == 0, "end")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, l0) == 0, "start line")
+  t.assert(sg.osm_story_cursor_choose(&g_cur, &g_graph, 0) == sg.osm_story_err_invalid_state(), "choose on line fails")
+  t.assert(sg.osm_story_cursor_start(&g_cur, &g_graph, ch0) == 0, "start choice")
+  t.assert(sg.osm_story_cursor_advance(&g_cur, &g_graph) == sg.osm_story_err_invalid_state(), "advance on choice fails")
+end
+
+def run_script(g: Ptr[sg.OsmStoryGraph], c: Ptr[sg.OsmStoryCursor]) -> Void
+  t.assert(sg.osm_story_graph_init(g) == 0, "g init")
+  t.assert(sg.osm_story_cursor_init(c) == 0, "c init")
+  h_pts = sg.osm_story_hash_cstr("pts")
+  l0: I32 = -1
+  ch: I32 = -1
+  s0: I32 = -1
+  e0: I32 = -1
+  t.assert(sg.osm_story_graph_add_line(g, "NPC", "Ready, set, go!", 50, 1, -1, &l0) == 0, "l0")
+  t.assert(sg.osm_story_graph_add_choice_card(g, "NPC", "Choose.", 51, 2, &ch) == 0, "ch")
+  t.assert(sg.osm_story_graph_add_end(g, "NPC", "Done.", 52, 0, &e0) == 0, "e0")
+  t.assert(sg.osm_story_graph_add_signal(g, 11, 777, e0, &s0) == 0, "s0")
+  t.assert(sg.osm_story_graph_set_next(g, l0, ch) == 0, "l0->ch")
+  m = sg.osm_story_mut_make_i64(h_pts, sg.osm_story_mut_add(), 5)
+  t.assert(sg.osm_story_graph_add_choice_option(g, ch, "Go", 53, s0, nil, &m, nil) == 0, "opt")
+
+  t.assert(sg.osm_story_cursor_start(c, g, l0) == 0, "start")
+  t.assert(sg.osm_story_advance_reveal(c, g, 0.125.to_f32) == 0, "reveal 1")
+  t.assert(sg.osm_story_cursor_advance(c, g) == 0, "advance")
+  t.assert(sg.osm_story_cursor_choose(c, g, 0) == 0, "choose")
+end
+
+def test_determinism() -> Void
+  run_script(&g_graph, &g_cur)
+  run_script(&g_graph2, &g_cur2)
+  n1: U32 = 0
+  n2: U32 = 0
+  t.assert(sg.osm_story_snapshot(&g_cur, &g_snap[0], 2560, &n1) == 0, "snap 1")
+  t.assert(sg.osm_story_snapshot(&g_cur2, &g_snap2[0], 2560, &n2) == 0, "snap 2")
+  t.assert(n1 == n2, "snapshot lengths identical")
+  i: U32 = 0
+  while i < n1
+    t.assert(g_snap[i.to_usize] == g_snap2[i.to_usize], "snapshot byte identical")
+    i += 1
+  end
+end

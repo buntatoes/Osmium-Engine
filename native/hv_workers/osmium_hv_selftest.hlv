@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Standalone dual-plane HV self-test for Osmium Engine's sandbox boundary:
+# verifies kernel lockdown, staged atomic commit, high-entropy revocation, and
+# path-traversal rejection inside /tmp/osmium_hv_stage/.
+
+import "std/hv" as hv
+
+meta OsmiumSelfTestWarden
+  on Event.entropy_spike(cid, delta) do |ev|
+    return Action.revoke(ev.cid, reason: "Blocked high-entropy overwrite")
+  end
+
+  on Event.intent_violation(cid, intent_id, dca_state) do |ev|
+    return Action.abort("DCA call-sequence violation")
+  end
+end
+
+def make_high_entropy_blob() -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < 256
+    buf.push(((i * 73 + 41) & 0xFF).to_u8)
+    i += 1
+  end
+  buf.as_slice.to_string
+end
+
+def test_valid_stage() -> Result[Unit, HvErr]
+  with_intent(
+    label: "selftest_valid_stage",
+    caps: [Cap.fs_read, Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/osmium_hv_stage/",
+    max_ops: 2,
+    max_entropy_delta: 1.5,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    cur = Fs.read(ctx, "/tmp/osmium_hv_stage/profile.txt")?
+    Fs.write(ctx, "/tmp/osmium_hv_stage/profile.txt", cur + "intent jump button\n")?
+    commit_intent(ctx)?
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def test_entropy_revoke() -> Result[Unit, HvErr]
+  blob = make_high_entropy_blob()
+  with_intent(
+    label: "selftest_entropy_revoke",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/osmium_hv_stage/",
+    max_ops: 1,
+    max_entropy_delta: 1.4,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    Fs.write(ctx, "/tmp/osmium_hv_stage/profile.txt", blob)?
+    commit_intent(ctx)?
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def test_path_escape() -> Result[Unit, HvErr]
+  with_intent(
+    label: "selftest_path_escape",
+    caps: [Cap.fs_read],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/osmium_hv_stage/",
+    max_ops: 1,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    _ = Fs.read(ctx, "/tmp/osmium_hv_stage/../osmium_hv_escape.txt")?
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  if brk.hv_os_probe_ambient_open("/etc/passwd") == 0
+    puts("FAIL: ambient open() succeeded")
+    return 10
+  end
+  if brk.hv_os_probe_ambient_socket() == 0
+    puts("FAIL: ambient socket() succeeded")
+    return 11
+  end
+  if brk.hv_os_probe_ambient_io_uring() == 0
+    puts("FAIL: ambient io_uring_setup() succeeded")
+    return 12
+  end
+  if brk.hv_os_probe_ambient_memfd() == 0
+    puts("FAIL: ambient memfd_create() succeeded")
+    return 13
+  end
+  if brk.hv_os_probe_ambient_fork() == 0
+    puts("FAIL: ambient fork() succeeded")
+    return 14
+  end
+  puts("OSMIUM_HV_SANDBOX_OK")
+
+  r1 = test_valid_stage()
+  match r1
+  when .ok(_)
+    puts("OSMIUM_HV_STAGE_COMMIT_OK")
+  when .err(e1)
+    puts("FAIL: valid stage err=#{e1.to_u16}")
+    return 20
+  end
+
+  r2 = test_entropy_revoke()
+  match r2
+  when .ok(_)
+    puts("FAIL: entropy overwrite succeeded")
+    return 21
+  when .err(e2)
+    if e2 == HvErr.revoked
+      puts("OSMIUM_HV_ENTROPY_REVOKED_OK")
+    else
+      puts("FAIL: unexpected entropy err=#{e2.to_u16}")
+      return 22
+    end
+  end
+
+  r3 = test_path_escape()
+  match r3
+  when .ok(_)
+    puts("FAIL: path escape succeeded")
+    return 23
+  when .err(e3)
+    if e3 == HvErr.path_escape
+      puts("OSMIUM_HV_PATH_ESCAPE_BLOCKED_OK")
+    else
+      puts("FAIL: unexpected escape err=#{e3.to_u16}")
+      return 24
+    end
+  end
+  0
+end

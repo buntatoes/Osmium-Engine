@@ -1,0 +1,1082 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Fixed-step Replay Tape with run-length input compression,
+# sparse per-tick state digest Markers for desync detection, deterministic
+# rolling hash helpers, and ORTP v1 binary serialization with IEEE CRC32.
+#
+# All runtime functions are @[nogc], operate on caller-owned @[repr(C)]
+# structs, perform zero heap allocation, and compile cleanly without a GC.
+
+const ot_max_runs: U32 = 4096
+const ot_max_markers: U32 = 16384
+const ot_max_run_len: U32 = 65535
+const ot_max_ticks: U32 = 268431360 # ot_max_runs * ot_max_run_len
+
+const ot_magic: U32 = 0x5054524F # "ORTP" little-endian
+const ot_version: U32 = 1
+const ot_header_bytes: Usize = 40
+const ot_wire_run_bytes: Usize = 32
+const ot_wire_marker_bytes: Usize = 8
+const ot_footer_bytes: Usize = 4
+const ot_flag_has_markers: U32 = 1
+
+const ot_mode_idle: U8 = 0
+const ot_mode_recording: U8 = 1
+const ot_mode_playing: U8 = 2
+
+const ot_ok: I32 = 0
+const ot_err_null: I32 = -1
+const ot_err_mode: I32 = -2
+const ot_err_full: I32 = -3
+const ot_err_eof: I32 = -4
+const ot_err_range: I32 = -5
+const ot_err_desync: I32 = -6
+const ot_err_buffer_too_small: I32 = -7
+const ot_err_magic: I32 = -8
+const ot_err_version: I32 = -9
+const ot_err_length: I32 = -10
+const ot_err_checksum: I32 = -11
+const ot_err_corrupt: I32 = -12
+const ot_err_overflow: I32 = -13
+const ot_err_empty: I32 = -14
+
+const ot_axis_count: U32 = 8
+const ot_fnv1a_basis: U32 = 0x811C9DC5
+const ot_fnv1a_prime: U32 = 0x01000193
+
+# ---------------------------------------------------------------------------
+# Public data layouts
+# ---------------------------------------------------------------------------
+
+# Quantized per-tick player input snapshot.
+@[repr(C)]
+struct OsmTapeInput
+  buttons: U64
+  axes: StaticArray[I16, 8]
+  pointer_x: I16
+  pointer_y: I16
+  wheel: I8
+  flags: U8
+  pad0: U16
+end
+static_assert(sizeof[OsmTapeInput]() == 32, "OsmTapeInput must be 32 bytes")
+
+# One run-length-encoded sequence of identical Tick inputs (1..65535 Ticks).
+@[repr(C)]
+struct OsmTapeRun
+  input: OsmTapeInput
+  count: U16
+  reserved: U16
+  pad0: U32
+end
+static_assert(sizeof[OsmTapeRun]() == 40, "OsmTapeRun must be 40 bytes")
+
+# One state digest Marker bound to a specific 0-based Tick index.
+@[repr(C)]
+struct OsmTapeMarker
+  tick: U32
+  digest: U32
+end
+static_assert(sizeof[OsmTapeMarker]() == 8, "OsmTapeMarker must be 8 bytes")
+
+# Caller-owned Replay Tape state holding compressed runs and optional Markers.
+# Markers are stored in strictly increasing Tick order independently from runs
+# so changing state digests do not break input run-length compression.
+@[repr(C)]
+struct OsmTape
+  seed: U64
+  total_ticks: U32
+  run_count: U32
+  marker_count: U32
+  cursor_tick: U32
+  run_cursor: U32
+  run_offset: U32
+  marker_cursor: U32
+  last_read_tick: U32
+  last_read_digest: U32
+  first_desync_tick: U32
+  first_desync_expected: U32
+  first_desync_actual: U32
+  mode: U8
+  loop_play: U8
+  desynced: U8
+  last_read_valid: U8
+  last_read_has_digest: U8
+  pad0: StaticArray[U8, 3]
+  runs: StaticArray[OsmTapeRun, 4096]
+  markers: StaticArray[OsmTapeMarker, 16384]
+end
+static_assert(sizeof[OsmTape]() == 294976, "OsmTape must be 294976 bytes")
+
+# ---------------------------------------------------------------------------
+# Public constant getters
+# ---------------------------------------------------------------------------
+
+@[nogc] def osm_tape_max_runs() -> U32 ot_max_runs end
+@[nogc] def osm_tape_max_markers() -> U32 ot_max_markers end
+@[nogc] def osm_tape_max_run_len() -> U32 ot_max_run_len end
+@[nogc] def osm_tape_max_ticks() -> U32 ot_max_ticks end
+
+@[nogc] def osm_tape_format_magic() -> U32 ot_magic end
+@[nogc] def osm_tape_format_version() -> U32 ot_version end
+@[nogc] def osm_tape_header_bytes() -> Usize ot_header_bytes end
+@[nogc] def osm_tape_wire_run_bytes() -> Usize ot_wire_run_bytes end
+@[nogc] def osm_tape_wire_marker_bytes() -> Usize ot_wire_marker_bytes end
+@[nogc] def osm_tape_footer_bytes() -> Usize ot_footer_bytes end
+
+@[nogc] def osm_tape_mode_idle() -> U8 ot_mode_idle end
+@[nogc] def osm_tape_mode_recording() -> U8 ot_mode_recording end
+@[nogc] def osm_tape_mode_playing() -> U8 ot_mode_playing end
+
+@[nogc] def osm_tape_ok() -> I32 ot_ok end
+@[nogc] def osm_tape_err_null() -> I32 ot_err_null end
+@[nogc] def osm_tape_err_mode() -> I32 ot_err_mode end
+@[nogc] def osm_tape_err_full() -> I32 ot_err_full end
+@[nogc] def osm_tape_err_eof() -> I32 ot_err_eof end
+@[nogc] def osm_tape_err_range() -> I32 ot_err_range end
+@[nogc] def osm_tape_err_desync() -> I32 ot_err_desync end
+@[nogc] def osm_tape_err_buffer_too_small() -> I32 ot_err_buffer_too_small end
+@[nogc] def osm_tape_err_magic() -> I32 ot_err_magic end
+@[nogc] def osm_tape_err_version() -> I32 ot_err_version end
+@[nogc] def osm_tape_err_length() -> I32 ot_err_length end
+@[nogc] def osm_tape_err_checksum() -> I32 ot_err_checksum end
+@[nogc] def osm_tape_err_corrupt() -> I32 ot_err_corrupt end
+@[nogc] def osm_tape_err_overflow() -> I32 ot_err_overflow end
+@[nogc] def osm_tape_err_empty() -> I32 ot_err_empty end
+
+# ---------------------------------------------------------------------------
+# Internal little-endian and cursor helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def ot_write_u16_le(buf: Ptr[U8], off: Usize, v: U16) -> Void
+  buf[off] = (v & 0xFF).to_u8
+  buf[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+priv def ot_write_u32_le(buf: Ptr[U8], off: Usize, v: U32) -> Void
+  buf[off] = (v & 0xFF).to_u8
+  buf[off + 1] = ((v >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((v >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+priv def ot_write_u64_le(buf: Ptr[U8], off: Usize, v: U64) -> Void
+  buf[off] = (v & 0xFF).to_u8
+  buf[off + 1] = ((v >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((v >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((v >> 24) & 0xFF).to_u8
+  buf[off + 4] = ((v >> 32) & 0xFF).to_u8
+  buf[off + 5] = ((v >> 40) & 0xFF).to_u8
+  buf[off + 6] = ((v >> 48) & 0xFF).to_u8
+  buf[off + 7] = ((v >> 56) & 0xFF).to_u8
+end
+
+@[nogc]
+priv def ot_read_u16_le(buf: Ptr[U8], off: Usize) -> U16
+  (buf[off].to_u32 | (buf[off + 1].to_u32 << 8)).to_u16
+end
+
+@[nogc]
+priv def ot_read_u32_le(buf: Ptr[U8], off: Usize) -> U32
+  buf[off].to_u32 | (buf[off + 1].to_u32 << 8) | (buf[off + 2].to_u32 << 16) | (buf[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+priv def ot_read_u64_le(buf: Ptr[U8], off: Usize) -> U64
+  lo = ot_read_u32_le(buf, off).to_u64
+  hi = ot_read_u32_le(buf, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+priv def ot_input_copy_clean(src: Ptr[OsmTapeInput], dst: Ptr[OsmTapeInput]) -> Void
+  dst.buttons = src.buttons
+  i: Usize = 0
+  while i < 8
+    dst.axes[i] = src.axes[i]
+    i += 1
+  end
+  dst.pointer_x = src.pointer_x
+  dst.pointer_y = src.pointer_y
+  dst.wheel = src.wheel
+  dst.flags = src.flags
+  dst.pad0 = 0
+end
+
+@[nogc]
+priv def ot_input_matches(a: Ptr[OsmTapeInput], b: Ptr[OsmTapeInput]) -> Bool
+  if a.buttons != b.buttons return false end
+  if a.pointer_x != b.pointer_x return false end
+  if a.pointer_y != b.pointer_y return false end
+  if a.wheel != b.wheel return false end
+  if a.flags != b.flags return false end
+  i: Usize = 0
+  while i < 8
+    if a.axes[i] != b.axes[i] return false end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+priv def ot_clear_desync_fields(t: Ptr[OsmTape]) -> Void
+  t.desynced = 0
+  t.first_desync_tick = 0
+  t.first_desync_expected = 0
+  t.first_desync_actual = 0
+end
+
+@[nogc]
+priv def ot_clear_last_read(t: Ptr[OsmTape]) -> Void
+  t.last_read_valid = 0
+  t.last_read_has_digest = 0
+  t.last_read_tick = 0
+  t.last_read_digest = 0
+end
+
+@[nogc]
+priv def ot_reset_cursor_zero(t: Ptr[OsmTape]) -> Void
+  t.cursor_tick = 0
+  t.run_cursor = 0
+  t.run_offset = 0
+  t.marker_cursor = 0
+  ot_clear_last_read(t)
+end
+
+# Binary search for the first Marker index whose tick >= target.
+@[nogc]
+priv def ot_lower_bound_marker(t: Ptr[OsmTape], target: U32) -> U32
+  lo: U32 = 0
+  hi: U32 = t.marker_count
+  while lo < hi
+    mid = lo + ((hi - lo) >> 1)
+    if t.markers[mid.to_usize].tick < target
+      lo = mid + 1
+    else
+      hi = mid
+    end
+  end
+  lo
+end
+
+@[nogc]
+priv def ot_f32_to_u32_bits(value: F32) -> U32
+  bitcast[U32](value)
+end
+
+# ---------------------------------------------------------------------------
+# Input quantization helpers
+# ---------------------------------------------------------------------------
+
+# Returns a zero-initialized OsmTapeInput.
+@[nogc]
+def osm_tape_input_zero() -> OsmTapeInput
+  OsmTapeInput {
+    buttons: 0,
+    axes: StaticArray[I16, 8].zero(),
+    pointer_x: 0,
+    pointer_y: 0,
+    wheel: 0,
+    flags: 0,
+    pad0: 0
+  }
+end
+
+# Quantizes an analog axis in [-1.0, 1.0] to symmetric signed I16 [-32767, 32767].
+# NaN sanitizes to 0; +Inf/-Inf and out-of-range values clamp to +32767/-32767.
+@[nogc]
+def osm_tape_encode_axis(v: F32) -> I16
+  if v != v
+    return 0
+  end
+  if v >= 1.0.to_f32
+    return 32767
+  end
+  if v <= -1.0.to_f32
+    return -32767
+  end
+  scaled = v * 32767.0.to_f32
+  rounded: I32 = 0
+  if scaled >= 0.0.to_f32
+    rounded = (scaled + 0.5.to_f32).to_i32
+  else
+    rounded = (scaled - 0.5.to_f32).to_i32
+  end
+  if rounded > 32767 return 32767 end
+  if rounded < -32767 return -32767 end
+  rounded.to_i16
+end
+
+# Decodes a quantized axis back to [-1.0, 1.0]. Both -32768 and -32767 map to -1.0.
+@[nogc]
+def osm_tape_decode_axis(q: I16) -> F32
+  if q <= -32767
+    return -1.0.to_f32
+  end
+  if q >= 32767
+    return 1.0.to_f32
+  end
+  q.to_f32 / 32767.0.to_f32
+end
+
+# Quantizes and writes axis `index` (0..7) into `inp`.
+@[nogc]
+def osm_tape_input_set_axis(inp_opt: Ptr[OsmTapeInput]?, index: U32, value: F32) -> I32
+  if inp_opt == nil return ot_err_null end
+  if index >= ot_axis_count return ot_err_range end
+  p: Ptr[OsmTapeInput] = inp_opt
+  p.axes[index.to_usize] = osm_tape_encode_axis(value)
+  ot_ok
+end
+
+# Reads and decodes axis `index` (0..7) from `inp`. Returns 0.0 on nil or out-of-range.
+@[nogc]
+def osm_tape_input_get_axis(inp_opt: Ptr[OsmTapeInput]?, index: U32) -> F32
+  if inp_opt == nil or index >= ot_axis_count
+    return 0.0.to_f32
+  end
+  p: Ptr[OsmTapeInput] = inp_opt
+  osm_tape_decode_axis(p.axes[index.to_usize])
+end
+
+# Compares two OsmTapeInput values field-by-field, ignoring padding bytes.
+@[nogc]
+def osm_tape_input_eq(a_opt: Ptr[OsmTapeInput]?, b_opt: Ptr[OsmTapeInput]?) -> Bool
+  if a_opt == nil or b_opt == nil
+    return false
+  end
+  a: Ptr[OsmTapeInput] = a_opt
+  b: Ptr[OsmTapeInput] = b_opt
+  ot_input_matches(a, b)
+end
+
+# ---------------------------------------------------------------------------
+# Deterministic rolling state digest helpers (FNV-1a 32-bit & IEEE CRC32)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_tape_hash_init() -> U32
+  ot_fnv1a_basis
+end
+
+@[nogc]
+def osm_tape_hash_bytes(h_in: U32, data_opt: Ptr[U8]?, len: Usize) -> U32
+  if data_opt == nil or len == 0
+    return h_in
+  end
+  p: Ptr[U8] = data_opt
+  h = h_in
+  i: Usize = 0
+  while i < len
+    h = (h ^ p[i].to_u32) * ot_fnv1a_prime
+    i += 1
+  end
+  h
+end
+
+@[nogc]
+def osm_tape_hash_u32(h_in: U32, value: U32) -> U32
+  h = (h_in ^ (value & 0xFF)) * ot_fnv1a_prime
+  h = (h ^ ((value >> 8) & 0xFF)) * ot_fnv1a_prime
+  h = (h ^ ((value >> 16) & 0xFF)) * ot_fnv1a_prime
+  (h ^ ((value >> 24) & 0xFF)) * ot_fnv1a_prime
+end
+
+@[nogc]
+def osm_tape_hash_u64(h_in: U32, value: U64) -> U32
+  h = osm_tape_hash_u32(h_in, (value & 0xFFFFFFFF).to_u32)
+  osm_tape_hash_u32(h, ((value >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+@[nogc]
+def osm_tape_hash_i32(h_in: U32, value: I32) -> U32
+  osm_tape_hash_u32(h_in, value.to_u32)
+end
+
+# Hashes an F32 deterministically: NaN maps to canonical quiet NaN bits and -0.0 maps to +0.0.
+@[nogc]
+def osm_tape_hash_f32(h_in: U32, value: F32) -> U32
+  bits: U32 = 0
+  if value != value
+    bits = 0x7FC00000
+  elsif value == 0.0.to_f32
+    bits = 0
+  else
+    bits = ot_f32_to_u32_bits(value)
+  end
+  osm_tape_hash_u32(h_in, bits)
+end
+
+@[nogc]
+def osm_tape_crc32_init() -> U32
+  0xFFFFFFFF
+end
+
+@[nogc]
+def osm_tape_crc32_update(crc_in: U32, data_opt: Ptr[U8]?, len: Usize) -> U32
+  if data_opt == nil or len == 0
+    return crc_in
+  end
+  p: Ptr[U8] = data_opt
+  crc = crc_in
+  i: Usize = 0
+  while i < len
+    crc = crc ^ p[i].to_u32
+    b: U32 = 0
+    while b < 8
+      if (crc & 1) != 0
+        crc = (crc >> 1) ^ 0xEDB88320
+      else
+        crc = crc >> 1
+      end
+      b += 1
+    end
+    i += 1
+  end
+  crc
+end
+
+@[nogc]
+def osm_tape_crc32_finish(crc: U32) -> U32
+  crc ^ 0xFFFFFFFF
+end
+
+@[nogc]
+def osm_tape_crc32(data: Ptr[U8]?, len: Usize) -> U32
+  osm_tape_crc32_finish(osm_tape_crc32_update(osm_tape_crc32_init(), data, len))
+end
+
+# ---------------------------------------------------------------------------
+# Replay Tape lifecycle, recording, playback, seeking, and desync detection
+# ---------------------------------------------------------------------------
+
+# Resets a Replay Tape to empty idle state without clearing unused array slots.
+@[nogc]
+def osm_tape_init(tape_opt: Ptr[OsmTape]?) -> I32
+  if tape_opt == nil return ot_err_null end
+  t: Ptr[OsmTape] = tape_opt
+  t.seed = 0
+  t.total_ticks = 0
+  t.run_count = 0
+  t.marker_count = 0
+  t.mode = ot_mode_idle
+  t.loop_play = 0
+  t.pad0[0] = 0
+  t.pad0[1] = 0
+  t.pad0[2] = 0
+  ot_reset_cursor_zero(t)
+  ot_clear_desync_fields(t)
+  ot_ok
+end
+
+# Clears existing contents and begins recording a new Tick stream with `seed`.
+@[nogc]
+def osm_tape_start_record(tape_opt: Ptr[OsmTape]?, seed: U64) -> I32
+  if tape_opt == nil return ot_err_null end
+  t: Ptr[OsmTape] = tape_opt
+  t.seed = seed
+  t.total_ticks = 0
+  t.run_count = 0
+  t.marker_count = 0
+  t.mode = ot_mode_recording
+  t.loop_play = 0
+  ot_reset_cursor_zero(t)
+  ot_clear_desync_fields(t)
+  ot_ok
+end
+
+# Appends one Tick input and optional Marker digest while in recording mode.
+# Identical consecutive inputs merge into the active run until ot_max_run_len
+# (65535) is reached, at which point a new run begins automatically.
+@[nogc]
+def osm_tape_record_tick(
+  tape_opt: Ptr[OsmTape]?,
+  input_opt: Ptr[OsmTapeInput]?,
+  has_digest: Bool,
+  digest: U32
+) -> I32
+  if tape_opt == nil or input_opt == nil return ot_err_null end
+  t: Ptr[OsmTape] = tape_opt
+  inp: Ptr[OsmTapeInput] = input_opt
+  if t.mode != ot_mode_recording return ot_err_mode end
+  if t.total_ticks >= ot_max_ticks return ot_err_full end
+  if has_digest and t.marker_count >= ot_max_markers return ot_err_full end
+
+  can_merge = false
+  if t.run_count > 0
+    last_idx = (t.run_count - 1).to_usize
+    if t.runs[last_idx].count.to_u32 < ot_max_run_len and ot_input_matches(&t.runs[last_idx].input, inp)
+      can_merge = true
+    end
+  end
+
+  if !can_merge and t.run_count >= ot_max_runs
+    return ot_err_full
+  end
+
+  tick_idx = t.total_ticks
+  if can_merge
+    last_idx = (t.run_count - 1).to_usize
+    t.runs[last_idx].count = (t.runs[last_idx].count.to_u32 + 1).to_u16
+  else
+    new_idx = t.run_count.to_usize
+    ot_input_copy_clean(inp, &t.runs[new_idx].input)
+    t.runs[new_idx].count = 1
+    t.runs[new_idx].reserved = 0
+    t.runs[new_idx].pad0 = 0
+    t.run_count += 1
+  end
+
+  if has_digest
+    m_idx = t.marker_count.to_usize
+    t.markers[m_idx].tick = tick_idx
+    t.markers[m_idx].digest = digest
+    t.marker_count += 1
+  end
+
+  t.total_ticks = tick_idx + 1
+  t.cursor_tick = t.total_ticks
+  ot_ok
+end
+
+# Transitions recording or playing mode back to idle, preserving recorded data.
+@[nogc]
+def osm_tape_stop(tape_opt: Ptr[OsmTape]?) -> I32
+  if tape_opt == nil return ot_err_null end
+  t: Ptr[OsmTape] = tape_opt
+  t.mode = ot_mode_idle
+  t.loop_play = 0
+  ot_clear_last_read(t)
+  ot_ok
+end
+
+# Begins playback from Tick 0, resetting desync tracking state.
+@[nogc]
+def osm_tape_start_play(tape_opt: Ptr[OsmTape]?, loop_play: Bool) -> I32
+  if tape_opt == nil return ot_err_null end
+  t: Ptr[OsmTape] = tape_opt
+  if t.total_ticks == 0 or t.run_count == 0
+    return ot_err_empty
+  end
+  t.mode = ot_mode_playing
+  if loop_play
+    t.loop_play = 1
+  else
+    t.loop_play = 0
+  end
+  ot_reset_cursor_zero(t)
+  ot_clear_desync_fields(t)
+  ot_ok
+end
+
+# Reads the next Tick input and optional Marker digest in playing mode.
+# Returns ot_err_eof once all Ticks are consumed when looping is disabled.
+@[nogc]
+def osm_tape_read_tick(
+  tape_opt: Ptr[OsmTape]?,
+  out_input_opt: Ptr[OsmTapeInput]?,
+  out_has_digest_opt: Ptr[Bool]?,
+  out_digest_opt: Ptr[U32]?
+) -> I32
+  if tape_opt == nil or out_input_opt == nil return ot_err_null end
+  t: Ptr[OsmTape] = tape_opt
+  out_input: Ptr[OsmTapeInput] = out_input_opt
+  if t.mode != ot_mode_playing return ot_err_mode end
+  if t.cursor_tick >= t.total_ticks or t.run_cursor >= t.run_count
+    ot_clear_last_read(t)
+    return ot_err_eof
+  end
+
+  tick_idx = t.cursor_tick
+  r_idx = t.run_cursor.to_usize
+  ot_input_copy_clean(&t.runs[r_idx].input, out_input)
+
+  has_d = false
+  d_val: U32 = 0
+  while t.marker_cursor < t.marker_count and t.markers[t.marker_cursor.to_usize].tick < tick_idx
+    t.marker_cursor += 1
+  end
+  if t.marker_cursor < t.marker_count and t.markers[t.marker_cursor.to_usize].tick == tick_idx
+    has_d = true
+    d_val = t.markers[t.marker_cursor.to_usize].digest
+    t.marker_cursor += 1
+  end
+
+  if out_has_digest_opt != nil
+    out_has_digest: Ptr[Bool] = out_has_digest_opt
+    out_has_digest[0] = has_d
+  end
+  if out_digest_opt != nil
+    out_digest: Ptr[U32] = out_digest_opt
+    out_digest[0] = d_val
+  end
+
+  t.last_read_valid = 1
+  t.last_read_tick = tick_idx
+  if has_d
+    t.last_read_has_digest = 1
+    t.last_read_digest = d_val
+  else
+    t.last_read_has_digest = 0
+    t.last_read_digest = 0
+  end
+
+  # Advance cursor across runs, wrapping cleanly to Tick 0 if looping.
+  next_tick = tick_idx + 1
+  if next_tick >= t.total_ticks
+    if t.loop_play != 0
+      t.cursor_tick = 0
+      t.run_cursor = 0
+      t.run_offset = 0
+      t.marker_cursor = 0
+    else
+      t.cursor_tick = t.total_ticks
+      t.run_cursor = t.run_count
+      t.run_offset = 0
+      t.marker_cursor = t.marker_count
+    end
+  else
+    t.cursor_tick = next_tick
+    next_off = t.run_offset + 1
+    if next_off >= t.runs[r_idx].count.to_u32
+      t.run_cursor += 1
+      t.run_offset = 0
+    else
+      t.run_offset = next_off
+    end
+  end
+
+  ot_ok
+end
+
+# Compares `actual_digest` against the Marker of the most recently read Tick.
+# Returns ot_ok when no Marker exists for that Tick or when digests match.
+# On mismatch, records the first desync (Tick, expected, actual) and returns ot_err_desync.
+@[nogc]
+def osm_tape_verify_digest(tape_opt: Ptr[OsmTape]?, actual_digest: U32) -> I32
+  if tape_opt == nil return ot_err_null end
+  t: Ptr[OsmTape] = tape_opt
+  if t.mode != ot_mode_playing or t.last_read_valid == 0
+    return ot_err_mode
+  end
+  if t.last_read_has_digest == 0
+    return ot_ok
+  end
+  if actual_digest == t.last_read_digest
+    return ot_ok
+  end
+  if t.desynced == 0
+    t.desynced = 1
+    t.first_desync_tick = t.last_read_tick
+    t.first_desync_expected = t.last_read_digest
+    t.first_desync_actual = actual_digest
+  end
+  ot_err_desync
+end
+
+# Clears recorded desync status without altering playback position or tape data.
+@[nogc]
+def osm_tape_clear_desync(tape_opt: Ptr[OsmTape]?) -> I32
+  if tape_opt == nil return ot_err_null end
+  t: Ptr[OsmTape] = tape_opt
+  ot_clear_desync_fields(t)
+  ot_ok
+end
+
+# Moves playback cursor to 0-based `tick_index` (valid in idle and playing modes).
+# Preserves any recorded desync details so callers can inspect them after seeking.
+@[nogc]
+def osm_tape_seek_tick(tape_opt: Ptr[OsmTape]?, tick_index: U32) -> I32
+  if tape_opt == nil return ot_err_null end
+  t: Ptr[OsmTape] = tape_opt
+  if t.mode == ot_mode_recording return ot_err_mode end
+  if tick_index >= t.total_ticks return ot_err_range end
+
+  acc: U32 = 0
+  r_i: U32 = 0
+  while r_i < t.run_count
+    cnt = t.runs[r_i.to_usize].count.to_u32
+    if tick_index < acc + cnt
+      t.cursor_tick = tick_index
+      t.run_cursor = r_i
+      t.run_offset = tick_index - acc
+      t.marker_cursor = ot_lower_bound_marker(t, tick_index)
+      ot_clear_last_read(t)
+      return ot_ok
+    end
+    acc += cnt
+    r_i += 1
+  end
+  ot_err_corrupt
+end
+
+# Repositions playback cursor to Tick 0 (valid in idle and playing modes).
+# Preserves any recorded desync details; call osm_tape_clear_desync or start_play to reset.
+@[nogc]
+def osm_tape_rewind(tape_opt: Ptr[OsmTape]?) -> I32
+  if tape_opt == nil return ot_err_null end
+  t: Ptr[OsmTape] = tape_opt
+  if t.mode == ot_mode_recording return ot_err_mode end
+  ot_reset_cursor_zero(t)
+  ot_ok
+end
+
+# ---------------------------------------------------------------------------
+# Queries
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_tape_mode(tape_opt: Ptr[OsmTape]?) -> U8
+  if tape_opt == nil return ot_mode_idle end
+  t: Ptr[OsmTape] = tape_opt
+  t.mode
+end
+
+@[nogc]
+def osm_tape_tick_count(tape_opt: Ptr[OsmTape]?) -> U32
+  if tape_opt == nil return 0 end
+  t: Ptr[OsmTape] = tape_opt
+  t.total_ticks
+end
+
+@[nogc]
+def osm_tape_run_count(tape_opt: Ptr[OsmTape]?) -> U32
+  if tape_opt == nil return 0 end
+  t: Ptr[OsmTape] = tape_opt
+  t.run_count
+end
+
+@[nogc]
+def osm_tape_marker_count(tape_opt: Ptr[OsmTape]?) -> U32
+  if tape_opt == nil return 0 end
+  t: Ptr[OsmTape] = tape_opt
+  t.marker_count
+end
+
+@[nogc]
+def osm_tape_cursor_tick(tape_opt: Ptr[OsmTape]?) -> U32
+  if tape_opt == nil return 0 end
+  t: Ptr[OsmTape] = tape_opt
+  t.cursor_tick
+end
+
+@[nogc]
+def osm_tape_seed(tape_opt: Ptr[OsmTape]?) -> U64
+  if tape_opt == nil return 0 end
+  t: Ptr[OsmTape] = tape_opt
+  t.seed
+end
+
+@[nogc]
+def osm_tape_is_looping(tape_opt: Ptr[OsmTape]?) -> Bool
+  if tape_opt == nil return false end
+  t: Ptr[OsmTape] = tape_opt
+  t.loop_play != 0
+end
+
+@[nogc]
+def osm_tape_desynced(tape_opt: Ptr[OsmTape]?) -> Bool
+  if tape_opt == nil return false end
+  t: Ptr[OsmTape] = tape_opt
+  t.desynced != 0
+end
+
+@[nogc]
+def osm_tape_first_desync_tick(tape_opt: Ptr[OsmTape]?) -> U32
+  if tape_opt == nil return 0 end
+  t: Ptr[OsmTape] = tape_opt
+  t.first_desync_tick
+end
+
+@[nogc]
+def osm_tape_first_desync_expected(tape_opt: Ptr[OsmTape]?) -> U32
+  if tape_opt == nil return 0 end
+  t: Ptr[OsmTape] = tape_opt
+  t.first_desync_expected
+end
+
+@[nogc]
+def osm_tape_first_desync_actual(tape_opt: Ptr[OsmTape]?) -> U32
+  if tape_opt == nil return 0 end
+  t: Ptr[OsmTape] = tape_opt
+  t.first_desync_actual
+end
+
+@[nogc]
+def osm_tape_desync_info(
+  tape_opt: Ptr[OsmTape]?,
+  out_tick_opt: Ptr[U32]?,
+  out_expected_opt: Ptr[U32]?,
+  out_actual_opt: Ptr[U32]?
+) -> I32
+  if tape_opt == nil return ot_err_null end
+  t: Ptr[OsmTape] = tape_opt
+  if t.desynced == 0 return ot_err_range end
+  if out_tick_opt != nil
+    out_tick: Ptr[U32] = out_tick_opt
+    out_tick[0] = t.first_desync_tick
+  end
+  if out_expected_opt != nil
+    out_expected: Ptr[U32] = out_expected_opt
+    out_expected[0] = t.first_desync_expected
+  end
+  if out_actual_opt != nil
+    out_actual: Ptr[U32] = out_actual_opt
+    out_actual[0] = t.first_desync_actual
+  end
+  ot_ok
+end
+
+# ---------------------------------------------------------------------------
+# ORTP v1 binary serialization
+#
+# Header (40 bytes, little-endian):
+#   [0..4]   magic        = "ORTP" (0x5054524F)
+#   [4..8]   version      = 1
+#   [8..12]  flags        = bit 0 (1) if Marker table is present
+#   [12..16] reserved0    = 0
+#   [16..24] seed         = U64
+#   [24..28] total_ticks  = U32
+#   [28..32] run_count    = U32
+#   [32..36] marker_count = U32
+#   [36..40] reserved1    = 0
+#
+# Runs (run_count * 32 bytes):
+#   [0..8]   buttons: U64
+#   [8..24]  axes[0..7]: 8 x I16 LE
+#   [24..26] pointer_x: I16 LE
+#   [26..28] pointer_y: I16 LE
+#   [28]     wheel: I8
+#   [29]     flags: U8
+#   [30..32] count: U16 LE (1..65535)
+#
+# Markers (marker_count * 8 bytes):
+#   [0..4]   tick: U32 LE (strictly increasing, < total_ticks)
+#   [4..8]   digest: U32 LE
+#
+# Footer (4 bytes):
+#   [end-4..end] IEEE CRC32 LE over bytes [0..end-4)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_tape_serialized_size(tape_opt: Ptr[OsmTape]?) -> Usize
+  if tape_opt == nil return 0 end
+  t: Ptr[OsmTape] = tape_opt
+  runs_bytes = t.run_count.to_usize * ot_wire_run_bytes
+  markers_bytes = t.marker_count.to_usize * ot_wire_marker_bytes
+  ot_header_bytes + runs_bytes + markers_bytes + ot_footer_bytes
+end
+
+# Serializes `tape` into `buf` (capacity `cap`).
+# Passing `buf == nil` returns the required byte size without writing.
+# Returns bytes written on success, or a negative error code on failure.
+@[nogc]
+def osm_tape_write_bytes(tape_opt: Ptr[OsmTape]?, buf_opt: Ptr[U8]?, cap: Usize) -> I64
+  if tape_opt == nil return ot_err_null.to_i64 end
+  t: Ptr[OsmTape] = tape_opt
+  if t.run_count > ot_max_runs or t.marker_count > ot_max_markers or t.total_ticks > ot_max_ticks
+    return ot_err_corrupt.to_i64
+  end
+
+  req = osm_tape_serialized_size(t)
+  if buf_opt == nil
+    return req.to_i64
+  end
+  if cap < req
+    return ot_err_buffer_too_small.to_i64
+  end
+
+  out: Ptr[U8] = buf_opt
+  flags: U32 = 0
+  if t.marker_count > 0
+    flags = ot_flag_has_markers
+  end
+
+  ot_write_u32_le(out, 0, ot_magic)
+  ot_write_u32_le(out, 4, ot_version)
+  ot_write_u32_le(out, 8, flags)
+  ot_write_u32_le(out, 12, 0)
+  ot_write_u64_le(out, 16, t.seed)
+  ot_write_u32_le(out, 24, t.total_ticks)
+  ot_write_u32_le(out, 28, t.run_count)
+  ot_write_u32_le(out, 32, t.marker_count)
+  ot_write_u32_le(out, 36, 0)
+
+  off: Usize = ot_header_bytes
+  r_i: U32 = 0
+  while r_i < t.run_count
+    rp = &t.runs[r_i.to_usize]
+    ot_write_u64_le(out, off, rp.input.buttons)
+    a_i: Usize = 0
+    while a_i < 8
+      ot_write_u16_le(out, off + 8 + a_i * 2, rp.input.axes[a_i].to_u16)
+      a_i += 1
+    end
+    ot_write_u16_le(out, off + 24, rp.input.pointer_x.to_u16)
+    ot_write_u16_le(out, off + 26, rp.input.pointer_y.to_u16)
+    out[off + 28] = rp.input.wheel.to_u8
+    out[off + 29] = rp.input.flags
+    ot_write_u16_le(out, off + 30, rp.count)
+    off += ot_wire_run_bytes
+    r_i += 1
+  end
+
+  m_i: U32 = 0
+  while m_i < t.marker_count
+    mp = &t.markers[m_i.to_usize]
+    ot_write_u32_le(out, off, mp.tick)
+    ot_write_u32_le(out, off + 4, mp.digest)
+    off += ot_wire_marker_bytes
+    m_i += 1
+  end
+
+  crc = osm_tape_crc32(out, off)
+  ot_write_u32_le(out, off, crc)
+  req.to_i64
+end
+
+# Validates and decodes an ORTP v1 byte buffer into `tape`.
+# Performs full validation (magic, version, flags, bounds, IEEE CRC32,
+# Tick-sum overflow, Marker monotonicity) before mutating `tape`, so any
+# error leaves `tape` completely unchanged.
+@[nogc]
+def osm_tape_read_bytes(tape_opt: Ptr[OsmTape]?, buf_opt: Ptr[U8]?, len: Usize) -> I32
+  if tape_opt == nil or buf_opt == nil return ot_err_null end
+  src: Ptr[U8] = buf_opt
+
+  min_size = ot_header_bytes + ot_footer_bytes
+  if len < min_size return ot_err_length end
+
+  magic = ot_read_u32_le(src, 0)
+  if magic != ot_magic return ot_err_magic end
+
+  ver = ot_read_u32_le(src, 4)
+  if ver != ot_version return ot_err_version end
+
+  flags = ot_read_u32_le(src, 8)
+  if (flags & (0xFFFFFFFF ^ ot_flag_has_markers)) != 0 return ot_err_corrupt end
+
+  reserved0 = ot_read_u32_le(src, 12)
+  reserved1 = ot_read_u32_le(src, 36)
+  if reserved0 != 0 or reserved1 != 0 return ot_err_corrupt end
+
+  seed = ot_read_u64_le(src, 16)
+  total_ticks = ot_read_u32_le(src, 24)
+  run_count = ot_read_u32_le(src, 28)
+  marker_count = ot_read_u32_le(src, 32)
+
+  if run_count > ot_max_runs or marker_count > ot_max_markers or total_ticks > ot_max_ticks
+    return ot_err_overflow
+  end
+
+  has_markers_flag = (flags & ot_flag_has_markers) != 0
+  if !has_markers_flag and marker_count > 0
+    return ot_err_corrupt
+  end
+  if has_markers_flag and marker_count == 0
+    return ot_err_corrupt
+  end
+
+  # Compute exact wire length using U64 to guard against size multiplication overflow.
+  expected_u64 = ot_header_bytes.to_u64 + (run_count.to_u64 * ot_wire_run_bytes.to_u64) + (marker_count.to_u64 * ot_wire_marker_bytes.to_u64) + ot_footer_bytes.to_u64
+  if expected_u64 != len.to_u64
+    return ot_err_length
+  end
+
+  payload_len = len - ot_footer_bytes
+  stored_crc = ot_read_u32_le(src, payload_len)
+  calc_crc = osm_tape_crc32(src, payload_len)
+  if stored_crc != calc_crc
+    return ot_err_checksum
+  end
+
+  # Pass 1: validate runs and Tick-sum overflow without mutating `tape`.
+  tick_sum: U64 = 0
+  off: Usize = ot_header_bytes
+  r_i: U32 = 0
+  while r_i < run_count
+    cnt = ot_read_u16_le(src, off + 30).to_u32
+    if cnt == 0 or cnt > ot_max_run_len
+      return ot_err_corrupt
+    end
+    if tick_sum > (0xFFFFFFFF.to_u64 - cnt.to_u64)
+      return ot_err_overflow
+    end
+    tick_sum += cnt.to_u64
+    if tick_sum > ot_max_ticks.to_u64
+      return ot_err_overflow
+    end
+    off += ot_wire_run_bytes
+    r_i += 1
+  end
+
+  if tick_sum != total_ticks.to_u64
+    return ot_err_corrupt
+  end
+
+  # Pass 1b: validate Marker bounds and strict monotonicity.
+  prev_tick: U32 = 0
+  m_i: U32 = 0
+  while m_i < marker_count
+    m_tick = ot_read_u32_le(src, off)
+    if m_tick >= total_ticks
+      return ot_err_corrupt
+    end
+    if m_i > 0 and m_tick <= prev_tick
+      return ot_err_corrupt
+    end
+    prev_tick = m_tick
+    off += ot_wire_marker_bytes
+    m_i += 1
+  end
+
+  # Pass 2: decode into caller-owned tape (all validation passed).
+  t: Ptr[OsmTape] = tape_opt
+  t.seed = seed
+  t.total_ticks = total_ticks
+  t.run_count = run_count
+  t.marker_count = marker_count
+  t.mode = ot_mode_idle
+  t.loop_play = 0
+  t.pad0[0] = 0
+  t.pad0[1] = 0
+  t.pad0[2] = 0
+  ot_reset_cursor_zero(t)
+  ot_clear_desync_fields(t)
+
+  off = ot_header_bytes
+  r_i = 0
+  while r_i < run_count
+    rp = &t.runs[r_i.to_usize]
+    rp.input.buttons = ot_read_u64_le(src, off)
+    a_i: Usize = 0
+    while a_i < 8
+      rp.input.axes[a_i] = ot_read_u16_le(src, off + 8 + a_i * 2).to_i16
+      a_i += 1
+    end
+    rp.input.pointer_x = ot_read_u16_le(src, off + 24).to_i16
+    rp.input.pointer_y = ot_read_u16_le(src, off + 26).to_i16
+    rp.input.wheel = src[off + 28].to_i8
+    rp.input.flags = src[off + 29]
+    rp.input.pad0 = 0
+    rp.count = ot_read_u16_le(src, off + 30)
+    rp.reserved = 0
+    rp.pad0 = 0
+    off += ot_wire_run_bytes
+    r_i += 1
+  end
+
+  m_i = 0
+  while m_i < marker_count
+    mp = &t.markers[m_i.to_usize]
+    mp.tick = ot_read_u32_le(src, off)
+    mp.digest = ot_read_u32_le(src, off + 4)
+    off += ot_wire_marker_bytes
+    m_i += 1
+  end
+
+  ot_ok
+end

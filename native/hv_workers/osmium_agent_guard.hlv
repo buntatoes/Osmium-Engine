@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Dual-Plane HV Agent Command Guard.
+# Receives untrusted agent commands over the framed HV host channel inside an
+# OS-sandboxed Target worker, enforces quantitative branch/residual provenance
+# limits, validates relative filenames and report text, and refuses ambient OS
+# access. Fails closed if launched without a supervising host channel.
+
+import "std/hv" as hv
+import "osmium_guard_core" as ogc
+
+enum AgentCmd
+  inspect_scene
+  validate_scene
+  write_report
+end
+
+@[sanitizer]
+def sanitize_rel_name(raw: String~ai_output) -> Result[String~trusted, HvErr]
+  if ogc.ogc_validate_rel_name(raw)
+    return Result[String~trusted, HvErr].ok(raw.declassify_trusted)
+  end
+  Result[String~trusted, HvErr].err(HvErr.sanitize_rejected)
+end
+
+@[sanitizer]
+def sanitize_report_body(raw: String~ai_output) -> Result[String~trusted, HvErr]
+  if ogc.ogc_validate_text_body(raw, 16384)
+    return Result[String~trusted, HvErr].ok(raw.declassify_trusted)
+  end
+  Result[String~trusted, HvErr].err(HvErr.sanitize_rejected)
+end
+
+meta OsmiumAgentWarden
+  on Event.ipc_burst(jitter_ms, rate_hz) do |ev|
+    if ev.jitter_ms < 0.5 and ev.rate_hz > 250
+      return Action.throttle(ms: 50)
+    end
+    Action.allow
+  end
+
+  on Event.residual_exceeded(cid, res_bits) do |ev|
+    return Action.step_up_auth(ev.cid, CausalAuth.live_human)
+  end
+
+  on Event.entropy_spike(cid, delta) do |ev|
+    return Action.revoke(ev.cid, reason: "Blocked high-entropy agent write")
+  end
+
+  on Event.intent_violation(cid, intent_id, dca_state) do |ev|
+    return Action.abort("DCA call-sequence violation in Osmium agent guard")
+  end
+end
+
+@[max_branch_bits(2)]
+@[max_residual_bits(0)]
+def classify_and_stage(
+  cmd_raw: String~ai_output,
+  name_raw: String~ai_output,
+  body_raw: String~ai_output
+) -> Result[String, HvErr]
+  # 4-arm match charges exactly 2.00 branch bits (Q8.8 = 512).
+  cmd = match cmd_raw
+  when "inspect"
+    AgentCmd.inspect_scene
+  when "validate_scene"
+    AgentCmd.validate_scene
+  when "write_report"
+    AgentCmd.write_report
+  else
+    return Result[String, HvErr].err(HvErr.invalid_argument)
+  end
+
+  safe_name = sanitize_rel_name(name_raw)?
+  safe_body = sanitize_report_body(body_raw)?
+
+  if cmd == AgentCmd.inspect_scene
+    return Result[String, HvErr].ok("OK:inspect:#{safe_name}")
+  elsif cmd == AgentCmd.validate_scene
+    return Result[String, HvErr].ok("OK:validate_scene:#{safe_name}:#{safe_body.len}")
+  end
+
+  with_intent(
+    label: "osmium_agent_report",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/osmium_hv_stage/",
+    max_ops: 1,
+    max_entropy_delta: 5.5,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    target_path = "/tmp/osmium_hv_stage/#{safe_name}"
+    Fs.write(ctx, target_path, safe_body)?
+    commit_intent(ctx)?
+  end
+  Result[String, HvErr].ok("OK:write_report:#{safe_name}")
+end
+
+def reply_status(mtype: U32, status: U8, msg: String) -> Void
+  out = Array[U8].new()
+  out.push(status)
+  mp = msg.cstr
+  i: Usize = 0
+  while i < msg.len
+    out.push(mp[i])
+    i += 1
+  end
+  _ = hv.host_send(mtype, out.as_slice)
+end
+
+def main() -> I32
+  # Verify Target kernel lockdown is active before servicing any host frame.
+  if brk.hv_os_probe_ambient_open("/etc/passwd") == 0
+    return 60
+  end
+  if brk.hv_os_probe_ambient_socket() == 0
+    return 61
+  end
+
+  running = true
+  while running
+    mtype: U32 = 0
+    rr = hv.host_recv(&mtype)
+    match rr
+    when .err(_)
+      # Fails closed when no supervising host channel is attached.
+      return 62
+    when .ok(data)
+      if mtype == 99
+        reply_status(100, 0, "BYE")
+        running = false
+      elsif mtype == 1
+        idx: Usize = 0
+        cmd_s = ogc.ogc_split_head(data.as_slice, &idx)
+        name_s = ogc.ogc_split_head(data.as_slice, &idx)
+        body_s = ""
+        if idx < data.len
+          body_s = String.from_bytes(&data[idx], data.len - idx)
+        end
+        res = classify_and_stage(cmd_s, name_s, body_s)
+        match res
+        when .ok(msg)
+          reply_status(2, 0, msg)
+        when .err(e)
+          reply_status(2, e.to_u16.to_u8, "ERR")
+        end
+      else
+        reply_status(2, HvErr.invalid_argument.to_u16.to_u8, "BAD_MSG")
+      end
+    end
+  end
+  0
+end

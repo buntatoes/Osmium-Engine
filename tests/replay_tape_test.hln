@@ -1,0 +1,852 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Tests for native/h_engine/replay_tape.hln: quantization, rolling hashes,
+# recording/playback parity, RLE compression, run-count overflow splits,
+# seek/rewind/looping, Marker desync detection, ORTP v1 binary round-trip,
+# corruption/overflow rejection, capacity limits, nil safety, and determinism.
+
+import "std/test" as t
+import "replay_tape" as rt
+
+struct ByteBuf256k
+  data: StaticArray[U8, 262208]
+end
+
+struct ByteBuf64k
+  data: StaticArray[U8, 65536]
+end
+
+def alloc_tape() -> Ptr[rt.OsmTape]
+  p = Heap.alloc[rt.OsmTape]()
+  _ = rt.osm_tape_init(p)
+  p
+end
+
+def write_u16_le(buf: Ptr[U8], off: Usize, v: U16) -> Void
+  buf[off] = (v & 0xFF).to_u8
+  buf[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+def write_u32_le(buf: Ptr[U8], off: Usize, v: U32) -> Void
+  buf[off] = (v & 0xFF).to_u8
+  buf[off + 1] = ((v >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((v >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+def recompute_crc_footer(buf: Ptr[U8], total_len: Usize) -> Void
+  payload_len = total_len - rt.osm_tape_footer_bytes()
+  crc = rt.osm_tape_crc32(buf, payload_len)
+  write_u32_le(buf, payload_len, crc)
+end
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+def make_nan_f32() -> F32
+  bitcast[F32](0x7FC00001.to_u32)
+end
+
+def make_pos_inf_f32() -> F32
+  bitcast[F32](0x7F800000.to_u32)
+end
+
+def make_neg_inf_f32() -> F32
+  bitcast[F32](0xFF800000.to_u32)
+end
+
+def make_neg_zero_f32() -> F32
+  bitcast[F32](0x80000000.to_u32)
+end
+
+def rng_step(state: U32) -> U32
+  x = state
+  x = x ^ (x << 13)
+  x = x ^ (x >> 17)
+  x = x ^ (x << 5)
+  x
+end
+
+def record_sample_tape(tape: Ptr[rt.OsmTape]) -> Void
+  t.assert_eq_i64(rt.osm_tape_start_record(tape, 0xCAFEBABE12345678).to_i64, rt.osm_tape_ok().to_i64, "start_record ok")
+  # Ticks 0..2: run 0 (3 ticks), Marker at tick 0
+  inp0 = rt.osm_tape_input_zero()
+  inp0.buttons = 0x8000000000000001
+  inp0.axes[0] = -32767
+  inp0.axes[7] = 32767
+  inp0.pointer_x = -1024
+  inp0.pointer_y = 2048
+  inp0.wheel = -1
+  inp0.flags = 0x5A
+  t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp0, true, 0x11111111).to_i64, rt.osm_tape_ok().to_i64, "rec 0")
+  t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp0, false, 0).to_i64, rt.osm_tape_ok().to_i64, "rec 1")
+  t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp0, false, 0).to_i64, rt.osm_tape_ok().to_i64, "rec 2")
+
+  # Ticks 3..4: run 1 (2 ticks), Marker at tick 4
+  inp1 = rt.osm_tape_input_zero()
+  inp1.buttons = 0x00FF00FF
+  inp1.pointer_x = -32768
+  inp1.pointer_y = 32767
+  inp1.wheel = -128
+  inp1.flags = 0xFF
+  t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp1, false, 0).to_i64, rt.osm_tape_ok().to_i64, "rec 3")
+  t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp1, true, 0x22222222).to_i64, rt.osm_tape_ok().to_i64, "rec 4")
+
+  # Tick 5: run 2 (1 tick), Marker at tick 5
+  inp2 = rt.osm_tape_input_zero()
+  inp2.buttons = 42
+  inp2.wheel = 127
+  t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp2, true, 0x33333333).to_i64, rt.osm_tape_ok().to_i64, "rec 5")
+  t.assert_eq_i64(rt.osm_tape_stop(tape).to_i64, rt.osm_tape_ok().to_i64, "stop ok")
+end
+
+def assert_is_sample_tape(tape: Ptr[rt.OsmTape]) -> Void
+  t.assert_eq_i64(rt.osm_tape_seed(tape).to_i64, 0xCAFEBABE12345678.to_i64, "sample seed intact")
+  t.assert_eq_i64(rt.osm_tape_tick_count(tape).to_i64, 6, "sample ticks intact")
+  t.assert_eq_i64(rt.osm_tape_run_count(tape).to_i64, 3, "sample runs intact")
+  t.assert_eq_i64(rt.osm_tape_marker_count(tape).to_i64, 3, "sample markers intact")
+end
+
+def test_struct_layouts_and_constants() -> Void
+  t.assert(sizeof[rt.OsmTapeInput]() == 32, "OsmTapeInput is 32 bytes")
+  t.assert(sizeof[rt.OsmTapeRun]() == 40, "OsmTapeRun is 40 bytes")
+  t.assert(sizeof[rt.OsmTapeMarker]() == 8, "OsmTapeMarker is 8 bytes")
+  t.assert(sizeof[rt.OsmTape]() == 294976, "OsmTape is 294976 bytes")
+  t.assert_eq_i64(rt.osm_tape_max_runs().to_i64, 4096, "max runs")
+  t.assert_eq_i64(rt.osm_tape_max_markers().to_i64, 16384, "max markers")
+  t.assert_eq_i64(rt.osm_tape_max_run_len().to_i64, 65535, "max run len")
+  t.assert_eq_i64(rt.osm_tape_format_magic().to_i64, 0x5054524F, "ORTP magic")
+  t.assert_eq_i64(rt.osm_tape_format_version().to_i64, 1, "format version")
+  t.assert_eq_i64(rt.osm_tape_header_bytes().to_i64, 40, "header bytes")
+  t.assert_eq_i64(rt.osm_tape_wire_run_bytes().to_i64, 32, "wire run bytes")
+  t.assert_eq_i64(rt.osm_tape_wire_marker_bytes().to_i64, 8, "wire marker bytes")
+  t.assert_eq_i64(rt.osm_tape_footer_bytes().to_i64, 4, "footer bytes")
+end
+
+def test_axis_quantization_roundtrip_and_clamp() -> Void
+  t.assert_eq_i64(rt.osm_tape_encode_axis(0.0.to_f32).to_i64, 0, "encode 0")
+  t.assert_eq_i64(rt.osm_tape_encode_axis(make_neg_zero_f32()).to_i64, 0, "encode -0")
+  t.assert_eq_i64(rt.osm_tape_encode_axis(1.0.to_f32).to_i64, 32767, "encode 1")
+  t.assert_eq_i64(rt.osm_tape_encode_axis(-1.0.to_f32).to_i64, -32767, "encode -1")
+  t.assert_eq_i64(rt.osm_tape_encode_axis(2.5.to_f32).to_i64, 32767, "clamp high")
+  t.assert_eq_i64(rt.osm_tape_encode_axis(-9.0.to_f32).to_i64, -32767, "clamp low")
+  t.assert_eq_i64(rt.osm_tape_encode_axis(make_nan_f32()).to_i64, 0, "NaN -> 0")
+  t.assert_eq_i64(rt.osm_tape_encode_axis(make_pos_inf_f32()).to_i64, 32767, "+Inf -> 32767")
+  t.assert_eq_i64(rt.osm_tape_encode_axis(make_neg_inf_f32()).to_i64, -32767, "-Inf -> -32767")
+
+  t.assert(rt.osm_tape_decode_axis(0) == 0.0.to_f32, "decode 0")
+  t.assert(rt.osm_tape_decode_axis(32767) == 1.0.to_f32, "decode +32767")
+  t.assert(rt.osm_tape_decode_axis(-32767) == -1.0.to_f32, "decode -32767")
+  t.assert(rt.osm_tape_decode_axis(-32768) == -1.0.to_f32, "decode -32768")
+
+  # Sweep [-1, 1] in 201 steps; max quantization error <= 0.5 / 32767 + float epsilon.
+  i = -100
+  while i <= 100
+    v = i.to_f32 / 100.0.to_f32
+    q = rt.osm_tape_encode_axis(v)
+    d = rt.osm_tape_decode_axis(q)
+    t.assert(abs_f32(d - v) <= 0.00002.to_f32, "round-trip error within half LSB")
+    i += 1
+  end
+end
+
+def test_input_helpers_and_equality() -> Void
+  a = rt.osm_tape_input_zero()
+  b = rt.osm_tape_input_zero()
+  a.pad0 = 0x1234
+  b.pad0 = 0xABCD
+  t.assert(rt.osm_tape_input_eq(&a, &b), "input_eq ignores pad0")
+
+  k: U32 = 0
+  while k < 8
+    v = (k.to_f32 - 3.5.to_f32) / 4.0.to_f32
+    t.assert_eq_i64(rt.osm_tape_input_set_axis(&a, k, v).to_i64, rt.osm_tape_ok().to_i64, "set_axis ok")
+    got = rt.osm_tape_input_get_axis(&a, k)
+    t.assert(abs_f32(got - v) <= 0.00002.to_f32, "get_axis matches")
+    k += 1
+  end
+  t.assert(!rt.osm_tape_input_eq(&a, &b), "axes difference detected")
+  t.assert_eq_i64(rt.osm_tape_input_set_axis(&a, 8, 0.5.to_f32).to_i64, rt.osm_tape_err_range().to_i64, "set_axis oob")
+  t.assert(rt.osm_tape_input_get_axis(&a, 8) == 0.0.to_f32, "get_axis oob -> 0")
+
+  b = a
+  b.buttons = 1
+  t.assert(!rt.osm_tape_input_eq(&a, &b), "buttons diff")
+  b = a
+  b.pointer_x = -5
+  t.assert(!rt.osm_tape_input_eq(&a, &b), "pointer_x diff")
+  b = a
+  b.pointer_y = 9
+  t.assert(!rt.osm_tape_input_eq(&a, &b), "pointer_y diff")
+  b = a
+  b.wheel = -2
+  t.assert(!rt.osm_tape_input_eq(&a, &b), "wheel diff")
+  b = a
+  b.flags = 4
+  t.assert(!rt.osm_tape_input_eq(&a, &b), "flags diff")
+end
+
+def test_hash_fnv1a_and_crc32_vectors() -> Void
+  # Standard IEEE 802.3 CRC32 check vector: "123456789" -> 0xCBF43926
+  vec: StaticArray[U8, 9] = [49, 50, 51, 52, 53, 54, 55, 56, 57]
+  crc = rt.osm_tape_crc32(&vec[0], 9)
+  t.assert_eq_i64(crc.to_i64, 0xCBF43926.to_i64, "IEEE CRC32 vector")
+  t.assert_eq_i64(rt.osm_tape_crc32(nil, 0).to_i64, 0, "CRC32 nil/empty")
+
+  c_inc = rt.osm_tape_crc32_init()
+  c_inc = rt.osm_tape_crc32_update(c_inc, &vec[0], 4)
+  c_inc = rt.osm_tape_crc32_update(c_inc, &vec[4], 5)
+  c_inc = rt.osm_tape_crc32_finish(c_inc)
+  t.assert_eq_i64(c_inc.to_i64, 0xCBF43926.to_i64, "incremental CRC32 matches")
+
+  # FNV-1a hash_u32 matches little-endian hash_bytes.
+  word: U32 = 0xDEADBEEF
+  wbytes: StaticArray[U8, 4] = [0xEF, 0xBE, 0xAD, 0xDE]
+  h0 = rt.osm_tape_hash_init()
+  t.assert_eq_i64(rt.osm_tape_hash_u32(h0, word).to_i64, rt.osm_tape_hash_bytes(h0, &wbytes[0], 4).to_i64, "hash_u32 == LE bytes")
+
+  # hash_f32 normalizes -0.0 to +0.0 and NaNs to canonical bits.
+  hp0 = rt.osm_tape_hash_f32(h0, 0.0.to_f32)
+  hn0 = rt.osm_tape_hash_f32(h0, make_neg_zero_f32())
+  t.assert_eq_i64(hp0.to_i64, hn0.to_i64, "-0.0 and +0.0 hash equally")
+  hnan1 = rt.osm_tape_hash_f32(h0, make_nan_f32())
+  hnan2 = rt.osm_tape_hash_f32(h0, bitcast[F32](0x7FC01234.to_u32))
+  t.assert_eq_i64(hnan1.to_i64, hnan2.to_i64, "different NaN payloads hash equally")
+  h1 = rt.osm_tape_hash_f32(h0, 1.0.to_f32)
+  h2 = rt.osm_tape_hash_f32(h0, -1.0.to_f32)
+  t.assert(h1 != h2, "distinct floats hash differently")
+  t.assert(rt.osm_tape_hash_u64(h0, 1) != rt.osm_tape_hash_u64(h0, 2), "hash_u64 differentiates")
+  t.assert(rt.osm_tape_hash_i32(h0, -1) != rt.osm_tape_hash_i32(h0, 1), "hash_i32 differentiates")
+end
+
+def test_basic_record_and_playback_parity() -> Void
+  tape = alloc_tape()
+  defer Heap.free(tape)
+  record_sample_tape(tape)
+
+  assert_is_sample_tape(tape)
+  t.assert_eq_i64(rt.osm_tape_start_play(tape, false).to_i64, rt.osm_tape_ok().to_i64, "start_play ok")
+  t.assert(!rt.osm_tape_is_looping(tape), "looping false")
+
+  out = rt.osm_tape_input_zero()
+  has_d = false
+  d: U32 = 0
+
+  tick: U32 = 0
+  while tick < 6
+    t.assert_eq_i64(rt.osm_tape_cursor_tick(tape).to_i64, tick.to_i64, "cursor before read")
+    t.assert_eq_i64(rt.osm_tape_read_tick(tape, &out, &has_d, &d).to_i64, rt.osm_tape_ok().to_i64, "read ok")
+    if tick < 3
+      t.assert_eq_i64(out.buttons.to_i64, 0x8000000000000001.to_i64, "run0 buttons")
+      t.assert_eq_i64(out.axes[0].to_i64, -32767, "run0 axis0")
+      t.assert_eq_i64(out.axes[7].to_i64, 32767, "run0 axis7")
+      t.assert_eq_i64(out.pointer_x.to_i64, -1024, "run0 px")
+      t.assert_eq_i64(out.pointer_y.to_i64, 2048, "run0 py")
+      t.assert_eq_i64(out.wheel.to_i64, -1, "run0 wheel")
+      t.assert_eq_i64(out.flags.to_i64, 0x5A, "run0 flags")
+    elsif tick < 5
+      t.assert_eq_i64(out.pointer_x.to_i64, -32768, "run1 px min I16")
+      t.assert_eq_i64(out.pointer_y.to_i64, 32767, "run1 py max I16")
+      t.assert_eq_i64(out.wheel.to_i64, -128, "run1 wheel min I8")
+      t.assert_eq_i64(out.flags.to_i64, 0xFF, "run1 flags")
+    else
+      t.assert_eq_i64(out.buttons.to_i64, 42, "run2 buttons")
+      t.assert_eq_i64(out.wheel.to_i64, 127, "run2 wheel max I8")
+    end
+
+    if tick == 0
+      t.assert(has_d and d == 0x11111111, "marker tick 0")
+    elsif tick == 4
+      t.assert(has_d and d == 0x22222222, "marker tick 4")
+    elsif tick == 5
+      t.assert(has_d and d == 0x33333333, "marker tick 5")
+    else
+      t.assert(!has_d and d == 0, "no marker on non-marked tick")
+    end
+    tick += 1
+  end
+
+  t.assert_eq_i64(rt.osm_tape_read_tick(tape, &out, &has_d, &d).to_i64, rt.osm_tape_err_eof().to_i64, "eof after last tick")
+end
+
+def test_rle_compression_ratio_on_held_inputs() -> Void
+  tape = alloc_tape()
+  defer Heap.free(tape)
+
+  inp = rt.osm_tape_input_zero()
+  inp.buttons = 7
+  _ = rt.osm_tape_input_set_axis(&inp, 0, 0.75.to_f32)
+
+  # 1000 identical ticks with changing digests every tick compress to 1 run!
+  _ = rt.osm_tape_start_record(tape, 100)
+  i: U32 = 0
+  while i < 1000
+    t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp, true, i * 17 + 3).to_i64, rt.osm_tape_ok().to_i64, "rec held")
+    i += 1
+  end
+  _ = rt.osm_tape_stop(tape)
+  t.assert_eq_i64(rt.osm_tape_tick_count(tape).to_i64, 1000, "1000 ticks")
+  t.assert_eq_i64(rt.osm_tape_run_count(tape).to_i64, 1, "1 RLE run despite changing digests")
+  t.assert_eq_i64(rt.osm_tape_marker_count(tape).to_i64, 1000, "1000 markers")
+  t.assert_eq_i64(rt.osm_tape_serialized_size(tape).to_i64, (40 + 32 + 1000 * 8 + 4).to_i64, "exact compact size with markers")
+
+  # Without markers: 1000 ticks -> 76 bytes (over 400x smaller than 32000 raw bytes).
+  _ = rt.osm_tape_start_record(tape, 101)
+  i = 0
+  while i < 1000
+    _ = rt.osm_tape_record_tick(tape, &inp, false, 0)
+    i += 1
+  end
+  _ = rt.osm_tape_stop(tape)
+  t.assert_eq_i64(rt.osm_tape_run_count(tape).to_i64, 1, "1 RLE run without markers")
+  t.assert_eq_i64(rt.osm_tape_serialized_size(tape).to_i64, (40 + 32 + 4).to_i64, "76 bytes for 1000 held ticks")
+end
+
+def test_run_count_overflow_split() -> Void
+  tape = alloc_tape()
+  defer Heap.free(tape)
+
+  inp = rt.osm_tape_input_zero()
+  inp.buttons = 0x1234
+  _ = rt.osm_tape_start_record(tape, 999)
+
+  total: U32 = 65535 + 123
+  i: U32 = 0
+  while i < total
+    has_m = (i == 65534) or (i == 65535) or (i == total - 1)
+    dig: U32 = 0
+    if has_m dig = i ^ 0xA5A5A5A5 end
+    t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp, has_m, dig).to_i64, rt.osm_tape_ok().to_i64, "rec split")
+    i += 1
+  end
+  _ = rt.osm_tape_stop(tape)
+
+  t.assert_eq_i64(rt.osm_tape_tick_count(tape).to_i64, total.to_i64, "total ticks across split")
+  t.assert_eq_i64(rt.osm_tape_run_count(tape).to_i64, 2, "split into 2 runs")
+  t.assert_eq_i64(tape.runs[0].count.to_i64, 65535, "first run maxed at U16")
+  t.assert_eq_i64(tape.runs[1].count.to_i64, 123, "second run holds remainder")
+
+  _ = rt.osm_tape_start_play(tape, false)
+  t.assert_eq_i64(rt.osm_tape_seek_tick(tape, 65534).to_i64, rt.osm_tape_ok().to_i64, "seek to run0 end")
+  out = rt.osm_tape_input_zero()
+  has_d = false
+  d: U32 = 0
+  t.assert_eq_i64(rt.osm_tape_read_tick(tape, &out, &has_d, &d).to_i64, rt.osm_tape_ok().to_i64, "read 65534")
+  t.assert(has_d and d == (65534 ^ 0xA5A5A5A5), "marker at 65534")
+  t.assert_eq_i64(rt.osm_tape_read_tick(tape, &out, &has_d, &d).to_i64, rt.osm_tape_ok().to_i64, "read 65535")
+  t.assert(has_d and d == (65535 ^ 0xA5A5A5A5), "marker at 65535 across run split")
+  t.assert_eq_i64(rt.osm_tape_verify_digest(tape, 65535 ^ 0xA5A5A5A5).to_i64, rt.osm_tape_ok().to_i64, "verify across split")
+end
+
+def test_mode_transitions_and_guards() -> Void
+  tape = alloc_tape()
+  defer Heap.free(tape)
+  inp = rt.osm_tape_input_zero()
+  out = rt.osm_tape_input_zero()
+
+  t.assert_eq_i64(rt.osm_tape_mode(tape).to_i64, rt.osm_tape_mode_idle().to_i64, "starts idle")
+  t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp, false, 0).to_i64, rt.osm_tape_err_mode().to_i64, "no record in idle")
+  t.assert_eq_i64(rt.osm_tape_read_tick(tape, &out, nil, nil).to_i64, rt.osm_tape_err_mode().to_i64, "no read in idle")
+  t.assert_eq_i64(rt.osm_tape_verify_digest(tape, 0).to_i64, rt.osm_tape_err_mode().to_i64, "no verify in idle")
+  t.assert_eq_i64(rt.osm_tape_start_play(tape, false).to_i64, rt.osm_tape_err_empty().to_i64, "cannot play empty")
+
+  _ = rt.osm_tape_start_record(tape, 7)
+  t.assert_eq_i64(rt.osm_tape_mode(tape).to_i64, rt.osm_tape_mode_recording().to_i64, "mode recording")
+  _ = rt.osm_tape_record_tick(tape, &inp, false, 0)
+  t.assert_eq_i64(rt.osm_tape_read_tick(tape, &out, nil, nil).to_i64, rt.osm_tape_err_mode().to_i64, "no read while recording")
+  t.assert_eq_i64(rt.osm_tape_verify_digest(tape, 0).to_i64, rt.osm_tape_err_mode().to_i64, "no verify while recording")
+  t.assert_eq_i64(rt.osm_tape_seek_tick(tape, 0).to_i64, rt.osm_tape_err_mode().to_i64, "no seek while recording")
+  t.assert_eq_i64(rt.osm_tape_rewind(tape).to_i64, rt.osm_tape_err_mode().to_i64, "no rewind while recording")
+
+  _ = rt.osm_tape_stop(tape)
+  t.assert_eq_i64(rt.osm_tape_mode(tape).to_i64, rt.osm_tape_mode_idle().to_i64, "stopped to idle")
+  t.assert_eq_i64(rt.osm_tape_tick_count(tape).to_i64, 1, "stop preserves ticks")
+
+  _ = rt.osm_tape_start_record(tape, 88)
+  t.assert_eq_i64(rt.osm_tape_seed(tape).to_i64, 88, "new seed set")
+  t.assert_eq_i64(rt.osm_tape_tick_count(tape).to_i64, 0, "new record clears ticks")
+  t.assert_eq_i64(rt.osm_tape_run_count(tape).to_i64, 0, "new record clears runs")
+end
+
+def test_playback_loop_across_runs() -> Void
+  tape = alloc_tape()
+  defer Heap.free(tape)
+  record_sample_tape(tape)
+
+  t.assert_eq_i64(rt.osm_tape_start_play(tape, true).to_i64, rt.osm_tape_ok().to_i64, "start looping play")
+  t.assert(rt.osm_tape_is_looping(tape), "looping true")
+
+  out = rt.osm_tape_input_zero()
+  has_d = false
+  d: U32 = 0
+  step: U32 = 0
+  while step < 18
+    expect_tick = step % 6
+    t.assert_eq_i64(rt.osm_tape_cursor_tick(tape).to_i64, expect_tick.to_i64, "cursor tracks loop")
+    t.assert_eq_i64(rt.osm_tape_read_tick(tape, &out, &has_d, &d).to_i64, rt.osm_tape_ok().to_i64, "loop read ok")
+    if expect_tick == 5
+      t.assert(has_d and d == 0x33333333, "last tick marker before wrap")
+      t.assert_eq_i64(rt.osm_tape_verify_digest(tape, 0x33333333).to_i64, rt.osm_tape_ok().to_i64, "verify last tick after wrap")
+      t.assert_eq_i64(rt.osm_tape_cursor_tick(tape).to_i64, 0, "cursor wrapped to 0")
+    elsif expect_tick == 0
+      t.assert(has_d and d == 0x11111111, "tick 0 marker after wrap")
+      t.assert_eq_i64(rt.osm_tape_verify_digest(tape, 0x11111111).to_i64, rt.osm_tape_ok().to_i64, "verify tick 0")
+    end
+    step += 1
+  end
+end
+
+def test_seek_tick_and_rewind_across_runs() -> Void
+  tape = alloc_tape()
+  defer Heap.free(tape)
+  record_sample_tape(tape)
+
+  # Seek works in idle mode too.
+  t.assert_eq_i64(rt.osm_tape_seek_tick(tape, 4).to_i64, rt.osm_tape_ok().to_i64, "seek idle ok")
+  t.assert_eq_i64(rt.osm_tape_cursor_tick(tape).to_i64, 4, "cursor at 4")
+  t.assert_eq_i64(rt.osm_tape_rewind(tape).to_i64, rt.osm_tape_ok().to_i64, "rewind idle ok")
+  t.assert_eq_i64(rt.osm_tape_cursor_tick(tape).to_i64, 0, "cursor rewound")
+
+  _ = rt.osm_tape_start_play(tape, false)
+  out = rt.osm_tape_input_zero()
+  has_d = false
+  d: U32 = 0
+
+  # Seek to middle of run 1 (tick 3, no marker), next tick is 4 (marker 0x22222222).
+  t.assert_eq_i64(rt.osm_tape_seek_tick(tape, 3).to_i64, rt.osm_tape_ok().to_i64, "seek to 3")
+  _ = rt.osm_tape_read_tick(tape, &out, &has_d, &d)
+  t.assert_eq_i64(out.pointer_x.to_i64, -32768, "tick 3 input")
+  t.assert(!has_d, "tick 3 has no marker")
+  _ = rt.osm_tape_read_tick(tape, &out, &has_d, &d)
+  t.assert(has_d and d == 0x22222222, "tick 4 marker after seek")
+
+  # Seek back to tick 0.
+  t.assert_eq_i64(rt.osm_tape_seek_tick(tape, 0).to_i64, rt.osm_tape_ok().to_i64, "seek to 0")
+  _ = rt.osm_tape_read_tick(tape, &out, &has_d, &d)
+  t.assert(has_d and d == 0x11111111, "tick 0 marker")
+
+  # Out-of-range seek rejected without moving cursor.
+  t.assert_eq_i64(rt.osm_tape_seek_tick(tape, 6).to_i64, rt.osm_tape_err_range().to_i64, "seek == count rejected")
+  t.assert_eq_i64(rt.osm_tape_cursor_tick(tape).to_i64, 1, "cursor unchanged on bad seek")
+
+  t.assert_eq_i64(rt.osm_tape_rewind(tape).to_i64, rt.osm_tape_ok().to_i64, "rewind in play")
+  t.assert_eq_i64(rt.osm_tape_cursor_tick(tape).to_i64, 0, "cursor at 0 after rewind")
+end
+
+def test_digest_verify_and_first_desync() -> Void
+  tape = alloc_tape()
+  defer Heap.free(tape)
+  record_sample_tape(tape)
+
+  _ = rt.osm_tape_start_play(tape, false)
+  out = rt.osm_tape_input_zero()
+  has_d = false
+  d: U32 = 0
+
+  # Tick 0 matches.
+  _ = rt.osm_tape_read_tick(tape, &out, &has_d, &d)
+  t.assert_eq_i64(rt.osm_tape_verify_digest(tape, 0x11111111).to_i64, rt.osm_tape_ok().to_i64, "tick 0 matches")
+  t.assert(!rt.osm_tape_desynced(tape), "not desynced yet")
+
+  # Ticks 1..3 have no marker.
+  _ = rt.osm_tape_read_tick(tape, &out, &has_d, &d)
+  t.assert_eq_i64(rt.osm_tape_verify_digest(tape, 0xDEADBEEF).to_i64, rt.osm_tape_ok().to_i64, "no marker always ok")
+  _ = rt.osm_tape_read_tick(tape, &out, &has_d, &d)
+  _ = rt.osm_tape_read_tick(tape, &out, &has_d, &d)
+
+  # Tick 4 desyncs (first desync recorded).
+  _ = rt.osm_tape_read_tick(tape, &out, &has_d, &d)
+  t.assert_eq_i64(rt.osm_tape_verify_digest(tape, 0xBAD00004).to_i64, rt.osm_tape_err_desync().to_i64, "tick 4 desync")
+  t.assert(rt.osm_tape_desynced(tape), "desynced flag true")
+
+  # Tick 5 also desyncs, must NOT overwrite first desync info!
+  _ = rt.osm_tape_read_tick(tape, &out, &has_d, &d)
+  t.assert_eq_i64(rt.osm_tape_verify_digest(tape, 0xBAD00005).to_i64, rt.osm_tape_err_desync().to_i64, "tick 5 desync")
+  t.assert_eq_i64(rt.osm_tape_first_desync_tick(tape).to_i64, 4, "first desync tick preserved")
+  t.assert_eq_i64(rt.osm_tape_first_desync_expected(tape).to_i64, 0x22222222.to_i64, "first expected preserved")
+  t.assert_eq_i64(rt.osm_tape_first_desync_actual(tape).to_i64, 0xBAD00004.to_i64, "first actual preserved")
+
+  dt: U32 = 0
+  de: U32 = 0
+  da: U32 = 0
+  t.assert_eq_i64(rt.osm_tape_desync_info(tape, &dt, &de, &da).to_i64, rt.osm_tape_ok().to_i64, "desync_info ok")
+  t.assert_eq_i64(dt.to_i64, 4, "info tick")
+  t.assert_eq_i64(de.to_i64, 0x22222222.to_i64, "info expected")
+  t.assert_eq_i64(da.to_i64, 0xBAD00004.to_i64, "info actual")
+
+  # Rewind preserves desync info; clear_desync resets it.
+  _ = rt.osm_tape_rewind(tape)
+  t.assert(rt.osm_tape_desynced(tape), "rewind keeps desync for inspection")
+  t.assert_eq_i64(rt.osm_tape_clear_desync(tape).to_i64, rt.osm_tape_ok().to_i64, "clear_desync ok")
+  t.assert(!rt.osm_tape_desynced(tape), "desync cleared")
+  t.assert_eq_i64(rt.osm_tape_desync_info(tape, &dt, &de, &da).to_i64, rt.osm_tape_err_range().to_i64, "no desync info when clean")
+end
+
+def test_verify_digest_before_read_and_eof() -> Void
+  tape = alloc_tape()
+  defer Heap.free(tape)
+  record_sample_tape(tape)
+
+  _ = rt.osm_tape_start_play(tape, false)
+  t.assert_eq_i64(rt.osm_tape_verify_digest(tape, 0).to_i64, rt.osm_tape_err_mode().to_i64, "verify before read fails")
+  out = rt.osm_tape_input_zero()
+  _ = rt.osm_tape_read_tick(tape, &out, nil, nil)
+  _ = rt.osm_tape_seek_tick(tape, 2)
+  t.assert_eq_i64(rt.osm_tape_verify_digest(tape, 0).to_i64, rt.osm_tape_err_mode().to_i64, "verify after seek fails")
+  _ = rt.osm_tape_rewind(tape)
+  t.assert_eq_i64(rt.osm_tape_verify_digest(tape, 0).to_i64, rt.osm_tape_err_mode().to_i64, "verify after rewind fails")
+end
+
+def test_read_tick_optional_out_params() -> Void
+  tape = alloc_tape()
+  defer Heap.free(tape)
+  record_sample_tape(tape)
+  _ = rt.osm_tape_start_play(tape, false)
+  out = rt.osm_tape_input_zero()
+  t.assert_eq_i64(rt.osm_tape_read_tick(tape, &out, nil, nil).to_i64, rt.osm_tape_ok().to_i64, "read with nil digest out params")
+  t.assert_eq_i64(rt.osm_tape_verify_digest(tape, 0x11111111).to_i64, rt.osm_tape_ok().to_i64, "verify still works")
+end
+
+def test_binary_roundtrip_with_markers() -> Void
+  src = alloc_tape()
+  dst = alloc_tape()
+  buf = Heap.alloc[ByteBuf64k]()
+  defer Heap.free(src)
+  defer Heap.free(dst)
+  defer Heap.free(buf)
+
+  record_sample_tape(src)
+  req = rt.osm_tape_write_bytes(src, nil, 0)
+  t.assert_eq_i64(req, (40 + 3 * 32 + 3 * 8 + 4).to_i64, "required size exact")
+  t.assert_eq_i64(rt.osm_tape_write_bytes(src, &buf.data[0], (req - 1).to_usize), rt.osm_tape_err_buffer_too_small().to_i64, "too small rejected")
+
+  written = rt.osm_tape_write_bytes(src, &buf.data[0], 65536)
+  t.assert_eq_i64(written, req, "written equals required")
+  # Verify ASCII magic "ORTP".
+  t.assert(buf.data[0] == 79 and buf.data[1] == 82 and buf.data[2] == 84 and buf.data[3] == 80, "ORTP magic bytes")
+
+  t.assert_eq_i64(rt.osm_tape_read_bytes(dst, &buf.data[0], written.to_usize).to_i64, rt.osm_tape_ok().to_i64, "read_bytes ok")
+  assert_is_sample_tape(dst)
+  t.assert_eq_i64(rt.osm_tape_mode(dst).to_i64, rt.osm_tape_mode_idle().to_i64, "loaded tape is idle")
+
+  # Full playback parity check.
+  _ = rt.osm_tape_start_play(src, false)
+  _ = rt.osm_tape_start_play(dst, false)
+  a = rt.osm_tape_input_zero()
+  b = rt.osm_tape_input_zero()
+  ha = false
+  hb = false
+  da: U32 = 0
+  db: U32 = 0
+  i = 0
+  while i < 6
+    t.assert_eq_i64(rt.osm_tape_read_tick(src, &a, &ha, &da).to_i64, rt.osm_tape_ok().to_i64, "src read")
+    t.assert_eq_i64(rt.osm_tape_read_tick(dst, &b, &hb, &db).to_i64, rt.osm_tape_ok().to_i64, "dst read")
+    t.assert(rt.osm_tape_input_eq(&a, &b), "input exact round-trip")
+    t.assert(ha == hb and da == db, "marker exact round-trip")
+    i += 1
+  end
+end
+
+def test_binary_roundtrip_empty_and_no_markers() -> Void
+  src = alloc_tape()
+  dst = alloc_tape()
+  buf = Heap.alloc[ByteBuf64k]()
+  defer Heap.free(src)
+  defer Heap.free(dst)
+  defer Heap.free(buf)
+
+  # Empty tape -> 44 bytes.
+  n0 = rt.osm_tape_write_bytes(src, &buf.data[0], 65536)
+  t.assert_eq_i64(n0, 44, "empty serialized size")
+  t.assert_eq_i64(rt.osm_tape_read_bytes(dst, &buf.data[0], n0.to_usize).to_i64, rt.osm_tape_ok().to_i64, "read empty ok")
+  t.assert_eq_i64(rt.osm_tape_tick_count(dst).to_i64, 0, "empty ticks 0")
+
+  # Non-empty with no markers.
+  _ = rt.osm_tape_start_record(src, 0x55AA)
+  inp = rt.osm_tape_input_zero()
+  inp.buttons = 9
+  _ = rt.osm_tape_record_tick(src, &inp, false, 0)
+  _ = rt.osm_tape_record_tick(src, &inp, false, 0)
+  _ = rt.osm_tape_stop(src)
+
+  n1 = rt.osm_tape_write_bytes(src, &buf.data[0], 65536)
+  t.assert_eq_i64(n1, (40 + 32 + 4).to_i64, "no-marker size")
+  t.assert_eq_i64(buf.data[8].to_i64, 0, "has_markers flag clear")
+  t.assert_eq_i64(rt.osm_tape_read_bytes(dst, &buf.data[0], n1.to_usize).to_i64, rt.osm_tape_ok().to_i64, "read no-marker ok")
+  t.assert_eq_i64(rt.osm_tape_seed(dst).to_i64, 0x55AA, "seed ok")
+  t.assert_eq_i64(rt.osm_tape_tick_count(dst).to_i64, 2, "ticks ok")
+  t.assert_eq_i64(rt.osm_tape_marker_count(dst).to_i64, 0, "markers 0")
+end
+
+def test_binary_reject_bad_magic_and_version() -> Void
+  tape = alloc_tape()
+  buf = Heap.alloc[ByteBuf64k]()
+  defer Heap.free(tape)
+  defer Heap.free(buf)
+  record_sample_tape(tape)
+  len = rt.osm_tape_write_bytes(tape, &buf.data[0], 65536).to_usize
+
+  saved0 = buf.data[0]
+  buf.data[0] = 88
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_magic().to_i64, "bad magic")
+  assert_is_sample_tape(tape)
+  buf.data[0] = saved0
+
+  buf.data[4] = 2
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_version().to_i64, "bad version")
+  assert_is_sample_tape(tape)
+end
+
+def test_binary_reject_truncated_and_trailing() -> Void
+  tape = alloc_tape()
+  buf = Heap.alloc[ByteBuf64k]()
+  defer Heap.free(tape)
+  defer Heap.free(buf)
+  record_sample_tape(tape)
+  len = rt.osm_tape_write_bytes(tape, &buf.data[0], 65536).to_usize
+
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], 0).to_i64, rt.osm_tape_err_length().to_i64, "len 0")
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], 43).to_i64, rt.osm_tape_err_length().to_i64, "len 43")
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len - 1).to_i64, rt.osm_tape_err_length().to_i64, "truncated 1 byte")
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len + 1).to_i64, rt.osm_tape_err_length().to_i64, "trailing 1 byte")
+  assert_is_sample_tape(tape)
+end
+
+def test_binary_reject_flipped_bits_crc() -> Void
+  tape = alloc_tape()
+  buf = Heap.alloc[ByteBuf64k]()
+  defer Heap.free(tape)
+  defer Heap.free(buf)
+  record_sample_tape(tape)
+  len = rt.osm_tape_write_bytes(tape, &buf.data[0], 65536).to_usize
+
+  # Flip bit in seed (header), run payload, marker payload, and CRC footer.
+  offsets: StaticArray[Usize, 4] = [16, 40, 40 + 3 * 32 + 4, len - 1]
+  i: Usize = 0
+  while i < 4
+    off = offsets[i]
+    buf.data[off] = buf.data[off] ^ 0x01
+    t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_checksum().to_i64, "flipped bit rejected")
+    assert_is_sample_tape(tape)
+    buf.data[off] = buf.data[off] ^ 0x01
+    i += 1
+  end
+end
+
+def test_binary_reject_corrupt_header_and_flags() -> Void
+  tape = alloc_tape()
+  buf = Heap.alloc[ByteBuf64k]()
+  defer Heap.free(tape)
+  defer Heap.free(buf)
+  record_sample_tape(tape)
+  len = rt.osm_tape_write_bytes(tape, &buf.data[0], 65536).to_usize
+
+  # Unknown flag bit.
+  write_u32_le(&buf.data[0], 8, 3)
+  recompute_crc_footer(&buf.data[0], len)
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_corrupt().to_i64, "unknown flag rejected")
+  write_u32_le(&buf.data[0], 8, 1)
+
+  # Flag cleared while markers > 0.
+  write_u32_le(&buf.data[0], 8, 0)
+  recompute_crc_footer(&buf.data[0], len)
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_corrupt().to_i64, "flag mismatch rejected")
+  write_u32_le(&buf.data[0], 8, 1)
+
+  # Non-zero reserved field.
+  write_u32_le(&buf.data[0], 12, 99)
+  recompute_crc_footer(&buf.data[0], len)
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_corrupt().to_i64, "reserved0 rejected")
+  write_u32_le(&buf.data[0], 12, 0)
+
+  # Run count == 0.
+  write_u16_le(&buf.data[0], 40 + 30, 0)
+  recompute_crc_footer(&buf.data[0], len)
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_corrupt().to_i64, "zero run count rejected")
+  write_u16_le(&buf.data[0], 40 + 30, 3)
+
+  # total_ticks != sum(run.count).
+  write_u32_le(&buf.data[0], 24, 99)
+  recompute_crc_footer(&buf.data[0], len)
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_corrupt().to_i64, "tick sum mismatch rejected")
+  write_u32_le(&buf.data[0], 24, 6)
+
+  # Marker tick out of bounds (== total_ticks).
+  m_base: Usize = 40 + 3 * 32
+  write_u32_le(&buf.data[0], m_base + 16, 6)
+  recompute_crc_footer(&buf.data[0], len)
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_corrupt().to_i64, "marker tick oob rejected")
+
+  # Duplicate marker tick.
+  write_u32_le(&buf.data[0], m_base + 16, 4)
+  recompute_crc_footer(&buf.data[0], len)
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_corrupt().to_i64, "duplicate marker tick rejected")
+
+  # Unsorted marker tick.
+  write_u32_le(&buf.data[0], m_base + 16, 2)
+  recompute_crc_footer(&buf.data[0], len)
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_corrupt().to_i64, "unsorted marker tick rejected")
+
+  assert_is_sample_tape(tape)
+end
+
+def test_binary_reject_overflow_counts() -> Void
+  tape = alloc_tape()
+  buf = Heap.alloc[ByteBuf64k]()
+  defer Heap.free(tape)
+  defer Heap.free(buf)
+  record_sample_tape(tape)
+  len = rt.osm_tape_write_bytes(tape, &buf.data[0], 65536).to_usize
+
+  # run_count > max_runs
+  write_u32_le(&buf.data[0], 28, rt.osm_tape_max_runs() + 1)
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_overflow().to_i64, "run_count overflow")
+  write_u32_le(&buf.data[0], 28, 3)
+
+  # run_count == 0xFFFFFFFF (guards length mul wraparound)
+  write_u32_le(&buf.data[0], 28, 0xFFFFFFFF)
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_overflow().to_i64, "run_count u32 max overflow")
+  write_u32_le(&buf.data[0], 28, 3)
+
+  # marker_count > max_markers
+  write_u32_le(&buf.data[0], 32, rt.osm_tape_max_markers() + 1)
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_overflow().to_i64, "marker_count overflow")
+  write_u32_le(&buf.data[0], 32, 3)
+
+  # total_ticks > max_ticks
+  write_u32_le(&buf.data[0], 24, rt.osm_tape_max_ticks() + 1)
+  t.assert_eq_i64(rt.osm_tape_read_bytes(tape, &buf.data[0], len).to_i64, rt.osm_tape_err_overflow().to_i64, "total_ticks overflow")
+
+  assert_is_sample_tape(tape)
+end
+
+def test_capacity_max_runs() -> Void
+  tape = alloc_tape()
+  defer Heap.free(tape)
+  _ = rt.osm_tape_start_record(tape, 1)
+
+  inp = rt.osm_tape_input_zero()
+  i: U32 = 0
+  while i < rt.osm_tape_max_runs()
+    inp.buttons = i.to_u64
+    t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp, false, 0).to_i64, rt.osm_tape_ok().to_i64, "fill run slot")
+    i += 1
+  end
+  t.assert_eq_i64(rt.osm_tape_run_count(tape).to_i64, 4096, "runs full")
+
+  # A new distinct input fails with err_full.
+  inp.buttons = 99999
+  t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp, false, 0).to_i64, rt.osm_tape_err_full().to_i64, "4097th run rejected")
+  t.assert_eq_i64(rt.osm_tape_tick_count(tape).to_i64, 4096, "ticks unchanged on full")
+
+  # Repeating the last input still merges cleanly into run 4095!
+  inp.buttons = 4095
+  t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp, false, 0).to_i64, rt.osm_tape_ok().to_i64, "merge into full-table last run ok")
+  t.assert_eq_i64(rt.osm_tape_run_count(tape).to_i64, 4096, "still 4096 runs")
+  t.assert_eq_i64(rt.osm_tape_tick_count(tape).to_i64, 4097, "tick merged")
+end
+
+def test_capacity_max_markers() -> Void
+  tape = alloc_tape()
+  defer Heap.free(tape)
+  _ = rt.osm_tape_start_record(tape, 2)
+
+  inp = rt.osm_tape_input_zero()
+  i: U32 = 0
+  while i < rt.osm_tape_max_markers()
+    t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp, true, i).to_i64, rt.osm_tape_ok().to_i64, "fill marker slot")
+    i += 1
+  end
+  t.assert_eq_i64(rt.osm_tape_marker_count(tape).to_i64, 16384, "markers full")
+
+  # Next tick WITH marker fails atomically (ticks and runs unchanged).
+  inp.buttons = 77
+  t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp, true, 16384).to_i64, rt.osm_tape_err_full().to_i64, "16385th marker rejected")
+  t.assert_eq_i64(rt.osm_tape_tick_count(tape).to_i64, 16384, "ticks unchanged on marker full")
+  t.assert_eq_i64(rt.osm_tape_run_count(tape).to_i64, 1, "runs unchanged on marker full")
+
+  # Next tick WITHOUT marker still succeeds!
+  t.assert_eq_i64(rt.osm_tape_record_tick(tape, &inp, false, 0).to_i64, rt.osm_tape_ok().to_i64, "unmarked tick still ok")
+  t.assert_eq_i64(rt.osm_tape_tick_count(tape).to_i64, 16385, "tick count incremented")
+end
+
+def test_nil_pointer_safety() -> Void
+  inp = rt.osm_tape_input_zero()
+  dummy_byte: U8 = 0
+  t.assert_eq_i64(rt.osm_tape_init(nil).to_i64, rt.osm_tape_err_null().to_i64, "init nil")
+  t.assert_eq_i64(rt.osm_tape_start_record(nil, 0).to_i64, rt.osm_tape_err_null().to_i64, "start_record nil")
+  t.assert_eq_i64(rt.osm_tape_record_tick(nil, &inp, false, 0).to_i64, rt.osm_tape_err_null().to_i64, "record_tick nil tape")
+  t.assert_eq_i64(rt.osm_tape_stop(nil).to_i64, rt.osm_tape_err_null().to_i64, "stop nil")
+  t.assert_eq_i64(rt.osm_tape_start_play(nil, false).to_i64, rt.osm_tape_err_null().to_i64, "start_play nil")
+  t.assert_eq_i64(rt.osm_tape_read_tick(nil, &inp, nil, nil).to_i64, rt.osm_tape_err_null().to_i64, "read_tick nil tape")
+  t.assert_eq_i64(rt.osm_tape_verify_digest(nil, 0).to_i64, rt.osm_tape_err_null().to_i64, "verify nil")
+  t.assert_eq_i64(rt.osm_tape_clear_desync(nil).to_i64, rt.osm_tape_err_null().to_i64, "clear_desync nil")
+  t.assert_eq_i64(rt.osm_tape_seek_tick(nil, 0).to_i64, rt.osm_tape_err_null().to_i64, "seek nil")
+  t.assert_eq_i64(rt.osm_tape_rewind(nil).to_i64, rt.osm_tape_err_null().to_i64, "rewind nil")
+  t.assert_eq_i64(rt.osm_tape_desync_info(nil, nil, nil, nil).to_i64, rt.osm_tape_err_null().to_i64, "desync_info nil")
+  t.assert_eq_i64(rt.osm_tape_write_bytes(nil, &dummy_byte, 1), rt.osm_tape_err_null().to_i64, "write nil")
+  t.assert_eq_i64(rt.osm_tape_read_bytes(nil, &dummy_byte, 1).to_i64, rt.osm_tape_err_null().to_i64, "read nil")
+  t.assert_eq_i64(rt.osm_tape_input_set_axis(nil, 0, 0.5.to_f32).to_i64, rt.osm_tape_err_null().to_i64, "set_axis nil")
+  t.assert(rt.osm_tape_input_get_axis(nil, 0) == 0.0.to_f32, "get_axis nil")
+  t.assert(!rt.osm_tape_input_eq(nil, &inp), "input_eq nil")
+  t.assert_eq_i64(rt.osm_tape_tick_count(nil).to_i64, 0, "tick_count nil")
+  t.assert_eq_i64(rt.osm_tape_run_count(nil).to_i64, 0, "run_count nil")
+  t.assert_eq_i64(rt.osm_tape_marker_count(nil).to_i64, 0, "marker_count nil")
+  t.assert_eq_i64(rt.osm_tape_cursor_tick(nil).to_i64, 0, "cursor_tick nil")
+  t.assert_eq_i64(rt.osm_tape_seed(nil).to_i64, 0, "seed nil")
+  t.assert(!rt.osm_tape_is_looping(nil), "is_looping nil")
+  t.assert(!rt.osm_tape_desynced(nil), "desynced nil")
+  t.assert_eq_i64(rt.osm_tape_serialized_size(nil).to_i64, 0, "serialized_size nil")
+end
+
+def test_determinism_two_tapes() -> Void
+  t1 = alloc_tape()
+  t2 = alloc_tape()
+  b1 = Heap.alloc[ByteBuf256k]()
+  b2 = Heap.alloc[ByteBuf256k]()
+  defer Heap.free(t1)
+  defer Heap.free(t2)
+  defer Heap.free(b1)
+  defer Heap.free(b2)
+
+  _ = rt.osm_tape_start_record(t1, 0x0102030405060708)
+  _ = rt.osm_tape_start_record(t2, 0x0102030405060708)
+
+  rng: U32 = 0x13579BDF
+  h = rt.osm_tape_hash_init()
+  inp = rt.osm_tape_input_zero()
+  i: U32 = 0
+  while i < 500
+    if (i % 5) == 0
+      rng = rng_step(rng)
+      inp.buttons = rng.to_u64
+      inp.pointer_x = (rng & 0xFFFF).to_i16
+      inp.wheel = (rng & 0xFF).to_i8
+      _ = rt.osm_tape_input_set_axis(&inp, 0, ((rng % 2001).to_f32 - 1000.0.to_f32) / 1000.0.to_f32)
+    end
+    h = rt.osm_tape_hash_u64(h, inp.buttons)
+    h = rt.osm_tape_hash_i32(h, inp.pointer_x.to_i32)
+    h = rt.osm_tape_hash_f32(h, rt.osm_tape_input_get_axis(&inp, 0))
+    mark = (i % 3) == 0
+    _ = rt.osm_tape_record_tick(t1, &inp, mark, h)
+    _ = rt.osm_tape_record_tick(t2, &inp, mark, h)
+    i += 1
+  end
+  _ = rt.osm_tape_stop(t1)
+  _ = rt.osm_tape_stop(t2)
+
+  n1 = rt.osm_tape_write_bytes(t1, &b1.data[0], 262208)
+  n2 = rt.osm_tape_write_bytes(t2, &b2.data[0], 262208)
+  t.assert_eq_i64(n1, n2, "deterministic serialized lengths")
+  t.assert_eq_i64(rt.osm_tape_run_count(t1).to_i64, 100, "500 ticks in 5-tick holds -> 100 runs")
+  t.assert_eq_i64(rt.osm_tape_crc32(&b1.data[0], n1.to_usize).to_i64, rt.osm_tape_crc32(&b2.data[0], n2.to_usize).to_i64, "identical CRC32")
+
+  k: Usize = 0
+  while k < n1.to_usize
+    t.assert(b1.data[k] == b2.data[k], "byte-for-byte identical")
+    k += 1
+  end
+end

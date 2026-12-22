@@ -1,0 +1,897 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Tests for native/h_engine/camera_director.hln: shot lifecycle and generational
+# handles, priority selection, eased pose blending, follow rigs with dead-zone
+# and look-ahead, lock-on tracking, dolly rails, trauma shake mixing, safety
+# against nil/NaN/degenerate inputs, and cross-run determinism.
+
+import "std/test" as t
+import "math_3d" as m3
+import "camera_director" as cd
+
+extern "C" def cd_test_calloc(count: Usize, size: Usize) -> Ptr[Void]? = "calloc"
+extern "C" def cd_test_free(p: Ptr[Void]?) -> Void = "free"
+
+def alloc_dir() -> Ptr[cd.OsmCdirDirector]
+  raw = cd_test_calloc(1, sizeof[cd.OsmCdirDirector]())
+  t.assert(raw != nil, "calloc director succeeded")
+  d = bitcast[Ptr[cd.OsmCdirDirector]](raw)
+  rc = cd.osm_cdir_init(d)
+  t.assert_eq_i64(rc.to_i64, cd.osm_cdir_ok().to_i64, "init succeeded")
+  d
+end
+
+def free_dir(d: Ptr[cd.OsmCdirDirector]) -> Void
+  cd_test_free(bitcast[Ptr[Void]?](d))
+end
+
+def v3(x: F32, y: F32, z: F32) -> m3.OsmiumVec3
+  m3.OsmiumVec3 { x: x, y: y, z: z }
+end
+
+def q_id() -> m3.OsmiumQuat
+  m3.OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+end
+
+def q_axis(ax: F32, ay: F32, az: F32, rad: F32) -> m3.OsmiumQuat
+  axis = v3(ax, ay, az)
+  out = q_id()
+  m3.osmium_h_quat_from_axis_angle(&axis, rad, &out)
+  m3.osm_quat_normalize(out)
+end
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+def is_finite_f32(x: F32) -> Bool
+  (x == x) and ((x - x) == 0.0.to_f32)
+end
+
+def approx_f32(a: F32, b: F32, eps: F32) -> Bool
+  is_finite_f32(a) and is_finite_f32(b) and (abs_f32(a - b) <= eps)
+end
+
+def dist_v3(a: m3.OsmiumVec3, b: m3.OsmiumVec3) -> F32
+  dx = a.x - b.x
+  dy = a.y - b.y
+  dz = a.z - b.z
+  m3.osm_sqrtf(dx * dx + dy * dy + dz * dz)
+end
+
+def v3_len(v: m3.OsmiumVec3) -> F32
+  m3.osm_sqrtf(v.x * v.x + v.y * v.y + v.z * v.z)
+end
+
+def quat_len(q: m3.OsmiumQuat) -> F32
+  m3.osm_sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+end
+
+def quat_dot(a: m3.OsmiumQuat, b: m3.OsmiumQuat) -> F32
+  a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+end
+
+def forward_of(q: m3.OsmiumQuat) -> m3.OsmiumVec3
+  m3.osm_quat_rotate_vec3(q, v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+end
+
+def assert_pose_finite(p: Ptr[cd.OsmCdirPose]) -> Void
+  t.assert(is_finite_f32(p.position.x), "pose pos.x finite")
+  t.assert(is_finite_f32(p.position.y), "pose pos.y finite")
+  t.assert(is_finite_f32(p.position.z), "pose pos.z finite")
+  t.assert(is_finite_f32(p.orientation.x), "pose q.x finite")
+  t.assert(is_finite_f32(p.orientation.y), "pose q.y finite")
+  t.assert(is_finite_f32(p.orientation.z), "pose q.z finite")
+  t.assert(is_finite_f32(p.orientation.w), "pose q.w finite")
+  t.assert(is_finite_f32(p.fov_deg), "pose fov finite")
+  t.assert(is_finite_f32(p.near_z), "pose near_z finite")
+  t.assert(is_finite_f32(p.far_z), "pose far_z finite")
+  t.assert(is_finite_f32(p.blending_weight), "pose blend weight finite")
+  t.assert(approx_f32(quat_len(p.orientation), 1.0.to_f32, 0.001.to_f32), "pose quat unit length")
+end
+
+def test_struct_sizes_and_defaults() -> Void
+  t.assert(sizeof[cd.OsmCdirHandle]() == 8, "handle is 8 bytes")
+  t.assert(sizeof[cd.OsmCdirPose]() == 56, "pose is 56 bytes")
+  t.assert(sizeof[cd.OsmCdirFollowParams]() == 64, "follow params is 64 bytes")
+  t.assert(sizeof[cd.OsmCdirLockOnParams]() == 32, "lock-on params is 32 bytes")
+  t.assert(sizeof[cd.OsmCdirRailKnot]() == 28, "rail knot is 28 bytes")
+  t.assert(sizeof[cd.OsmCdirRailParams]() == 476, "rail params is 476 bytes")
+  t.assert(sizeof[cd.OsmCdirShot]() == 648, "shot is 648 bytes")
+  t.assert(sizeof[cd.OsmCdirShakeState]() == 72, "shake state is 72 bytes")
+  t.assert(sizeof[cd.OsmCdirDirector]() == 21004, "director is 21004 bytes")
+
+  t.assert_eq_i64(cd.osm_cdir_max_shots().to_i64, 32, "max shots == 32")
+  t.assert_eq_i64(cd.osm_cdir_max_rail_knots().to_i64, 16, "max rail knots == 16")
+  inv = cd.osm_cdir_invalid_handle()
+  t.assert_eq_i64(inv.generation.to_i64, 0, "invalid handle gen == 0")
+
+  dp = cd.osm_cdir_default_pose()
+  t.assert(approx_f32(dp.fov_deg, 60.0.to_f32, 0.001.to_f32), "default fov 60")
+  t.assert(approx_f32(quat_len(dp.orientation), 1.0.to_f32, 0.0001.to_f32), "default quat unit")
+end
+
+def test_generational_handles_and_reuse() -> Void
+  d = alloc_dir()
+  h1 = cd.osm_cdir_invalid_handle()
+  t.assert_eq_i64(cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_fixed(), &h1).to_i64, 0, "create h1")
+  t.assert(cd.osm_cdir_shot_is_valid(d, h1), "h1 valid")
+  t.assert(h1.generation == 1, "h1 starts at gen 1")
+  t.assert_eq_i64(cd.osm_cdir_shot_count(d).to_i64, 1, "count == 1")
+
+  t.assert_eq_i64(cd.osm_cdir_destroy_shot(d, h1).to_i64, 0, "destroy h1")
+  t.assert(!cd.osm_cdir_shot_is_valid(d, h1), "h1 invalid after destroy")
+  t.assert_eq_i64(cd.osm_cdir_destroy_shot(d, h1).to_i64, cd.osm_cdir_err_invalid_handle().to_i64, "double destroy rejected")
+  t.assert_eq_i64(cd.osm_cdir_set_shot_priority(d, h1, 99).to_i64, cd.osm_cdir_err_invalid_handle().to_i64, "stale set rejected")
+
+  h2 = cd.osm_cdir_invalid_handle()
+  t.assert_eq_i64(cd.osm_cdir_create_shot(d, 5, cd.osm_cdir_mode_fixed(), &h2).to_i64, 0, "create h2")
+  t.assert(h2.slot == h1.slot, "reuses freed slot 0")
+  t.assert(h2.generation == 2, "generation bumped on reuse")
+  t.assert(!cd.osm_cdir_shot_is_valid(d, h1), "stale h1 still invalid after reuse")
+  t.assert(cd.osm_cdir_shot_is_valid(d, h2), "h2 valid")
+  free_dir(d)
+end
+
+def test_shot_capacity_limit() -> Void
+  d = alloc_dir()
+  handles: StaticArray[cd.OsmCdirHandle, 32] = StaticArray[cd.OsmCdirHandle, 32].zero()
+  i: Usize = 0
+  while i < 32
+    rc = cd.osm_cdir_create_shot(d, i.to_i32, cd.osm_cdir_mode_fixed(), &handles[i])
+    t.assert_eq_i64(rc.to_i64, 0, "fill shot slot")
+    i += 1
+  end
+  t.assert_eq_i64(cd.osm_cdir_shot_count(d).to_i64, 32, "full count == 32")
+
+  extra = cd.osm_cdir_invalid_handle()
+  rc_full = cd.osm_cdir_create_shot(d, 100, cd.osm_cdir_mode_fixed(), &extra)
+  t.assert_eq_i64(rc_full.to_i64, cd.osm_cdir_err_full().to_i64, "33rd shot returns err_full")
+  t.assert(extra.generation == 0, "extra handle invalid on err_full")
+
+  t.assert_eq_i64(cd.osm_cdir_destroy_shot(d, handles[7]).to_i64, 0, "destroy slot 7")
+  t.assert_eq_i64(cd.osm_cdir_shot_count(d).to_i64, 31, "count == 31")
+  rc_reuse = cd.osm_cdir_create_shot(d, 200, cd.osm_cdir_mode_fixed(), &extra)
+  t.assert_eq_i64(rc_reuse.to_i64, 0, "re-create succeeds")
+  t.assert(extra.slot == handles[7].slot, "reused slot 7")
+  t.assert(extra.generation == handles[7].generation + 1, "generation incremented")
+  free_dir(d)
+end
+
+def test_priority_selection_and_tiebreak() -> Void
+  d = alloc_dir()
+  ha = cd.osm_cdir_invalid_handle()
+  hb = cd.osm_cdir_invalid_handle()
+  hc = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, -5, cd.osm_cdir_mode_fixed(), &ha)
+  _ = cd.osm_cdir_create_shot(d, 10, cd.osm_cdir_mode_fixed(), &hb)
+  _ = cd.osm_cdir_create_shot(d, 10, cd.osm_cdir_mode_fixed(), &hc)
+  _ = cd.osm_cdir_set_shot_pose(d, ha, v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), q_id())
+  _ = cd.osm_cdir_set_shot_pose(d, hb, v3(2.0.to_f32, 0.0.to_f32, 0.0.to_f32), q_id())
+  _ = cd.osm_cdir_set_shot_pose(d, hc, v3(3.0.to_f32, 0.0.to_f32, 0.0.to_f32), q_id())
+
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  t.assert(pose.active_shot.slot == hb.slot and pose.active_shot.generation == hb.generation, "tie breaks to lower slot hb")
+  t.assert(approx_f32(pose.position.x, 2.0.to_f32, 0.0001.to_f32), "pose at hb")
+
+  # Raise hc priority above hb
+  _ = cd.osm_cdir_set_shot_priority(d, hc, 25)
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  t.assert(pose.active_shot.slot == hc.slot, "higher priority hc selected")
+  t.assert(approx_f32(pose.position.x, 3.0.to_f32, 0.0001.to_f32), "instant cut when blend_duration == 0")
+
+  # Deactivate hc -> falls back to hb
+  _ = cd.osm_cdir_set_shot_active(d, hc, 0)
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  t.assert(pose.active_shot.slot == hb.slot, "falls back to hb when hc inactive")
+
+  # Destroy hb and deactivate ha -> no active shots
+  _ = cd.osm_cdir_destroy_shot(d, hb)
+  _ = cd.osm_cdir_set_shot_active(d, ha, 0)
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  t.assert(pose.active_shot.generation == 0, "invalid active shot when none active")
+  t.assert(approx_f32(pose.blending_weight, 0.0.to_f32, 0.0001.to_f32), "weight 0 when no active shot")
+  free_dir(d)
+end
+
+def test_instant_cut_to_top_and_shot() -> Void
+  d = alloc_dir()
+  ha = cd.osm_cdir_invalid_handle()
+  hb = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_fixed(), &ha)
+  _ = cd.osm_cdir_create_shot(d, 5, cd.osm_cdir_mode_fixed(), &hb)
+  _ = cd.osm_cdir_set_shot_pose(d, ha, v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), q_id())
+  _ = cd.osm_cdir_set_shot_pose(d, hb, v3(10.0.to_f32, 4.0.to_f32, -2.0.to_f32), q_id())
+  _ = cd.osm_cdir_set_shot_blend(d, hb, 2.0.to_f32, cd.osm_cdir_easing_linear())
+  _ = cd.osm_cdir_set_shot_active(d, hb, 0)
+
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  t.assert(approx_f32(pose.position.x, 0.0.to_f32, 0.0001.to_f32), "starts at ha")
+
+  # Activate hb to start slow blend, then cut immediately to top
+  _ = cd.osm_cdir_set_shot_active(d, hb, 1)
+  _ = cd.osm_cdir_update(d, 0.1.to_f32, &pose)
+  t.assert(cd.osm_cdir_is_blending(d), "blend started")
+  t.assert(pose.position.x < 2.0.to_f32, "still early in blend")
+
+  t.assert_eq_i64(cd.osm_cdir_cut_to_top(d).to_i64, 0, "cut_to_top ok")
+  t.assert(!cd.osm_cdir_is_blending(d), "cut canceled blend")
+  _ = cd.osm_cdir_get_pose(d, &pose)
+  t.assert(approx_f32(pose.position.x, 10.0.to_f32, 0.0001.to_f32), "snapped to hb x")
+  t.assert(approx_f32(pose.blending_weight, 1.0.to_f32, 0.0001.to_f32), "blend weight == 1 after cut")
+
+  # cut_to_shot activates inactive shot and snaps
+  hc = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 0, cd.osm_cdir_mode_fixed(), &hc)
+  _ = cd.osm_cdir_set_shot_pose(d, hc, v3(-7.0.to_f32, 2.0.to_f32, 3.0.to_f32), q_id())
+  _ = cd.osm_cdir_set_shot_active(d, hc, 0)
+  t.assert_eq_i64(cd.osm_cdir_cut_to_shot(d, hc).to_i64, 0, "cut_to_shot ok")
+  _ = cd.osm_cdir_get_pose(d, &pose)
+  t.assert(approx_f32(pose.position.x, -7.0.to_f32, 0.0001.to_f32), "cut_to_shot snapped to hc")
+  free_dir(d)
+end
+
+def test_blend_linear_pos_fov_and_quat_unit_len() -> Void
+  d = alloc_dir()
+  ha = cd.osm_cdir_invalid_handle()
+  hb = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_fixed(), &ha)
+  _ = cd.osm_cdir_create_shot(d, 10, cd.osm_cdir_mode_fixed(), &hb)
+  _ = cd.osm_cdir_set_shot_pose(d, ha, v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), q_id())
+  _ = cd.osm_cdir_set_shot_lens(d, ha, 50.0.to_f32, 0.1.to_f32, 100.0.to_f32)
+
+  q90 = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 1.5707963.to_f32)
+  _ = cd.osm_cdir_set_shot_pose(d, hb, v3(20.0.to_f32, 8.0.to_f32, -4.0.to_f32), q90)
+  _ = cd.osm_cdir_set_shot_lens(d, hb, 90.0.to_f32, 0.5.to_f32, 500.0.to_f32)
+  _ = cd.osm_cdir_set_shot_blend(d, hb, 1.0.to_f32, cd.osm_cdir_easing_linear())
+  _ = cd.osm_cdir_set_shot_active(d, hb, 0)
+
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 0.0.to_f32, &pose)
+
+  _ = cd.osm_cdir_set_shot_active(d, hb, 1)
+  step: I32 = 0
+  while step < 4
+    _ = cd.osm_cdir_update(d, 0.25.to_f32, &pose)
+    assert_pose_finite(&pose)
+    w = (step + 1).to_f32 * 0.25.to_f32
+    t.assert(approx_f32(pose.blending_weight, w, 0.0005.to_f32), "linear blend weight matches")
+    t.assert(approx_f32(pose.position.x, 20.0.to_f32 * w, 0.001.to_f32), "pos.x linearly lerped")
+    t.assert(approx_f32(pose.position.y, 8.0.to_f32 * w, 0.001.to_f32), "pos.y linearly lerped")
+    t.assert(approx_f32(pose.fov_deg, 50.0.to_f32 + 40.0.to_f32 * w, 0.001.to_f32), "fov linearly lerped")
+    t.assert(approx_f32(pose.near_z, 0.1.to_f32 + 0.4.to_f32 * w, 0.001.to_f32), "near_z lerped")
+    t.assert(approx_f32(pose.far_z, 100.0.to_f32 + 400.0.to_f32 * w, 0.05.to_f32), "far_z lerped")
+    step += 1
+  end
+  t.assert(!cd.osm_cdir_is_blending(d), "blend finished at t=1")
+  t.assert(approx_f32(abs_f32(quat_dot(pose.orientation, q90)), 1.0.to_f32, 0.0001.to_f32), "final quat matches q90")
+  free_dir(d)
+end
+
+def test_blend_shortest_path_quat_slerp() -> Void
+  d = alloc_dir()
+  ha = cd.osm_cdir_invalid_handle()
+  hb = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_fixed(), &ha)
+  _ = cd.osm_cdir_create_shot(d, 10, cd.osm_cdir_mode_fixed(), &hb)
+
+  q_start = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.2.to_f32)
+  # Negated equivalent quaternion slightly rotated (+0.2 rad more -> total 0.4 rad, NOT 337 deg)
+  q_pos = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.6.to_f32)
+  q_neg = m3.OsmiumQuat { x: -q_pos.x, y: -q_pos.y, z: -q_pos.z, w: -q_pos.w }
+
+  _ = cd.osm_cdir_set_shot_pose(d, ha, v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), q_start)
+  _ = cd.osm_cdir_set_shot_pose(d, hb, v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), q_neg)
+  _ = cd.osm_cdir_set_shot_blend(d, hb, 1.0.to_f32, cd.osm_cdir_easing_linear())
+  _ = cd.osm_cdir_set_shot_active(d, hb, 0)
+
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 0.0.to_f32, &pose)
+  _ = cd.osm_cdir_set_shot_active(d, hb, 1)
+  _ = cd.osm_cdir_update(d, 0.5.to_f32, &pose)
+
+  q_mid = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.4.to_f32)
+  t.assert(approx_f32(abs_f32(quat_dot(pose.orientation, q_mid)), 1.0.to_f32, 0.001.to_f32), "shortest-path slerp hits 0.4 rad midpoint")
+  t.assert(approx_f32(quat_len(pose.orientation), 1.0.to_f32, 0.0001.to_f32), "midpoint quat unit length")
+  free_dir(d)
+end
+
+def test_easing_curves_properties() -> Void
+  curves: StaticArray[U32, 4] = [
+    cd.osm_cdir_easing_linear(),
+    cd.osm_cdir_easing_smoothstep(),
+    cd.osm_cdir_easing_cubic_in_out(),
+    cd.osm_cdir_easing_exp_damp()
+  ]
+  ci: Usize = 0
+  while ci < 4
+    c = curves[ci]
+    t.assert(approx_f32(cd.osm_cdir_eval_easing(c, 0.0.to_f32), 0.0.to_f32, 0.0001.to_f32), "f(0) == 0")
+    t.assert(approx_f32(cd.osm_cdir_eval_easing(c, 1.0.to_f32), 1.0.to_f32, 0.0001.to_f32), "f(1) == 1")
+    t.assert(approx_f32(cd.osm_cdir_eval_easing(c, -2.0.to_f32), 0.0.to_f32, 0.0001.to_f32), "clamped below 0")
+    t.assert(approx_f32(cd.osm_cdir_eval_easing(c, 5.0.to_f32), 1.0.to_f32, 0.0001.to_f32), "clamped above 1")
+    nan = 0.0.to_f32 / 0.0.to_f32
+    t.assert(approx_f32(cd.osm_cdir_eval_easing(c, nan), 0.0.to_f32, 0.0001.to_f32), "NaN sanitized to 0")
+
+    prev: F32 = -0.001.to_f32
+    k: I32 = 0
+    while k <= 20
+      u = k.to_f32 * 0.05.to_f32
+      val = cd.osm_cdir_eval_easing(c, u)
+      t.assert(is_finite_f32(val), "easing value finite")
+      t.assert(val >= prev - 0.00001.to_f32, "easing monotonically non-decreasing")
+      prev = val
+      k += 1
+    end
+    ci += 1
+  end
+
+  # Smoothstep and cubic_in_out symmetric around 0.5; exp_damp front-loaded (> 0.5 at t=0.5).
+  t.assert(approx_f32(cd.osm_cdir_eval_easing(cd.osm_cdir_easing_smoothstep(), 0.5.to_f32), 0.5.to_f32, 0.0001.to_f32), "smoothstep(0.5)==0.5")
+  t.assert(approx_f32(cd.osm_cdir_eval_easing(cd.osm_cdir_easing_cubic_in_out(), 0.5.to_f32), 0.5.to_f32, 0.0001.to_f32), "cubic_in_out(0.5)==0.5")
+  t.assert(cd.osm_cdir_eval_easing(cd.osm_cdir_easing_exp_damp(), 0.5.to_f32) > 0.8.to_f32, "exp_damp front-loaded")
+  t.assert(cd.osm_cdir_eval_easing(cd.osm_cdir_easing_cubic_in_out(), 0.25.to_f32) < 0.25.to_f32, "cubic_in_out eases in")
+end
+
+def test_fov_and_lens_clamping() -> Void
+  d = alloc_dir()
+  h = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_fixed(), &h)
+
+  _ = cd.osm_cdir_set_shot_lens(d, h, 2.0.to_f32, -5.0.to_f32, -1.0.to_f32)
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  t.assert(approx_f32(pose.fov_deg, 10.0.to_f32, 0.0001.to_f32), "fov clamped to min 10")
+  t.assert(pose.near_z >= 0.001.to_f32, "near_z clamped >= 0.001")
+  t.assert(pose.far_z > pose.near_z, "far_z > near_z")
+
+  _ = cd.osm_cdir_set_shot_lens(d, h, 250.0.to_f32, 10.0.to_f32, 5.0.to_f32)
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  t.assert(approx_f32(pose.fov_deg, 150.0.to_f32, 0.0001.to_f32), "fov clamped to max 150")
+  t.assert(pose.far_z > pose.near_z, "far_z forced above near_z")
+
+  nan = 0.0.to_f32 / 0.0.to_f32
+  _ = cd.osm_cdir_set_shot_lens(d, h, nan, nan, nan)
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  assert_pose_finite(&pose)
+  t.assert(approx_f32(pose.fov_deg, 60.0.to_f32, 0.001.to_f32), "NaN fov falls back to 60")
+  free_dir(d)
+end
+
+def test_follow_dead_zone_stays_still() -> Void
+  d = alloc_dir()
+  h = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_follow(), &h)
+
+  fp = cd.osm_cdir_default_follow_params()
+  fp.target_pos = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  fp.offset = v3(0.0.to_f32, 2.0.to_f32, 8.0.to_f32)
+  fp.dead_zone_half = v3(1.5.to_f32, 1.0.to_f32, 1.5.to_f32)
+  fp.damping_rate = 10.0.to_f32
+  fp.look_at_target = 1
+  _ = cd.osm_cdir_set_follow(d, h, &fp)
+
+  p0 = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &p0)
+  t.assert(approx_f32(p0.position.x, 0.0.to_f32, 0.0001.to_f32), "initial pos.x == 0")
+  t.assert(approx_f32(p0.position.y, 2.0.to_f32, 0.0001.to_f32), "initial pos.y == 2")
+  t.assert(approx_f32(p0.position.z, 8.0.to_f32, 0.0001.to_f32), "initial pos.z == 8")
+
+  # Move target inside dead-zone box repeatedly
+  p1 = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update_follow_target(d, h, v3(1.4.to_f32, 0.9.to_f32, -1.4.to_f32), v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  k: I32 = 0
+  while k < 20
+    _ = cd.osm_cdir_update(d, 0.05.to_f32, &p1)
+    k += 1
+  end
+  t.assert(dist_v3(p1.position, p0.position) < 0.0001.to_f32, "camera position unchanged inside dead zone")
+  t.assert(approx_f32(abs_f32(quat_dot(p1.orientation, p0.orientation)), 1.0.to_f32, 0.0001.to_f32), "orientation unchanged inside dead zone")
+  free_dir(d)
+end
+
+def test_follow_dead_zone_catches_up_outside() -> Void
+  d = alloc_dir()
+  h = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_follow(), &h)
+
+  fp = cd.osm_cdir_default_follow_params()
+  fp.target_pos = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  fp.offset = v3(0.0.to_f32, 0.0.to_f32, 5.0.to_f32)
+  fp.dead_zone_half = v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  fp.damping_rate = 12.0.to_f32
+  fp.look_at_target = 0
+  _ = cd.osm_cdir_set_follow(d, h, &fp)
+
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+
+  # Move target to x=4.0 -> excess past dead-zone edge (1.0) is 3.0
+  _ = cd.osm_cdir_update_follow_target(d, h, v3(4.0.to_f32, 0.0.to_f32, 0.0.to_f32), v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  _ = cd.osm_cdir_update(d, 0.05.to_f32, &pose)
+  t.assert(pose.position.x > 0.5.to_f32 and pose.position.x < 3.0.to_f32, "smoothly catching up outside dead zone")
+
+  k: I32 = 0
+  while k < 120
+    _ = cd.osm_cdir_update(d, 0.05.to_f32, &pose)
+    k += 1
+  end
+  t.assert(approx_f32(pose.position.x, 3.0.to_f32, 0.01.to_f32), "converged to target_x - dead_zone_x")
+  free_dir(d)
+end
+
+def test_follow_look_ahead_and_cap() -> Void
+  d = alloc_dir()
+  h = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_follow(), &h)
+
+  fp = cd.osm_cdir_default_follow_params()
+  fp.target_pos = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  fp.offset = v3(0.0.to_f32, 3.0.to_f32, 10.0.to_f32)
+  fp.target_vel = v3(10.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  fp.look_ahead_factor = 0.5.to_f32
+  fp.look_ahead_max = 3.0.to_f32
+  fp.damping_rate = 0.0.to_f32 # instant snap for exact cap check
+  fp.look_at_target = 0
+  _ = cd.osm_cdir_set_follow(d, h, &fp)
+
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  # Uncapped lead would be 10 * 0.5 = 5.0; cap is 3.0.
+  t.assert(approx_f32(pose.position.x, 3.0.to_f32, 0.001.to_f32), "look-ahead capped at 3.0")
+
+  # Sub-cap velocity: 2.0 * 0.5 = 1.0
+  _ = cd.osm_cdir_update_follow_target(d, h, v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), v3(2.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  t.assert(approx_f32(pose.position.x, 1.0.to_f32, 0.001.to_f32), "sub-cap look-ahead == 1.0")
+  free_dir(d)
+end
+
+def test_follow_damping_convergence_and_dt_zero() -> Void
+  d = alloc_dir()
+  h = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_follow(), &h)
+
+  fp = cd.osm_cdir_default_follow_params()
+  fp.target_pos = v3(10.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  fp.offset = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  fp.damping_rate = 5.0.to_f32
+  fp.look_at_target = 0
+  _ = cd.osm_cdir_set_follow(d, h, &fp)
+  _ = cd.osm_cdir_reset_follow_anchor(d, h, v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 0.0.to_f32, &pose)
+  t.assert(approx_f32(pose.position.x, 0.0.to_f32, 0.0001.to_f32), "dt=0 holds anchor at 0")
+
+  prev_x: F32 = 0.0.to_f32
+  k: I32 = 0
+  while k < 100
+    _ = cd.osm_cdir_update(d, 0.02.to_f32, &pose)
+    t.assert(pose.position.x >= prev_x and pose.position.x <= 10.0001.to_f32, "monotonic convergence")
+    prev_x = pose.position.x
+    k += 1
+  end
+  t.assert(approx_f32(pose.position.x, 10.0.to_f32, 0.005.to_f32), "converged to 10.0")
+  free_dir(d)
+end
+
+def test_lock_on_orientation_and_vertical_bias() -> Void
+  d = alloc_dir()
+  h = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_lock_on(), &h)
+  _ = cd.osm_cdir_set_shot_pose(d, h, v3(0.0.to_f32, 0.0.to_f32, 5.0.to_f32), q_id())
+
+  lo = cd.osm_cdir_default_lock_on_params()
+  lo.focus_point = v3(5.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  lo.vertical_bias = 2.0.to_f32
+  lo.damping_rate = 0.0.to_f32 # instant snap
+  _ = cd.osm_cdir_set_lock_on(d, h, &lo)
+
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  assert_pose_finite(&pose)
+
+  fwd = forward_of(pose.orientation)
+  expected = m3.osm_vec3_normalize(v3(5.0.to_f32, 2.0.to_f32, -5.0.to_f32), v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  t.assert(approx_f32(m3.osm_vec3_dot(fwd, expected), 1.0.to_f32, 0.001.to_f32), "lock-on looks toward focus + vertical_bias")
+
+  # Smooth lock-on slerp test
+  lo.damping_rate = 6.0.to_f32
+  _ = cd.osm_cdir_set_lock_on(d, h, &lo)
+  _ = cd.osm_cdir_update_lock_on_focus(d, h, v3(-5.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  _ = cd.osm_cdir_update(d, 0.05.to_f32, &pose)
+  fwd_mid = forward_of(pose.orientation)
+  t.assert(fwd_mid.x < fwd.x and fwd_mid.x > -0.6.to_f32, "lock-on slerps smoothly toward new focus")
+
+  k: I32 = 0
+  while k < 120
+    _ = cd.osm_cdir_update(d, 0.05.to_f32, &pose)
+    k += 1
+  end
+  exp2 = m3.osm_vec3_normalize(v3(-5.0.to_f32, 2.0.to_f32, -5.0.to_f32), v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  t.assert(approx_f32(m3.osm_vec3_dot(forward_of(pose.orientation), exp2), 1.0.to_f32, 0.005.to_f32), "lock-on converges to new focus")
+  free_dir(d)
+end
+
+def test_lock_on_degenerate_target_eq_pos() -> Void
+  d = alloc_dir()
+  h = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_lock_on(), &h)
+  start_q = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.5.to_f32)
+  _ = cd.osm_cdir_set_shot_pose(d, h, v3(3.0.to_f32, 4.0.to_f32, 5.0.to_f32), start_q)
+
+  lo = cd.osm_cdir_default_lock_on_params()
+  lo.focus_point = v3(3.0.to_f32, 4.0.to_f32, 5.0.to_f32)
+  lo.damping_rate = 0.0.to_f32
+  _ = cd.osm_cdir_set_lock_on(d, h, &lo)
+
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  assert_pose_finite(&pose)
+  t.assert(approx_f32(abs_f32(quat_dot(pose.orientation, start_q)), 1.0.to_f32, 0.0001.to_f32), "preserves prior valid orientation on target==pos")
+
+  # Straight up collinear with up_hint=(0,1,0)
+  lo.focus_point = v3(3.0.to_f32, 20.0.to_f32, 5.0.to_f32)
+  _ = cd.osm_cdir_set_lock_on(d, h, &lo)
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  assert_pose_finite(&pose)
+  t.assert(approx_f32(forward_of(pose.orientation).y, 1.0.to_f32, 0.001.to_f32), "straight-up lock-on singularity-free")
+  free_dir(d)
+end
+
+def test_rail_catmull_rom_endpoints_and_knots() -> Void
+  rail = cd.osm_cdir_default_rail_params()
+  rail.use_catmull_rom = 1
+  rail.loop_mode = cd.osm_cdir_rail_clamp()
+  rail.knot_count = 4
+  rail.knots[0].position = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  rail.knots[1].position = v3(2.0.to_f32, 4.0.to_f32, 0.0.to_f32)
+  rail.knots[2].position = v3(6.0.to_f32, 4.0.to_f32, 2.0.to_f32)
+  rail.knots[3].position = v3(8.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+
+  p = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  t.assert_eq_i64(cd.osm_cdir_rail_sample(&rail, 0.0.to_f32, &p, nil, nil).to_i64, 0, "sample t=0")
+  t.assert(dist_v3(p, rail.knots[0].position) < 0.0001.to_f32, "hits knot 0 at t=0")
+
+  _ = cd.osm_cdir_rail_sample(&rail, (1.0.to_f32 / 3.0.to_f32), &p, nil, nil)
+  t.assert(dist_v3(p, rail.knots[1].position) < 0.001.to_f32, "hits knot 1 at t=1/3")
+
+  _ = cd.osm_cdir_rail_sample(&rail, (2.0.to_f32 / 3.0.to_f32), &p, nil, nil)
+  t.assert(dist_v3(p, rail.knots[2].position) < 0.001.to_f32, "hits knot 2 at t=2/3")
+
+  _ = cd.osm_cdir_rail_sample(&rail, 1.0.to_f32, &p, nil, nil)
+  t.assert(dist_v3(p, rail.knots[3].position) < 0.0001.to_f32, "hits knot 3 at t=1")
+
+  # Mid-segment curves above the linear chord between (2,4,0) and (6,4,2) (y > 4.0)
+  _ = cd.osm_cdir_rail_sample(&rail, 0.5.to_f32, &p, nil, nil)
+  t.assert(p.y > 4.2.to_f32, "Catmull-Rom arcs smoothly above flat chord")
+  t.assert(approx_f32(p.x, 4.0.to_f32, 0.01.to_f32), "midpoint x symmetric")
+end
+
+def test_rail_linear_interpolation() -> Void
+  rail = cd.osm_cdir_default_rail_params()
+  rail.use_catmull_rom = 0
+  rail.loop_mode = cd.osm_cdir_rail_clamp()
+  rail.knot_count = 3
+  rail.knots[0].position = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  rail.knots[1].position = v3(10.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  rail.knots[2].position = v3(10.0.to_f32, 10.0.to_f32, 0.0.to_f32)
+
+  p = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  _ = cd.osm_cdir_rail_sample(&rail, 0.25.to_f32, &p, nil, nil)
+  t.assert(dist_v3(p, v3(5.0.to_f32, 0.0.to_f32, 0.0.to_f32)) < 0.0001.to_f32, "linear quarter point")
+  _ = cd.osm_cdir_rail_sample(&rail, 0.75.to_f32, &p, nil, nil)
+  t.assert(dist_v3(p, v3(10.0.to_f32, 5.0.to_f32, 0.0.to_f32)) < 0.0001.to_f32, "linear three-quarter point")
+end
+
+def test_rail_clamp_vs_loop_and_auto_advance() -> Void
+  d = alloc_dir()
+  h = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_rail(), &h)
+
+  rail = cd.osm_cdir_default_rail_params()
+  rail.auto_advance = 1
+  rail.speed = 0.5.to_f32
+  rail.loop_mode = cd.osm_cdir_rail_clamp()
+  rail.use_catmull_rom = 0
+  _ = cd.osm_cdir_set_rail(d, h, &rail)
+  _ = cd.osm_cdir_rail_add_knot(d, h, v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0)
+  _ = cd.osm_cdir_rail_add_knot(d, h, v3(10.0.to_f32, 0.0.to_f32, 0.0.to_f32), v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0)
+
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 3.0.to_f32, &pose)
+  prog: F32 = 0.0.to_f32
+  _ = cd.osm_cdir_rail_get_progress(d, h, &prog)
+  t.assert(approx_f32(prog, 1.0.to_f32, 0.0001.to_f32), "clamp caps progress at 1.0")
+  t.assert(approx_f32(pose.position.x, 10.0.to_f32, 0.0001.to_f32), "clamp holds at end knot")
+
+  # Loop mode wraps seamlessly past 1.0 and below 0.0
+  rail.loop_mode = cd.osm_cdir_rail_loop()
+  rail.t = 0.8.to_f32
+  rail.speed = 0.5.to_f32
+  rail.knot_count = 2
+  rail.knots[0].position = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  rail.knots[1].position = v3(10.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  _ = cd.osm_cdir_set_rail(d, h, &rail)
+  _ = cd.osm_cdir_update(d, 1.0.to_f32, &pose) # 0.8 + 0.5 = 1.3 -> wraps to 0.3
+  _ = cd.osm_cdir_rail_get_progress(d, h, &prog)
+  t.assert(approx_f32(prog, 0.3.to_f32, 0.001.to_f32), "loop wraps 1.3 -> 0.3")
+
+  rail.speed = -0.5.to_f32
+  rail.t = 0.1.to_f32
+  _ = cd.osm_cdir_set_rail(d, h, &rail)
+  _ = cd.osm_cdir_update(d, 1.0.to_f32, &pose) # 0.1 - 0.5 = -0.4 -> wraps to 0.6
+  _ = cd.osm_cdir_rail_get_progress(d, h, &prog)
+  t.assert(approx_f32(prog, 0.6.to_f32, 0.001.to_f32), "loop wraps negative -0.4 -> 0.6")
+  free_dir(d)
+end
+
+def test_rail_look_target_and_knot_capacity() -> Void
+  d = alloc_dir()
+  h = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_rail(), &h)
+
+  # Empty rail sample returns error
+  empty_rail = cd.osm_cdir_default_rail_params()
+  t.assert_eq_i64(cd.osm_cdir_rail_sample(&empty_rail, 0.5.to_f32, nil, nil, nil).to_i64, cd.osm_cdir_err_invalid_arg().to_i64, "empty rail sample rejected")
+
+  # Single knot sample succeeds
+  empty_rail.knot_count = 1
+  empty_rail.knots[0].position = v3(7.0.to_f32, 8.0.to_f32, 9.0.to_f32)
+  empty_rail.knots[0].look_target = v3(1.0.to_f32, 2.0.to_f32, 3.0.to_f32)
+  empty_rail.knots[0].has_look_target = 1
+  sp = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  sl = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  hl: U8 = 0
+  t.assert_eq_i64(cd.osm_cdir_rail_sample(&empty_rail, 0.9.to_f32, &sp, &sl, &hl).to_i64, 0, "1-knot sample ok")
+  t.assert(dist_v3(sp, v3(7.0.to_f32, 8.0.to_f32, 9.0.to_f32)) < 0.0001.to_f32, "1-knot returns knot 0")
+  t.assert(hl == 1, "1-knot returns has_look")
+
+  # Fill 16 knots, 17th rejected
+  i: Usize = 0
+  while i < 16
+    rc = cd.osm_cdir_rail_add_knot(d, h, v3(i.to_f32, 0.0.to_f32, 0.0.to_f32), v3(0.0.to_f32, 0.0.to_f32, -10.0.to_f32), 1)
+    t.assert_eq_i64(rc.to_i64, 0, "add knot within capacity")
+    i += 1
+  end
+  rc_full = cd.osm_cdir_rail_add_knot(d, h, v3(99.0.to_f32, 0.0.to_f32, 0.0.to_f32), v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0)
+  t.assert_eq_i64(rc_full.to_i64, cd.osm_cdir_err_rail_full().to_i64, "17th knot returns rail_full")
+
+  _ = cd.osm_cdir_rail_set_progress(d, h, 0.5.to_f32)
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  expected_dir = m3.osm_vec3_normalize(v3(-pose.position.x, -pose.position.y, -10.0.to_f32 - pose.position.z), v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  t.assert(approx_f32(m3.osm_vec3_dot(forward_of(pose.orientation), expected_dir), 1.0.to_f32, 0.01.to_f32), "rail shot aims at look target")
+  t.assert_eq_i64(cd.osm_cdir_rail_clear_knots(d, h).to_i64, 0, "clear knots ok")
+  free_dir(d)
+end
+
+def test_trauma_add_clamp_decay_quadratic_and_reset() -> Void
+  d1 = alloc_dir()
+  d2 = alloc_dir()
+  h1 = cd.osm_cdir_invalid_handle()
+  h2 = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d1, 1, cd.osm_cdir_mode_fixed(), &h1)
+  _ = cd.osm_cdir_create_shot(d2, 1, cd.osm_cdir_mode_fixed(), &h2)
+  _ = cd.osm_cdir_shake_configure(d1, v3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32), v3(0.2.to_f32, 0.2.to_f32, 0.2.to_f32), 1.0.to_f32, 11.0.to_f32, 42)
+  _ = cd.osm_cdir_shake_configure(d2, v3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32), v3(0.2.to_f32, 0.2.to_f32, 0.2.to_f32), 1.0.to_f32, 11.0.to_f32, 42)
+
+  # Clamping, negative, NaN
+  _ = cd.osm_cdir_add_trauma(d1, 0.7.to_f32)
+  _ = cd.osm_cdir_add_trauma(d1, 0.8.to_f32)
+  t.assert(approx_f32(cd.osm_cdir_get_trauma(d1), 1.0.to_f32, 0.0001.to_f32), "trauma clamped to 1.0")
+  _ = cd.osm_cdir_add_trauma(d1, -0.5.to_f32)
+  nan = 0.0.to_f32 / 0.0.to_f32
+  _ = cd.osm_cdir_add_trauma(d1, nan)
+  t.assert(approx_f32(cd.osm_cdir_get_trauma(d1), 1.0.to_f32, 0.0001.to_f32), "negative/NaN trauma ignored")
+
+  # Quadratic check: trauma 0.5 produces exactly 1/4 amplitude of trauma 1.0 at same phase time
+  _ = cd.osm_cdir_add_trauma(d2, 0.5.to_f32)
+  p1 = cd.osm_cdir_default_pose()
+  p2 = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d1, 0.0.to_f32, &p1)
+  _ = cd.osm_cdir_update(d2, 0.0.to_f32, &p2)
+  off1 = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  ang1 = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  off2 = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  ang2 = v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  _ = cd.osm_cdir_get_last_shake(d1, &off1, &ang1)
+  _ = cd.osm_cdir_get_last_shake(d2, &off2, &ang2)
+  t.assert(v3_len(off1) > 0.01.to_f32, "trauma=1 produces nonzero offset")
+  t.assert(approx_f32(off2.x, off1.x * 0.25.to_f32, 0.0001.to_f32), "quadratic x ratio 0.25")
+  t.assert(approx_f32(off2.y, off1.y * 0.25.to_f32, 0.0001.to_f32), "quadratic y ratio 0.25")
+  t.assert(approx_f32(ang2.z, ang1.z * 0.25.to_f32, 0.0001.to_f32), "quadratic roll ratio 0.25")
+
+  # Decay to zero
+  _ = cd.osm_cdir_update(d1, 0.4.to_f32, &p1)
+  t.assert(approx_f32(cd.osm_cdir_get_trauma(d1), 0.6.to_f32, 0.0001.to_f32), "decayed to 0.6")
+  _ = cd.osm_cdir_update(d1, 1.0.to_f32, &p1)
+  t.assert(approx_f32(cd.osm_cdir_get_trauma(d1), 0.0.to_f32, 0.0001.to_f32), "decayed to 0.0")
+  _ = cd.osm_cdir_get_last_shake(d1, &off1, &ang1)
+  t.assert(v3_len(off1) == 0.0.to_f32 and v3_len(ang1) == 0.0.to_f32, "zero shake at trauma 0")
+
+  # Reset shake
+  _ = cd.osm_cdir_add_trauma(d1, 0.9.to_f32)
+  t.assert_eq_i64(cd.osm_cdir_reset_shake(d1).to_i64, 0, "reset_shake ok")
+  t.assert(cd.osm_cdir_get_trauma(d1) == 0.0.to_f32, "trauma 0 after reset")
+  free_dir(d1)
+  free_dir(d2)
+end
+
+def test_trauma_zero_exact_and_oscillation_deterministic() -> Void
+  d1 = alloc_dir()
+  d2 = alloc_dir()
+  d3 = alloc_dir()
+  h1 = cd.osm_cdir_invalid_handle()
+  h2 = cd.osm_cdir_invalid_handle()
+  h3 = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d1, 1, cd.osm_cdir_mode_fixed(), &h1)
+  _ = cd.osm_cdir_create_shot(d2, 1, cd.osm_cdir_mode_fixed(), &h2)
+  _ = cd.osm_cdir_create_shot(d3, 1, cd.osm_cdir_mode_fixed(), &h3)
+
+  base_pos = v3(3.5.to_f32, -1.25.to_f32, 9.0.to_f32)
+  base_rot = q_axis(0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.4.to_f32)
+  _ = cd.osm_cdir_set_shot_pose(d1, h1, base_pos, base_rot)
+  _ = cd.osm_cdir_set_shot_pose(d2, h2, base_pos, base_rot)
+  _ = cd.osm_cdir_set_shot_pose(d3, h3, base_pos, base_rot)
+
+  # Zero trauma leaves pose exact
+  p0 = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d1, 0.016.to_f32, &p0)
+  t.assert(dist_v3(p0.position, base_pos) == 0.0.to_f32, "zero trauma pos exact")
+  t.assert(approx_f32(abs_f32(quat_dot(p0.orientation, base_rot)), 1.0.to_f32, 0.0001.to_f32), "zero trauma rot exact")
+  _ = cd.osm_cdir_reset_shake(d1)
+
+  _ = cd.osm_cdir_shake_configure(d1, v3(0.5.to_f32, 0.5.to_f32, 0.2.to_f32), v3(0.1.to_f32, 0.1.to_f32, 0.1.to_f32), 0.5.to_f32, 15.0.to_f32, 777)
+  _ = cd.osm_cdir_shake_configure(d2, v3(0.5.to_f32, 0.5.to_f32, 0.2.to_f32), v3(0.1.to_f32, 0.1.to_f32, 0.1.to_f32), 0.5.to_f32, 15.0.to_f32, 777)
+  _ = cd.osm_cdir_shake_configure(d3, v3(0.5.to_f32, 0.5.to_f32, 0.2.to_f32), v3(0.1.to_f32, 0.1.to_f32, 0.2.to_f32), 0.5.to_f32, 15.0.to_f32, 999)
+  _ = cd.osm_cdir_add_trauma(d1, 1.0.to_f32)
+  _ = cd.osm_cdir_add_trauma(d2, 1.0.to_f32)
+  _ = cd.osm_cdir_add_trauma(d3, 1.0.to_f32)
+
+  p1 = cd.osm_cdir_default_pose()
+  p2 = cd.osm_cdir_default_pose()
+  p3 = cd.osm_cdir_default_pose()
+  step: I32 = 0
+  while step < 15
+    _ = cd.osm_cdir_update(d1, 0.033.to_f32, &p1)
+    _ = cd.osm_cdir_update(d2, 0.033.to_f32, &p2)
+    _ = cd.osm_cdir_update(d3, 0.033.to_f32, &p3)
+    assert_pose_finite(&p1)
+    t.assert(dist_v3(p1.position, p2.position) == 0.0.to_f32, "same seed deterministic pos")
+    t.assert(p1.orientation.x == p2.orientation.x and p1.orientation.y == p2.orientation.y and p1.orientation.z == p2.orientation.z and p1.orientation.w == p2.orientation.w, "same seed deterministic rot")
+    t.assert(dist_v3(p1.position, p3.position) > 0.0001.to_f32, "different seed differs")
+    step += 1
+  end
+  free_dir(d1)
+  free_dir(d2)
+  free_dir(d3)
+end
+
+def test_shake_does_not_pollute_blend_start() -> Void
+  d = alloc_dir()
+  ha = cd.osm_cdir_invalid_handle()
+  hb = cd.osm_cdir_invalid_handle()
+  _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_fixed(), &ha)
+  _ = cd.osm_cdir_create_shot(d, 10, cd.osm_cdir_mode_fixed(), &hb)
+  _ = cd.osm_cdir_set_shot_pose(d, ha, v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), q_id())
+  _ = cd.osm_cdir_set_shot_pose(d, hb, v3(10.0.to_f32, 0.0.to_f32, 0.0.to_f32), q_id())
+  _ = cd.osm_cdir_set_shot_blend(d, hb, 0.5.to_f32, cd.osm_cdir_easing_linear())
+  _ = cd.osm_cdir_set_shot_active(d, hb, 0)
+  _ = cd.osm_cdir_shake_configure(d, v3(2.0.to_f32, 2.0.to_f32, 2.0.to_f32), v3(0.1.to_f32, 0.1.to_f32, 0.1.to_f32), 2.0.to_f32, 10.0.to_f32, 1)
+
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose)
+  _ = cd.osm_cdir_add_trauma(d, 1.0.to_f32)
+  _ = cd.osm_cdir_update(d, 0.016.to_f32, &pose) # shaken output on ha
+
+  # Trigger blend to hb while shaken
+  _ = cd.osm_cdir_set_shot_active(d, hb, 1)
+  _ = cd.osm_cdir_update(d, 0.25.to_f32, &pose)
+  _ = cd.osm_cdir_update(d, 0.5.to_f32, &pose)
+  t.assert(approx_f32(cd.osm_cdir_get_trauma(d), 0.0.to_f32, 0.0001.to_f32), "trauma decayed")
+  t.assert(dist_v3(pose.position, v3(10.0.to_f32, 0.0.to_f32, 0.0.to_f32)) < 0.0001.to_f32, "final pose exact with zero baked shake")
+  free_dir(d)
+end
+
+def test_nil_and_invalid_inputs() -> Void
+  inv = cd.osm_cdir_invalid_handle()
+  h_out = cd.osm_cdir_invalid_handle()
+  t.assert_eq_i64(cd.osm_cdir_init(nil).to_i64, cd.osm_cdir_err_null().to_i64, "init nil")
+  t.assert_eq_i64(cd.osm_cdir_reset(nil).to_i64, cd.osm_cdir_err_null().to_i64, "reset nil")
+  t.assert_eq_i64(cd.osm_cdir_create_shot(nil, 0, 0, &h_out).to_i64, cd.osm_cdir_err_null().to_i64, "create nil dir")
+  t.assert_eq_i64(cd.osm_cdir_destroy_shot(nil, inv).to_i64, cd.osm_cdir_err_null().to_i64, "destroy nil")
+  t.assert(!cd.osm_cdir_shot_is_valid(nil, inv), "is_valid nil false")
+  t.assert_eq_i64(cd.osm_cdir_shot_count(nil).to_i64, 0, "count nil 0")
+  t.assert_eq_i64(cd.osm_cdir_update(nil, 0.016.to_f32, nil).to_i64, cd.osm_cdir_err_null().to_i64, "update nil")
+  t.assert_eq_i64(cd.osm_cdir_get_pose(nil, nil).to_i64, cd.osm_cdir_err_null().to_i64, "get_pose nil")
+  t.assert_eq_i64(cd.osm_cdir_add_trauma(nil, 0.5.to_f32).to_i64, cd.osm_cdir_err_null().to_i64, "add_trauma nil")
+  t.assert_eq_i64(cd.osm_cdir_reset_shake(nil).to_i64, cd.osm_cdir_err_null().to_i64, "reset_shake nil")
+  t.assert_eq_i64(cd.osm_cdir_rail_sample(nil, 0.5.to_f32, nil, nil, nil).to_i64, cd.osm_cdir_err_null().to_i64, "rail_sample nil")
+  t.assert(!cd.osm_cdir_is_blending(nil), "is_blending nil false")
+
+  d = alloc_dir()
+  t.assert_eq_i64(cd.osm_cdir_create_shot(d, 0, 99, &h_out).to_i64, cd.osm_cdir_err_invalid_arg().to_i64, "invalid mode rejected")
+  t.assert_eq_i64(cd.osm_cdir_create_shot(d, 0, 0, nil).to_i64, cd.osm_cdir_err_null().to_i64, "create nil out handle")
+  t.assert_eq_i64(cd.osm_cdir_create_shot(d, 0, 0, &h_out).to_i64, 0, "valid create")
+  t.assert_eq_i64(cd.osm_cdir_set_shot_blend(d, h_out, 0.5.to_f32, 99).to_i64, cd.osm_cdir_err_invalid_arg().to_i64, "invalid easing rejected")
+  t.assert_eq_i64(cd.osm_cdir_set_shot_mode(d, h_out, 99).to_i64, cd.osm_cdir_err_invalid_arg().to_i64, "set invalid mode rejected")
+  t.assert_eq_i64(cd.osm_cdir_set_follow(d, h_out, nil).to_i64, cd.osm_cdir_err_null().to_i64, "set_follow nil")
+  t.assert_eq_i64(cd.osm_cdir_set_lock_on(d, h_out, nil).to_i64, cd.osm_cdir_err_null().to_i64, "set_lock_on nil")
+  t.assert_eq_i64(cd.osm_cdir_set_rail(d, h_out, nil).to_i64, cd.osm_cdir_err_null().to_i64, "set_rail nil")
+
+  # NaN dt and NaN pose values sanitized without poisoning state
+  nan = 0.0.to_f32 / 0.0.to_f32
+  _ = cd.osm_cdir_set_shot_pose(d, h_out, v3(nan, nan, nan), m3.OsmiumQuat { x: nan, y: nan, z: nan, w: nan })
+  pose = cd.osm_cdir_default_pose()
+  _ = cd.osm_cdir_update(d, nan, &pose)
+  assert_pose_finite(&pose)
+  _ = cd.osm_cdir_update(d, -1.0.to_f32, &pose)
+  assert_pose_finite(&pose)
+  free_dir(d)
+end
+
+def test_determinism_multi_mode_sequence() -> Void
+  d1 = alloc_dir()
+  d2 = alloc_dir()
+  ds: StaticArray[Ptr[cd.OsmCdirDirector], 2] = [d1, d2]
+  p_out: StaticArray[cd.OsmCdirPose, 2] = [cd.osm_cdir_default_pose(), cd.osm_cdir_default_pose()]
+
+  di: Usize = 0
+  while di < 2
+    d = ds[di]
+    hf = cd.osm_cdir_invalid_handle()
+    hr = cd.osm_cdir_invalid_handle()
+    _ = cd.osm_cdir_create_shot(d, 1, cd.osm_cdir_mode_follow(), &hf)
+    fp = cd.osm_cdir_default_follow_params()
+    fp.offset = v3(0.0.to_f32, 2.0.to_f32, 6.0.to_f32)
+    fp.dead_zone_half = v3(0.5.to_f32, 0.2.to_f32, 0.5.to_f32)
+    fp.look_ahead_factor = 0.3.to_f32
+    fp.look_ahead_max = 2.0.to_f32
+    fp.damping_rate = 7.0.to_f32
+    _ = cd.osm_cdir_set_follow(d, hf, &fp)
+
+    _ = cd.osm_cdir_create_shot(d, 5, cd.osm_cdir_mode_rail(), &hr)
+    _ = cd.osm_cdir_set_shot_blend(d, hr, 0.6.to_f32, cd.osm_cdir_easing_cubic_in_out())
+    rail = cd.osm_cdir_default_rail_params()
+    rail.auto_advance = 1
+    rail.speed = 0.4.to_f32
+    rail.loop_mode = cd.osm_cdir_rail_loop()
+    rail.use_catmull_rom = 1
+    _ = cd.osm_cdir_set_rail(d, hr, &rail)
+    _ = cd.osm_cdir_rail_add_knot(d, hr, v3(-4.0.to_f32, 2.0.to_f32, 6.0.to_f32), v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 1)
+    _ = cd.osm_cdir_rail_add_knot(d, hr, v3(0.0.to_f32, 5.0.to_f32, 4.0.to_f32), v3(1.0.to_f32, 1.0.to_f32, 0.0.to_f32), 1)
+    _ = cd.osm_cdir_rail_add_knot(d, hr, v3(4.0.to_f32, 2.0.to_f32, 6.0.to_f32), v3(2.0.to_f32, 1.0.to_f32, 0.0.to_f32), 1)
+    _ = cd.osm_cdir_set_shot_active(d, hr, 0)
+    _ = cd.osm_cdir_shake_configure(d, v3(0.2.to_f32, 0.2.to_f32, 0.1.to_f32), v3(0.05.to_f32, 0.05.to_f32, 0.05.to_f32), 1.2.to_f32, 13.0.to_f32, 314)
+
+    step: I32 = 0
+    while step < 30
+      if step == 8
+        _ = cd.osm_cdir_add_trauma(d, 0.75.to_f32)
+        _ = cd.osm_cdir_set_shot_active(d, hr, 1)
+      end
+      _ = cd.osm_cdir_update_follow_target(d, hf, v3(step.to_f32 * 0.2.to_f32, 0.0.to_f32, 0.0.to_f32), v3(4.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+      _ = cd.osm_cdir_update(d, 0.033.to_f32, &p_out[di])
+      step += 1
+    end
+    di += 1
+  end
+
+  t.assert(p_out[0].position.x == p_out[1].position.x, "det pos.x")
+  t.assert(p_out[0].position.y == p_out[1].position.y, "det pos.y")
+  t.assert(p_out[0].position.z == p_out[1].position.z, "det pos.z")
+  t.assert(p_out[0].orientation.x == p_out[1].orientation.x, "det q.x")
+  t.assert(p_out[0].orientation.y == p_out[1].orientation.y, "det q.y")
+  t.assert(p_out[0].orientation.z == p_out[1].orientation.z, "det q.z")
+  t.assert(p_out[0].orientation.w == p_out[1].orientation.w, "det q.w")
+  t.assert(p_out[0].fov_deg == p_out[1].fov_deg, "det fov")
+  t.assert(p_out[0].blending_weight == p_out[1].blending_weight, "det blend weight")
+  assert_pose_finite(&p_out[0])
+  free_dir(d1)
+  free_dir(d2)
+end

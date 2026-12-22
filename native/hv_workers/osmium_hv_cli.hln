@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Standalone pure-H CLI host invoking Osmium Engine's attested dual-plane HV
+# workers (osmium_content_guard and osmium_agent_guard) via std/hv_host.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/path" as path
+import "std/result" as result
+import "std/hv_host" as host
+
+def hv_cli_push_str(buf: Array[U8], s: String) -> Void
+  p = s.cstr
+  i: Usize = 0
+  while i < s.len
+    buf.push(p[i])
+    i += 1
+  end
+end
+
+def hv_cli_usage() -> I32
+  puts("usage:")
+  puts("  osmium_hv_cli verify-intents <file> [staged-name]")
+  puts("  osmium_hv_cli verify-osave <file>")
+  puts("  osmium_hv_cli verify-lingua <file> [staged-name]")
+  puts("  osmium_hv_cli agent-cmd <inspect|validate_scene|write_report> <name> [body-or-@file]")
+  2
+end
+
+def hv_cli_worker_path(argv0: String, name: String) -> String
+  dir = path.dirname(argv0)
+  if dir == "" dir = "." end
+  cand = path.join(dir, name)
+  if fs.is_file(cand) return cand end
+  path.join("build/bin", name)
+end
+
+def hv_cli_send_one(worker_path: String, mtype: U32, payload: Slice[U8]) -> I32
+  wr = host.spawn(worker_path, "")
+  match wr
+  when .err(msg)
+    puts("error: failed to spawn '#{worker_path}': #{msg}")
+    return 10
+  when .ok(w_init)
+    w = w_init
+    sr = w.send(mtype, payload)
+    match sr
+    when .err(msg)
+      puts("error: send failed: #{msg}")
+      _ = w.close()
+      return 11
+    when .ok(_)
+    end
+    rr = w.recv()
+    status: I32 = 12
+    match rr
+    when .err(msg)
+      puts("error: recv failed: #{msg}")
+    when .ok(fr)
+      if fr.data.len < 1
+        puts("error: empty reply from HV worker")
+      else
+        code = fr.data[0].to_i32
+        msg = ""
+        if fr.data.len > 1
+          msg = String.from_bytes(&fr.data[1], fr.data.len - 1)
+        end
+        puts(msg)
+        if code == 0
+          status = 0
+        else
+          status = code
+        end
+      end
+    end
+    bye = Array[U8].new()
+    _ = w.send(99, bye.as_slice)
+    _ = w.recv()
+    _ = w.close()
+    return status
+  end
+  10
+end
+
+def hv_cli_read_capped(file_path: String, max_bytes: Usize) -> result.Result[Array[U8], String]
+  rr = fs.read_bytes(file_path)
+  match rr
+  when .err(e)
+    return result.Result[Array[U8], String].err(e)
+  when .ok(bytes)
+    if bytes.len > max_bytes
+      return result.Result[Array[U8], String].err("file exceeds #{max_bytes} byte HV IPC limit")
+    end
+    return result.Result[Array[U8], String].ok(bytes)
+  end
+end
+
+def main() -> I32
+  args = env.args()
+  if args.len < 3
+    return hv_cli_usage()
+  end
+  argv0 = args[0]
+  cmd = args[1]
+
+  if cmd == "verify-intents" or cmd == "verify-lingua"
+    file_path = args[2]
+    staged_name = path.basename(file_path)
+    if args.len >= 4 staged_name = args[3] end
+    rb = hv_cli_read_capped(file_path, 65000)
+    match rb
+    when .err(e)
+      puts("error: #{e}")
+      return 3
+    when .ok(bytes)
+      payload = Array[U8].new()
+      hv_cli_push_str(payload, staged_name)
+      hv_cli_push_str(payload, "\n")
+      i: Usize = 0
+      while i < bytes.len
+        payload.push(bytes[i])
+        i += 1
+      end
+      mtype: U32 = 10
+      if cmd == "verify-lingua" mtype = 12 end
+      worker = hv_cli_worker_path(argv0, "osmium_content_guard")
+      return hv_cli_send_one(worker, mtype, payload.as_slice)
+    end
+  elsif cmd == "verify-osave"
+    rb = hv_cli_read_capped(args[2], 65500)
+    match rb
+    when .err(e)
+      puts("error: #{e}")
+      return 3
+    when .ok(bytes)
+      worker = hv_cli_worker_path(argv0, "osmium_content_guard")
+      return hv_cli_send_one(worker, 11, bytes.as_slice)
+    end
+  elsif cmd == "agent-cmd"
+    if args.len < 4
+      return hv_cli_usage()
+    end
+    sub_cmd = args[2]
+    name = args[3]
+    body = ""
+    if args.len >= 5
+      raw_body = args[4]
+      if raw_body.len > 1 and raw_body[0] == '@'
+        fpath = String.from_bytes(&raw_body.cstr[1], raw_body.len - 1)
+        txt_opt = fs.read_file(fpath)
+        if txt_opt == nil
+          puts("error: could not read body file '#{fpath}'")
+          return 3
+        end
+        body = txt_opt
+      else
+        body = raw_body
+      end
+    end
+    payload = Array[U8].new()
+    hv_cli_push_str(payload, sub_cmd)
+    hv_cli_push_str(payload, "\n")
+    hv_cli_push_str(payload, name)
+    hv_cli_push_str(payload, "\n")
+    hv_cli_push_str(payload, body)
+    if payload.len > 65536
+      puts("error: payload exceeds 65536 byte HV IPC limit")
+      return 3
+    end
+    worker = hv_cli_worker_path(argv0, "osmium_agent_guard")
+    return hv_cli_send_one(worker, 1, payload.as_slice)
+  end
+  hv_cli_usage()
+end

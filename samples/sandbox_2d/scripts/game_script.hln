@@ -3,6 +3,8 @@
 # Osmium Engine - 2D Sandbox Pure-H Gameplay Script
 
 import "osmium_sdk" as osm
+import "input_intents" as oin
+import "osmium_gameplay" as ogp
 
 extern "C" def s2d_strstr(hay: Ptr[U8], needle: Ptr[U8]) -> Ptr[U8]? = "strstr"
 extern "C" def s2d_fabsf(x: F32) -> F32 = "fabsf"
@@ -16,14 +18,64 @@ struct Sandbox2DState
   collectibles: I32
   portal_cooldown: F32
   elapsed: F32
+  intent_move_keys: I32
+  intent_move_pad: I32
+  intent_jump: I32
 end
 
 g_s2d: Sandbox2DState = Sandbox2DState.zero()
+g_s2d_snap: oin.OsmIntentSnapshot = oin.OsmIntentSnapshot.zero()
+g_s2d_intents: oin.OsmIntentProfile = oin.OsmIntentProfile.zero()
+
+@[nogc]
+def s2d_setup_intents() -> Void
+  _ = oin.osm_intent_profile_init(&g_s2d_intents)
+  mk = oin.osm_intent_add(&g_s2d_intents, "move_keys", oin.osm_intent_kind_axis())
+  if mk >= 0
+    _ = oin.osm_intent_set_deadzone(&g_s2d_intents, mk, 0.05.to_f32, 1.0.to_f32, oin.osm_intent_zone_split())
+    t0 = oin.osm_intent_trigger_key(osm.key_a().to_u32, oin.osm_intent_role_value(), -1.0.to_f32)
+    t1 = oin.osm_intent_trigger_key(osm.key_left().to_u32, oin.osm_intent_role_value(), -1.0.to_f32)
+    t2 = oin.osm_intent_trigger_key(osm.key_d().to_u32, oin.osm_intent_role_value(), 1.0.to_f32)
+    t3 = oin.osm_intent_trigger_key(osm.key_right().to_u32, oin.osm_intent_role_value(), 1.0.to_f32)
+    _ = oin.osm_intent_bind(&g_s2d_intents, mk, &t0)
+    _ = oin.osm_intent_bind(&g_s2d_intents, mk, &t1)
+    _ = oin.osm_intent_bind(&g_s2d_intents, mk, &t2)
+    _ = oin.osm_intent_bind(&g_s2d_intents, mk, &t3)
+  end
+  mp = oin.osm_intent_add(&g_s2d_intents, "move_pad", oin.osm_intent_kind_axis())
+  if mp >= 0
+    _ = oin.osm_intent_set_pad(&g_s2d_intents, mp, 0)
+    _ = oin.osm_intent_set_deadzone(&g_s2d_intents, mp, 0.18.to_f32, 1.0.to_f32, oin.osm_intent_zone_split())
+    p0 = oin.osm_intent_trigger_pad_axis(oin.osm_intent_axis_lx(), 0, oin.osm_intent_role_value(), 1.0.to_f32, 0.5.to_f32)
+    p1 = oin.osm_intent_trigger_pad_button(6, oin.osm_intent_role_value(), -1.0.to_f32)
+    p2 = oin.osm_intent_trigger_pad_button(7, oin.osm_intent_role_value(), 1.0.to_f32)
+    _ = oin.osm_intent_bind(&g_s2d_intents, mp, &p0)
+    _ = oin.osm_intent_bind(&g_s2d_intents, mp, &p1)
+    _ = oin.osm_intent_bind(&g_s2d_intents, mp, &p2)
+  end
+  jp = oin.osm_intent_add(&g_s2d_intents, "jump", oin.osm_intent_kind_button())
+  if jp >= 0
+    _ = oin.osm_intent_set_pad(&g_s2d_intents, jp, 0)
+    _ = oin.osm_intent_set_buffer_window(&g_s2d_intents, jp, 0.12.to_f32)
+    j0 = oin.osm_intent_trigger_key(osm.key_space().to_u32, oin.osm_intent_role_value(), 1.0.to_f32)
+    j1 = oin.osm_intent_trigger_key(osm.key_w().to_u32, oin.osm_intent_role_value(), 1.0.to_f32)
+    j2 = oin.osm_intent_trigger_key(osm.key_up().to_u32, oin.osm_intent_role_value(), 1.0.to_f32)
+    j3 = oin.osm_intent_trigger_pad_button(0, oin.osm_intent_role_value(), 1.0.to_f32)
+    _ = oin.osm_intent_bind(&g_s2d_intents, jp, &j0)
+    _ = oin.osm_intent_bind(&g_s2d_intents, jp, &j1)
+    _ = oin.osm_intent_bind(&g_s2d_intents, jp, &j2)
+    _ = oin.osm_intent_bind(&g_s2d_intents, jp, &j3)
+  end
+  g_s2d.intent_move_keys = mk
+  g_s2d.intent_move_pad = mp
+  g_s2d.intent_jump = jp
+end
 
 @[export("osmium_script_init")]
 @[nogc]
 def osmium_script_init(eng: Ptr[Void], api: Ptr[osm.OsmiumEngineApi]) -> I32
   g_s2d = Sandbox2DState.zero()
+  s2d_setup_intents()
   g_s2d.player_id = osm.sdk_find_entity(eng, api, "Player".cstr)
   g_s2d.gem_id = osm.sdk_find_entity(eng, api, "FloatingGem".cstr)
   if g_s2d.gem_id == 0
@@ -112,24 +164,10 @@ def osmium_script_update(eng: Ptr[Void], api: Ptr[osm.OsmiumEngineApi], dt: F32)
     return
   end
 
-  move_axis: F32 = 0.0.to_f32
-  if osm.sdk_is_key_down(eng, api, osm.key_a()) or osm.sdk_is_key_down(eng, api, osm.key_left())
-    move_axis -= 1.0.to_f32
-  end
-  if osm.sdk_is_key_down(eng, api, osm.key_d()) or osm.sdk_is_key_down(eng, api, osm.key_right())
-    move_axis += 1.0.to_f32
-  end
+  _ = ogp.osm_gameplay_poll_snapshot(eng, api, &g_s2d_snap)
+  _ = oin.osm_intent_update(&g_s2d_intents, &g_s2d_snap, dt)
 
-  pad = osm.OsmiumGamepadState.zero()
-  pad_jump = false
-  if osm.sdk_get_gamepad(eng, api, 0, &pad) and pad.connected != 0
-    if s2d_fabsf(pad.left_x) > 0.18.to_f32
-      move_axis += pad.left_x
-    end
-    if (pad.buttons & osm.pad_dpad_left()) != 0 move_axis -= 1.0.to_f32 end
-    if (pad.buttons & osm.pad_dpad_right()) != 0 move_axis += 1.0.to_f32 end
-    pad_jump = (pad.buttons & osm.pad_a()) != 0
-  end
+  move_axis = oin.osm_intent_value(&g_s2d_intents, g_s2d.intent_move_keys) + oin.osm_intent_value(&g_s2d_intents, g_s2d.intent_move_pad)
   if move_axis < -1.0.to_f32 move_axis = -1.0.to_f32 end
   if move_axis > 1.0.to_f32 move_axis = 1.0.to_f32 end
 
@@ -149,8 +187,9 @@ def osmium_script_update(eng: Ptr[Void], api: Ptr[osm.OsmiumEngineApi], dt: F32)
     g_s2d.grounded = 0
   end
 
-  want_jump = osm.sdk_is_key_down(eng, api, osm.key_w()) or osm.sdk_is_key_down(eng, api, osm.key_space()) or osm.sdk_is_key_down(eng, api, osm.key_up()) or pad_jump
+  want_jump = oin.osm_intent_held(&g_s2d_intents, g_s2d.intent_jump) or oin.osm_intent_buffered(&g_s2d_intents, g_s2d.intent_jump)
   if want_jump and grounded
+    _ = oin.osm_intent_consume(&g_s2d_intents, g_s2d.intent_jump)
     rb.velocity.y = 8.2.to_f32
     osm.sdk_burst_particles(eng, api, g_s2d.player_id, 12)
     osm.sdk_add_camera_shake(eng, api, 0.08.to_f32, 4.5.to_f32)

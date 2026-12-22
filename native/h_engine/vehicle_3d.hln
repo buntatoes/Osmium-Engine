@@ -1,0 +1,1036 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - 3D vehicle tire friction, aero downforce/drag, TCS/ABS control,
+# slip estimation, chassis damage kernels, and stateful 4-wheel raycast vehicle
+# simulation system in @[nogc] H.
+
+import "math_3d"
+
+extern "C" def osm_veh_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_veh_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def osm_veh_free(ptr: Ptr[U8]?) -> Void = "free"
+
+# PhysicsWorld3D C-ABI bindings
+extern "C" def osm_veh_p3d_remove_rb(w: Ptr[Void]?, entity: U64) -> Void = "osmium_h_phys3d_remove_rigidbody"
+extern "C" def osm_veh_p3d_create_rb(
+  w: Ptr[Void]?, entity: U64, tx: Ptr[OsmiumTransform3D]?, rb: Ptr[OsmVehRigidBody3D]?,
+  mv: Ptr[Void]?, mvc: U32, mi: Ptr[U32]?, mic: U32
+) -> I32 = "osmium_h_phys3d_create_or_update_rigidbody"
+extern "C" def osm_veh_p3d_get_tx(w: Ptr[Void]?, entity: U64, out_tx: Ptr[OsmiumTransform3D]?) -> I32 = "osmium_h_phys3d_get_body_transform"
+extern "C" def osm_veh_p3d_get_linvel(w: Ptr[Void]?, entity: U64, out_v: Ptr[OsmiumVec3]?) -> Void = "osmium_h_phys3d_get_body_linear_velocity"
+extern "C" def osm_veh_p3d_get_angvel(w: Ptr[Void]?, entity: U64, out_v: Ptr[OsmiumVec3]?) -> Void = "osmium_h_phys3d_get_body_angular_velocity"
+extern "C" def osm_veh_p3d_add_force(w: Ptr[Void]?, entity: U64, f: Ptr[OsmiumVec3]?) -> Void = "osmium_h_phys3d_add_force"
+extern "C" def osm_veh_p3d_add_torque(w: Ptr[Void]?, entity: U64, t: Ptr[OsmiumVec3]?) -> Void = "osmium_h_phys3d_add_torque"
+extern "C" def osm_veh_p3d_add_force_at(w: Ptr[Void]?, entity: U64, f: Ptr[OsmiumVec3]?, pt: Ptr[OsmiumVec3d]?) -> Void = "osmium_h_phys3d_add_force_at_point"
+extern "C" def osm_veh_p3d_raycast_ign(
+  w: Ptr[Void]?, origin: Ptr[OsmiumVec3d]?, dir: Ptr[OsmiumVec3]?,
+  max_dist: F32, layer_mask: U32, ignore_entity: U64, out_hit: Ptr[OsmVehRaycastHit]?
+) -> I32 = "osmium_h_phys3d_raycast_ignore"
+extern "C" def osm_veh_p3d_recent_imp(
+  w: Ptr[Void]?, entity: U64, out_imp: Ptr[F32]?, out_dir: Ptr[OsmiumVec3]?
+) -> Void = "osmium_h_phys3d_get_recent_impulse"
+
+const osm_veh_pi: F32 = 3.14159265.to_f32
+const osm_veh_deg2rad: F32 = 0.0174532925.to_f32
+
+@[repr(C)]
+struct OsmVehRigidBody3D
+  shape: U8
+  motion_type: U8
+  is_trigger: U8
+  use_ccd: U8
+  lock_rot_x: U8
+  lock_rot_y: U8
+  lock_rot_z: U8
+  surface_type: U8
+  half_extents: OsmiumVec3
+  radius: F32
+  height: F32
+  mass: F32
+  friction: F32
+  restitution: F32
+  linear_damping: F32
+  angular_damping: F32
+  layer_mask: U32
+end
+
+@[repr(C)]
+struct OsmVehRaycastHit
+  entity: U64
+  point: OsmiumVec3d
+  normal: OsmiumVec3
+  distance: F32
+  fraction: F32
+  hit: U8
+  is_trigger: U8
+  surface_type: U8
+  reserved: U8
+end
+
+@[repr(C)]
+struct OsmVehDebugLine
+  a: OsmiumVec3d
+  b: OsmiumVec3d
+  color: OsmiumColorRgba8
+  pad: U32
+end
+
+@[repr(C)]
+struct OsmVehDesc3D
+  chassis_half_extents: OsmiumVec3
+  mass: F32
+  max_engine_torque: F32
+  max_rpm: F32
+  max_steer_deg: F32
+  suspension_min: F32
+  suspension_max: F32
+  suspension_freq: F32
+  suspension_damping: F32
+  wheel_radius: F32
+  wheel_width: F32
+  tire_grip: F32
+  wheelbase: F32
+  track_width: F32
+end
+
+@[repr(C)]
+struct OsmVehState3D
+  speed_mps: F32
+  engine_rpm: F32
+  steer_angle: F32
+  wheel_spin_rad: StaticArray[F32, 4]
+  wheel_susp_len: StaticArray[F32, 4]
+  current_gear: I32
+  wheel_grounded: StaticArray[U8, 4]
+  wheel_surface: StaticArray[U8, 4]
+end
+
+@[repr(C)]
+struct OsmVehTuning3D
+  downforce_coeff: F32
+  drag_coeff: F32
+  lateral_grip_scale: F32
+  drift_slip_factor: F32
+  abs_strength: F32
+  tcs_strength: F32
+  avg_wheel_slip: F32
+  chassis_damage: F32
+end
+
+static_assert(sizeof[OsmVehDesc3D]() == 64, "OsmVehDesc3D must be 64 bytes")
+static_assert(sizeof[OsmVehState3D]() == 56, "OsmVehState3D must be 56 bytes")
+static_assert(sizeof[OsmVehTuning3D]() == 32, "OsmVehTuning3D must be 32 bytes")
+static_assert(sizeof[OsmVehDebugLine]() == 56, "OsmVehDebugLine must be 56 bytes")
+
+# ---------------------------------------------------------------------------
+# Exported Vehicle Dynamics Kernels (ABI preserved)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_vehicle_surface_grip")]
+def osmium_h_vehicle_surface_grip(surface_type: U8) -> F32
+  if surface_type == 0 return 1.05.to_f32 end # ASPHALT
+  if surface_type == 1 return 0.74.to_f32 end # DIRT
+  if surface_type == 2 return 0.62.to_f32 end # GRASS
+  if surface_type == 3 return 0.80.to_f32 end # WOOD
+  if surface_type == 4 return 0.90.to_f32 end # METAL
+  if surface_type == 5 return 0.38.to_f32 end # WATER
+  0.90.to_f32
+end
+
+@[nogc]
+@[export("osmium_h_vehicle_combine_friction")]
+def osmium_h_vehicle_combine_friction(
+  wheel_idx: U32,
+  surface_type: U8,
+  tire_grip: F32,
+  lateral_grip_scale: F32,
+  drift_slip_factor: F32,
+  live_handbrake: F32,
+  io_longitudinal: Ptr[F32]?,
+  io_lateral: Ptr[F32]?
+) -> Void
+  surf_scale = osmium_h_vehicle_surface_grip(surface_type) * tire_grip
+  lat_scale = surf_scale * osm_f32_clamp(lateral_grip_scale, 0.2.to_f32, 3.0.to_f32)
+  if wheel_idx >= 2 and live_handbrake > 0.05.to_f32
+    drift = osm_f32_clamp(drift_slip_factor, 0.15.to_f32, 1.0.to_f32)
+    lat_scale = lat_scale * (1.0.to_f32 - live_handbrake * (1.0.to_f32 - drift))
+  end
+  if io_longitudinal != nil io_longitudinal.* = io_longitudinal.* * surf_scale end
+  if io_lateral != nil io_lateral.* = io_lateral.* * lat_scale end
+end
+
+@[nogc]
+@[export("osmium_h_vehicle_pre_step_dynamics")]
+def osmium_h_vehicle_pre_step_dynamics(
+  vel: Ptr[OsmiumVec3]?,
+  chassis_up: Ptr[OsmiumVec3]?,
+  downforce_coeff: F32,
+  drag_coeff: F32,
+  tcs_strength: F32,
+  abs_strength: F32,
+  avg_wheel_slip: F32,
+  throttle_in: F32,
+  brake_in: F32,
+  io_abs_phase: Ptr[U32]?,
+  out_aero_force: Ptr[OsmiumVec3]?,
+  out_eff_throttle: Ptr[F32]?,
+  out_eff_brake: Ptr[F32]?
+) -> Void
+  aero = OsmiumVec3.zero()
+  speed: F32 = 0.0.to_f32
+  if vel != nil and chassis_up != nil
+    v = vel.*
+    up = chassis_up.*
+    speed = osm_sqrtf(v.x * v.x + v.y * v.y + v.z * v.z)
+    if speed > 1.0.to_f32
+      s2 = speed * speed
+      df = downforce_coeff * s2
+      dg = drag_coeff * s2
+      inv_s = 1.0.to_f32 / speed
+      aero = OsmiumVec3 {
+        x: -up.x * df - v.x * inv_s * dg,
+        y: -up.y * df - v.y * inv_s * dg,
+        z: -up.z * df - v.z * inv_s * dg
+      }
+    end
+  end
+  if out_aero_force != nil out_aero_force.* = aero end
+
+  eff_t = throttle_in
+  if tcs_strength > 0.01.to_f32 and eff_t > 0.2.to_f32 and avg_wheel_slip > 0.25.to_f32
+    trim = osm_f32_clamp((avg_wheel_slip - 0.25.to_f32) * tcs_strength, 0.0.to_f32, 0.65.to_f32)
+    eff_t = eff_t * (1.0.to_f32 - trim)
+  end
+
+  eff_b = brake_in
+  if abs_strength > 0.01.to_f32 and eff_b > 0.35.to_f32 and speed > 4.0.to_f32
+    if io_abs_phase != nil
+      io_abs_phase.* = io_abs_phase.* + 1
+      if (io_abs_phase.* & 3) == 0
+        eff_b = eff_b * (1.0.to_f32 - 0.35.to_f32 * abs_strength)
+      end
+    end
+  end
+
+  if out_eff_throttle != nil out_eff_throttle.* = eff_t end
+  if out_eff_brake != nil out_eff_brake.* = eff_b end
+end
+
+@[nogc]
+@[export("osmium_h_vehicle_wheel_slip")]
+def osmium_h_vehicle_wheel_slip(
+  speed_mps: F32,
+  lat_speed: F32,
+  wheel_ang_vel: F32,
+  wheel_radius: F32
+) -> F32
+  abs_spd = osm_fabsf(speed_mps)
+  wheel_lin = osm_fabsf(wheel_ang_vel * wheel_radius)
+  denom = osm_f32_max(osm_f32_max(abs_spd, wheel_lin), 1.5.to_f32)
+  long_slip = osm_fabsf(wheel_lin - abs_spd) / denom
+  lat_slip = lat_speed / osm_f32_max(abs_spd + 2.0.to_f32, 2.0.to_f32)
+  osm_f32_min(1.5.to_f32, long_slip + lat_slip)
+end
+
+@[nogc]
+@[export("osmium_h_vehicle_chassis_damage")]
+def osmium_h_vehicle_chassis_damage(current_damage: F32, recent_impulse: F32) -> F32
+  if recent_impulse > 450.0.to_f32
+    return osm_f32_min(1.0.to_f32, current_damage + (recent_impulse - 450.0.to_f32) / 6000.0.to_f32)
+  end
+  current_damage
+end
+
+# ---------------------------------------------------------------------------
+# Stateful 4-Wheel Vehicle Simulation System
+# ---------------------------------------------------------------------------
+
+struct OsmVehRecord
+  entity: U64
+  alive: U8
+  pad: StaticArray[U8, 7]
+  desc: OsmVehDesc3D
+  state: OsmVehState3D
+  tuning: OsmVehTuning3D
+  hx: F32
+  hy: F32
+  hz: F32
+  mass: F32
+  wheel_r: F32
+  wheel_w: F32
+  wheelbase: F32
+  track: F32
+  susp_min: F32
+  susp_max: F32
+  susp_freq: F32
+  susp_damp: F32
+  max_steer_rad: F32
+  tire_grip: F32
+  max_engine_torque: F32
+  max_rpm: F32
+  throttle: F32
+  steer: F32
+  brake: F32
+  handbrake: F32
+  abs_phase: U32
+  wheel_local: StaticArray[OsmiumVec3, 4]
+  wheel_ang_vel: StaticArray[F32, 4]
+  prev_comp: StaticArray[F32, 4]
+end
+
+struct OsmiumVehicleSystem3D
+  records: Ptr[OsmVehRecord]?
+  len: U32
+  cap: U32
+  active_cnt: U32
+end
+
+@[nogc]
+def osm_veh_find(sys: Ptr[OsmiumVehicleSystem3D], entity: U64) -> I32
+  if entity == 0 or sys.records == nil return -1 end
+  rs_opt = sys.records
+  if rs_opt == nil return -1 end
+  rs: Ptr[OsmVehRecord] = rs_opt
+  i: U32 = 0
+  while i < sys.len
+    if rs[i.to_usize].alive != 0 and rs[i.to_usize].entity == entity
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def osm_veh_alloc_slot(sys: Ptr[OsmiumVehicleSystem3D]) -> I32
+  if sys.records != nil
+    rs_opt = sys.records
+    if rs_opt != nil
+      rs: Ptr[OsmVehRecord] = rs_opt
+      i: U32 = 0
+      while i < sys.len
+        if rs[i.to_usize].alive == 0 return i.to_i32 end
+        i += 1
+      end
+    end
+  end
+  if sys.len >= sys.cap
+    ncap = sys.cap * 2
+    if ncap < 8 ncap = 8 end
+    np = osm_veh_realloc(bitcast[Ptr[U8]?](sys.records), ncap.to_usize * sizeof[OsmVehRecord]())
+    if np == nil return -1 end
+    sys.records = bitcast[Ptr[OsmVehRecord]](np)
+    sys.cap = ncap
+  end
+  idx = sys.len
+  sys.len = sys.len + 1
+  idx.to_i32
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_create")]
+def osmium_h_veh_sys_create() -> Ptr[Void]?
+  mem = osm_veh_calloc(1, sizeof[OsmiumVehicleSystem3D]())
+  if mem == nil return nil end
+  bitcast[Ptr[Void]?](mem)
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_destroy")]
+def osmium_h_veh_sys_destroy(sys_ptr: Ptr[Void]?) -> Void
+  if sys_ptr == nil return end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  if sys.records != nil
+    osm_veh_free(bitcast[Ptr[U8]?](sys.records))
+    sys.records = nil
+  end
+  osm_veh_free(bitcast[Ptr[U8]?](sys))
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_remove")]
+def osmium_h_veh_sys_remove(sys_ptr: Ptr[Void]?, phys: Ptr[Void]?, entity: U64) -> Void
+  if sys_ptr == nil or entity == 0 return end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  idx = osm_veh_find(sys, entity)
+  if idx < 0 return end
+  rs_opt = sys.records
+  if rs_opt == nil return end
+  rs: Ptr[OsmVehRecord] = rs_opt
+  rs[idx.to_usize].alive = 0
+  if sys.active_cnt > 0 sys.active_cnt = sys.active_cnt - 1 end
+  if phys != nil
+    osm_veh_p3d_remove_rb(phys, entity)
+  end
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_clear")]
+def osmium_h_veh_sys_clear(sys_ptr: Ptr[Void]?, phys: Ptr[Void]?) -> Void
+  if sys_ptr == nil return end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  rs_opt = sys.records
+  if rs_opt != nil
+    rs: Ptr[OsmVehRecord] = rs_opt
+    i: U32 = 0
+    while i < sys.len
+      if rs[i.to_usize].alive != 0
+        ent = rs[i.to_usize].entity
+        rs[i.to_usize].alive = 0
+        if phys != nil osm_veh_p3d_remove_rb(phys, ent) end
+      end
+      i += 1
+    end
+  end
+  sys.len = 0
+  sys.active_cnt = 0
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_create_or_update")]
+def osmium_h_veh_sys_create_or_update(
+  sys_ptr: Ptr[Void]?,
+  phys: Ptr[Void]?,
+  entity: U64,
+  tx: Ptr[OsmiumTransform3D]?,
+  desc: Ptr[OsmVehDesc3D]?
+) -> I32
+  if sys_ptr == nil or phys == nil or entity == 0 or tx == nil or desc == nil return 0 end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  osmium_h_veh_sys_remove(sys_ptr, phys, entity)
+  osm_veh_p3d_remove_rb(phys, entity)
+
+  hx = desc.chassis_half_extents.x
+  if hx <= 0.0.to_f32 hx = 0.95.to_f32 end
+  hx = osm_f32_max(0.45.to_f32, hx)
+  hy = desc.chassis_half_extents.y
+  if hy <= 0.0.to_f32 hy = 0.45.to_f32 end
+  hy = osm_f32_max(0.25.to_f32, hy)
+  hz = desc.chassis_half_extents.z
+  if hz <= 0.0.to_f32 hz = 2.15.to_f32 end
+  hz = osm_f32_max(0.80.to_f32, hz)
+
+  mass = desc.mass
+  if mass <= 0.0.to_f32 mass = 1450.0.to_f32 end
+  mass = osm_f32_max(300.0.to_f32, mass)
+
+  wr = desc.wheel_radius
+  if wr <= 0.0.to_f32 wr = 0.36.to_f32 end
+  wr = osm_f32_clamp(wr, 0.15.to_f32, 1.2.to_f32)
+
+  ww = desc.wheel_width
+  if ww <= 0.0.to_f32 ww = 0.24.to_f32 end
+  ww = osm_f32_clamp(ww, 0.08.to_f32, 0.7.to_f32)
+
+  wb = desc.wheelbase
+  if wb <= 0.0.to_f32 wb = hz * 1.42.to_f32 end
+  wb = osm_f32_max(1.2.to_f32, wb)
+
+  tr = desc.track_width
+  if tr <= 0.0.to_f32 tr = hx * 1.85.to_f32 end
+  tr = osm_f32_max(0.9.to_f32, tr)
+
+  smin = desc.suspension_min
+  if smin <= 0.0.to_f32 smin = 0.18.to_f32 end
+  smin = osm_f32_clamp(smin, 0.05.to_f32, 0.6.to_f32)
+
+  smax = desc.suspension_max
+  if smax <= 0.0.to_f32 smax = 0.46.to_f32 end
+  smax = osm_f32_max(smin + 0.08.to_f32, smax)
+
+  sfreq = desc.suspension_freq
+  if sfreq <= 0.0.to_f32 sfreq = 1.75.to_f32 end
+  sfreq = osm_f32_clamp(sfreq, 0.6.to_f32, 5.0.to_f32)
+
+  sdamp = desc.suspension_damping
+  if sdamp <= 0.0.to_f32 sdamp = 0.58.to_f32 end
+  sdamp = osm_f32_clamp(sdamp, 0.1.to_f32, 1.5.to_f32)
+
+  msteer_deg = desc.max_steer_deg
+  if msteer_deg <= 0.0.to_f32 msteer_deg = 36.0.to_f32 end
+  msteer_rad = osm_f32_clamp(msteer_deg, 10.0.to_f32, 65.0.to_f32) * osm_veh_deg2rad
+
+  tgrip = desc.tire_grip
+  if tgrip <= 0.0.to_f32 tgrip = 1.15.to_f32 end
+  tgrip = osm_f32_clamp(tgrip, 0.3.to_f32, 2.5.to_f32)
+
+  max_tq = desc.max_engine_torque
+  if max_tq <= 0.0.to_f32 max_tq = 650.0.to_f32 end
+  max_rpm = desc.max_rpm
+  if max_rpm <= 0.0.to_f32 max_rpm = 6800.0.to_f32 end
+
+  rb = OsmVehRigidBody3D.zero()
+  rb.shape = 0 # BOX
+  rb.motion_type = 2 # DYNAMIC
+  rb.surface_type = 4 # METAL
+  rb.half_extents = OsmiumVec3 { x: hx, y: hy, z: hz }
+  rb.mass = mass
+  rb.friction = 0.45.to_f32
+  rb.restitution = 0.05.to_f32
+  rb.linear_damping = 0.04.to_f32
+  rb.angular_damping = 0.25.to_f32
+  rb.layer_mask = 0xFFFFFFFF
+
+  unit_tx = tx.*
+  unit_tx.scale = OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+  if osm_veh_p3d_create_rb(phys, entity, &unit_tx, &rb, nil, 0, nil, 0) == 0
+    return 0
+  end
+
+  slot = osm_veh_alloc_slot(sys)
+  if slot < 0
+    osm_veh_p3d_remove_rb(phys, entity)
+    return 0
+  end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmVehRecord] = rs_opt
+  rec = &rs[slot.to_usize]
+  rec.* = OsmVehRecord.zero()
+  rec.entity = entity
+  rec.alive = 1
+  rec.desc = desc.*
+  rec.hx = hx; rec.hy = hy; rec.hz = hz
+  rec.mass = mass
+  rec.wheel_r = wr; rec.wheel_w = ww
+  rec.wheelbase = wb; rec.track = tr
+  rec.susp_min = smin; rec.susp_max = smax
+  rec.susp_freq = sfreq; rec.susp_damp = sdamp
+  rec.max_steer_rad = msteer_rad
+  rec.tire_grip = tgrip
+  rec.max_engine_torque = max_tq
+  rec.max_rpm = max_rpm
+
+  rec.tuning = OsmVehTuning3D {
+    downforce_coeff: 1.8.to_f32,
+    drag_coeff: 0.34.to_f32,
+    lateral_grip_scale: 1.0.to_f32,
+    drift_slip_factor: 0.42.to_f32,
+    abs_strength: 0.85.to_f32,
+    tcs_strength: 0.75.to_f32,
+    avg_wheel_slip: 0.0.to_f32,
+    chassis_damage: 0.0.to_f32
+  }
+  rec.state.engine_rpm = 950.0.to_f32
+  rec.state.current_gear = 1
+
+  hwb = wb * 0.5.to_f32
+  htr = tr * 0.5.to_f32
+  ay = -hy * 0.45.to_f32
+  # 0=FL, 1=FR, 2=RL, 3=RR (-Z forward)
+  rec.wheel_local[0] = OsmiumVec3 { x: -htr, y: ay, z: -hwb }
+  rec.wheel_local[1] = OsmiumVec3 { x:  htr, y: ay, z: -hwb }
+  rec.wheel_local[2] = OsmiumVec3 { x: -htr, y: ay, z:  hwb }
+  rec.wheel_local[3] = OsmiumVec3 { x:  htr, y: ay, z:  hwb }
+  wi: Usize = 0
+  while wi < 4
+    rec.state.wheel_susp_len[wi] = smax
+    wi += 1
+  end
+
+  sys.active_cnt = sys.active_cnt + 1
+  1
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_has")]
+def osmium_h_veh_sys_has(sys_ptr: Ptr[Void]?, entity: U64) -> I32
+  if sys_ptr == nil return 0 end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  if osm_veh_find(sys, entity) >= 0 return 1 end
+  0
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_set_input")]
+def osmium_h_veh_sys_set_input(
+  sys_ptr: Ptr[Void]?, entity: U64, throttle: F32, steer: F32, brake: F32, handbrake: F32
+) -> Void
+  if sys_ptr == nil return end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  idx = osm_veh_find(sys, entity)
+  if idx < 0 return end
+  rs_opt = sys.records
+  if rs_opt == nil return end
+  rs: Ptr[OsmVehRecord] = rs_opt
+  rec = &rs[idx.to_usize]
+  rec.throttle = osm_f32_clamp(throttle, -1.0.to_f32, 1.0.to_f32)
+  rec.steer = osm_f32_clamp(steer, -1.0.to_f32, 1.0.to_f32)
+  rec.brake = osm_f32_clamp(brake, 0.0.to_f32, 1.0.to_f32)
+  rec.handbrake = osm_f32_clamp(handbrake, 0.0.to_f32, 1.0.to_f32)
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_set_tuning")]
+def osmium_h_veh_sys_set_tuning(sys_ptr: Ptr[Void]?, entity: U64, tuning: Ptr[OsmVehTuning3D]?) -> I32
+  if sys_ptr == nil or tuning == nil return 0 end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  idx = osm_veh_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmVehRecord] = rs_opt
+  dst = &rs[idx.to_usize].tuning
+  dst.downforce_coeff = osm_f32_clamp(tuning.downforce_coeff, 0.0.to_f32, 40.0.to_f32)
+  dst.drag_coeff = osm_f32_clamp(tuning.drag_coeff, 0.0.to_f32, 5.0.to_f32)
+  lg = tuning.lateral_grip_scale
+  if lg <= 0.0.to_f32 lg = 1.0.to_f32 end
+  dst.lateral_grip_scale = osm_f32_clamp(lg, 0.2.to_f32, 3.0.to_f32)
+  ds = tuning.drift_slip_factor
+  if ds <= 0.0.to_f32 ds = 0.42.to_f32 end
+  dst.drift_slip_factor = osm_f32_clamp(ds, 0.15.to_f32, 1.0.to_f32)
+  dst.abs_strength = osm_f32_clamp(tuning.abs_strength, 0.0.to_f32, 1.0.to_f32)
+  dst.tcs_strength = osm_f32_clamp(tuning.tcs_strength, 0.0.to_f32, 1.0.to_f32)
+  1
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_get_tuning")]
+def osmium_h_veh_sys_get_tuning(sys_ptr: Ptr[Void]?, entity: U64, out_tuning: Ptr[OsmVehTuning3D]?) -> I32
+  if sys_ptr == nil or out_tuning == nil return 0 end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  idx = osm_veh_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmVehRecord] = rs_opt
+  out_tuning.* = rs[idx.to_usize].tuning
+  1
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_get_state")]
+def osmium_h_veh_sys_get_state(sys_ptr: Ptr[Void]?, entity: U64, out_state: Ptr[OsmVehState3D]?) -> I32
+  if sys_ptr == nil or out_state == nil return 0 end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  idx = osm_veh_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmVehRecord] = rs_opt
+  out_state.* = rs[idx.to_usize].state
+  1
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_get_wheel_transforms")]
+def osmium_h_veh_sys_get_wheel_transforms(
+  sys_ptr: Ptr[Void]?,
+  phys: Ptr[Void]?,
+  entity: U64,
+  out_wheels4: Ptr[OsmiumTransform3D]?
+) -> I32
+  if sys_ptr == nil or phys == nil or out_wheels4 == nil return 0 end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  idx = osm_veh_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmVehRecord] = rs_opt
+  rec = &rs[idx.to_usize]
+
+  tx = OsmiumTransform3D.zero()
+  if osm_veh_p3d_get_tx(phys, entity, &tx) == 0 return 0 end
+  rot = osm_quat_normalize(tx.rotation)
+  ow: Ptr[OsmiumTransform3D] = out_wheels4
+  up_axis = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  x_axis = OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+
+  i: Usize = 0
+  while i < 4
+    wl = rec.wheel_local[i]
+    sl = rec.state.wheel_susp_len[i]
+    loc_center = OsmiumVec3 { x: wl.x, y: wl.y - sl, z: wl.z }
+    w_off = osm_quat_rotate_vec3(rot, loc_center)
+    w_pos = OsmiumVec3d {
+      x: tx.world_position.x + w_off.x.to_f64,
+      y: tx.world_position.y + w_off.y.to_f64,
+      z: tx.world_position.z + w_off.z.to_f64
+    }
+    sa: F32 = 0.0.to_f32
+    if i < 2 sa = -rec.state.steer_angle end
+    q_steer = OsmiumQuat.zero()
+    osmium_h_quat_from_axis_angle(&up_axis, sa, &q_steer)
+    q_spin = OsmiumQuat.zero()
+    osmium_h_quat_from_axis_angle(&x_axis, -rec.state.wheel_spin_rad[i], &q_spin)
+    w_rot = osm_quat_normalize(osm_quat_mul(rot, osm_quat_mul(q_steer, q_spin)))
+    ow[i] = OsmiumTransform3D {
+      world_position: w_pos,
+      rotation: w_rot,
+      scale: OsmiumVec3 { x: rec.wheel_w, y: rec.wheel_r * 2.0.to_f32, z: rec.wheel_r * 2.0.to_f32 },
+      pad0: 0.0.to_f32
+    }
+    i += 1
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_pre_step_sync")]
+def osmium_h_veh_sys_pre_step_sync(sys_ptr: Ptr[Void]?, phys: Ptr[Void]?) -> Void
+  if sys_ptr == nil or phys == nil return end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  rs_opt = sys.records
+  if rs_opt == nil return end
+  rs: Ptr[OsmVehRecord] = rs_opt
+
+  dt_nom: F32 = 1.0.to_f32 / 60.0.to_f32
+  i: U32 = 0
+  while i < sys.len
+    rec = &rs[i.to_usize]
+    if rec.alive != 0
+      tx = OsmiumTransform3D.zero()
+      if osm_veh_p3d_get_tx(phys, rec.entity, &tx) != 0
+        lin_vel = OsmiumVec3.zero()
+        ang_vel = OsmiumVec3.zero()
+        osm_veh_p3d_get_linvel(phys, rec.entity, &lin_vel)
+        osm_veh_p3d_get_angvel(phys, rec.entity, &ang_vel)
+
+        rot = osm_quat_normalize(tx.rotation)
+        world_right = osm_quat_rotate_vec3(rot, OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 })
+        world_up = osm_quat_rotate_vec3(rot, OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 })
+        world_fwd = osm_quat_rotate_vec3(rot, OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -1.0.to_f32 })
+        neg_up = OsmiumVec3 { x: -world_up.x, y: -world_up.y, z: -world_up.z }
+
+        eff_t = rec.throttle
+        eff_b = rec.brake
+        aero = OsmiumVec3.zero()
+        osmium_h_vehicle_pre_step_dynamics(
+          &lin_vel, &world_up,
+          rec.tuning.downforce_coeff, rec.tuning.drag_coeff,
+          rec.tuning.tcs_strength, rec.tuning.abs_strength,
+          rec.tuning.avg_wheel_slip, eff_t, eff_b,
+          &rec.abs_phase, &aero, &eff_t, &eff_b
+        )
+        if aero.x != 0.0.to_f32 or aero.y != 0.0.to_f32 or aero.z != 0.0.to_f32
+          osm_veh_p3d_add_force(phys, rec.entity, &aero)
+        end
+
+        target_steer = rec.steer * rec.max_steer_rad
+        rec.state.steer_angle = rec.state.steer_angle + (target_steer - rec.state.steer_angle) * 0.35.to_f32
+
+        corner_m = rec.mass * 0.25.to_f32
+        omega = osm_f32_clamp(2.0.to_f32 * osm_veh_pi * rec.susp_freq, 4.0.to_f32, 16.0.to_f32)
+        k_spring = corner_m * omega * omega
+        c_damp = 2.0.to_f32 * rec.susp_damp * osm_sqrtf(k_spring * corner_m)
+        ray_len = rec.susp_max + rec.wheel_r
+
+        comps = StaticArray[F32, 4].zero()
+        loads = StaticArray[F32, 4].zero()
+        attach_ws = StaticArray[OsmiumVec3d, 4].zero()
+        tire_pts = StaticArray[OsmiumVec3d, 4].zero()
+
+        # Pass 1: raycast all 4 wheels & compute suspension compression
+        wi: Usize = 0
+        while wi < 4
+          wl = rec.wheel_local[wi]
+          w_off = osm_quat_rotate_vec3(rot, wl)
+          aw = OsmiumVec3d {
+            x: tx.world_position.x + w_off.x.to_f64,
+            y: tx.world_position.y + w_off.y.to_f64,
+            z: tx.world_position.z + w_off.z.to_f64
+          }
+          attach_ws[wi] = aw
+          # Apply horizontal tire forces near COM plane to avoid unnatural rollovers
+          tp_off = osm_quat_rotate_vec3(rot, OsmiumVec3 { x: wl.x, y: 0.0.to_f32, z: wl.z })
+          tire_pts[wi] = OsmiumVec3d {
+            x: tx.world_position.x + tp_off.x.to_f64,
+            y: tx.world_position.y + tp_off.y.to_f64,
+            z: tx.world_position.z + tp_off.z.to_f64
+          }
+
+          rhit = OsmVehRaycastHit.zero()
+          if osm_veh_p3d_raycast_ign(phys, &aw, &neg_up, ray_len, 0xFFFFFFFF, rec.entity, &rhit) != 0 and rhit.is_trigger == 0
+            slen = osm_f32_clamp(rhit.distance - rec.wheel_r, rec.susp_min, rec.susp_max)
+            comp = osm_f32_max(0.0.to_f32, rec.susp_max - slen)
+            comps[wi] = comp
+            rec.state.wheel_susp_len[wi] = slen
+            rec.state.wheel_grounded[wi] = 1
+            rec.state.wheel_surface[wi] = rhit.surface_type
+
+            v_pt = OsmiumVec3 {
+              x: lin_vel.x + (ang_vel.y * w_off.z - ang_vel.z * w_off.y),
+              y: lin_vel.y + (ang_vel.z * w_off.x - ang_vel.x * w_off.z),
+              z: lin_vel.z + (ang_vel.x * w_off.y - ang_vel.y * w_off.x)
+            }
+            v_up = osm_vec3_dot(v_pt, world_up)
+            f_s = osm_f32_max(0.0.to_f32, k_spring * comp - c_damp * v_up)
+            f_s = osm_f32_min(f_s, rec.mass * 22.0.to_f32)
+            loads[wi] = f_s
+          else
+            comps[wi] = 0.0.to_f32
+            loads[wi] = 0.0.to_f32
+            rec.state.wheel_susp_len[wi] = rec.susp_max
+            rec.state.wheel_grounded[wi] = 0
+            rec.state.wheel_surface[wi] = 0
+          end
+          rec.prev_comp[wi] = comps[wi]
+          wi += 1
+        end
+
+        # Anti-roll bar transfer
+        arb_f = (comps[0] - comps[1]) * 1100.0.to_f32
+        if rec.state.wheel_grounded[0] != 0 loads[0] = osm_f32_max(0.0.to_f32, loads[0] + arb_f) end
+        if rec.state.wheel_grounded[1] != 0 loads[1] = osm_f32_max(0.0.to_f32, loads[1] - arb_f) end
+        arb_r = (comps[2] - comps[3]) * 950.0.to_f32
+        if rec.state.wheel_grounded[2] != 0 loads[2] = osm_f32_max(0.0.to_f32, loads[2] + arb_r) end
+        if rec.state.wheel_grounded[3] != 0 loads[3] = osm_f32_max(0.0.to_f32, loads[3] - arb_r) end
+
+        # Pass 2: apply suspension, drive, brake, and lateral Pacejka/drift tire forces
+        wi = 0
+        while wi < 4
+          if rec.state.wheel_grounded[wi] != 0
+            f_susp_v = OsmiumVec3 {
+              x: world_up.x * loads[wi],
+              y: world_up.y * loads[wi],
+              z: world_up.z * loads[wi]
+            }
+            osm_veh_p3d_add_force_at(phys, rec.entity, &f_susp_v, &attach_ws[wi])
+
+            long_mu: F32 = 1.0.to_f32
+            lat_mu: F32 = 1.0.to_f32
+            osmium_h_vehicle_combine_friction(
+              wi.to_u32, rec.state.wheel_surface[wi], rec.tire_grip,
+              rec.tuning.lateral_grip_scale, rec.tuning.drift_slip_factor,
+              rec.handbrake, &long_mu, &lat_mu
+            )
+
+            sa: F32 = 0.0.to_f32
+            if wi < 2 sa = rec.state.steer_angle end
+            cs = osm_cosf(sa)
+            sn = osm_sinf(sa)
+            w_fwd = OsmiumVec3 {
+              x: world_fwd.x * cs + world_right.x * sn,
+              y: world_fwd.y * cs + world_right.y * sn,
+              z: world_fwd.z * cs + world_right.z * sn
+            }
+            w_right = OsmiumVec3 {
+              x: world_right.x * cs - world_fwd.x * sn,
+              y: world_right.y * cs - world_fwd.y * sn,
+              z: world_right.z * cs - world_fwd.z * sn
+            }
+
+            r_tp = osm_vec3d_diff_f32(tire_pts[wi], tx.world_position)
+            v_tp = OsmiumVec3 {
+              x: lin_vel.x + (ang_vel.y * r_tp.z - ang_vel.z * r_tp.y),
+              y: lin_vel.y + (ang_vel.z * r_tp.x - ang_vel.x * r_tp.z),
+              z: lin_vel.z + (ang_vel.x * r_tp.y - ang_vel.y * r_tp.x)
+            }
+            v_long = osm_vec3_dot(v_tp, w_fwd)
+            v_lat = osm_vec3_dot(v_tp, w_right)
+
+            # Effective normal load for traction (ensures smooth grip even at light bounce)
+            eff_load = osm_f32_max(loads[wi], corner_m * 9.81.to_f32 * 0.65.to_f32)
+            # AWD torque split: 40% front (0.20 each), 60% rear (0.30 each)
+            split: F32 = 0.20.to_f32
+            if wi >= 2 split = 0.30.to_f32 end
+
+            # Drive force (effective gear multiplication ~3.6x at low speed tapering smoothly)
+            spd_abs = osm_fabsf(v_long)
+            gear_mult = osm_f32_clamp(3.8.to_f32 - spd_abs * 0.06.to_f32, 1.0.to_f32, 3.8.to_f32)
+            f_drive = (rec.max_engine_torque * gear_mult / rec.wheel_r) * split * eff_t
+
+            # Service brake + rear handbrake
+            f_brake: F32 = 0.0.to_f32
+            brake_tot = eff_b * 2200.0.to_f32
+            if wi >= 2 brake_tot = brake_tot + rec.handbrake * 4800.0.to_f32 end
+            if brake_tot > 1.0.to_f32 and spd_abs > 0.05.to_f32
+              sgn: F32 = 1.0.to_f32
+              if v_long < 0.0.to_f32 sgn = -1.0.to_f32 end
+              max_stop = (corner_m * spd_abs) / dt_nom
+              f_brake = -sgn * osm_f32_min(brake_tot / rec.wheel_r, max_stop)
+            end
+            # Rolling resistance
+            f_roll = -v_long * corner_m * 0.12.to_f32
+
+            max_long = eff_load * long_mu * 1.35.to_f32
+            f_long = osm_f32_clamp(f_drive + f_brake + f_roll, -max_long, max_long)
+
+            max_lat = eff_load * lat_mu * 1.45.to_f32
+            f_lat = osm_f32_clamp(-v_lat * corner_m * 8.5.to_f32 * lat_mu, -max_lat, max_lat)
+
+            f_tire = OsmiumVec3 {
+              x: w_fwd.x * f_long + w_right.x * f_lat,
+              y: w_fwd.y * f_long + w_right.y * f_lat,
+              z: w_fwd.z * f_long + w_right.z * f_lat
+            }
+            osm_veh_p3d_add_force_at(phys, rec.entity, &f_tire, &tire_pts[wi])
+
+            # Update wheel angular velocity & spin angle
+            target_w = v_long / rec.wheel_r
+            if wi >= 2 and rec.handbrake > 0.25.to_f32
+              target_w = target_w * (1.0.to_f32 - rec.handbrake * 0.85.to_f32)
+            elsif osm_fabsf(eff_t) > 0.1.to_f32
+              target_w = target_w + eff_t * 3.5.to_f32
+            end
+            rec.wheel_ang_vel[wi] = target_w
+            rec.state.wheel_spin_rad[wi] = rec.state.wheel_spin_rad[wi] + target_w * dt_nom
+          else
+            rec.wheel_ang_vel[wi] = rec.wheel_ang_vel[wi] * 0.96.to_f32
+            rec.state.wheel_spin_rad[wi] = rec.state.wheel_spin_rad[wi] + rec.wheel_ang_vel[wi] * dt_nom
+          end
+          wi += 1
+        end
+
+        # Gentle upright & yaw damping for clean sandbox drivability
+        up_err = osm_vec3_cross(world_up, OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 })
+        stab_tq = OsmiumVec3 {
+          x: up_err.x * rec.mass * 2.2.to_f32 - ang_vel.x * rec.mass * 0.65.to_f32,
+          y: -ang_vel.y * rec.mass * 0.25.to_f32,
+          z: up_err.z * rec.mass * 2.2.to_f32 - ang_vel.z * rec.mass * 0.65.to_f32
+        }
+        osm_veh_p3d_add_torque(phys, rec.entity, &stab_tq)
+      end
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_post_step_sync")]
+def osmium_h_veh_sys_post_step_sync(sys_ptr: Ptr[Void]?, phys: Ptr[Void]?) -> Void
+  if sys_ptr == nil or phys == nil return end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  rs_opt = sys.records
+  if rs_opt == nil return end
+  rs: Ptr[OsmVehRecord] = rs_opt
+
+  i: U32 = 0
+  while i < sys.len
+    rec = &rs[i.to_usize]
+    if rec.alive != 0
+      tx = OsmiumTransform3D.zero()
+      if osm_veh_p3d_get_tx(phys, rec.entity, &tx) != 0
+        lin_vel = OsmiumVec3.zero()
+        osm_veh_p3d_get_linvel(phys, rec.entity, &lin_vel)
+        rot = osm_quat_normalize(tx.rotation)
+        world_fwd = osm_quat_rotate_vec3(rot, OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -1.0.to_f32 })
+        world_right = osm_quat_rotate_vec3(rot, OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 })
+
+        spd = osm_vec3_dot(lin_vel, world_fwd)
+        lat_spd = osm_fabsf(osm_vec3_dot(lin_vel, world_right))
+        rec.state.speed_mps = spd
+
+        # Automatic gear & RPM estimation
+        abs_spd = osm_fabsf(spd)
+        gear: I32 = 1
+        if spd < -0.5.to_f32 and rec.throttle < -0.05.to_f32
+          gear = -1
+        elsif abs_spd > 42.0.to_f32
+          gear = 6
+        elsif abs_spd > 32.0.to_f32
+          gear = 5
+        elsif abs_spd > 23.0.to_f32
+          gear = 4
+        elsif abs_spd > 15.0.to_f32
+          gear = 3
+        elsif abs_spd > 8.0.to_f32
+          gear = 2
+        end
+        rec.state.current_gear = gear
+
+        gear_top: F32 = 10.0.to_f32
+        if gear == 2 gear_top = 18.0.to_f32 end
+        if gear == 3 gear_top = 27.0.to_f32 end
+        if gear == 4 gear_top = 37.0.to_f32 end
+        if gear == 5 gear_top = 48.0.to_f32 end
+        if gear == 6 gear_top = 65.0.to_f32 end
+        rpm_frac = osm_f32_clamp(abs_spd / gear_top + osm_fabsf(rec.throttle) * 0.25.to_f32, 0.0.to_f32, 1.0.to_f32)
+        rec.state.engine_rpm = 950.0.to_f32 + (rec.max_rpm - 950.0.to_f32) * rpm_frac
+
+        slip_sum: F32 = 0.0.to_f32
+        gcnt: U32 = 0
+        wi: Usize = 0
+        while wi < 4
+          if rec.state.wheel_grounded[wi] != 0
+            gcnt += 1
+            slip_sum = slip_sum + osmium_h_vehicle_wheel_slip(spd, lat_spd, rec.wheel_ang_vel[wi], rec.wheel_r)
+          end
+          wi += 1
+        end
+        if gcnt > 0
+          rec.tuning.avg_wheel_slip = slip_sum / gcnt.to_f32
+        else
+          rec.tuning.avg_wheel_slip = 0.0.to_f32
+        end
+
+        recent_imp: F32 = 0.0.to_f32
+        osm_veh_p3d_recent_imp(phys, rec.entity, &recent_imp, nil)
+        rec.tuning.chassis_damage = osmium_h_vehicle_chassis_damage(rec.tuning.chassis_damage, recent_imp)
+      end
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_active_count")]
+def osmium_h_veh_sys_active_count(sys_ptr: Ptr[Void]?) -> U32
+  if sys_ptr == nil return 0 end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  sys.active_cnt
+end
+
+@[nogc]
+@[export("osmium_h_veh_sys_collect_debug_lines")]
+def osmium_h_veh_sys_collect_debug_lines(
+  sys_ptr: Ptr[Void]?,
+  phys: Ptr[Void]?,
+  out_lines: Ptr[OsmVehDebugLine]?,
+  max_lines: U32
+) -> U32
+  if sys_ptr == nil or phys == nil return 0 end
+  sys = bitcast[Ptr[OsmiumVehicleSystem3D]](sys_ptr)
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmVehRecord] = rs_opt
+
+  cnt: U32 = 0
+  i: U32 = 0
+  while i < sys.len
+    rec = &rs[i.to_usize]
+    if rec.alive != 0
+      wheels = StaticArray[OsmiumTransform3D, 4].zero()
+      if osmium_h_veh_sys_get_wheel_transforms(sys_ptr, phys, rec.entity, &wheels[0]) != 0
+        wi: Usize = 0
+        while wi < 4
+          c = wheels[wi].world_position
+          up = osm_quat_rotate_vec3(wheels[wi].rotation, OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 })
+          fwd = osm_quat_rotate_vec3(wheels[wi].rotation, OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -1.0.to_f32 })
+          r = wheels[wi].scale.y * 0.5.to_f32
+          col = OsmiumColorRgba8 { r: 255, g: 130, b: 50, a: 255 }
+          if rec.state.wheel_grounded[wi] != 0
+            col = OsmiumColorRgba8 { r: 70, g: 240, b: 220, a: 255 }
+          end
+          s: U32 = 0
+          while s < 12
+            a0 = (2.0.to_f32 * osm_veh_pi * s.to_f32) / 12.0.to_f32
+            a1 = (2.0.to_f32 * osm_veh_pi * (s + 1).to_f32) / 12.0.to_f32
+            c0 = osm_cosf(a0) * r; s0 = osm_sinf(a0) * r
+            c1 = osm_cosf(a1) * r; s1 = osm_sinf(a1) * r
+            p0 = OsmiumVec3d {
+              x: c.x + (fwd.x * c0 + up.x * s0).to_f64,
+              y: c.y + (fwd.y * c0 + up.y * s0).to_f64,
+              z: c.z + (fwd.z * c0 + up.z * s0).to_f64
+            }
+            p1 = OsmiumVec3d {
+              x: c.x + (fwd.x * c1 + up.x * s1).to_f64,
+              y: c.y + (fwd.y * c1 + up.y * s1).to_f64,
+              z: c.z + (fwd.z * c1 + up.z * s1).to_f64
+            }
+            if out_lines != nil and cnt < max_lines
+              ol: Ptr[OsmVehDebugLine] = out_lines
+              ol[cnt.to_usize] = OsmVehDebugLine { a: p0, b: p1, color: col, pad: 0 }
+            end
+            cnt += 1
+            s += 1
+          end
+          wi += 1
+        end
+      end
+    end
+    i += 1
+  end
+  cnt
+end

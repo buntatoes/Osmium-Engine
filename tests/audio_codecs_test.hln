@@ -1,0 +1,1699 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Deterministic tests for audio_codecs.hln (WAV PCM/Float32/IMA-ADPCM, FLAC, QOA, AIFF/AIFC,
+# HLAV Modes 0/1/2 + streaming/seeking, format detection) and hal_audio.hln (multi-codec file/memory
+# loading and music streaming).
+
+import "std/test" as t
+import "audio_codecs"
+import "hal_audio"
+
+extern "C" def tst_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]? = "fopen"
+extern "C" def tst_fwrite(buf: Ptr[U8], sz: Usize, nmemb: Usize, fp: Ptr[Void]) -> Usize = "fwrite"
+extern "C" def tst_fclose(fp: Ptr[Void]) -> I32 = "fclose"
+extern "C" def tst_remove(path: Ptr[U8]) -> I32 = "remove"
+
+def tst_rm(path: Ptr[U8]) -> Void
+  _ = tst_remove(path)
+end
+
+def tst_write_file(path: Ptr[U8], data: Ptr[U8], len: Usize) -> Bool
+  fp_opt = tst_fopen(path, "wb".cstr)
+  if fp_opt == nil return false end
+  fp: Ptr[Void] = fp_opt
+  wrote = tst_fwrite(data, 1, len, fp)
+  _ = tst_fclose(fp)
+  wrote == len
+end
+
+def push_u16_le(buf: Array[U8], v: U16) -> Void
+  buf.push((v & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+end
+
+def push_u32_le(buf: Array[U8], v: U32) -> Void
+  buf.push((v & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+  buf.push(((v >> 16) & 0xFF).to_u8)
+  buf.push(((v >> 24) & 0xFF).to_u8)
+end
+
+def push_u16_be(buf: Array[U8], v: U16) -> Void
+  buf.push(((v >> 8) & 0xFF).to_u8)
+  buf.push((v & 0xFF).to_u8)
+end
+
+def push_u32_be(buf: Array[U8], v: U32) -> Void
+  buf.push(((v >> 24) & 0xFF).to_u8)
+  buf.push(((v >> 16) & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+  buf.push((v & 0xFF).to_u8)
+end
+
+def push_u64_be(buf: Array[U8], v: U64) -> Void
+  buf.push(((v >> 56) & 0xFF).to_u8)
+  buf.push(((v >> 48) & 0xFF).to_u8)
+  buf.push(((v >> 40) & 0xFF).to_u8)
+  buf.push(((v >> 32) & 0xFF).to_u8)
+  buf.push(((v >> 24) & 0xFF).to_u8)
+  buf.push(((v >> 16) & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+  buf.push((v & 0xFF).to_u8)
+end
+
+def push_tag(buf: Array[U8], a: U8, b: U8, c: U8, d: U8) -> Void
+  buf.push(a)
+  buf.push(b)
+  buf.push(c)
+  buf.push(d)
+end
+
+def abs_i32(x: I32) -> I32
+  if x < 0 return -x end
+  x
+end
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return 0.0.to_f32 - x end
+  x
+end
+
+# ---------------------------------------------------------------------------
+# WAV builders
+# ---------------------------------------------------------------------------
+
+def build_wav_header(buf: Array[U8], fmt_tag: U16, channels: U16, sr: U32, block_align: U16, bps: U16, data_len: U32) -> Void
+  riff_size: U32 = 36 + data_len
+  push_tag(buf, 82, 73, 70, 70) # "RIFF"
+  push_u32_le(buf, riff_size)
+  push_tag(buf, 87, 65, 86, 69) # "WAVE"
+  push_tag(buf, 102, 109, 116, 32) # "fmt "
+  push_u32_le(buf, 16)
+  push_u16_le(buf, fmt_tag)
+  push_u16_le(buf, channels)
+  push_u32_le(buf, sr)
+  push_u32_le(buf, sr * block_align.to_u32)
+  push_u16_le(buf, block_align)
+  push_u16_le(buf, bps)
+  push_tag(buf, 100, 97, 116, 97) # "data"
+  push_u32_le(buf, data_len)
+end
+
+# ---------------------------------------------------------------------------
+# Minimal FLAC BitWriter & Frame Builder (for deterministic RFC 9639 tests)
+# ---------------------------------------------------------------------------
+
+class TestFlacBW
+  out: Array[U8]
+  cur: U8
+  nbits: U32
+
+  def initialize()
+    @out = Array[U8].new()
+    @cur = 0
+    @nbits = 0
+  end
+
+  def write_bits(val: U64, n: U32) -> Void
+    rem = n
+    while rem > 0
+      rem -= 1
+      b = ((val >> rem.to_u64) & 1).to_u8
+      @cur = ((@cur << 1) | b).to_u8
+      @nbits += 1
+      if @nbits == 8
+        @out.push(@cur)
+        @cur = 0
+        @nbits = 0
+      end
+    end
+  end
+
+  def write_signed(val: I64, n: U32) -> Void
+    mask: U64 = 0xFFFFFFFFFFFFFFFF.to_u64
+    if n < 64
+      mask = (1.to_u64 << n.to_u64) - 1
+    end
+    self.write_bits(bitcast[U64](val) & mask, n)
+  end
+
+  def write_unary(zeros: U32) -> Void
+    i: U32 = 0
+    while i < zeros
+      self.write_bits(0, 1)
+      i += 1
+    end
+    self.write_bits(1, 1)
+  end
+
+  def align_zero() -> Void
+    if @nbits != 0
+      self.write_bits(0, 8 - @nbits)
+    end
+  end
+end
+
+def flac_write_streaminfo(bw: TestFlacBW, sr: U32, ch: U16, bps: U16, total_frames: U64, block_size: U16) -> Void
+  # "fLaC"
+  bw.write_bits(102, 8)
+  bw.write_bits(76, 8)
+  bw.write_bits(97, 8)
+  bw.write_bits(67, 8)
+  # Metadata block header: is_last=1, type=0 (STREAMINFO), len=34
+  bw.write_bits(1, 1)
+  bw.write_bits(0, 7)
+  bw.write_bits(34, 24)
+  # min/max block size (16+16), min/max frame size (24+24)
+  bw.write_bits(block_size.to_u64, 16)
+  bw.write_bits(block_size.to_u64, 16)
+  bw.write_bits(0, 24)
+  bw.write_bits(0, 24)
+  # sample_rate (20), channels-1 (3), bps-1 (5), total_samples (36)
+  bw.write_bits(sr.to_u64, 20)
+  bw.write_bits((ch - 1).to_u64, 3)
+  bw.write_bits((bps - 1).to_u64, 5)
+  bw.write_bits(total_frames, 36)
+  # 16-byte MD5 (all zeroes allowed by spec)
+  i: U32 = 0
+  while i < 16
+    bw.write_bits(0, 8)
+    i += 1
+  end
+end
+
+def flac_write_rice_residuals(bw: TestFlacBW, res: Array[I64], rice_param: U32) -> Void
+  # coding_method=0 (4-bit Rice), partition_order=0 (1 partition)
+  bw.write_bits(0, 2)
+  bw.write_bits(0, 4)
+  bw.write_bits(rice_param.to_u64, 4)
+  i: Usize = 0
+  while i < res.len
+    r = res[i]
+    u: U64 = 0
+    if r >= 0
+      u = (r * 2).to_u64
+    else
+      u = ((-r) * 2 - 1).to_u64
+    end
+    q = (u >> rice_param.to_u64).to_u32
+    rem = u & ((1.to_u64 << rice_param.to_u64) - 1)
+    bw.write_unary(q)
+    if rice_param > 0
+      bw.write_bits(rem, rice_param)
+    end
+    i += 1
+  end
+end
+
+def flac_finish_frame_header(bw: TestFlacBW, frame_start: Usize) -> Void
+  hdr_len = bw.out.len - frame_start
+  crc8 = osm_ac_flac_crc8(bw.out.as_slice.ptr, frame_start, hdr_len)
+  bw.write_bits(crc8.to_u64, 8)
+end
+
+def flac_finish_frame_footer(bw: TestFlacBW, frame_start: Usize) -> Void
+  bw.align_zero()
+  body_len = bw.out.len - frame_start
+  crc16 = osm_ac_flac_crc16(bw.out.as_slice.ptr, frame_start, body_len)
+  bw.write_bits(crc16.to_u64, 16)
+end
+
+# ---------------------------------------------------------------------------
+# Minimal QOA Encoder Helper (for deterministic QOA tests)
+# ---------------------------------------------------------------------------
+
+def qoa_test_div(v: I32, sf: Usize) -> I32
+  recip_tab: StaticArray[I32, 16] = [
+    65536, 9363, 3121, 1457, 781, 475, 311, 216,
+    156, 117, 90, 71, 57, 47, 39, 32
+  ]
+  n = ((v.to_i64 * recip_tab[sf].to_i64 + 32768) >> 16).to_i32
+  sv: I32 = 0
+  if v > 0 sv = 1 elsif v < 0 sv = -1 end
+  sn: I32 = 0
+  if n > 0 sn = 1 elsif n < 0 sn = -1 end
+  n + sv - sn
+end
+
+const test_qoa_dequant_tab: StaticArray[I32, 128] = [
+  1,    -1,    3,    -3,    5,    -5,     7,     -7,
+  5,    -5,   18,   -18,   32,   -32,    49,    -49,
+  16,  -16,   53,   -53,   95,   -95,   147,   -147,
+  34,  -34,  113,  -113,  203,  -203,   315,   -315,
+  63,  -63,  210,  -210,  378,  -378,   588,   -588,
+  104, -104, 345,  -345,  621,  -621,   966,   -966,
+  158, -158, 528,  -528,  950,  -950,  1477,  -1477,
+  228, -228, 760,  -760, 1368, -1368,  2128,  -2128,
+  316, -316, 1053, -1053, 1895, -1895, 2947,  -2947,
+  422, -422, 1405, -1405, 2529, -2529, 3934,  -3934,
+  548, -548, 1828, -1828, 3290, -3290, 5117,  -5117,
+  696, -696, 2320, -2320, 4176, -4176, 6496,  -6496,
+  868, -868, 2893, -2893, 5207, -5207, 8099,  -8099,
+  1064, -1064, 3548, -3548, 6386, -6386, 9933, -9933,
+  1286, -1286, 4288, -4288, 7718, -7718, 12005, -12005,
+  1536, -1536, 5120, -5120, 9216, -9216, 14336, -14336
+]
+
+def build_qoa_bytes(samples: Array[I16], sr: U32, ch: U16) -> Array[U8]
+  quant_tab: StaticArray[I32, 17] = [
+    7, 7, 7, 5, 5, 3, 3, 1,
+    0,
+    0, 2, 2, 4, 4, 6, 6, 6
+  ]
+  ch_u = ch.to_usize
+  total_frames = samples.len / ch_u
+  out = Array[U8].new()
+  push_tag(out, 113, 111, 97, 102) # "qoaf"
+  push_u32_be(out, total_frames.to_u32)
+
+  lms_arr = StaticArray[OsmAcQoaLms, 8].zero()
+  ci: Usize = 0
+  while ci < ch_u
+    lms_arr[ci].weights[2] = -8192
+    lms_arr[ci].weights[3] = 16384
+    ci += 1
+  end
+
+  slices = (total_frames + 19) / 20
+  fsize = 8 + ch_u * 16 + slices * ch_u * 8
+  fhdr: U64 = (ch.to_u64 << 56) | (sr.to_u64 << 32) | (total_frames.to_u64 << 16) | fsize.to_u64
+  push_u64_be(out, fhdr)
+
+  c: Usize = 0
+  while c < ch_u
+    hw: U64 = 0
+    ww: U64 = 0
+    k: Usize = 0
+    while k < 4
+      hw = (hw << 16) | lms_arr[c].history[k].to_i16.to_u16.to_u64
+      ww = (ww << 16) | lms_arr[c].weights[k].to_i16.to_u16.to_u64
+      k += 1
+    end
+    push_u64_be(out, hw)
+    push_u64_be(out, ww)
+    c += 1
+  end
+
+  slice_start: Usize = 0
+  while slice_start < total_frames
+    slen = total_frames - slice_start
+    if slen > 20 slen = 20 end
+    c = 0
+    while c < ch_u
+      best_err: U64 = 0xFFFFFFFFFFFFFFFF.to_u64
+      best_word: U64 = 0
+      best_lms = lms_arr[c]
+      sf: Usize = 0
+      while sf < 16
+        clms = lms_arr[c]
+        word: U64 = sf.to_u64
+        err_sum: U64 = 0
+        si: Usize = 0
+        while si < slen
+          samp = samples[(slice_start + si) * ch_u + c].to_i32
+          pred = clms.predict()
+          res = samp - pred
+          scaled = osm_ac_clamp_i32(qoa_test_div(res, sf), -8, 8)
+          q = quant_tab[(scaled + 8).to_usize]
+          dq = test_qoa_dequant_tab[sf * 8 + q.to_usize]
+          rec = osm_ac_clamp_s16(pred + dq)
+          e = (samp - rec).to_i64
+          err_sum += (e * e).to_u64
+          clms.update(rec, dq)
+          word = (word << 3) | q.to_u64
+          si += 1
+        end
+        if err_sum < best_err
+          best_err = err_sum
+          best_word = word
+          best_lms = clms
+        end
+        sf += 1
+      end
+      lms_arr[c] = best_lms
+      if slen < 20
+        best_word = best_word << ((20 - slen) * 3).to_u64
+      end
+      push_u64_be(out, best_word)
+      c += 1
+    end
+    slice_start += slen
+  end
+  out
+end
+
+# ---------------------------------------------------------------------------
+# AIFF / AIFC Builder (80-bit IEEE Extended sample rate)
+# ---------------------------------------------------------------------------
+
+def push_ieee_ext80_u32(buf: Array[U8], sr: U32) -> Void
+  # Find MSB position of sr
+  msb: I32 = 31
+  while msb > 0 and ((sr >> msb.to_u32) & 1) == 0
+    msb -= 1
+  end
+  exp: U16 = (16383 + msb).to_u16
+  mant: U64 = sr.to_u64 << (63 - msb).to_u64
+  push_u16_be(buf, exp)
+  push_u64_be(buf, mant)
+end
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+def test_detect_format_magic() -> Void
+  t.assert_eq_i64(osmium_audio_detect_format(nil, 0).to_i64, 0, "nil -> UNKNOWN")
+
+  junk: StaticArray[U8, 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+  t.assert_eq_i64(osmium_audio_detect_format(&junk[0], 12).to_i64, 0, "junk -> UNKNOWN")
+
+  wav_hdr: StaticArray[U8, 12] = [82, 73, 70, 70, 36, 0, 0, 0, 87, 65, 86, 69]
+  t.assert_eq_i64(osmium_audio_detect_format(&wav_hdr[0], 12).to_i64, 1, "RIFF/WAVE -> WAV")
+
+  flac_hdr: StaticArray[U8, 4] = [102, 76, 97, 67]
+  t.assert_eq_i64(osmium_audio_detect_format(&flac_hdr[0], 4).to_i64, 2, "fLaC -> FLAC")
+
+  qoa_hdr: StaticArray[U8, 4] = [113, 111, 97, 102]
+  t.assert_eq_i64(osmium_audio_detect_format(&qoa_hdr[0], 4).to_i64, 3, "qoaf -> QOA")
+
+  aiff_hdr: StaticArray[U8, 12] = [70, 79, 82, 77, 0, 0, 0, 4, 65, 73, 70, 70]
+  t.assert_eq_i64(osmium_audio_detect_format(&aiff_hdr[0], 12).to_i64, 4, "FORM/AIFF -> AIFF")
+
+  aifc_hdr: StaticArray[U8, 12] = [70, 79, 82, 77, 0, 0, 0, 4, 65, 73, 70, 67]
+  t.assert_eq_i64(osmium_audio_detect_format(&aifc_hdr[0], 12).to_i64, 4, "FORM/AIFC -> AIFF")
+
+  ogg_hdr: StaticArray[U8, 4] = [79, 103, 103, 83]
+  t.assert_eq_i64(osmium_audio_detect_format(&ogg_hdr[0], 4).to_i64, 5, "OggS -> OGG")
+
+  id3_hdr: StaticArray[U8, 4] = [73, 68, 51, 3]
+  t.assert_eq_i64(osmium_audio_detect_format(&id3_hdr[0], 4).to_i64, 6, "ID3 -> MP3")
+
+  mp3_sync: StaticArray[U8, 4] = [0xFF, 0xFB, 0x90, 0x00]
+  t.assert_eq_i64(osmium_audio_detect_format(&mp3_sync[0], 4).to_i64, 6, "MPEG sync -> MP3")
+
+  hlav_hdr: StaticArray[U8, 4] = [72, 76, 65, 86]
+  t.assert_eq_i64(osmium_audio_detect_format(&hlav_hdr[0], 4).to_i64, 7, "HLAV -> HLAV")
+
+  # Truncated OGG/MP3 fail gracefully with 0
+  pcm: Ptr[I16]? = nil
+  sr: U32 = 0
+  ch: U16 = 0
+  fc: U32 = 0
+  t.assert_eq_i64(osmium_audio_decode_memory(&ogg_hdr[0], 4, &pcm, &sr, &ch, &fc).to_i64, 0, "truncated OGG returns 0")
+  t.assert(pcm == nil, "truncated OGG leaves pcm nil")
+  t.assert_eq_i64(osmium_audio_decode_memory(&id3_hdr[0], 4, &pcm, &sr, &ch, &fc).to_i64, 0, "truncated MP3 returns 0")
+  t.assert(pcm == nil, "truncated MP3 leaves pcm nil")
+end
+
+def test_wav_16_24_float32_and_ima_adpcm() -> Void
+  # 1) 16-bit stereo PCM WAV
+  w16 = Array[U8].new()
+  build_wav_header(w16, 1, 2, 44100, 4, 16, 16)
+  exp16: StaticArray[I16, 8] = [0, 1000, -1000, 16384, -16384, 32767, -32768, 42]
+  i: Usize = 0
+  while i < 8
+    push_u16_le(w16, bitcast[U16](exp16[i]))
+    i += 1
+  end
+  pcm: Ptr[I16]? = nil
+  sr: U32 = 0
+  ch: U16 = 0
+  fc: U32 = 0
+  t.assert_eq_i64(osmium_audio_decode_memory(w16.as_slice.ptr, w16.len, &pcm, &sr, &ch, &fc).to_i64, 1, "WAV16 decode ok")
+  t.assert_eq_u64(sr.to_u64, 44100, "WAV16 sample rate")
+  t.assert_eq_u64(ch.to_u64, 2, "WAV16 channels")
+  t.assert_eq_u64(fc.to_u64, 4, "WAV16 frame count")
+  t.assert(pcm != nil, "WAV16 pcm non-nil")
+  if pcm != nil
+    p: Ptr[I16] = pcm
+    i = 0
+    while i < 8
+      t.assert_eq_i64(p[i].to_i64, exp16[i].to_i64, "WAV16 exact sample")
+      i += 1
+    end
+    osmium_audio_free_pcm(pcm)
+  end
+
+  # 2) 24-bit signed mono PCM WAV
+  w24 = Array[U8].new()
+  build_wav_header(w24, 1, 1, 48000, 3, 24, 12)
+  # 4 samples: +0x123400, -0x200000, +0x7FFF00, -0x800000
+  s24_vals: StaticArray[I32, 4] = [0x123400, -0x200000, 0x7FFF00, -0x800000]
+  s24_exp: StaticArray[I16, 4] = [0x1234, -0x2000, 0x7FFF, -32768]
+  i = 0
+  while i < 4
+    u = bitcast[U32](s24_vals[i])
+    w24.push((u & 0xFF).to_u8)
+    w24.push(((u >> 8) & 0xFF).to_u8)
+    w24.push(((u >> 16) & 0xFF).to_u8)
+    i += 1
+  end
+  pcm = nil
+  t.assert_eq_i64(osmium_audio_decode_memory(w24.as_slice.ptr, w24.len, &pcm, &sr, &ch, &fc).to_i64, 1, "WAV24 decode ok")
+  t.assert_eq_u64(sr.to_u64, 48000, "WAV24 rate")
+  t.assert_eq_u64(ch.to_u64, 1, "WAV24 mono")
+  t.assert_eq_u64(fc.to_u64, 4, "WAV24 frames")
+  if pcm != nil
+    p: Ptr[I16] = pcm
+    i = 0
+    while i < 4
+      t.assert_eq_i64(p[i].to_i64, s24_exp[i].to_i64, "WAV24 exact top-16 sample")
+      i += 1
+    end
+    osmium_audio_free_pcm(pcm)
+  end
+
+  # 3) IEEE 32-bit float stereo WAV (format tag 3)
+  wf32 = Array[U8].new()
+  build_wav_header(wf32, 3, 2, 48000, 8, 32, 32)
+  f_vals: StaticArray[F32, 8] = [0.0.to_f32, 0.5.to_f32, -0.5.to_f32, 1.0.to_f32, -1.0.to_f32, 1.5.to_f32, -1.5.to_f32, 0.25.to_f32]
+  f_exp: StaticArray[I16, 8] = [0, 16384, -16384, 32767, -32767, 32767, -32767, 8192]
+  i = 0
+  while i < 8
+    push_u32_le(wf32, bitcast[U32](f_vals[i]))
+    i += 1
+  end
+  pcm = nil
+  t.assert_eq_i64(osmium_audio_decode_memory(wf32.as_slice.ptr, wf32.len, &pcm, &sr, &ch, &fc).to_i64, 1, "WAV float32 decode ok")
+  t.assert_eq_u64(fc.to_u64, 4, "WAV float32 frames")
+  if pcm != nil
+    p: Ptr[I16] = pcm
+    i = 0
+    while i < 8
+      t.assert(abs_i32(p[i].to_i32 - f_exp[i].to_i32) <= 1, "WAV float32 sample accuracy")
+      i += 1
+    end
+    osmium_audio_free_pcm(pcm)
+  end
+
+  # 4) IMA-ADPCM Mono (format tag 0x0011, 1 block of 8 bytes = 4-byte hdr + 4 payload bytes = 9 samples)
+  wima_m = Array[U8].new()
+  build_wav_header(wima_m, 0x0011, 1, 22050, 8, 4, 8)
+  # Header: predictor=1000, step_idx=20, reserved=0
+  push_u16_le(wima_m, 1000)
+  wima_m.push(20)
+  wima_m.push(0)
+  # 4 payload bytes -> 8 nibbles: [2, 5, 10, 12, 0, 7, 8, 3]
+  wima_m.push((2 | (5 << 4)).to_u8)
+  wima_m.push((10 | (12 << 4)).to_u8)
+  wima_m.push((0 | (7 << 4)).to_u8)
+  wima_m.push((8 | (3 << 4)).to_u8)
+  # Reference decode
+  ref_pred: I32 = 1000
+  ref_idx: I32 = 20
+  nibbles_m: StaticArray[U8, 8] = [2, 5, 10, 12, 0, 7, 8, 3]
+  ref_m = StaticArray[I16, 9].zero()
+  ref_m[0] = 1000
+  i = 0
+  while i < 8
+    ref_m[i + 1] = osm_ac_ima_step(nibbles_m[i], &ref_pred, &ref_idx)
+    i += 1
+  end
+  pcm = nil
+  t.assert_eq_i64(osmium_audio_decode_memory(wima_m.as_slice.ptr, wima_m.len, &pcm, &sr, &ch, &fc).to_i64, 1, "WAV IMA-ADPCM mono decode ok")
+  t.assert_eq_u64(sr.to_u64, 22050, "IMA mono rate")
+  t.assert_eq_u64(ch.to_u64, 1, "IMA mono ch")
+  t.assert_eq_u64(fc.to_u64, 9, "IMA mono frames")
+  if pcm != nil
+    p: Ptr[I16] = pcm
+    i = 0
+    while i < 9
+      t.assert_eq_i64(p[i].to_i64, ref_m[i].to_i64, "IMA mono exact sample")
+      i += 1
+    end
+    osmium_audio_free_pcm(pcm)
+  end
+
+  # 5) IMA-ADPCM Stereo (1 block of 16 bytes = 8-byte L/R hdr + 4 bytes L + 4 bytes R = 9 stereo frames)
+  wima_s = Array[U8].new()
+  build_wav_header(wima_s, 0x0011, 2, 44100, 16, 4, 16)
+  push_u16_le(wima_s, 500)
+  wima_s.push(15)
+  wima_s.push(0)
+  push_u16_le(wima_s, bitcast[U16]((-500).to_i16))
+  wima_s.push(25)
+  wima_s.push(0)
+  # Left 4 bytes (nibbles 1,2,3,4,5,6,7,0)
+  wima_s.push((1 | (2 << 4)).to_u8)
+  wima_s.push((3 | (4 << 4)).to_u8)
+  wima_s.push((5 | (6 << 4)).to_u8)
+  wima_s.push((7 | (0 << 4)).to_u8)
+  # Right 4 bytes (nibbles 9,10,11,12,13,14,15,8)
+  wima_s.push((9 | (10 << 4)).to_u8)
+  wima_s.push((11 | (12 << 4)).to_u8)
+  wima_s.push((13 | (14 << 4)).to_u8)
+  wima_s.push((15 | (8 << 4)).to_u8)
+  pcm = nil
+  t.assert_eq_i64(osmium_audio_decode_memory(wima_s.as_slice.ptr, wima_s.len, &pcm, &sr, &ch, &fc).to_i64, 1, "WAV IMA-ADPCM stereo decode ok")
+  t.assert_eq_u64(ch.to_u64, 2, "IMA stereo ch")
+  t.assert_eq_u64(fc.to_u64, 9, "IMA stereo frames")
+  if pcm != nil
+    p: Ptr[I16] = pcm
+    t.assert_eq_i64(p[0].to_i64, 500, "IMA stereo initial L")
+    t.assert_eq_i64(p[1].to_i64, -500, "IMA stereo initial R")
+    # Verify L moved positive and R moved negative after first nibble
+    t.assert(p[2] > 500, "IMA stereo L stepped up")
+    t.assert(p[3] < -500, "IMA stereo R stepped down")
+    osmium_audio_free_pcm(pcm)
+  end
+end
+
+def test_flac_verbatim_and_fixed_stereo() -> Void
+  # 1) Mono 16-bit VERBATIM FLAC (16 samples)
+  bw = TestFlacBW.new()
+  flac_write_streaminfo(bw, 48000, 1, 16, 16, 16)
+  fstart = bw.out.len
+  bw.write_bits(0x3FFE, 14) # sync
+  bw.write_bits(0, 1)       # reserved
+  bw.write_bits(0, 1)       # fixed blocksize
+  bw.write_bits(6, 4)       # 8-bit blocksize - 1
+  bw.write_bits(10, 4)      # 48 kHz
+  bw.write_bits(0, 4)       # 1 channel
+  bw.write_bits(4, 3)       # 16 bps
+  bw.write_bits(0, 1)       # reserved
+  bw.write_bits(0, 8)       # frame 0 UTF-8
+  bw.write_bits(15, 8)      # block_size = 16
+  flac_finish_frame_header(bw, fstart)
+  # Subframe: pad=0, type=1 (VERBATIM), wasted=0
+  bw.write_bits(0, 1)
+  bw.write_bits(1, 6)
+  bw.write_bits(0, 1)
+  v_samps = StaticArray[I16, 16].zero()
+  i: Usize = 0
+  while i < 16
+    s: I16 = ((i.to_i32 - 8) * 3000).to_i16
+    v_samps[i] = s
+    bw.write_signed(s.to_i64, 16)
+    i += 1
+  end
+  flac_finish_frame_footer(bw, fstart)
+
+  t.assert_eq_i64(osmium_audio_detect_format(bw.out.as_slice.ptr, bw.out.len).to_i64, 2, "FLAC magic detected")
+  pcm: Ptr[I16]? = nil
+  sr: U32 = 0
+  ch: U16 = 0
+  fc: U32 = 0
+  t.assert_eq_i64(osmium_audio_decode_memory(bw.out.as_slice.ptr, bw.out.len, &pcm, &sr, &ch, &fc).to_i64, 1, "FLAC verbatim decode ok")
+  t.assert_eq_u64(sr.to_u64, 48000, "FLAC verbatim sr")
+  t.assert_eq_u64(ch.to_u64, 1, "FLAC verbatim ch")
+  t.assert_eq_u64(fc.to_u64, 16, "FLAC verbatim frames")
+  if pcm != nil
+    p: Ptr[I16] = pcm
+    i = 0
+    while i < 16
+      t.assert_eq_i64(p[i].to_i64, v_samps[i].to_i64, "FLAC verbatim lossless sample")
+      i += 1
+    end
+    osmium_audio_free_pcm(pcm)
+  end
+
+  # 2) Stereo 16-bit FIXED order-1 with left-side stereo decorrelation (ch_assign = 8)
+  bw2 = TestFlacBW.new()
+  flac_write_streaminfo(bw2, 44100, 2, 16, 16, 16)
+  fstart2 = bw2.out.len
+  bw2.write_bits(0x3FFE, 14)
+  bw2.write_bits(0, 1)
+  bw2.write_bits(0, 1)
+  bw2.write_bits(6, 4)  # 8-bit blocksize
+  bw2.write_bits(9, 4)  # 44100 Hz
+  bw2.write_bits(8, 4)  # left-side stereo (ch_assign=8)
+  bw2.write_bits(4, 3)  # 16 bps
+  bw2.write_bits(0, 1)
+  bw2.write_bits(0, 8)  # frame 0
+  bw2.write_bits(15, 8) # block_size = 16
+  flac_finish_frame_header(bw2, fstart2)
+
+  left_s = StaticArray[I16, 16].zero()
+  right_s = StaticArray[I16, 16].zero()
+  side_s = StaticArray[I64, 16].zero()
+  i = 0
+  while i < 16
+    left_s[i] = (1000 + i.to_i32 * 50).to_i16
+    right_s[i] = (-500 + i.to_i32 * 25).to_i16
+    side_s[i] = left_s[i].to_i64 - right_s[i].to_i64
+    i += 1
+  end
+
+  # Channel 0 (Left): FIXED order=1 (sub_type = 9), 16-bit warmup + Rice residuals
+  bw2.write_bits(0, 1)
+  bw2.write_bits(9, 6)
+  bw2.write_bits(0, 1)
+  bw2.write_signed(left_s[0].to_i64, 16)
+  res_l = Array[I64].new()
+  i = 1
+  while i < 16
+    res_l.push(left_s[i].to_i64 - left_s[i - 1].to_i64)
+    i += 1
+  end
+  flac_write_rice_residuals(bw2, res_l, 6)
+
+  # Channel 1 (Side = Left - Right): 17-bit bps (sub_bps = 16 + 1), FIXED order=1 (sub_type = 9)
+  bw2.write_bits(0, 1)
+  bw2.write_bits(9, 6)
+  bw2.write_bits(0, 1)
+  bw2.write_signed(side_s[0], 17)
+  res_s = Array[I64].new()
+  i = 1
+  while i < 16
+    res_s.push(side_s[i] - side_s[i - 1])
+    i += 1
+  end
+  flac_write_rice_residuals(bw2, res_s, 5)
+  flac_finish_frame_footer(bw2, fstart2)
+
+  pcm = nil
+  t.assert_eq_i64(osmium_audio_decode_memory(bw2.out.as_slice.ptr, bw2.out.len, &pcm, &sr, &ch, &fc).to_i64, 1, "FLAC fixed stereo decode ok")
+  t.assert_eq_u64(sr.to_u64, 44100, "FLAC fixed sr")
+  t.assert_eq_u64(ch.to_u64, 2, "FLAC fixed ch")
+  t.assert_eq_u64(fc.to_u64, 16, "FLAC fixed frames")
+  if pcm != nil
+    p: Ptr[I16] = pcm
+    i = 0
+    while i < 16
+      t.assert_eq_i64(p[i * 2].to_i64, left_s[i].to_i64, "FLAC fixed stereo L lossless")
+      t.assert_eq_i64(p[i * 2 + 1].to_i64, right_s[i].to_i64, "FLAC fixed stereo R lossless")
+      i += 1
+    end
+    osmium_audio_free_pcm(pcm)
+  end
+end
+
+def test_qoa_decode_accuracy() -> Void
+  orig = Array[I16].new()
+  i: Usize = 0
+  while i < 60
+    # Continuous stereo triangle waveform starting from 0
+    tri: I32 = i.to_i32
+    if tri > 30 tri = 60 - tri end
+    l = (tri * 300).to_i16
+    r = (-(tri * 250)).to_i16
+    orig.push(l)
+    orig.push(r)
+    i += 1
+  end
+  qoa = build_qoa_bytes(orig, 48000, 2)
+  t.assert_eq_i64(osmium_audio_detect_format(qoa.as_slice.ptr, qoa.len).to_i64, 3, "QOA magic detected")
+
+  pcm: Ptr[I16]? = nil
+  sr: U32 = 0
+  ch: U16 = 0
+  fc: U32 = 0
+  t.assert_eq_i64(osmium_audio_decode_memory(qoa.as_slice.ptr, qoa.len, &pcm, &sr, &ch, &fc).to_i64, 1, "QOA decode ok")
+  t.assert_eq_u64(sr.to_u64, 48000, "QOA sr")
+  t.assert_eq_u64(ch.to_u64, 2, "QOA ch")
+  t.assert_eq_u64(fc.to_u64, 60, "QOA frames")
+  if pcm != nil
+    p: Ptr[I16] = pcm
+    max_err: I32 = 0
+    i = 0
+    while i < 120
+      e = abs_i32(p[i].to_i32 - orig[i].to_i32)
+      if e > max_err max_err = e end
+      i += 1
+    end
+    t.assert(max_err < 256, "QOA reconstructed waveform within lossy tolerance")
+    osmium_audio_free_pcm(pcm)
+  end
+end
+
+def test_aiff_and_aifc_decode() -> Void
+  # 1) 16-bit big-endian stereo AIFF at 44100 Hz
+  aiff = Array[U8].new()
+  # FORM size = 4 ("AIFF") + (8+18) COMM + (8+8+16) SSND = 62
+  push_tag(aiff, 70, 79, 82, 77) # "FORM"
+  push_u32_be(aiff, 62)
+  push_tag(aiff, 65, 73, 70, 70) # "AIFF"
+  push_tag(aiff, 67, 79, 77, 77) # "COMM"
+  push_u32_be(aiff, 18)
+  push_u16_be(aiff, 2)           # channels
+  push_u32_be(aiff, 4)           # frames
+  push_u16_be(aiff, 16)          # bits
+  push_ieee_ext80_u32(aiff, 44100)
+  push_tag(aiff, 83, 83, 78, 68) # "SSND"
+  push_u32_be(aiff, 24)          # 8-byte header + 16 bytes PCM
+  push_u32_be(aiff, 0)           # offset
+  push_u32_be(aiff, 0)           # blockSize
+  exp_a: StaticArray[I16, 8] = [1234, -5678, 20000, -20000, 32767, -32768, 0, 777]
+  i: Usize = 0
+  while i < 8
+    push_u16_be(aiff, bitcast[U16](exp_a[i]))
+    i += 1
+  end
+
+  t.assert_eq_i64(osmium_audio_detect_format(aiff.as_slice.ptr, aiff.len).to_i64, 4, "AIFF magic detected")
+  pcm: Ptr[I16]? = nil
+  sr: U32 = 0
+  ch: U16 = 0
+  fc: U32 = 0
+  t.assert_eq_i64(osmium_audio_decode_memory(aiff.as_slice.ptr, aiff.len, &pcm, &sr, &ch, &fc).to_i64, 1, "AIFF16 decode ok")
+  t.assert_eq_u64(sr.to_u64, 44100, "AIFF16 80-bit extended sample rate")
+  t.assert_eq_u64(ch.to_u64, 2, "AIFF16 ch")
+  t.assert_eq_u64(fc.to_u64, 4, "AIFF16 frames")
+  if pcm != nil
+    p: Ptr[I16] = pcm
+    i = 0
+    while i < 8
+      t.assert_eq_i64(p[i].to_i64, exp_a[i].to_i64, "AIFF16 exact sample")
+      i += 1
+    end
+    osmium_audio_free_pcm(pcm)
+  end
+
+  # 2) 24-bit big-endian mono AIFF at 48000 Hz
+  aiff24 = Array[U8].new()
+  push_tag(aiff24, 70, 79, 82, 77)
+  push_u32_be(aiff24, 58)
+  push_tag(aiff24, 65, 73, 70, 70)
+  push_tag(aiff24, 67, 79, 77, 77)
+  push_u32_be(aiff24, 18)
+  push_u16_be(aiff24, 1)
+  push_u32_be(aiff24, 4)
+  push_u16_be(aiff24, 24)
+  push_ieee_ext80_u32(aiff24, 48000)
+  push_tag(aiff24, 83, 83, 78, 68)
+  push_u32_be(aiff24, 20)
+  push_u32_be(aiff24, 0)
+  push_u32_be(aiff24, 0)
+  exp24: StaticArray[I16, 4] = [0x1234, -0x2345, 0x7FFF, -32768]
+  i = 0
+  while i < 4
+    u = bitcast[U16](exp24[i])
+    aiff24.push(((u >> 8) & 0xFF).to_u8)
+    aiff24.push((u & 0xFF).to_u8)
+    aiff24.push(0x00)
+    i += 1
+  end
+  pcm = nil
+  t.assert_eq_i64(osmium_audio_decode_memory(aiff24.as_slice.ptr, aiff24.len, &pcm, &sr, &ch, &fc).to_i64, 1, "AIFF24 decode ok")
+  t.assert_eq_u64(sr.to_u64, 48000, "AIFF24 rate")
+  if pcm != nil
+    p: Ptr[I16] = pcm
+    i = 0
+    while i < 4
+      t.assert_eq_i64(p[i].to_i64, exp24[i].to_i64, "AIFF24 exact sample")
+      i += 1
+    end
+    osmium_audio_free_pcm(pcm)
+  end
+end
+
+def test_hal_audio_load_file_and_music_stream() -> Void
+  wav_path = "/tmp/osmium_test_stream_f32.wav".cstr
+  qoa_path = "/tmp/osmium_test_clip.qoa".cstr
+  defer tst_rm(wav_path)
+  defer tst_rm(qoa_path)
+
+  # Build a 1.0-second (48000 frames) stereo float32 WAV with constant non-zero tone (0.5 L, -0.5 R)
+  n_frames: U32 = 48000
+  wav = Array[U8].new()
+  build_wav_header(wav, 3, 2, 48000, 8, 32, n_frames * 8)
+  pos_u = bitcast[U32](0.5.to_f32)
+  neg_u = bitcast[U32]((-0.5).to_f32)
+  f: U32 = 0
+  while f < n_frames
+    push_u32_le(wav, pos_u)
+    push_u32_le(wav, neg_u)
+    f += 1
+  end
+  t.assert(tst_write_file(wav_path, wav.as_slice.ptr, wav.len), "wrote temp float32 WAV")
+
+  # Build a short mono QOA clip
+  q_samps = Array[I16].new()
+  qi: Usize = 0
+  while qi < 100
+    q_samps.push(12000)
+    qi += 1
+  end
+  qoa = build_qoa_bytes(q_samps, 48000, 1)
+  t.assert(tst_write_file(qoa_path, qoa.as_slice.ptr, qoa.len), "wrote temp QOA")
+
+  aud = osmium_audio_create(1)
+  t.assert(aud != nil, "created headless OsmiumAudioEngine")
+  defer osmium_audio_destroy(aud)
+
+  # Load clips via load_file, load_wav_file (float32), and load_memory
+  cid_qoa = osmium_audio_load_file(aud, qoa_path)
+  t.assert(cid_qoa > 0, "osmium_audio_load_file loaded QOA clip")
+  cid_wav = osmium_audio_load_wav_file(aud, wav_path)
+  t.assert(cid_wav > 0, "osmium_audio_load_wav_file loaded float32 WAV clip")
+  cid_mem = osmium_audio_load_memory(aud, qoa.as_slice.ptr, qoa.len)
+  t.assert(cid_mem > 0, "osmium_audio_load_memory loaded QOA clip")
+
+  # Verify clip playback through mixer
+  vid = osmium_audio_play(aud, cid_qoa, 1.0.to_f32, 0.0.to_f32, 0)
+  t.assert(vid > 0, "played QOA clip")
+  mix = StaticArray[I16, 960].zero()
+  osmium_h_audio_mix_block(aud, &mix[0], 64)
+  t.assert(mix[20] != 0, "mixed QOA clip produces non-zero audio")
+  osmium_audio_stop_all(aud)
+
+  # Music Streaming lifecycle
+  t.assert_eq_i64(osmium_audio_stream_is_playing(aud).to_i64, 0, "stream not playing before open")
+  t.assert_eq_i64(osmium_audio_stream_open(aud, wav_path, 1).to_i64, 1, "stream_open ok")
+  t.assert_eq_i64(osmium_audio_stream_is_playing(aud).to_i64, 0, "stream paused/stopped before play")
+
+  pos_s: F32 = -1.0.to_f32
+  dur_s: F32 = -1.0.to_f32
+  t.assert_eq_i64(osmium_audio_stream_get_time(aud, &pos_s, &dur_s).to_i64, 1, "get_time ok")
+  t.assert(abs_f32(pos_s) < 0.001.to_f32, "initial pos == 0.0")
+  t.assert(abs_f32(dur_s - 1.0.to_f32) < 0.001.to_f32, "duration == 1.0s")
+
+  t.assert_eq_i64(osmium_audio_stream_play(aud).to_i64, 1, "stream_play ok")
+  t.assert_eq_i64(osmium_audio_stream_is_playing(aud).to_i64, 1, "stream is_playing == 1")
+
+  # Mix 480 frames (10 ms): expect ~+16384 L, ~-16384 R
+  osmium_h_audio_mix_block(aud, &mix[0], 480)
+  t.assert(mix[0] > 15000 and mix[0] < 17500, "music stream L non-zero and accurate")
+  t.assert(mix[1] < -15000 and mix[1] > -17500, "music stream R non-zero and accurate")
+
+  t.assert_eq_i64(osmium_audio_stream_get_time(aud, &pos_s, &dur_s).to_i64, 1, "get_time after mix")
+  t.assert(abs_f32(pos_s - 0.01.to_f32) < 0.0005.to_f32, "pos advanced by 10ms")
+
+  # Volume attenuation & Music bus mute
+  osmium_audio_stream_set_volume(aud, 0.5.to_f32)
+  osmium_h_audio_mix_block(aud, &mix[0], 480)
+  t.assert(mix[0] > 7500 and mix[0] < 8800, "stream_set_volume halves amplitude")
+
+  t.assert_eq_i64(osmium_audio_set_bus(aud, 1, 1.0.to_f32, 1).to_i64, 1, "mute Music bus")
+  osmium_h_audio_mix_block(aud, &mix[0], 480)
+  t.assert_eq_i64(mix[0].to_i64, 0, "muted Music bus silences stream")
+  t.assert_eq_i64(osmium_audio_set_bus(aud, 1, 1.0.to_f32, 0).to_i64, 1, "unmute Music bus")
+
+  # Seek to 0.5s
+  t.assert_eq_i64(osmium_audio_stream_seek(aud, 0.5.to_f32).to_i64, 1, "stream_seek ok")
+  _ = osmium_audio_stream_get_time(aud, &pos_s, nil)
+  t.assert(abs_f32(pos_s - 0.5.to_f32) < 0.001.to_f32, "seek moved pos to 0.5s")
+
+  # Loop wraparound: seek to 0.995s and mix 10ms -> wraps to ~0.005s
+  t.assert_eq_i64(osmium_audio_stream_seek(aud, 0.995.to_f32).to_i64, 1, "seek near end")
+  osmium_h_audio_mix_block(aud, &mix[0], 480)
+  t.assert_eq_i64(osmium_audio_stream_is_playing(aud).to_i64, 1, "looping stream stays playing across wrap")
+  _ = osmium_audio_stream_get_time(aud, &pos_s, nil)
+  t.assert(abs_f32(pos_s - 0.005.to_f32) < 0.001.to_f32, "loop wrapped pos to ~0.005s")
+
+  # Pause / resume
+  osmium_audio_stream_set_paused(aud, 1)
+  t.assert_eq_i64(osmium_audio_stream_is_playing(aud).to_i64, 0, "paused stream reports is_playing == 0")
+  osmium_h_audio_mix_block(aud, &mix[0], 480)
+  t.assert_eq_i64(mix[0].to_i64, 0, "paused stream outputs silence")
+  osmium_audio_stream_set_paused(aud, 0)
+  t.assert_eq_i64(osmium_audio_stream_is_playing(aud).to_i64, 1, "resumed stream reports is_playing == 1")
+  osmium_h_audio_mix_block(aud, &mix[0], 480)
+  t.assert(mix[0] > 7500, "resumed stream outputs audio")
+
+  # Stop resets cursor
+  osmium_audio_stream_stop(aud)
+  t.assert_eq_i64(osmium_audio_stream_is_playing(aud).to_i64, 0, "stopped stream not playing")
+  _ = osmium_audio_stream_get_time(aud, &pos_s, nil)
+  t.assert(abs_f32(pos_s) < 0.0001.to_f32, "stop resets pos to 0")
+
+  # Non-looping end-of-stream stops cleanly
+  t.assert_eq_i64(osmium_audio_stream_open(aud, wav_path, 0).to_i64, 1, "re-open non-looping")
+  t.assert_eq_i64(osmium_audio_stream_play(aud).to_i64, 1, "play non-looping")
+  t.assert_eq_i64(osmium_audio_stream_seek(aud, 0.995.to_f32).to_i64, 1, "seek near end non-looping")
+  osmium_h_audio_mix_block(aud, &mix[0], 480)
+  t.assert_eq_i64(osmium_audio_stream_is_playing(aud).to_i64, 0, "non-looping stream stops at EOF")
+
+  # Close frees stream cleanly
+  osmium_audio_stream_close(aud)
+  t.assert_eq_i64(osmium_audio_stream_is_playing(aud).to_i64, 0, "closed stream not playing")
+  t.assert_eq_i64(osmium_audio_stream_get_time(aud, &pos_s, &dur_s).to_i64, 0, "get_time fails after close")
+  t.assert_eq_i64(osmium_audio_stream_play(aud).to_i64, 0, "play fails after close")
+end
+
+# ---------------------------------------------------------------------------
+# HLAV Test Encoders & Helpers (Modes 0 LMS, 1 MDCT, 2 Lossless)
+# ---------------------------------------------------------------------------
+
+def push_u64_le(buf: Array[U8], v: U64) -> Void
+  push_u32_le(buf, (v & 0xFFFFFFFF.to_u64).to_u32)
+  push_u32_le(buf, ((v >> 32) & 0xFFFFFFFF.to_u64).to_u32)
+end
+
+class TestHlavBW
+  out: Array[U8]
+  accum: U64
+  nbits: U32
+
+  def initialize()
+    @out = Array[U8].new()
+    @accum = 0
+    @nbits = 0
+  end
+
+  def put_bits(val: U32, count: U32) -> Void
+    if count == 0 return end
+    mask: U64 = 0xFFFFFFFF.to_u64
+    if count < 32
+      mask = (1.to_u64 << count.to_u64) - 1
+    end
+    @accum = @accum | ((val.to_u64 & mask) << @nbits.to_u64)
+    @nbits += count
+    while @nbits >= 8
+      @out.push((@accum & 0xFF).to_u8)
+      @accum = @accum >> 8
+      @nbits -= 8
+    end
+  end
+
+  def put_rice_i32(v: I32, k: U32) -> Void
+    u: U32 = 0
+    if v >= 0
+      u = v.to_u32 << 1
+    else
+      u = (((-v).to_u32) << 1) - 1
+    end
+    q = u >> k
+    if q < 24
+      if q > 0
+        ones = (1.to_u32 << q) - 1
+        self.put_bits(ones, q)
+      end
+      self.put_bits(0, 1)
+      if k > 0
+        self.put_bits(u, k)
+      end
+    elsif u < 262144
+      self.put_bits(0x00FFFFFF, 24)
+      self.put_bits(0, 1)
+      self.put_bits(u, 18)
+    else
+      self.put_bits(0x01FFFFFF, 25)
+      self.put_bits(0, 1)
+      self.put_bits(u, 32)
+    end
+  end
+
+  def flush() -> Void
+    if @nbits > 0
+      @out.push((@accum & 0xFF).to_u8)
+      @accum = 0
+      @nbits = 0
+    end
+  end
+end
+
+def hlav_test_finalize(
+  body: Array[U8],
+  seek_samples: Array[U64],
+  seek_offsets: Array[U64],
+  mode: U16,
+  channels: U16,
+  flags: U16,
+  sr: U32,
+  total_frames: U64,
+  loop_start: U64,
+  loop_end: U64
+) -> Array[U8]
+  out = Array[U8].new()
+  # Reserve 64-byte header
+  z: Usize = 0
+  while z < 64
+    out.push(0)
+    z += 1
+  end
+  # Append packet bytes
+  i: Usize = 0
+  while i < body.len
+    out.push(body[i])
+    i += 1
+  end
+  seek_off = out.len.to_u64
+  crc = osm_hlav_crc32_ieee(&out.as_slice.ptr[64], body.len)
+
+  # Append HSKT seek table
+  push_u32_le(out, 0x544B5348)
+  si: Usize = 0
+  while si < seek_samples.len
+    push_u64_le(out, seek_samples[si])
+    push_u64_le(out, seek_offsets[si] + 64)
+    si += 1
+  end
+
+  # Patch header fields
+  p = out.as_slice.ptr
+  p[0] = 72; p[1] = 76; p[2] = 65; p[3] = 86 # "HLAV"
+  p[4] = 1; p[5] = 0                          # version 1
+  p[6] = (mode & 0xFF).to_u8; p[7] = ((mode >> 8) & 0xFF).to_u8
+  p[8] = (channels & 0xFF).to_u8; p[9] = ((channels >> 8) & 0xFF).to_u8
+  fl = flags | 4 # flag_seek_table
+  p[10] = (fl & 0xFF).to_u8; p[11] = ((fl >> 8) & 0xFF).to_u8
+  hdr_tmp = Array[U8].new()
+  push_u32_le(hdr_tmp, sr)
+  push_u64_le(hdr_tmp, total_frames)
+  push_u64_le(hdr_tmp, loop_start)
+  push_u64_le(hdr_tmp, loop_end)
+  push_u64_le(hdr_tmp, seek_off)
+  push_u32_le(hdr_tmp, seek_samples.len.to_u32)
+  push_u16_le(hdr_tmp, 6)
+  push_u16_le(hdr_tmp, 0)
+  push_u16_le(hdr_tmp, 0)
+  push_u16_le(hdr_tmp, 0)
+  push_u32_le(hdr_tmp, crc)
+  hi: Usize = 0
+  while hi < hdr_tmp.len
+    p[12 + hi] = hdr_tmp[hi]
+    hi += 1
+  end
+  out
+end
+
+def build_hlav_lossless(pcm: Array[I16], sr: U32, ch: U16, use_ms: Bool, pkt_frames: U32) -> Array[U8]
+  ch_u = ch.to_usize
+  total_frames = (pcm.len / ch_u).to_u64
+  body = Array[U8].new()
+  s_samps = Array[U64].new()
+  s_offs = Array[U64].new()
+
+  frame_off: U64 = 0
+  while frame_off < total_frames
+    rem = total_frames - frame_off
+    nfr = pkt_frames
+    if rem < nfr.to_u64 nfr = rem.to_u32 end
+    s_samps.push(frame_off)
+    s_offs.push(body.len.to_u64)
+
+    ch_vals = Array[I32].new()
+    c: Usize = 0
+    while c < ch_u * nfr.to_usize
+      ch_vals.push(0)
+      c += 1
+    end
+    pflags: U16 = 0
+    if ch == 2 and use_ms
+      pflags = 1
+      f: U32 = 0
+      while f < nfr
+        base = (frame_off + f.to_u64).to_usize * 2
+        l = pcm[base].to_i32
+        r = pcm[base + 1].to_i32
+        ch_vals[f.to_usize] = (l + r) >> 1
+        ch_vals[nfr.to_usize + f.to_usize] = l - r
+        f += 1
+      end
+    else
+      f: U32 = 0
+      while f < nfr
+        base = (frame_off + f.to_u64).to_usize * ch_u
+        c = 0
+        while c < ch_u
+          ch_vals[c * nfr.to_usize + f.to_usize] = pcm[base + c].to_i32
+          c += 1
+        end
+        f += 1
+      end
+    end
+
+    pkt = Array[U8].new()
+    c = 0
+    while c < ch_u
+      order: U32 = 2
+      if nfr < 2 order = nfr end
+      rk: U32 = 6
+      pkt.push(((order & 7) | ((rk & 15) << 3)).to_u8)
+      w: Usize = 0
+      while w < order.to_usize
+        push_u32_le(pkt, bitcast[U32](ch_vals[c * nfr.to_usize + w]))
+        w += 1
+      end
+      bw = TestHlavBW.new()
+      base_c = c * nfr.to_usize
+      i = order.to_usize
+      while i < nfr.to_usize
+        pred = osm_hlav_lpc_predict(order, &ch_vals.as_slice.ptr[base_c], i)
+        bw.put_rice_i32(ch_vals[base_c + i] - pred, rk)
+        i += 1
+      end
+      bw.flush()
+      bi: Usize = 0
+      while bi < bw.out.len
+        pkt.push(bw.out[bi])
+        bi += 1
+      end
+      c += 1
+    end
+
+    push_u32_le(body, nfr)
+    push_u32_le(body, pkt.len.to_u32)
+    push_u16_le(body, pflags)
+    push_u16_le(body, 0)
+    pi: Usize = 0
+    while pi < pkt.len
+      body.push(pkt[pi])
+      pi += 1
+    end
+    frame_off += nfr.to_u64
+  end
+
+  fl: U16 = 0
+  if ch == 2 and use_ms fl = 2 end
+  hlav_test_finalize(body, s_samps, s_offs, 2, ch, fl, sr, total_frames, 0, total_frames)
+end
+
+def build_hlav_lms(pcm: Array[I16], sr: U32, ch: U16, pkt_frames: U32) -> Array[U8]
+  ch_u = ch.to_usize
+  total_frames = (pcm.len / ch_u).to_u64
+  body = Array[U8].new()
+  s_samps = Array[U64].new()
+  s_offs = Array[U64].new()
+
+  lms_arr = StaticArray[OsmAcHlavLmsState, 8].zero()
+  ci: Usize = 0
+  while ci < ch_u
+    lms_arr[ci].w[2] = -8192
+    lms_arr[ci].w[3] = 16384
+    ci += 1
+  end
+
+  frame_off: U64 = 0
+  while frame_off < total_frames
+    rem = total_frames - frame_off
+    nfr = pkt_frames
+    if rem < nfr.to_u64 nfr = rem.to_u32 end
+    s_samps.push(frame_off)
+    s_offs.push(body.len.to_u64)
+
+    pkt = Array[U8].new()
+    c: Usize = 0
+    while c < ch_u
+      k: Usize = 0
+      while k < 4
+        push_u16_le(pkt, bitcast[U16](lms_arr[c].h[k].to_i16))
+        k += 1
+      end
+      k = 0
+      while k < 4
+        push_u16_le(pkt, bitcast[U16](lms_arr[c].w[k].to_i16))
+        k += 1
+      end
+      bw = TestHlavBW.new()
+      off: U32 = 0
+      while off < nfr
+        slen = nfr - off
+        if slen > 20 slen = 20 end
+        # Pick best scale factor for 4-bit mode (bmode = 2)
+        best_sf: U32 = 0
+        best_err: I64 = 0x7FFFFFFFFFFFFFFF.to_i64
+        best_codes = StaticArray[U32, 20].zero()
+        sfi: U32 = 0
+        while sfi < 64
+          st_try = lms_arr[c]
+          err: I64 = 0
+          tmp_c = StaticArray[U32, 20].zero()
+          si: U32 = 0
+          while si < slen
+            orig = pcm[(frame_off + off.to_u64 + si.to_u64).to_usize * ch_u + c].to_i32
+            pred = osm_hlav_lms_predict(&st_try)
+            res = orig - pred
+            bc: U32 = 0
+            be: I64 = 0x7FFFFFFFFFFFFFFF.to_i64
+            qcode: U32 = 0
+            while qcode < 16
+              dq = osm_hlav_lms_dequant(2, sfi, qcode)
+              d = (res - dq).to_i64
+              e = d * d
+              if e < be
+                be = e
+                bc = qcode
+              end
+              qcode += 1
+            end
+            dq = osm_hlav_lms_dequant(2, sfi, bc)
+            rec = osm_ac_clamp_s16(pred + dq)
+            dd = (orig - rec).to_i64
+            err += dd * dd
+            tmp_c[si.to_usize] = bc
+            osm_hlav_lms_update(&st_try, rec, dq)
+            si += 1
+          end
+          if err < best_err
+            best_err = err
+            best_sf = sfi
+            si = 0
+            while si < slen
+              best_codes[si.to_usize] = tmp_c[si.to_usize]
+              si += 1
+            end
+          end
+          sfi += 1
+        end
+        desc: U32 = 2 | ((best_sf & 63) << 2)
+        bw.put_bits(desc, 8)
+        si: U32 = 0
+        while si < slen
+          code = best_codes[si.to_usize]
+          bw.put_bits(code, 4)
+          pred = osm_hlav_lms_predict(&lms_arr[c])
+          dq = osm_hlav_lms_dequant(2, best_sf, code)
+          rec = osm_ac_clamp_s16(pred + dq)
+          osm_hlav_lms_update(&lms_arr[c], rec, dq)
+          si += 1
+        end
+        off += slen
+      end
+      bw.flush()
+      bi: Usize = 0
+      while bi < bw.out.len
+        pkt.push(bw.out[bi])
+        bi += 1
+      end
+      c += 1
+    end
+
+    push_u32_le(body, nfr)
+    push_u32_le(body, pkt.len.to_u32)
+    push_u16_le(body, 0)
+    push_u16_le(body, 0)
+    pi: Usize = 0
+    while pi < pkt.len
+      body.push(pkt[pi])
+      pi += 1
+    end
+    frame_off += nfr.to_u64
+  end
+
+  hlav_test_finalize(body, s_samps, s_offs, 0, ch, 0, sr, total_frames, 0, total_frames)
+end
+
+def build_hlav_mdct(pcm: Array[I16], sr: U32, ch: U16, use_ms: Bool) -> Array[U8]
+  ch_u = ch.to_usize
+  total_frames = (pcm.len / ch_u).to_u64
+  n_blocks = (total_frames + 255) / 256
+  tab_opt = osm_hlav_mdct_tables_alloc()
+  t.assert(tab_opt != nil, "alloc mdct test tables")
+  if tab_opt == nil return Array[U8].new() end
+  tab: Ptr[OsmAcHlavMdctTables] = tab_opt
+  band_edges: StaticArray[U16, 25] = [
+    0, 2, 4, 6, 8, 10, 13, 16,
+    20, 24, 29, 35, 42, 50, 60, 72,
+    86, 102, 120, 140, 164, 190, 220, 242, 256
+  ]
+  inv_s2: F64 = 0.70710678118654752440
+
+  body = Array[U8].new()
+  s_samps = Array[U64].new()
+  s_offs = Array[U64].new()
+
+  prev_f = Array[F64].new()
+  i: Usize = 0
+  while i < ch_u * 256
+    prev_f.push(0.0)
+    i += 1
+  end
+  win_f = StaticArray[F64, 512].zero()
+  c_buf = StaticArray[F64, 256].zero()
+  spec_f = Array[F64].new()
+  i = 0
+  while i < ch_u * 256
+    spec_f.push(0.0)
+    i += 1
+  end
+
+  p: U64 = 0
+  while p <= n_blocks
+    emit_frames: U32 = 0
+    emit_start: U64 = 0
+    if p > 0
+      emit_start = (p - 1) * 256
+      rem = total_frames - emit_start
+      emit_frames = 256
+      if rem < 256 emit_frames = rem.to_u32 end
+    end
+    s_samps.push(emit_start)
+    s_offs.push(body.len.to_u64)
+
+    c: Usize = 0
+    while c < ch_u
+      n: Usize = 0
+      while n < 256
+        win_f[n] = prev_f[c * 256 + n] * tab.win[n]
+        cur_v: F64 = 0.0
+        if p < n_blocks
+          fidx = p * 256 + n.to_u64
+          if fidx < total_frames
+            cur_v = pcm[fidx.to_usize * ch_u + c].to_f64
+          end
+        end
+        win_f[256 + n] = cur_v * tab.win[256 + n]
+        prev_f[c * 256 + n] = cur_v
+        n += 1
+      end
+      n = 0
+      while n < 128
+        c_buf[n] = -win_f[383 - n] - win_f[384 + n]
+        c_buf[128 + n] = win_f[n] - win_f[255 - n]
+        n += 1
+      end
+      # Forward DCT-IV via 128-pt FFT
+      n = 0
+      while n < 128
+        a = c_buf[2 * n]
+        b = c_buf[255 - 2 * n]
+        tr = tab.pre_re[n]
+        ti = tab.pre_im[n]
+        tab.fft_re[n] = a * tr - b * ti
+        tab.fft_im[n] = a * ti + b * tr
+        n += 1
+      end
+      osm_hlav_fft128(&tab.fft_re[0], &tab.fft_im[0])
+      k: Usize = 0
+      while k < 128
+        tr = tab.post_re[k]
+        ti = tab.post_im[k]
+        vr = tab.fft_re[k] * tr - tab.fft_im[k] * ti
+        vi = tab.fft_re[k] * ti + tab.fft_im[k] * tr
+        spec_f[c * 256 + 2 * k] = vr * (2.0 / 256.0)
+        spec_f[c * 256 + 255 - 2 * k] = (-vi) * (2.0 / 256.0)
+        k += 1
+      end
+      c += 1
+    end
+
+    pflags: U16 = 0
+    if ch == 2 and use_ms
+      pflags = 1
+      k: Usize = 0
+      while k < 256
+        sl = spec_f[k]
+        sr_v = spec_f[256 + k]
+        spec_f[k] = (sl + sr_v) * inv_s2
+        spec_f[256 + k] = (sl - sr_v) * inv_s2
+        k += 1
+      end
+    end
+
+    bw = TestHlavBW.new()
+    c = 0
+    while c < ch_u
+      # Quantize with fine scale_idx = 4 (~1.81) on active bands
+      band_sidx = StaticArray[U32, 24].zero()
+      b: Usize = 0
+      while b < 24
+        b0 = band_edges[b].to_usize
+        b1 = band_edges[b + 1].to_usize
+        pk: F64 = 0.0
+        bi = b0
+        while bi < b1
+          v = spec_f[c * 256 + bi]
+          if v < 0.0 v = -v end
+          if v > pk pk = v end
+          bi += 1
+        end
+        if pk > 2.0
+          band_sidx[b] = 4
+        end
+        bw.put_bits(band_sidx[b], 6)
+        b += 1
+      end
+      b = 0
+      while b < 24
+        if band_sidx[b] != 0
+          bw.put_bits(5, 4) # Rice k = 5
+          step = tab.scale_table[band_sidx[b].to_usize]
+          b0 = band_edges[b].to_usize
+          b1 = band_edges[b + 1].to_usize
+          bi = b0
+          while bi < b1
+            fv = spec_f[c * 256 + bi] / step
+            qi: I32 = 0
+            if fv >= 0.0
+              qi = (fv + 0.5).to_i32
+            else
+              qi = (fv - 0.5).to_i32
+            end
+            bw.put_rice_i32(qi, 5)
+            bi += 1
+          end
+        end
+        b += 1
+      end
+      c += 1
+    end
+    bw.flush()
+
+    push_u32_le(body, emit_frames)
+    push_u32_le(body, bw.out.len.to_u32)
+    push_u16_le(body, pflags)
+    push_u16_le(body, 0)
+    bi: Usize = 0
+    while bi < bw.out.len
+      body.push(bw.out[bi])
+      bi += 1
+    end
+    p += 1
+  end
+
+  osm_ac_free(bitcast[Ptr[U8]?](tab_opt))
+  fl: U16 = 0
+  if ch == 2 and use_ms fl = 2 end
+  hlav_test_finalize(body, s_samps, s_offs, 1, ch, fl, sr, total_frames, 0, total_frames)
+end
+
+def compute_snr_ratio(orig: Ptr[I16], dec: Ptr[I16], count: Usize) -> F64
+  sig_e: F64 = 0.0
+  err_e: F64 = 0.0
+  i: Usize = 0
+  while i < count
+    o = orig[i].to_f64
+    d = dec[i].to_f64
+    e = o - d
+    sig_e += o * o
+    err_e += e * e
+    i += 1
+  end
+  if err_e < 1.0 return 1000000.0 end
+  sig_e / err_e
+end
+
+def test_hlav_modes_0_1_2_streaming_and_rejections() -> Void
+  # Generate a 1024-frame stereo 48 kHz multi-tone waveform
+  pi_v: F64 = 3.14159265358979323846
+  n_frames: Usize = 1024
+  orig = Array[I16].new()
+  f: Usize = 0
+  while f < n_frames
+    ph1 = 2.0 * pi_v * 440.0 * f.to_f64 / 48000.0
+    ph2 = 2.0 * pi_v * 660.0 * f.to_f64 / 48000.0
+    l = osm_hlav_clamp_f64_i16(osm_hlav_sin(ph1) * 14000.0 + osm_hlav_cos(ph2) * 5000.0)
+    r = osm_hlav_clamp_f64_i16(osm_hlav_cos(ph1) * 12000.0 - osm_hlav_sin(ph2) * 4000.0)
+    orig.push(l)
+    orig.push(r)
+    f += 1
+  end
+
+  # 1) Mode 2 (HLAV-LOSSLESS): bit-exact multi-packet stereo M/S + streaming + HSKT seek
+  ll_bytes = build_hlav_lossless(orig, 48000, 2, true, 300)
+  t.assert_eq_i64(osmium_audio_detect_format(ll_bytes.as_slice.ptr, ll_bytes.len).to_i64, 7, "HLAV-LOSSLESS magic detected")
+  pcm: Ptr[I16]? = nil
+  sr: U32 = 0
+  ch: U16 = 0
+  fc: U32 = 0
+  t.assert_eq_i64(osmium_audio_decode_memory(ll_bytes.as_slice.ptr, ll_bytes.len, &pcm, &sr, &ch, &fc).to_i64, 1, "HLAV-LOSSLESS decode ok")
+  t.assert_eq_u64(sr.to_u64, 48000, "HLAV-LOSSLESS sr")
+  t.assert_eq_u64(ch.to_u64, 2, "HLAV-LOSSLESS ch")
+  t.assert_eq_u64(fc.to_u64, n_frames.to_u64, "HLAV-LOSSLESS frames")
+  if pcm != nil
+    p: Ptr[I16] = pcm
+    max_err: I32 = 0
+    i: Usize = 0
+    while i < n_frames * 2
+      e = abs_i32(p[i].to_i32 - orig[i].to_i32)
+      if e > max_err max_err = e end
+      i += 1
+    end
+    t.assert_eq_i64(max_err.to_i64, 0, "HLAV-LOSSLESS bit-exact 0 error")
+    osmium_audio_free_pcm(pcm)
+  end
+
+  # Streaming + mid-packet HSKT seek on Mode 2
+  st_ll = osmium_hlav_stream_open_memory(ll_bytes.as_slice.ptr, ll_bytes.len)
+  t.assert(st_ll != nil, "HLAV-LOSSLESS stream open ok")
+  if st_ll != nil
+    ssr: U32 = 0; sch: U16 = 0; stf: U64 = 0; smode: U16 = 99
+    t.assert_eq_i64(osmium_hlav_stream_info(st_ll, &ssr, &sch, &stf, &smode).to_i64, 1, "stream info ok")
+    t.assert_eq_u64(smode.to_u64, 2, "stream info mode == 2")
+    t.assert_eq_i64(osmium_hlav_stream_seek(st_ll, 450).to_i64, 1, "HLAV-LOSSLESS seek to frame 450")
+    sbuf = StaticArray[I16, 400].zero()
+    got = osmium_hlav_stream_read_i16(st_ll, &sbuf[0], 200)
+    t.assert_eq_u64(got.to_u64, 200, "HLAV-LOSSLESS stream read 200 frames")
+    k: Usize = 0
+    while k < 400
+      t.assert_eq_i64(sbuf[k].to_i64, orig[450 * 2 + k].to_i64, "HLAV-LOSSLESS sought sample exact")
+      k += 1
+    end
+    osmium_hlav_stream_close(st_ll)
+  end
+
+  # 2) Mode 0 (HLAV-LMS): multi-packet stereo + high SNR + streaming + HSKT seek
+  lms_bytes = build_hlav_lms(orig, 48000, 2, 300)
+  pcm = nil
+  t.assert_eq_i64(osmium_audio_decode_memory(lms_bytes.as_slice.ptr, lms_bytes.len, &pcm, &sr, &ch, &fc).to_i64, 1, "HLAV-LMS decode ok")
+  t.assert_eq_u64(fc.to_u64, n_frames.to_u64, "HLAV-LMS frames")
+  if pcm != nil
+    p: Ptr[I16] = pcm
+    snr_lin = compute_snr_ratio(orig.as_slice.ptr, p, n_frames * 2)
+    t.assert(snr_lin > 1000.0, "HLAV-LMS SNR > 30 dB")
+
+    # Verify streaming + HSKT seek matches full decode bit-for-bit
+    st_lms = osmium_hlav_stream_open_memory(lms_bytes.as_slice.ptr, lms_bytes.len)
+    t.assert(st_lms != nil, "HLAV-LMS stream open ok")
+    if st_lms != nil
+      t.assert_eq_i64(osmium_hlav_stream_seek(st_lms, 610).to_i64, 1, "HLAV-LMS seek to 610")
+      sbuf = StaticArray[I16, 256].zero()
+      got = osmium_hlav_stream_read_i16(st_lms, &sbuf[0], 128)
+      t.assert_eq_u64(got.to_u64, 128, "HLAV-LMS stream read 128 frames")
+      k: Usize = 0
+      while k < 256
+        t.assert_eq_i64(sbuf[k].to_i64, p[610 * 2 + k].to_i64, "HLAV-LMS stream matches full decode")
+        k += 1
+      end
+      osmium_hlav_stream_close(st_lms)
+    end
+    osmium_audio_free_pcm(pcm)
+  end
+
+  # 3) Mode 1 (HLAV-MDCT): multi-packet stereo TDAC + high SNR + streaming + MDCT seek priming + looping
+  mdct_bytes = build_hlav_mdct(orig, 48000, 2, true)
+  pcm = nil
+  t.assert_eq_i64(osmium_audio_decode_memory(mdct_bytes.as_slice.ptr, mdct_bytes.len, &pcm, &sr, &ch, &fc).to_i64, 1, "HLAV-MDCT decode ok")
+  t.assert_eq_u64(sr.to_u64, 48000, "HLAV-MDCT sr")
+  t.assert_eq_u64(ch.to_u64, 2, "HLAV-MDCT ch")
+  t.assert_eq_u64(fc.to_u64, n_frames.to_u64, "HLAV-MDCT frames")
+  if pcm != nil
+    p: Ptr[I16] = pcm
+    snr_lin = compute_snr_ratio(orig.as_slice.ptr, p, n_frames * 2)
+    t.assert(snr_lin > 1000.0, "HLAV-MDCT SNR > 30 dB")
+
+    # Verify streaming seek with 1-packet MDCT overlap priming matches full decode bit-for-bit
+    st_m = osmium_hlav_stream_open_memory(mdct_bytes.as_slice.ptr, mdct_bytes.len)
+    t.assert(st_m != nil, "HLAV-MDCT stream open ok")
+    if st_m != nil
+      t.assert_eq_i64(osmium_hlav_stream_seek(st_m, 300).to_i64, 1, "HLAV-MDCT seek to frame 300")
+      sbuf = StaticArray[I16, 400].zero()
+      got = osmium_hlav_stream_read_i16(st_m, &sbuf[0], 200)
+      t.assert_eq_u64(got.to_u64, 200, "HLAV-MDCT stream read 200 frames")
+      k: Usize = 0
+      while k < 400
+        t.assert_eq_i64(sbuf[k].to_i64, p[300 * 2 + k].to_i64, "HLAV-MDCT sought sample matches full decode")
+        k += 1
+      end
+      # Seamless loop wraparound across end of file
+      osmium_hlav_stream_set_looping(st_m, 1)
+      t.assert_eq_i64(osmium_hlav_stream_seek(st_m, 960).to_i64, 1, "HLAV-MDCT seek near end")
+      got2 = osmium_hlav_stream_read_i16(st_m, &sbuf[0], 128)
+      t.assert_eq_u64(got2.to_u64, 128, "HLAV-MDCT looping read wraps seamlessly")
+      # First 64 frames come from [960..1024), next 64 frames wrap to [0..64)
+      t.assert_eq_i64(sbuf[64 * 2].to_i64, p[0].to_i64, "HLAV-MDCT loop wrapped sample 0 L")
+      t.assert_eq_i64(sbuf[64 * 2 + 1].to_i64, p[1].to_i64, "HLAV-MDCT loop wrapped sample 0 R")
+      osmium_hlav_stream_close(st_m)
+    end
+    osmium_audio_free_pcm(pcm)
+  end
+
+  # 4) Corrupt CRC32 MUST be rejected cleanly
+  corrupt = Array[U8].new()
+  ci: Usize = 0
+  while ci < ll_bytes.len
+    corrupt.push(ll_bytes[ci])
+    ci += 1
+  end
+  corrupt[72] = corrupt[72] ^ 0x55
+  pcm = nil
+  t.assert_eq_i64(osmium_audio_decode_memory(corrupt.as_slice.ptr, corrupt.len, &pcm, &sr, &ch, &fc).to_i64, 0, "corrupt CRC32 rejected by decode")
+  t.assert(pcm == nil, "corrupt CRC32 leaves pcm nil")
+  t.assert(osmium_hlav_stream_open_memory(corrupt.as_slice.ptr, corrupt.len) == nil, "corrupt CRC32 rejected by stream open")
+
+  # 5) Mode 3 (HLAV-HYBRID) MUST be rejected cleanly even with valid CRC32
+  hybrid_hdr = Array[U8].new()
+  ci = 0
+  while ci < ll_bytes.len
+    hybrid_hdr.push(ll_bytes[ci])
+    ci += 1
+  end
+  hybrid_hdr[6] = 3
+  hybrid_hdr[7] = 0
+  pcm = nil
+  t.assert_eq_i64(osmium_audio_decode_memory(hybrid_hdr.as_slice.ptr, hybrid_hdr.len, &pcm, &sr, &ch, &fc).to_i64, 0, "Mode 3 HLAV-HYBRID rejected by decode")
+  t.assert(osmium_hlav_stream_open_memory(hybrid_hdr.as_slice.ptr, hybrid_hdr.len) == nil, "Mode 3 HLAV-HYBRID rejected by stream open")
+
+  # 6) Passthrough Mode 16 MUST be rejected cleanly
+  pass_hdr = Array[U8].new()
+  ci = 0
+  while ci < ll_bytes.len
+    pass_hdr.push(ll_bytes[ci])
+    ci += 1
+  end
+  pass_hdr[6] = 16
+  pass_hdr[10] = pass_hdr[10] | 8
+  pcm = nil
+  t.assert_eq_i64(osmium_audio_decode_memory(pass_hdr.as_slice.ptr, pass_hdr.len, &pcm, &sr, &ch, &fc).to_i64, 0, "Passthrough mode rejected")
+  t.assert(osmium_hlav_stream_open_memory(pass_hdr.as_slice.ptr, pass_hdr.len) == nil, "Passthrough mode rejected by stream open")
+
+  # 7) Full hal_audio integration with .hlav file (load_file + stream_open + mix)
+  hlav_path = "/tmp/osmium_test_clip.hlav".cstr
+  defer tst_rm(hlav_path)
+  t.assert(tst_write_file(hlav_path, mdct_bytes.as_slice.ptr, mdct_bytes.len), "wrote temp HLAV-MDCT file")
+
+  aud = osmium_audio_create(1)
+  t.assert(aud != nil, "created headless audio engine for HLAV")
+  defer osmium_audio_destroy(aud)
+  cid = osmium_audio_load_file(aud, hlav_path)
+  t.assert(cid > 0, "hal_audio load_file supports .hlav")
+  t.assert_eq_i64(osmium_audio_stream_open(aud, hlav_path, 1).to_i64, 1, "hal_audio stream_open supports .hlav")
+  t.assert_eq_i64(osmium_audio_stream_play(aud).to_i64, 1, "hal_audio stream_play .hlav ok")
+  mix = StaticArray[I16, 960].zero()
+  osmium_h_audio_mix_block(aud, &mix[0], 256)
+  has_nz = false
+  mi: Usize = 0
+  while mi < 512
+    if mix[mi] != 0
+      has_nz = true
+      break
+    end
+    mi += 1
+  end
+  t.assert(has_nz, "hal_audio stream mix produces non-zero audio from .hlav")
+  osmium_audio_stream_close(aud)
+end
+
+def test_hlav_real_sample_assets() -> Void
+  # Verify real hlav-encoded sample assets when invoked from repository root
+  wav_pcm: Ptr[I16]? = nil
+  wav_sr: U32 = 0
+  wav_ch: U16 = 0
+  wav_fc: U32 = 0
+  if osmium_audio_decode_file("samples/sandbox_2d/assets/bounce.wav".cstr, &wav_pcm, &wav_sr, &wav_ch, &wav_fc) == 1
+    hlav_pcm: Ptr[I16]? = nil
+    hlav_sr: U32 = 0
+    hlav_ch: U16 = 0
+    hlav_fc: U32 = 0
+    t.assert_eq_i64(osmium_audio_decode_file("samples/sandbox_2d/assets/bounce.hlav".cstr, &hlav_pcm, &hlav_sr, &hlav_ch, &hlav_fc).to_i64, 1, "decode samples/sandbox_2d/assets/bounce.hlav")
+    t.assert_eq_u64(hlav_sr.to_u64, wav_sr.to_u64, "bounce.hlav sample rate matches bounce.wav")
+    t.assert_eq_u64(hlav_ch.to_u64, wav_ch.to_u64, "bounce.hlav channels match bounce.wav")
+    t.assert_eq_u64(hlav_fc.to_u64, wav_fc.to_u64, "bounce.hlav frame count matches bounce.wav")
+    if wav_pcm != nil and hlav_pcm != nil
+      wp: Ptr[I16] = wav_pcm
+      hp: Ptr[I16] = hlav_pcm
+      snr = compute_snr_ratio(wp, hp, wav_fc.to_usize * wav_ch.to_usize)
+      t.assert(snr > 100.0, "bounce.hlav SNR > 20 dB vs bounce.wav")
+      # Verify streaming open_file + seek matches full decode
+      st = osmium_hlav_stream_open_file("samples/sandbox_2d/assets/bounce.hlav".cstr)
+      t.assert(st != nil, "stream_open_file bounce.hlav")
+      if st != nil
+        t.assert_eq_i64(osmium_hlav_stream_seek(st, 500).to_i64, 1, "seek bounce.hlav to 500")
+        sb = StaticArray[I16, 128].zero()
+        got = osmium_hlav_stream_read_i16(st, &sb[0], 128)
+        t.assert_eq_u64(got.to_u64, 128, "stream read 128 frames from bounce.hlav")
+        k: Usize = 0
+        while k < 128
+          t.assert_eq_i64(sb[k].to_i64, hp[500 + k].to_i64, "bounce.hlav stream matches full decode")
+          k += 1
+        end
+        osmium_hlav_stream_close(st)
+      end
+    end
+    osmium_audio_free_pcm(hlav_pcm)
+    osmium_audio_free_pcm(wav_pcm)
+  end
+end

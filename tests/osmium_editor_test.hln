@@ -1,0 +1,849 @@
+# Deterministic unit, lossless JSON round-trip, headless 2D/3D viewport pixel-readback,
+# interactive mouse hit-testing, Play/Stop simulation, and PNG export tests for osmium_editor.
+
+import "std/fs" as fs
+import "std/hash/crc32" as crc32
+import "std/json" as json
+import "std/path" as path
+import "std/str" as str
+import "std/test" as t
+import "hlgraphics/color"
+import "hlgraphics/font"
+import "hlgraphics/canvas"
+import "hlgui/ui"
+
+import "scene_doc" as sd
+import "viewport_canvas" as vc
+import "editor_app" as ea
+
+extern "C" def et_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def et_free(ptr: Ptr[U8]?) -> Void = "free"
+
+def count_distinct_colors_in_rect(c: Ptr[Canvas], r: Rect) -> Usize
+  vis = rect_intersect(r, Rect.new(0, 0, c.width, c.height))
+  if vis.w <= 0 or vis.h <= 0
+    return 0
+  end
+  seen = Array[U32].new()
+  step_y: I32 = 2
+  step_x: I32 = 2
+  y = vis.y
+  while y < vis.y + vis.h
+    x = vis.x
+    while x < vis.x + vis.w
+      px = canvas_get_pixel(c, x, y)
+      found = false
+      si: Usize = 0
+      while si < seen.len
+        if seen[si] == px
+          found = true
+          break
+        end
+        si += 1
+      end
+      if !found
+        seen.push(px)
+        if seen.len >= 128
+          return seen.len
+        end
+      end
+      x += step_x
+    end
+    y += step_y
+  end
+  seen.len
+end
+
+def read_u32_be(bytes: Array[U8], off: Usize) -> U32
+  (bytes[off].to_u32 << 24) | (bytes[off + 1].to_u32 << 16) | (bytes[off + 2].to_u32 << 8) | bytes[off + 3].to_u32
+end
+
+def test_load_real_2d_and_3d_osmium_scenes() -> Void
+  arena_path = ea.resolve_repo_rel_path("samples/sandbox_2d/scenes/arena.osmium.json")
+  t.assert(fs.is_file(arena_path), "arena.osmium.json exists")
+
+  match sd.load_scene_json(arena_path)
+  when .err(e)
+    t.fail("failed loading arena.osmium.json: #{e}")
+  when .ok(doc2d)
+    t.assert_eq_str(doc2d.mode, "2d", "arena mode 2d")
+    t.assert_eq_str(doc2d.name, "Arena2D", "arena scene name")
+    t.assert(!doc2d.dirty, "freshly loaded 2D scene is clean")
+    t.assert(doc2d.has_clear_color, "arena has clear_color")
+    t.assert_eq_i64(doc2d.clear_color.r.to_i64, 18, "arena clear_color.r")
+    t.assert_eq_i64(doc2d.clear_color.g.to_i64, 22, "arena clear_color.g")
+    t.assert_eq_i64(doc2d.clear_color.b.to_i64, 31, "arena clear_color.b")
+    t.assert(doc2d.has_camera2d, "arena has 2D camera")
+    t.assert(doc2d.cam_zoom > 0.99.to_f32 and doc2d.cam_zoom < 1.01.to_f32, "arena camera zoom 1.0")
+    t.assert(doc2d.has_lighting2d and doc2d.light_enabled and doc2d.bloom_enabled, "arena 2D lighting & bloom")
+    t.assert_eq_i64(doc2d.entities.len.to_i64, 13, "arena has 13 entities")
+
+    p_idx = sd.find_entity_index_by_name(doc2d, "Player")
+    t.assert(p_idx >= 0, "Player entity found in Arena2D")
+    if p_idx >= 0
+      pl = doc2d.entities[p_idx.to_usize]
+      t.assert(pl.has_sprite and pl.has_rb and pl.has_light, "Player has sprite, rigidbody, and point_light")
+      t.assert_eq_str(pl.script, "Sandbox2D.PlayerController", "Player script class")
+    end
+
+    # Verify project browser discovery
+    t.assert(doc2d.project_scenes.len >= 2, "discovered arena & cavern scenes")
+    t.assert(doc2d.project_prefabs.len >= 5, "discovered sandbox_2d prefabs")
+    t.assert(doc2d.project_assets.len >= 4, "discovered sandbox_2d assets")
+  end
+
+  ow_path = ea.resolve_repo_rel_path("samples/open_world_sandbox/scenes/open_world.osmium.json")
+  t.assert(fs.is_file(ow_path), "open_world.osmium.json exists")
+
+  match sd.load_scene_json(ow_path)
+  when .err(e)
+    t.fail("failed loading open_world.osmium.json: #{e}")
+  when .ok(doc3d)
+    t.assert_eq_str(doc3d.mode, "3d", "open_world mode 3d")
+    t.assert_eq_str(doc3d.name, "OpenWorldPlaza", "open_world scene name")
+    t.assert(doc3d.has_camera3d, "open_world has camera3d")
+    t.assert(doc3d.cam3d_fov > 59.9.to_f32 and doc3d.cam3d_fov < 60.1.to_f32, "open_world camera3d fov 60")
+    t.assert(doc3d.has_sun_obj, "open_world has sun object")
+    t.assert(doc3d.env_sun_intensity > 3.3.to_f32, "open_world sun intensity")
+    t.assert_eq_i64(doc3d.entities.len.to_i64, 22, "open_world has 22 entities")
+
+    car_idx = sd.find_entity_index_by_name(doc3d, "SportsCar")
+    t.assert(car_idx >= 0, "SportsCar entity found")
+    if car_idx >= 0
+      car = doc3d.entities[car_idx.to_usize]
+      t.assert(car.has_mesh3d, "SportsCar has mesh3d")
+      t.assert_eq_str(car.mesh_asset, "assets/meshes/sandbox_car.omesh", "SportsCar mesh asset")
+      t.assert_eq_str(car.script, "Sandbox3D.SandboxCar", "SportsCar script")
+      t.assert(car.hint_has_veh, "SportsCar vehicle3d hint populated")
+    end
+
+    wfl_idx = sd.find_entity_index_by_name(doc3d, "Wheel_FL")
+    t.assert(wfl_idx >= 0, "Wheel_FL entity found")
+    if wfl_idx >= 0
+      t.assert_eq_str(doc3d.entities[wfl_idx.to_usize].parent, "SportsCar", "Wheel_FL parent preserved")
+    end
+    t.assert(doc3d.project_scenes.len >= 3, "discovered open_world + cell scenes")
+  end
+
+  # Also verify cavern.osmium.json (2D) and cell_0_1.osmium.json (3D streaming cell)
+  cavern_path = ea.resolve_repo_rel_path("samples/sandbox_2d/scenes/cavern.osmium.json")
+  match sd.load_scene_json(cavern_path)
+  when .err(e)
+    t.fail("failed loading cavern.osmium.json: #{e}")
+  when .ok(cav)
+    t.assert_eq_str(cav.name, "Cavern2D", "cavern scene name")
+    t.assert(cav.entities.len >= 10, "cavern entities loaded")
+  end
+
+  cell_path = ea.resolve_repo_rel_path("samples/open_world_sandbox/scenes/cell_0_1.osmium.json")
+  match sd.load_scene_json(cell_path)
+  when .err(e)
+    t.fail("failed loading cell_0_1.osmium.json: #{e}")
+  when .ok(cell_doc)
+    t.assert_eq_str(cell_doc.mode, "3d", "cell_0_1 mode 3d")
+    t.assert_eq_str(cell_doc.name, "NorthHillsOutpost", "cell_0_1 scene name")
+    t.assert_eq_i64(cell_doc.entities.len.to_i64, 4, "cell_0_1 has 4 entities")
+  end
+end
+
+def test_lossless_roundtrip_serialization_2d_and_3d() -> Void
+  tmp_dir = ea.resolve_repo_rel_path("build") + "/s2_test_unit"
+  _ = fs.mkdir_all(tmp_dir)
+  defer fs.remove_all(tmp_dir)
+
+  # 1. 3D Open-World lossless round-trip
+  ow_path = ea.resolve_repo_rel_path("samples/open_world_sandbox/scenes/open_world.osmium.json")
+  match sd.load_scene_json(ow_path)
+  when .err(e)
+    t.fail("load open_world failed: #{e}")
+    return
+  when .ok(doc3d)
+    orig_count = doc3d.entities.len
+    car_idx = sd.find_entity_index_by_name(doc3d, "SportsCar")
+    t.assert(car_idx >= 0, "locate SportsCar")
+    car = doc3d.entities[car_idx.to_usize]
+    car.pos3d_x = -2.25.to_f32
+    car.pos3d_y = 1.75.to_f32
+    car.pos3d_z = 4.50.to_f32
+    car.native_script = "NativeCarControllerH"
+
+    added_idx = sd.add_entity_preset(doc3d, "prop3d")
+    t.assert(doc3d.dirty, "adding preset marks doc dirty")
+    t.assert_eq_i64(doc3d.entities.len.to_i64, (orig_count + 1).to_i64, "entity count +1 after add")
+
+    dup_idx = sd.duplicate_entity(doc3d, added_idx)
+    t.assert(dup_idx >= 0, "duplicate_entity succeeds")
+    t.assert_eq_i64(doc3d.entities.len.to_i64, (orig_count + 2).to_i64, "entity count +2 after duplicate")
+
+    del_ok = sd.delete_entity(doc3d, dup_idx)
+    t.assert(del_ok, "delete_entity succeeds")
+    t.assert_eq_i64(doc3d.entities.len.to_i64, (orig_count + 1).to_i64, "entity count +1 after deleting copy")
+
+    out_3d = path.join(tmp_dir, "open_world_rt.osmium.json")
+    match sd.save_scene_json(doc3d, out_3d)
+    when .err(se)
+      t.fail("save_scene_json 3D failed: #{se}")
+      return
+    when .ok(_)
+      t.assert(!doc3d.dirty, "saving clears dirty flag")
+    end
+
+    # Reload via SceneDoc AND raw std/json to verify 100% lossless extra field preservation
+    match sd.load_scene_json(out_3d)
+    when .err(re)
+      t.fail("reload 3D failed: #{re}")
+      return
+    when .ok(reloaded)
+      t.assert_eq_i64(reloaded.entities.len.to_i64, (orig_count + 1).to_i64, "reloaded 3D entity count")
+      rc_idx = sd.find_entity_index_by_name(reloaded, "SportsCar")
+      t.assert(rc_idx >= 0, "SportsCar present after reload")
+      rc = reloaded.entities[rc_idx.to_usize]
+      t.assert(vc.abs_f32(rc.pos3d_x - (-2.25.to_f32)) < 0.001.to_f32, "SportsCar edited pos3d_x preserved")
+      t.assert(vc.abs_f32(rc.pos3d_y - 1.75.to_f32) < 0.001.to_f32, "SportsCar edited pos3d_y preserved")
+      t.assert(vc.abs_f32(rc.pos3d_z - 4.50.to_f32) < 0.001.to_f32, "SportsCar edited pos3d_z preserved")
+      t.assert_eq_str(rc.native_script, "NativeCarControllerH", "SportsCar native_script preserved")
+      t.assert(sd.find_entity_index_by_name(reloaded, "Prop3D") >= 0, "Added Prop3D present after reload")
+    end
+
+    raw_txt = fs.read_file(out_3d) ?? ""
+    match json.parse(raw_txt)
+    when .err(je)
+      t.fail("raw JSON parse failed: #{je}")
+    when .ok(rj)
+      # Root constraints preserved
+      c_arr = json.as_arr(json.obj_get(rj, "constraints") ?? json.j_null())
+      t.assert(c_arr != nil and c_arr.len == 1, "root constraints array preserved")
+      if c_arr != nil and c_arr.len == 1
+        t.assert_eq_str(json.obj_get_str(c_arr[0], "entity_a") ?? "", "BreakPillarA", "constraint entity_a preserved")
+      end
+
+      # Camera3d & Sun extra fields preserved
+      cam3 = json.obj_get(rj, "camera3d") ?? json.j_null()
+      t.assert_eq_str(json.obj_get_str(cam3, "mode") ?? "", "third_person_spring", "camera3d.mode preserved")
+      sun_j = json.obj_get(rj, "sun") ?? json.j_null()
+      t.assert_eq_i64(json.obj_get_i64(sun_j, "cascade_count") ?? 0, 3, "sun.cascade_count preserved")
+
+      # Entity extra fields: terrain3d, water3d, vehicle3d, character3d, ragdoll3d, point_light3d
+      ents_j = json.as_arr(json.obj_get(rj, "entities") ?? json.j_null())
+      t.assert(ents_j != nil, "entities array exists")
+      if ents_j != nil
+        ter_obj = json.obj_get(ents_j[0], "terrain3d") ?? json.j_null()
+        t.assert_eq_str(json.obj_get_str(ter_obj, "heights_generator") ?? "", "plaza_harbor", "terrain3d.heights_generator preserved")
+        wat_obj = json.obj_get(ents_j[1], "water3d") ?? json.j_null()
+        t.assert(json.obj_get_bool(wat_obj, "enabled") == true, "water3d.enabled preserved")
+        veh_obj = json.obj_get(ents_j[5], "vehicle3d") ?? json.j_null()
+        t.assert_eq_i64(json.obj_get_i64(veh_obj, "max_rpm") ?? 0, 6500, "vehicle3d.max_rpm preserved")
+      end
+    end
+  end
+
+  # 2. 2D Arena lossless round-trip (tilemap, camera_follow, atlases, audios, anim_states, particles)
+  arena_path = ea.resolve_repo_rel_path("samples/sandbox_2d/scenes/arena.osmium.json")
+  match sd.load_scene_json(arena_path)
+  when .err(e)
+    t.fail("load arena failed: #{e}")
+  when .ok(doc2d)
+    p_idx = sd.find_entity_index_by_name(doc2d, "Player")
+    doc2d.entities[p_idx.to_usize].tx = 3.25.to_f32
+    _ = sd.add_entity_preset(doc2d, "platform2d")
+    _ = sd.add_entity_preset(doc2d, "light2d")
+    prefab_path = ea.resolve_repo_rel_path("samples/sandbox_2d/prefabs/coin_gem.prefab.json")
+    match sd.instantiate_prefab(doc2d, prefab_path)
+    when .err(pe)
+      t.fail("instantiate_prefab failed: #{pe}")
+    when .ok(pidx)
+      t.assert(pidx >= 0, "prefab instantiated")
+    end
+
+    out_2d = path.join(tmp_dir, "arena_rt.osmium.json")
+    match sd.save_scene_json(doc2d, out_2d)
+    when .err(se)
+      t.fail("save 2D failed: #{se}")
+    when .ok(_)
+      raw2 = fs.read_file(out_2d) ?? ""
+      match json.parse(raw2)
+      when .err(je)
+        t.fail("parse 2D roundtrip failed: #{je}")
+      when .ok(rj2)
+        cf = json.obj_get(rj2, "camera_follow") ?? json.j_null()
+        t.assert_eq_str(json.obj_get_str(cf, "target") ?? "", "Player", "2D camera_follow preserved")
+        at_arr = json.as_arr(json.obj_get(rj2, "atlases") ?? json.j_null())
+        t.assert(at_arr != nil and at_arr.len == 15, "all 15 2D atlases preserved")
+        ents2 = json.as_arr(json.obj_get(rj2, "entities") ?? json.j_null())
+        if ents2 != nil
+          tm = json.obj_get(ents2[1], "tilemap") ?? json.j_null()
+          tiles_a = json.as_arr(json.obj_get(tm, "tiles") ?? json.j_null())
+          t.assert(tiles_a != nil and tiles_a.len == 24, "24 tilemap tile IDs preserved")
+        end
+      end
+    end
+  end
+end
+
+def test_headless_ui_2d_3d_viewports_picking_play_stop_and_png() -> Void
+  w: I32 = 1280
+  h: I32 = 720
+  raw_opt = et_calloc((w * h).to_usize, 4)
+  t.assert(raw_opt != nil, "allocate 1280x720 offscreen canvas")
+  if raw_opt == nil
+    return
+  end
+  defer et_free(raw_opt)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  c = canvas_init(bitcast[Ptr[U32]](raw_opt), w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  app = ea.EditorApp.new()
+  u = Ui.new(c, app.active_theme(), inp)
+
+  # 1. Open 2D Arena scene and render multi-frame layout
+  arena_path = ea.resolve_repo_rel_path("samples/sandbox_2d/scenes/arena.osmium.json")
+  t.assert(app.open_scene_file(arena_path), "EditorApp opens arena.osmium.json")
+
+  inp.mouse_x = 640
+  inp.mouse_y = 340
+  f: I32 = 0
+  while f < 3
+    u.begin_frame(c, app.active_theme(), inp)
+    _ = ea.render_editor_frame(u, app, 0.016.to_f32)
+    u.end_frame()
+    inp.clear_frame_edges()
+    f += 1
+  end
+
+  # Verify non-blank distinct pixels across every split region and toolbar
+  t.assert(app.last_toolbar_rect.w > 600 and app.last_toolbar_rect.h >= 28, "toolbar layout rect valid")
+  t.assert(app.last_hierarchy_rect.w > 180 and app.last_hierarchy_rect.h > 250, "hierarchy pane rect valid")
+  t.assert(app.last_viewport_rect.w > 400 and app.last_viewport_rect.h > 250, "center viewport rect valid")
+  t.assert(app.last_inspector_rect.w > 180 and app.last_inspector_rect.h > 250, "inspector pane rect valid")
+  t.assert(app.last_bottom_rect.w > 600 and app.last_bottom_rect.h > 100, "bottom pane rect valid")
+
+  t.assert(count_distinct_colors_in_rect(&u.canvas, app.last_toolbar_rect) >= 6, "toolbar rendered non-blank pixels")
+  t.assert(count_distinct_colors_in_rect(&u.canvas, app.last_hierarchy_rect) >= 8, "hierarchy pane rendered non-blank pixels")
+  t.assert(count_distinct_colors_in_rect(&u.canvas, app.last_viewport_rect) >= 14, "2D viewport rendered grid/sprites/lights/HUD")
+  t.assert(count_distinct_colors_in_rect(&u.canvas, app.last_inspector_rect) >= 8, "inspector pane rendered widgets")
+  t.assert(count_distinct_colors_in_rect(&u.canvas, app.last_bottom_rect) >= 6, "bottom console & toast rendered")
+
+  # 2. Simulated mouse click selection & drag translation in 2D viewport
+  crate_idx = sd.find_entity_index_by_name(app.doc, "ArenaCrate")
+  t.assert(crate_idx >= 0, "ArenaCrate exists")
+  crate = app.doc.entities[crate_idx.to_usize]
+  orig_cx = crate.tx
+  orig_cy = crate.ty
+  crate_scr = vc.world2d_to_screen(app.vp_state, app.last_viewport_rect, orig_cx, orig_cy)
+  t.assert(rect_contains(app.last_viewport_rect, crate_scr.x, crate_scr.y), "ArenaCrate projects inside 2D viewport")
+
+  # Click on ArenaCrate
+  inp.clear_frame_edges()
+  inp.mouse_x = crate_scr.x
+  inp.mouse_y = crate_scr.y
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, app.active_theme(), inp)
+  _ = ea.render_editor_frame(u, app, 0.016.to_f32)
+  u.end_frame()
+  t.assert_eq_i64(app.selected_idx.to_i64, crate_idx.to_i64, "left-clicking ArenaCrate selects it in 2D viewport")
+
+  # Drag ArenaCrate (+56px right, -28px up) -> translates +X and +Y and marks scene dirty
+  inp.clear_frame_edges()
+  inp.mouse_x = crate_scr.x + 56
+  inp.mouse_y = crate_scr.y - 28
+  inp.mouse_down = true
+  u.begin_frame(c, app.active_theme(), inp)
+  _ = ea.render_editor_frame(u, app, 0.016.to_f32)
+  u.end_frame()
+  t.assert(crate.tx > orig_cx + 0.5.to_f32, "dragging right increases entity transform.x")
+  t.assert(crate.ty > orig_cy + 0.25.to_f32, "dragging up increases entity transform.y")
+  t.assert(app.doc.dirty, "viewport entity drag marks scene dirty")
+
+  # Release mouse
+  inp.clear_frame_edges()
+  inp.mouse_down = false
+  inp.mouse_released = true
+  u.begin_frame(c, app.active_theme(), inp)
+  _ = ea.render_editor_frame(u, app, 0.016.to_f32)
+  u.end_frame()
+
+  # 3. Play-in-Editor 2D preview simulation & snapshot restore on Stop
+  player_idx = sd.find_entity_index_by_name(app.doc, "Player")
+  ground_idx = sd.find_entity_index_by_name(app.doc, "Ground")
+  player_e = app.doc.entities[player_idx.to_usize]
+  ground_e = app.doc.entities[ground_idx.to_usize]
+  pre_play_py = player_e.ty
+  pre_play_gy = ground_e.ty
+  pre_play_cy = crate.ty
+
+  app.toggle_play_preview()
+  t.assert(app.vp_state.playing, "Play preview active")
+  pf: I32 = 0
+  while pf < 12
+    inp.clear_frame_edges()
+    u.begin_frame(c, app.active_theme(), inp)
+    _ = ea.render_editor_frame(u, app, 0.032.to_f32)
+    u.end_frame()
+    pf += 1
+  end
+  t.assert(player_e.ty < pre_play_py - 0.15.to_f32, "dynamic Player falls under gravity during Play preview")
+  t.assert(vc.abs_f32(ground_e.ty - pre_play_gy) < 0.0001.to_f32, "static Ground stays fixed during Play preview")
+
+  app.toggle_play_preview()
+  t.assert(!app.vp_state.playing, "Play preview stopped")
+  t.assert(vc.abs_f32(player_e.ty - pre_play_py) < 0.0001.to_f32, "Stop restores Player transform snapshot")
+  t.assert(vc.abs_f32(crate.ty - pre_play_cy) < 0.0001.to_f32, "Stop restores ArenaCrate transform snapshot")
+
+  # 4. Open 3D open_world.osmium.json, render multi-frame 3D viewport + JSON tab, click-select 3D entity, and export PNG
+  ow_path = ea.resolve_repo_rel_path("samples/open_world_sandbox/scenes/open_world.osmium.json")
+  t.assert(app.open_scene_file(ow_path), "EditorApp opens open_world.osmium.json")
+  app.bottom_tab = 1
+
+  f3: I32 = 0
+  while f3 < 3
+    inp.clear_frame_edges()
+    inp.mouse_x = 620
+    inp.mouse_y = 320
+    u.begin_frame(c, app.active_theme(), inp)
+    _ = ea.render_editor_frame(u, app, 0.016.to_f32)
+    u.end_frame()
+    f3 += 1
+  end
+
+  t.assert(count_distinct_colors_in_rect(&u.canvas, app.last_viewport_rect) >= 16, "3D viewport rendered sky/grid/3D meshes/HUD")
+  t.assert(count_distinct_colors_in_rect(&u.canvas, app.last_bottom_rect) >= 6, "Scene JSON tab rendered live formatted JSON")
+  t.assert(str.contains(app.json_preview, "OpenWorldPlaza"), "Scene JSON preview contains OpenWorldPlaza")
+
+  # Click projected 3D entity in 3D viewport
+  car_idx = sd.find_entity_index_by_name(app.doc, "SportsCar")
+  t.assert(car_idx >= 0, "SportsCar present in 3D scene")
+  car_e = app.doc.entities[car_idx.to_usize]
+  app.selected_idx = -1
+  car_proj = vc.project_world3d_to_screen(app.vp_state, app.last_viewport_rect, car_e.pos3d_x, car_e.pos3d_y, car_e.pos3d_z)
+  t.assert(car_proj.valid and rect_contains(app.last_viewport_rect, car_proj.x, car_proj.y), "SportsCar projects inside 3D viewport")
+
+  inp.clear_frame_edges()
+  inp.mouse_x = car_proj.x
+  inp.mouse_y = car_proj.y
+  inp.mouse_down = true
+  inp.mouse_pressed = true
+  u.begin_frame(c, app.active_theme(), inp)
+  _ = ea.render_editor_frame(u, app, 0.016.to_f32)
+  u.end_frame()
+  t.assert(app.selected_idx >= 0, "clicking projected 3D entity selects it")
+
+  # 5. PNG export verification (signature, IHDR dimensions & CRC32, IDAT zlib header & CRC32, IEND trailer)
+  tmp_dir = ea.resolve_repo_rel_path("build") + "/s2_test_png"
+  _ = fs.mkdir_all(tmp_dir)
+  defer fs.remove_all(tmp_dir)
+  png_path = path.join(tmp_dir, "headless_editor.png")
+
+  match vc.export_canvas_png(&u.canvas, png_path)
+  when .err(pe)
+    t.fail("export_canvas_png failed: #{pe}")
+    return
+  when .ok(_)
+    t.assert(fs.is_file(png_path), "exported PNG file exists")
+  end
+
+  match fs.read_bytes(png_path)
+  when .err(re)
+    t.fail("read PNG bytes failed: #{re}")
+  when .ok(pb)
+    t.assert(pb.len > 1024, "exported PNG is non-trivial compressed size")
+    # 8-byte PNG magic: 89 50 4E 47 0D 0A 1A 0A
+    t.assert_eq_i64(pb[0].to_i64, 137, "PNG sig[0]")
+    t.assert_eq_i64(pb[1].to_i64, 80, "PNG sig[1] 'P'")
+    t.assert_eq_i64(pb[2].to_i64, 78, "PNG sig[2] 'N'")
+    t.assert_eq_i64(pb[3].to_i64, 71, "PNG sig[3] 'G'")
+    t.assert_eq_i64(pb[4].to_i64, 13, "PNG sig[4]")
+    t.assert_eq_i64(pb[5].to_i64, 10, "PNG sig[5]")
+    t.assert_eq_i64(pb[6].to_i64, 26, "PNG sig[6]")
+    t.assert_eq_i64(pb[7].to_i64, 10, "PNG sig[7]")
+
+    # IHDR chunk at offset 8
+    ihdr_len = read_u32_be(pb, 8)
+    t.assert_eq_i64(ihdr_len.to_i64, 13, "IHDR length is 13")
+    t.assert_eq_str(String.from_bytes(pb.as_slice.slice(12, 16).ptr, 4), "IHDR", "IHDR tag")
+    t.assert_eq_i64(read_u32_be(pb, 16).to_i64, 1280, "IHDR width 1280")
+    t.assert_eq_i64(read_u32_be(pb, 20).to_i64, 720, "IHDR height 720")
+    t.assert_eq_i64(pb[24].to_i64, 8, "IHDR bit depth 8")
+    t.assert_eq_i64(pb[25].to_i64, 6, "IHDR color type 6 RGBA")
+    ihdr_crc_expect = crc32.checksum(pb.as_slice.slice(12, 29))
+    ihdr_crc_got = read_u32_be(pb, 29)
+    t.assert_eq_u64(ihdr_crc_got.to_u64, ihdr_crc_expect.to_u64, "IHDR CRC-32 matches")
+
+    # IDAT chunk at offset 33
+    idat_len = read_u32_be(pb, 33).to_usize
+    t.assert(idat_len > 64, "IDAT compressed stream non-empty")
+    t.assert_eq_str(String.from_bytes(pb.as_slice.slice(37, 41).ptr, 4), "IDAT", "IDAT tag")
+    t.assert_eq_i64(pb[41].to_i64, 0x78, "IDAT zlib CMF 0x78")
+    t.assert_eq_i64(pb[42].to_i64, 0x9C, "IDAT zlib FLG 0x9C")
+    idat_crc_expect = crc32.checksum(pb.as_slice.slice(37, 41 + idat_len))
+    idat_crc_got = read_u32_be(pb, 41 + idat_len)
+    t.assert_eq_u64(idat_crc_got.to_u64, idat_crc_expect.to_u64, "IDAT CRC-32 matches")
+
+    # IEND chunk at end of file
+    iend_off = pb.len - 12
+    t.assert_eq_i64(read_u32_be(pb, iend_off).to_i64, 0, "IEND length 0")
+    t.assert_eq_str(String.from_bytes(pb.as_slice.slice(iend_off + 4, iend_off + 8).ptr, 4), "IEND", "IEND tag")
+  end
+end
+
+def test_regression_edge_cases_scene_doc_and_viewport() -> Void
+  # 1. Lossless handling of null parent/script/native_script and absent primitive/motion keys
+  src = "{\"mode\":\"3d\",\"name\":\"Edge3D\",\"camera3d\":{\"fov_y_deg\":999},\"entities\":[{\"name\":\"Root\",\"parent\":null,\"script\":null,\"native_script\":null,\"transform3d\":{\"pos\":[10,2,3]},\"mesh3d\":{\"mesh\":\"assets/a.omesh\",\"base_color\":[200,200,200,255]},\"collider\":{\"shape\":\"box\",\"half_extents\":[1,1,1]}},{\"name\":\"Child\",\"parent\":\"Root\",\"transform3d\":{\"pos\":[1,0,0]}},{\"name\":\"GrandChild\",\"parent\":\"Child\",\"transform3d\":{\"pos\":[0,5,0]}}]}"
+  match sd.parse_scene_json_str(src, "edge.osmium.json")
+  when .err(e)
+    t.fail("parse edge scene failed: #{e}")
+    return
+  when .ok(doc)
+    t.assert(doc.cam3d_fov >= 10.0.to_f32 and doc.cam3d_fov <= 160.0.to_f32, "out-of-range camera3d fov normalized")
+    out_json = sd.serialize_scene_json(doc)
+    match json.parse(out_json)
+    when .err(je)
+      t.fail("re-parse serialized edge scene failed: #{je}")
+      return
+    when .ok(rj)
+      ents = json.as_arr(json.obj_get(rj, "entities") ?? json.j_null())
+      t.assert(ents != nil and ents.len == 3, "3 entities serialized")
+      if ents != nil and ents.len == 3
+        e0 = ents[0]
+        p_val = json.obj_get(e0, "parent")
+        t.assert(p_val != nil, "null parent key preserved")
+        if p_val != nil
+          match p_val
+          when .jnull
+            t.assert(true, "parent remains JSON null")
+          else
+            t.fail("parent null coerced to non-null")
+          end
+        end
+        sc_val = json.obj_get(e0, "script")
+        t.assert(sc_val != nil, "null script key preserved")
+        if sc_val != nil
+          match sc_val
+          when .jnull
+            t.assert(true, "script remains JSON null")
+          else
+            t.fail("script null coerced to non-null")
+          end
+        end
+        m3 = json.obj_get(e0, "mesh3d") ?? json.j_null()
+        t.assert(json.obj_get(m3, "primitive") == nil, "absent mesh3d.primitive not injected")
+        col = json.obj_get(e0, "collider") ?? json.j_null()
+        t.assert(json.obj_get(col, "motion") == nil, "absent collider.motion not injected")
+      end
+    end
+
+    # 2. Multi-level ancestor world position + cycle safety
+    gc_wp = vc.resolve_entity_world_pos3d(doc, 2)
+    t.assert(vc.abs_f32(gc_wp[0] - 11.0.to_f32) < 0.001.to_f32, "grandchild world X sums full chain")
+    t.assert(vc.abs_f32(gc_wp[1] - 7.0.to_f32) < 0.001.to_f32, "grandchild world Y sums full chain")
+    t.assert(vc.abs_f32(gc_wp[2] - 3.0.to_f32) < 0.001.to_f32, "grandchild world Z sums full chain")
+
+    doc.entities[0].parent = "GrandChild"
+    cyc_wp = vc.resolve_entity_world_pos3d(doc, 2)
+    t.assert(vc.abs_f32(cyc_wp[0] - 11.0.to_f32) < 0.001.to_f32, "cyclic parent chain terminates cleanly")
+    doc.entities[0].parent = ""
+    doc.entities[0].had_parent = false
+
+    # 3. Deleting a parent detaches child and preserves its world transform
+    t.assert(sd.delete_entity(doc, 0), "delete Root parent")
+    child_idx = sd.find_entity_index_by_name(doc, "Child")
+    t.assert(child_idx >= 0, "Child remains after deleting Root")
+    if child_idx >= 0
+      ch = doc.entities[child_idx.to_usize]
+      t.assert_eq_str(ch.parent, "", "Child parent detached after Root deletion")
+      t.assert(!ch.had_parent, "Child had_parent cleared after Root deletion")
+      t.assert(vc.abs_f32(ch.pos3d_x - 11.0.to_f32) < 0.001.to_f32, "Child world X preserved on parent delete")
+      t.assert(vc.abs_f32(ch.pos3d_y - 2.0.to_f32) < 0.001.to_f32, "Child world Y preserved on parent delete")
+      t.assert(vc.abs_f32(ch.pos3d_z - 3.0.to_f32) < 0.001.to_f32, "Child world Z preserved on parent delete")
+    end
+  end
+
+  # 4. NaN safety in clamp_f32, push_frame_ms, and zero-height 3D projection
+  nan_v: F32 = 0.0.to_f32 / 0.0.to_f32
+  t.assert(vc.clamp_f32(nan_v, 1.0.to_f32, 10.0.to_f32) == 1.0.to_f32, "clamp_f32 maps NaN to lo")
+  vp_st = vc.ViewportState.new()
+  hist_before = vp_st.frame_ms_history.len
+  vp_st.push_frame_ms(nan_v)
+  t.assert_eq_i64(vp_st.frame_ms_history.len.to_i64, hist_before.to_i64, "push_frame_ms rejects NaN")
+  zero_proj = vc.project_world3d_to_screen(vp_st, Rect.new(0, 0, 0, 0), 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  t.assert(zero_proj.valid, "project_world3d_to_screen avoids div-by-zero on 0x0 viewport")
+  t.assert(vp_st.drag_mode == 0, "drag_mode starts idle")
+  vp_st.drag_mode = 4
+  vp_st.playing = true
+  doc_tmp = sd.new_scene_2d()
+  vc.stop_play_preview(vp_st, doc_tmp)
+  t.assert_eq_i64(vp_st.drag_mode.to_i64, 0, "stop_play_preview resets drag_mode")
+end
+
+def test_undo_redo_history_stack() -> Void
+  app = ea.EditorApp.new()
+  app.clear_history()
+  app.set_document(sd.new_scene_3d())
+  base_count = app.doc.entities.len
+
+  app.add_preset_action("prop3d")
+  t.assert_eq_i64(app.doc.entities.len.to_i64, (base_count + 1).to_i64, "add_preset_action adds entity")
+  t.assert_eq_i64(app.undo_stack.len.to_i64, 1, "undo_stack has 1 entry after add")
+  added_idx = app.selected_idx
+
+  # Edit entity with undo snapshot
+  app.push_undo_snapshot()
+  ent = app.doc.entities[added_idx.to_usize]
+  ent.name = "EditedProp"
+  ent.pos3d_x = 7.5.to_f32
+  ent.health = 42.0.to_f32
+  ent.had_health = true
+  ent.team = 3
+  ent.had_team = true
+  app.mark_dirty()
+  t.assert_eq_i64(app.undo_stack.len.to_i64, 2, "undo_stack has 2 entries after edit")
+
+  # First undo reverts edit
+  t.assert(app.undo_action(), "first undo succeeds")
+  t.assert_eq_i64(app.doc.entities.len.to_i64, (base_count + 1).to_i64, "entity count stays +1 after first undo")
+  t.assert_eq_str(app.doc.entities[added_idx.to_usize].name, "Prop3D", "first undo restores original name")
+  t.assert(vc.abs_f32(app.doc.entities[added_idx.to_usize].pos3d_x) < 0.001.to_f32, "first undo restores pos3d_x")
+  t.assert(vc.abs_f32(app.doc.entities[added_idx.to_usize].health - 100.0.to_f32) < 0.001.to_f32, "first undo restores health")
+
+  # Second undo reverts add
+  t.assert(app.undo_action(), "second undo succeeds")
+  t.assert_eq_i64(app.doc.entities.len.to_i64, base_count.to_i64, "second undo restores base entity count")
+  t.assert(!app.undo_action(), "undo returns false when stack empty")
+
+  # Redo restores add, then edit
+  t.assert(app.redo_action(), "first redo succeeds")
+  t.assert_eq_i64(app.doc.entities.len.to_i64, (base_count + 1).to_i64, "first redo restores added entity")
+  t.assert(app.redo_action(), "second redo succeeds")
+  t.assert_eq_str(app.doc.entities[added_idx.to_usize].name, "EditedProp", "second redo restores edited name")
+  t.assert(vc.abs_f32(app.doc.entities[added_idx.to_usize].pos3d_x - 7.5.to_f32) < 0.001.to_f32, "second redo restores pos3d_x")
+  t.assert(vc.abs_f32(app.doc.entities[added_idx.to_usize].health - 42.0.to_f32) < 0.001.to_f32, "second redo restores health")
+  t.assert_eq_i64(app.doc.entities[added_idx.to_usize].team.to_i64, 3, "second redo restores team")
+
+  # Verify 64-entry history cap
+  k: I32 = 0
+  while k < 70
+    app.push_undo_snapshot()
+    k += 1
+  end
+  t.assert_eq_i64(app.undo_stack.len.to_i64, 64, "undo_stack capped at 64 entries")
+  t.assert_eq_i64(app.redo_stack.len.to_i64, 0, "push_undo_snapshot clears redo_stack")
+end
+
+def test_grid_snapping_and_nudge() -> Void
+  t.assert(vc.abs_f32(vc.snap_f32(1.26.to_f32, 0.5.to_f32) - 1.5.to_f32) < 0.0001.to_f32, "snap 1.26 @ 0.5 -> 1.5")
+  t.assert(vc.abs_f32(vc.snap_f32(1.24.to_f32, 0.5.to_f32) - 1.0.to_f32) < 0.0001.to_f32, "snap 1.24 @ 0.5 -> 1.0")
+  t.assert(vc.abs_f32(vc.snap_f32(-1.26.to_f32, 0.5.to_f32) - (-1.5.to_f32)) < 0.0001.to_f32, "snap -1.26 @ 0.5 -> -1.5")
+  t.assert(vc.abs_f32(vc.snap_f32(25.0.to_f32, 16.0.to_f32) - 32.0.to_f32) < 0.0001.to_f32, "snap 25.0 @ 16.0 -> 32.0")
+  t.assert(vc.abs_f32(vc.snap_f32(7.0.to_f32, 16.0.to_f32) - 0.0.to_f32) < 0.0001.to_f32, "snap 7.0 @ 16.0 -> 0.0")
+  t.assert(vc.abs_f32(vc.snap_f32(3.3.to_f32, 0.0.to_f32) - 3.3.to_f32) < 0.0001.to_f32, "snap with step 0 returns input")
+
+  app = ea.EditorApp.new()
+  app.set_document(sd.new_scene_3d())
+  t.assert(vc.abs_f32(app.vp_state.snap_step - 0.5.to_f32) < 0.001.to_f32, "3D default snap_step is 0.5")
+  app.toggle_snap_action()
+  t.assert(app.vp_state.snap_enabled, "toggle_snap_action enables snap")
+
+  app.selected_idx = 1
+  ent = app.doc.entities[1]
+  ent.pos3d_x = 0.13.to_f32
+  ent.pos3d_z = -0.12.to_f32
+  app.nudge_selected(1.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+  t.assert(vc.abs_f32(ent.pos3d_x - 0.5.to_f32) < 0.001.to_f32, "3D nudge snaps X to 0.5")
+  t.assert(vc.abs_f32(ent.pos3d_z - (-0.5.to_f32)) < 0.001.to_f32, "3D nudge snaps Z to -0.5")
+
+  app.set_document(sd.new_scene_2d())
+  t.assert(vc.abs_f32(app.vp_state.snap_step - 16.0.to_f32) < 0.001.to_f32, "2D default snap_step is 16.0")
+end
+
+def test_prefab_save_and_instantiate_roundtrip() -> Void
+  tmp_dir = "/tmp/osmium_editor_prefab_rt_test"
+  _ = fs.mkdir_all(tmp_dir)
+  defer fs.remove_all(tmp_dir)
+
+  app = ea.EditorApp.new()
+  app.clear_history()
+  app.set_document(sd.new_scene_3d())
+  app.add_preset_action("ragdoll_npc")
+  src_idx = app.selected_idx
+  src = app.doc.entities[src_idx.to_usize]
+  src.audio_clip = "assets/audio/grunt.flac"
+  src.audio_loop = true
+  src.audio_volume = 0.65.to_f32
+  src.had_audio = true
+  src.health = 180.0.to_f32
+  src.had_health = true
+  src.team = 4
+  src.had_team = true
+
+  prefab_path = path.join(tmp_dir, "ragdoll_fighter.prefab.json")
+  t.assert(app.save_selected_as_prefab(prefab_path), "save_selected_as_prefab succeeds")
+  t.assert(fs.is_file(prefab_path), "prefab JSON file created")
+
+  app.vp_state.snap_enabled = true
+  app.vp_state.snap_step = 0.5.to_f32
+  app.vp_state.cursor_in_vp = true
+  app.vp_state.cursor_wx = 1.26.to_f32
+  app.vp_state.cursor_wy = 0.0.to_f32
+  app.vp_state.cursor_wz = -2.74.to_f32
+
+  count_before = app.doc.entities.len
+  t.assert(app.instantiate_prefab_file(prefab_path), "instantiate_prefab_file succeeds")
+  t.assert_eq_i64(app.doc.entities.len.to_i64, (count_before + 1).to_i64, "prefab spawned new entity")
+
+  spawned = app.doc.entities[app.selected_idx.to_usize]
+  t.assert(spawned.name != src.name, "spawned prefab has unique name")
+  t.assert(vc.abs_f32(spawned.pos3d_x - 1.5.to_f32) < 0.001.to_f32, "spawned prefab X snapped to cursor")
+  t.assert(vc.abs_f32(spawned.pos3d_z - (-2.5.to_f32)) < 0.001.to_f32, "spawned prefab Z snapped to cursor")
+  t.assert(spawned.ragdoll_enabled, "spawned prefab preserves ragdoll_enabled")
+  t.assert(vc.abs_f32(spawned.ragdoll_mass - 78.0.to_f32) < 0.01.to_f32, "spawned prefab preserves ragdoll_mass")
+  t.assert_eq_str(spawned.audio_clip, "assets/audio/grunt.flac", "spawned prefab preserves audio_clip")
+  t.assert(spawned.audio_loop, "spawned prefab preserves audio_loop")
+  t.assert(vc.abs_f32(spawned.audio_volume - 0.65.to_f32) < 0.01.to_f32, "spawned prefab preserves audio_volume")
+  t.assert(spawned.net_sync, "spawned prefab preserves net_sync")
+  t.assert_eq_i64(spawned.net_channel.to_i64, 2, "spawned prefab preserves net_channel")
+  t.assert(spawned.save_persistent, "spawned prefab preserves save_persistent")
+  t.assert(vc.abs_f32(spawned.health - 180.0.to_f32) < 0.01.to_f32, "spawned prefab preserves health")
+  t.assert_eq_i64(spawned.team.to_i64, 4, "spawned prefab preserves team")
+
+  # Undo removes spawned prefab
+  t.assert(app.undo_action(), "undo removes instantiated prefab")
+  t.assert_eq_i64(app.doc.entities.len.to_i64, count_before.to_i64, "entity count restored after prefab undo")
+end
+
+def test_expanded_components_presets_and_asset_kinds() -> Void
+  doc = sd.new_scene_3d()
+  i_fps = sd.add_entity_preset(doc, "fps_player")
+  i_rag = sd.add_entity_preset(doc, "ragdoll_npc")
+  i_brk = sd.add_entity_preset(doc, "breakable_prop")
+  i_aud = sd.add_entity_preset(doc, "audio_emitter")
+
+  fps_e = doc.entities[i_fps.to_usize]
+  rag_e = doc.entities[i_rag.to_usize]
+  brk_e = doc.entities[i_brk.to_usize]
+  aud_e = doc.entities[i_aud.to_usize]
+
+  t.assert_eq_str(fps_e.name, "FPSPlayer", "fps_player preset name")
+  t.assert(fps_e.net_sync and fps_e.save_persistent and fps_e.team == 1, "fps_player flags")
+  t.assert(rag_e.ragdoll_enabled and vc.abs_f32(rag_e.ragdoll_mass - 78.0.to_f32) < 0.01.to_f32, "ragdoll_npc preset ragdoll")
+  t.assert(vc.abs_f32(brk_e.health - 50.0.to_f32) < 0.01.to_f32 and brk_e.save_persistent, "breakable_prop preset vitals")
+  t.assert_eq_str(aud_e.audio_clip, "assets/audio/ambient.ogg", "audio_emitter preset clip")
+  t.assert(aud_e.audio_loop and vc.abs_f32(aud_e.audio_volume - 0.8.to_f32) < 0.01.to_f32, "audio_emitter preset audio props")
+
+  # Verify lossless round-trip for every new component field
+  fps_e.audio_clip = "assets/sfx/footstep.qoa"
+  fps_e.audio_loop = false
+  fps_e.audio_volume = 0.55.to_f32
+  fps_e.had_audio = true
+  fps_e.health = 125.0.to_f32
+  fps_e.team = 7
+  fps_e.net_channel = 5
+
+  serialized = sd.serialize_scene_json(doc)
+  match sd.parse_scene_json_str(serialized, "expanded.osmium.json")
+  when .err(e)
+    t.fail("expanded round-trip parse failed: #{e}")
+  when .ok(rt)
+    rfps = rt.entities[sd.find_entity_index_by_name(rt, "FPSPlayer").to_usize]
+    rrag = rt.entities[sd.find_entity_index_by_name(rt, "RagdollFighter").to_usize]
+    rbrk = rt.entities[sd.find_entity_index_by_name(rt, "BreakableProp").to_usize]
+    raud = rt.entities[sd.find_entity_index_by_name(rt, "AudioEmitter").to_usize]
+
+    t.assert_eq_str(rfps.audio_clip, "assets/sfx/footstep.qoa", "round-trip qoa audio_clip")
+    t.assert(vc.abs_f32(rfps.audio_volume - 0.55.to_f32) < 0.01.to_f32, "round-trip audio_volume")
+    t.assert(rfps.net_sync and rfps.net_channel == 5, "round-trip net_sync & net_channel")
+    t.assert(rfps.save_persistent, "round-trip save_persistent")
+    t.assert(vc.abs_f32(rfps.health - 125.0.to_f32) < 0.01.to_f32, "round-trip health")
+    t.assert_eq_i64(rfps.team.to_i64, 7, "round-trip team")
+    t.assert(rrag.ragdoll_enabled and vc.abs_f32(rrag.ragdoll_mass - 78.0.to_f32) < 0.01.to_f32, "round-trip ragdoll")
+    t.assert(vc.abs_f32(rbrk.health - 50.0.to_f32) < 0.01.to_f32, "round-trip breakable health")
+    t.assert_eq_str(raud.audio_clip, "assets/audio/ambient.ogg", "round-trip ogg audio_clip")
+    t.assert(raud.audio_loop, "round-trip audio_loop")
+  end
+
+  # Verify open_world CrashTestNpc ragdoll3d extra fields stay lossless
+  ow_path = ea.resolve_repo_rel_path("samples/open_world_sandbox/scenes/open_world.osmium.json")
+  match sd.load_scene_json(ow_path)
+  when .err(e)
+    t.fail("load open_world failed: #{e}")
+  when .ok(ow_doc)
+    npc_idx = sd.find_entity_index_by_name(ow_doc, "CrashTestNpc")
+    t.assert(npc_idx >= 0, "CrashTestNpc exists")
+    npc = ow_doc.entities[npc_idx.to_usize]
+    t.assert(npc.ragdoll_enabled, "CrashTestNpc ragdoll_enabled parsed")
+    t.assert(vc.abs_f32(npc.ragdoll_mass - 78.0.to_f32) < 0.01.to_f32, "CrashTestNpc ragdoll_mass parsed")
+    ow_json = sd.serialize_scene_json(ow_doc)
+    match json.parse(ow_json)
+    when .err(je)
+      t.fail("re-parse open_world failed: #{je}")
+    when .ok(rj)
+      ents = json.as_arr(json.obj_get(rj, "entities") ?? json.j_null())
+      if ents != nil
+        rg = json.obj_get(ents[npc_idx.to_usize], "ragdoll3d") ?? json.j_null()
+        t.assert(vc.abs_f32(sd.parse_json_f32(rg, "motor_stiffness", 0.0.to_f32) - 260.0.to_f32) < 0.01.to_f32, "ragdoll3d.motor_stiffness preserved")
+      end
+    end
+  end
+
+  # Verify audio & asset type classifier for all supported extensions
+  t.assert_eq_str(sd.classify_asset_kind("sfx/hit.wav"), "Audio", "wav classified Audio")
+  t.assert_eq_str(sd.classify_asset_kind("music/theme.flac"), "Audio", "flac classified Audio")
+  t.assert_eq_str(sd.classify_asset_kind("sfx/step.qoa"), "Audio", "qoa classified Audio")
+  t.assert_eq_str(sd.classify_asset_kind("sfx/chime.aiff"), "Audio", "aiff classified Audio")
+  t.assert_eq_str(sd.classify_asset_kind("music/loop.ogg"), "Audio", "ogg classified Audio")
+  t.assert_eq_str(sd.classify_asset_kind("music/track.mp3"), "Audio", "mp3 classified Audio")
+  t.assert_eq_str(sd.classify_asset_kind("prefabs/npc.prefab.json"), "Prefabs", "prefab.json classified Prefabs")
+  t.assert_eq_str(sd.classify_asset_kind("meshes/car.omesh"), "Meshes", "omesh classified Meshes")
+  t.assert_eq_str(sd.classify_asset_kind("meshes/prop.glb"), "Meshes", "glb classified Meshes")
+  t.assert_eq_str(sd.classify_asset_kind("scenes/lvl.osmium.json"), "Scenes", "osmium.json classified Scenes")
+  t.assert_eq_str(sd.classify_asset_kind("scripts/Player.cs"), "Scripts", "cs classified Scripts")
+  t.assert_eq_str(sd.classify_asset_kind("scripts/ai.hln"), "Scripts", "hln classified Scripts")
+end
+
+def test_headless_ui_new_controls_and_asset_browser() -> Void
+  w: I32 = 1280
+  h: I32 = 720
+  raw_opt = et_calloc((w * h).to_usize, 4)
+  t.assert(raw_opt != nil, "allocate 1280x720 offscreen canvas for new UI test")
+  if raw_opt == nil
+    return
+  end
+  defer et_free(raw_opt)
+
+  fe = font_engine_empty()
+  _ = font_engine_init(&fe)
+  defer font_engine_close(&fe)
+
+  c = canvas_init(bitcast[Ptr[U32]](raw_opt), w, h)
+  canvas_set_font(&c, &fe)
+  inp = InputState.new()
+  app = ea.EditorApp.new()
+  ow_path = ea.resolve_repo_rel_path("samples/open_world_sandbox/scenes/open_world.osmium.json")
+  t.assert(app.open_scene_file(ow_path), "open open_world for UI test")
+  app.add_preset_action("ragdoll_npc")
+  app.toggle_snap_action()
+  app.bottom_tab = 2
+
+  u = Ui.new(c, app.active_theme(), inp)
+  filt: I32 = 0
+  while filt < 6
+    app.asset_filter = filt
+    app.inspector_tab = filt % 2
+    inp.clear_frame_edges()
+    inp.mouse_x = 640
+    inp.mouse_y = 320
+    u.begin_frame(c, app.active_theme(), inp)
+    _ = ea.render_editor_frame(u, app, 0.016.to_f32)
+    u.end_frame()
+    filt += 1
+  end
+
+  t.assert(count_distinct_colors_in_rect(&u.canvas, app.last_toolbar_rect) >= 6, "upgraded toolbar rendered non-blank")
+  t.assert(count_distinct_colors_in_rect(&u.canvas, app.last_viewport_rect) >= 14, "3D viewport with snap HUD rendered non-blank")
+  t.assert(count_distinct_colors_in_rect(&u.canvas, app.last_inspector_rect) >= 8, "inspector with new sections rendered non-blank")
+  t.assert(count_distinct_colors_in_rect(&u.canvas, app.last_bottom_rect) >= 6, "asset browser with filter chips rendered non-blank")
+end

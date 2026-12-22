@@ -1,0 +1,483 @@
+import fs
+import json
+import math
+import path
+import process
+import result
+import str
+import test as t
+
+import abi_verify
+import atlas
+import builder
+import bytes_io
+import mesh_3d
+import png_wav
+import release_gate
+import scene_2d
+import scene_3d
+import validate_scene
+
+def test_json_line_col_error_diagnostics() -> Void
+  bad = "{\n  \"name\": \"Test\",\n  \"zoom\": @bad\n}\n"
+  res = bytes_io.json_parse_text_with_context(bad, "bad_scene.osmium.json")
+  match res
+  when .ok(_)
+    t.fail("expected JSON parse error for invalid token")
+  when .err(msg)
+    t.assert(str.contains(msg, "bad_scene.osmium.json"), "includes file path")
+    t.assert(str.contains(msg, "line 3, column"), "includes line and column")
+    t.assert(str.contains(msg, "^"), "includes caret pointer")
+  end
+end
+
+def test_png_and_oatlas_roundtrip() -> Void
+  tmp = "build/test_cli_tmp"
+  _ = bytes_io.mkdir_p(tmp)
+
+  w: I32 = 4
+  h: I32 = 4
+  rgba = png_wav.rgba_buf_new(w, h)
+  png_wav.put_px(rgba, w, h, 0, 0, 255, 10, 20, 255)
+  png_wav.put_px(rgba, w, h, 1, 0, 40, 220, 60, 255)
+  png_wav.put_px(rgba, w, h, 2, 1, 10, 90, 250, 200)
+
+  png_p = path.join(tmp, "roundtrip.png")
+  match png_wav.write_png_file(png_p, w, h, rgba.as_slice)
+  when .err(e) t.fail("write_png_file failed: #{e}"); return
+  else end
+
+  match png_wav.read_png_file(png_p)
+  when .err(e) t.fail("read_png_file failed: #{e}"); return
+  when .ok(dec)
+    t.assert_eq_i64(dec.width.to_i64, 4, "PNG width")
+    t.assert_eq_i64(dec.height.to_i64, 4, "PNG height")
+    t.assert_eq_i64(dec.rgba[0].to_i64, 255, "R pixel")
+    t.assert_eq_i64(dec.rgba[1].to_i64, 10, "G pixel")
+    t.assert_eq_i64(dec.rgba[2].to_i64, 20, "B pixel")
+    t.assert_eq_i64(dec.rgba[3].to_i64, 255, "A pixel")
+    t.assert_eq_i64(dec.rgba[(1 * 4 + 2) * 4 + 2].to_i64, 250, "offset pixel B")
+  end
+
+  oat_p = path.join(tmp, "roundtrip.oatlas")
+  match atlas.slice_sheet_to_oatlas(png_p, oat_p, 2, 2, "cell", 0, false)
+  when .err(e) t.fail("slice_sheet_to_oatlas failed: #{e}"); return
+  else end
+
+  match atlas.read_oatlas(oat_p)
+  when .err(e) t.fail("read_oatlas failed: #{e}"); return
+  when .ok(pa)
+    t.assert_eq_i64(pa.width.to_i64, 4, "atlas width")
+    t.assert_eq_i64(pa.height.to_i64, 4, "atlas height")
+    t.assert_eq_i64(pa.regions.len.to_i64, 4, "4 sliced regions")
+    t.assert(pa.regions[0].name == "cell_0", "first region name")
+    t.assert(pa.regions[3].name == "cell_3", "last region name")
+  end
+end
+
+def test_glb_to_omesh_import_and_error_context() -> Void
+  tmp = "build/test_cli_tmp"
+  _ = bytes_io.mkdir_p(tmp)
+
+  # Build a valid minimal GLB with triangle positions + indices, omitting NORMAL to test auto-normal generation.
+  bw = bytes_io.ByteWriter.new()
+  bw.write_f32_le(0.0.to_f32); bw.write_f32_le(0.0.to_f32); bw.write_f32_le(0.0.to_f32)
+  bw.write_f32_le(1.0.to_f32); bw.write_f32_le(0.0.to_f32); bw.write_f32_le(0.0.to_f32)
+  bw.write_f32_le(0.0.to_f32); bw.write_f32_le(1.0.to_f32); bw.write_f32_le(0.0.to_f32)
+  bw.write_u16_le(0); bw.write_u16_le(1); bw.write_u16_le(2)
+  while (bw.len() % 4) != 0 bw.write_u8(0) end
+  bin_sl = bw.as_slice()
+
+  j_str = "{\"asset\":{\"version\":\"2.0\"},\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.0,0.5,0.25,1.0],\"metallicFactor\":0.8,\"roughnessFactor\":0.2}}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":0}]}]}"
+  jb = Array[U8].new()
+  ki: Usize = 0
+  while ki < j_str.len jb.push(j_str[ki]); ki += 1 end
+  while (jb.len % 4) != 0 jb.push(32) end
+
+  glb = bytes_io.ByteWriter.new()
+  total_len = (12 + 8 + jb.len + 8 + bin_sl.len).to_u32
+  glb.write_u32_le(0x46546C67)
+  glb.write_u32_le(2)
+  glb.write_u32_le(total_len)
+  glb.write_u32_le(jb.len.to_u32)
+  glb.write_u32_le(0x4E4F534A)
+  glb.write_bytes(jb.as_slice)
+  glb.write_u32_le(bin_sl.len.to_u32)
+  glb.write_u32_le(0x004E4942)
+  glb.write_bytes(bin_sl)
+
+  glb_p = path.join(tmp, "tri.glb")
+  omesh_p = path.join(tmp, "tri.omesh")
+  _ = bytes_io.write_bytes_checked(glb_p, glb.as_slice())
+
+  match mesh_3d.convert_glb_to_omesh(glb_p, omesh_p)
+  when .err(e) t.fail("convert_glb_to_omesh failed: #{e}"); return
+  when .ok(meta)
+    t.assert_eq_i64(json.obj_get_i64(meta, "vertices") ?? 0, 3, "3 vertices imported")
+    t.assert_eq_i64(json.obj_get_i64(meta, "indices") ?? 0, 3, "3 indices imported")
+  end
+
+  match bytes_io.read_bytes_checked(omesh_p)
+  when .err(e) t.fail("read omesh failed: #{e}")
+  when .ok(ob)
+    t.assert(String.from_bytes(ob.slice(0, 4).ptr, 4) == "ORMS", "ORMS magic written")
+  end
+
+  # Verify invalid GLB produces clear contextual error
+  bad_glb = path.join(tmp, "not_glb.glb")
+  _ = bytes_io.write_text_checked(bad_glb, "definitely not a binary glTF file at all!")
+  match mesh_3d.convert_glb_to_omesh(bad_glb, omesh_p)
+  when .ok(_) t.fail("expected error for invalid GLB magic")
+  when .err(emsg) t.assert(str.contains(emsg, "invalid magic"), "helpful GLB magic error")
+  end
+end
+
+def test_scene2d_and_scene3d_json_validation() -> Void
+  bad_tm = "{\"name\":\"BadTile\",\"entities\":[{\"name\":\"Tiles\",\"tilemap\":{\"cols\":4,\"rows\":2,\"tiles\":[1,2,3]}}]}"
+  match bytes_io.json_parse_text_with_context(bad_tm, "bad.osmium.json")
+  when .err(e) t.fail(e)
+  when .ok(v)
+    match scene_2d.parse_scene2d_json(v, "bad.osmium.json")
+    when .ok(_) t.fail("expected tile count validation error")
+    when .err(emsg)
+      t.assert(str.contains(emsg, "expected 8 tile IDs"), "contextual tile count mismatch message")
+      t.assert(str.contains(emsg, "Tiles"), "names offending entity")
+    end
+  end
+
+  bad_gen = "{\"mode\":\"3d\",\"entities\":[{\"name\":\"T0\",\"terrain3d\":{\"grid_size\":16,\"heights_generator\":\"mars_craters\"}}]}"
+  match bytes_io.json_parse_text_with_context(bad_gen, "bad3d.osmium.json")
+  when .err(e) t.fail(e)
+  when .ok(v)
+    match scene_3d.parse_scene3d_json(v, "bad3d.osmium.json")
+    when .ok(_) t.fail("expected terrain generator error")
+    when .err(emsg)
+      t.assert(str.contains(emsg, "mars_craters"), "includes bad generator name")
+    end
+  end
+end
+
+def test_abi_verify_live_repo_and_drift_detection() -> Void
+  root_res = bytes_io.find_repo_root()
+  match root_res
+  when .err(e)
+    t.fail("find_repo_root failed: #{e}")
+    return
+  when .ok(repo_root)
+    match abi_verify.verify_abi_json(repo_root)
+    when .err(e)
+      t.fail("live ABI v13 parity verification failed: #{e}")
+    when .ok(rep)
+      t.assert_eq_i64(json.obj_get_i64(rep, "abi_version") ?? 0, 13, "ABI v13")
+      t.assert_eq_i64(json.obj_get_i64(rep, "vtable_bytes") ?? 0, 2320, "vtable 2320 bytes")
+      t.assert_eq_i64(json.obj_get_i64(rep, "vtable_words_64") ?? 0, 290, "290 64-bit vtable words")
+      t.assert_eq_i64(json.obj_get_i64(rep, "vtable_fields") ?? 0, 291, "291 vtable fields")
+      t.assert_eq_i64(json.obj_get_i64(rep, "vtable_fn_slots") ?? 0, 289, "289 function slots")
+      t.assert((json.obj_get_i64(rep, "shared_structs") ?? 0) >= 86, "at least 86 shared structs verified")
+    end
+  end
+
+  # Synthetic minimal ABI pair to test engine <-> pure-H SDK drift detection
+  h_good = "@[repr(C)]\nstruct OsmiumVec2\n  x: F32\n  y: F32\nend\nstatic_assert(sizeof[OsmiumVec2]() == 8, \"8B\")\n\n" + \
+    "@[repr(C)]\nstruct OsmiumEngineApi\n  abi_version: U32\n  struct_size: U32\n  spawn_entity: (@[nogc] Fn(Ptr[Void]?, Ptr[U8]?) -> U64)?\n  destroy_entity: (@[nogc] Fn(Ptr[Void]?, U64) -> Void)?\nend\nstatic_assert(sizeof[OsmiumEngineApi]() == 24, \"24B\")\n"
+  sdk_good = h_good
+
+  match abi_verify.verify_abi_sources(h_good, sdk_good)
+  when .err(e) t.fail("expected synthetic matching ABI to pass: #{e}")
+  else end
+
+  # 1. Vtable slot rename drift
+  sdk_bad_slot = str.replace_all(sdk_good, "spawn_entity:", "spawn_other_entity:")
+  match abi_verify.verify_abi_sources(h_good, sdk_bad_slot)
+  when .ok(_) t.fail("expected ABI vtable slot name mismatch error")
+  when .err(msg)
+    t.assert(str.contains(msg, "slot 2"), "reports offending vtable slot index")
+    t.assert(str.contains(msg, "+8"), "reports exact byte offset +8")
+    t.assert(str.contains(msg, "spawn_entity"), "reports engine field name")
+    t.assert(str.contains(msg, "spawn_other_entity"), "reports SDK field name")
+  end
+
+  # 2. Vtable field count drift
+  sdk_extra_slot = str.replace_all(sdk_good, "destroy_entity: (@[nogc] Fn(Ptr[Void]?, U64) -> Void)?\nend\nstatic_assert(sizeof[OsmiumEngineApi]() == 24", "destroy_entity: (@[nogc] Fn(Ptr[Void]?, U64) -> Void)?\n  extra_slot: (@[nogc] Fn(Ptr[Void]?) -> Void)?\nend\nstatic_assert(sizeof[OsmiumEngineApi]() == 32")
+  match abi_verify.verify_abi_sources(h_good, sdk_extra_slot)
+  when .ok(_) t.fail("expected ABI vtable count mismatch error")
+  when .err(msg)
+    t.assert(str.contains(msg, "count mismatch"), "reports vtable field count mismatch")
+    t.assert(str.contains(msg, "extra_slot"), "names extra trailing SDK field")
+  end
+
+  # 3. Shared struct size / field mismatch
+  sdk_bad_struct = str.replace_all(sdk_good, "y: F32\nend\nstatic_assert(sizeof[OsmiumVec2]() == 8", "y: F64\nend\nstatic_assert(sizeof[OsmiumVec2]() == 16")
+  match abi_verify.verify_abi_sources(h_good, sdk_bad_struct)
+  when .ok(_) t.fail("expected shared struct byte size mismatch error")
+  when .err(msg)
+    t.assert(str.contains(msg, "OsmiumVec2"), "names mismatched struct")
+  end
+end
+
+def test_release_gate_clean_and_leak_detection() -> Void
+  tmp = path.join(fs.temp_dir(), "osmium_cli_gate_test_#{process.pid()}")
+  _ = fs.remove_all(tmp)
+  _ = bytes_io.mkdir_p(tmp)
+
+  clean_dir = path.join(tmp, "clean_pkg")
+  _ = bytes_io.mkdir_p(clean_dir)
+  _ = bytes_io.write_text_checked(path.join(clean_dir, "osmium.manifest.json"), "{\"scene\":\"scenes/arena.oscene\",\"backend\":\"vulkan\"}\n")
+
+  match release_gate.verify_release_artifact(clean_dir)
+  when .err(e)
+    _ = fs.remove_all(tmp)
+    t.fail("expected clean package directory to pass verify_release_artifact: #{e}")
+    return
+  else end
+
+  # Built-in pure-H scanner must permit standard GitHub Actions runner directories
+  ci_file = path.join(tmp, "ci_paths.txt")
+  ci_runner_u = release_gate.join_parts(["/ho", "me/", "runner/work/Osmium/app"])
+  ci_runner_w = release_gate.join_parts(["C:\\", "Us", "ers\\", "runneradmin\\work\\app"])
+  _ = bytes_io.write_text_checked(ci_file, "#{ci_runner_u}\n#{ci_runner_w}\n")
+  match release_gate.scan_artifact_pure_h(ci_file)
+  when .err(e)
+    _ = fs.remove_all(tmp)
+    t.fail("expected pure-H scanner to permit standard CI runner paths: #{e}")
+    return
+  else end
+
+  # 1. API token detection
+  tok_file = path.join(tmp, "leaked_tok.txt")
+  fake_tok = release_gate.join_parts(["gh", "p_"]) + "0123456789abcdef0123456789"
+  _ = bytes_io.write_text_checked(tok_file, "header\nauth=" + fake_tok + "\n")
+  match release_gate.scan_artifact_pure_h(tok_file)
+  when .ok(_)
+    _ = fs.remove_all(tmp)
+    t.fail("expected leaked GitHub token to be rejected")
+    return
+  when .err(msg)
+    t.assert(str.contains(msg, "SECRET"), "flags SECRET category for leaked token")
+  end
+
+  # 2. UTF-16LE local Windows user path embedded in binary payload
+  pe_file = path.join(tmp, "mock_win.dll")
+  bw = bytes_io.ByteWriter.new()
+  bw.write_u8(0x4D); bw.write_u8(0x5A); bw.write_zeros(16)
+  win_leak = release_gate.join_parts(["C:\\", "Us", "ers\\", "localdev\\source\\game.pdb"])
+  wi: Usize = 0
+  while wi < win_leak.len
+    bw.write_u8(win_leak[wi])
+    bw.write_u8(0)
+    wi += 1
+  end
+  bw.write_zeros(8)
+  _ = bytes_io.write_bytes_checked(pe_file, bw.as_slice())
+  match release_gate.scan_artifact_pure_h(pe_file)
+  when .ok(_)
+    _ = fs.remove_all(tmp)
+    t.fail("expected UTF-16LE Windows developer path to be rejected")
+    return
+  when .err(msg)
+    t.assert(str.contains(msg, "LOCAL_PATH"), "flags LOCAL_PATH for UTF-16LE Windows path")
+    t.assert(str.contains(msg, "utf16le"), "identifies utf16le encoding")
+  end
+
+  # 3. Proprietary third-party SDK marker inside a .tar.gz archive
+  bad_stage = path.join(tmp, "bad_stage")
+  _ = bytes_io.mkdir_p(bad_stage)
+  sdk_marker = release_gate.join_parts(["ls", "team", "client"]) + ".so"
+  _ = bytes_io.write_text_checked(path.join(bad_stage, "notes.txt"), "bundled " + sdk_marker + "\n")
+  bad_tgz = path.join(tmp, "bad_pkg.tar.gz")
+  _ = process.capture("tar", ["-czf", bad_tgz, "-C", tmp, "bad_stage"])
+  match release_gate.scan_artifact_pure_h(bad_tgz)
+  when .ok(_)
+    _ = fs.remove_all(tmp)
+    t.fail("expected .tar.gz archive with proprietary SDK marker to fail")
+    return
+  when .err(msg)
+    t.assert(str.contains(msg, "PROPRIETARY_SDK"), "flags PROPRIETARY_SDK inside extracted .tar.gz")
+  end
+
+  _ = fs.remove_all(tmp)
+end
+
+def test_build_script_and_sample_native_script_packaging() -> Void
+  root_res = bytes_io.find_repo_root()
+  repo_root = ""
+  match root_res
+  when .err(e)
+    t.fail("find_repo_root failed: #{e}")
+    return
+  when .ok(r) repo_root = r
+  end
+
+  tmp = path.join(fs.temp_dir(), "osmium_cli_script_test_#{process.pid()}")
+  _ = fs.remove_all(tmp)
+  sample_dir = path.join(tmp, "sample_game")
+  scripts_dir = path.join(sample_dir, "scripts")
+  out_dir = path.join(tmp, "out_pkg")
+  _ = bytes_io.mkdir_p(scripts_dir)
+  _ = bytes_io.mkdir_p(out_dir)
+
+  script_src = "@[export(\"osmium_script_init\")]\n@[nogc]\ndef game_init(eng: Ptr[Void]?, api: Ptr[Void]?) -> I32\n  _ = eng\n  _ = api\n  1\nend\n\n@[export(\"osmium_script_update\")]\n@[nogc]\ndef game_update(eng: Ptr[Void]?, api: Ptr[Void]?, dt: F32) -> Void\n  _ = eng\n  _ = api\n  _ = dt\nend\n"
+  main_script_p = path.join(scripts_dir, "main.hln")
+  _ = bytes_io.write_text_checked(main_script_p, script_src)
+
+  direct_out = path.join(tmp, "custom_gameplay" + builder.shared_lib_ext())
+  match builder.cmd_build_script(repo_root, main_script_p, direct_out)
+  when .err(e)
+    _ = fs.remove_all(tmp)
+    t.fail("cmd_build_script failed: #{e}")
+    return
+  when .ok(built_p)
+    t.assert(fs.is_file(built_p), "compiled shared library exists")
+    match bytes_io.read_bytes_checked(built_p)
+    when .err(e) t.fail("read compiled script lib failed: #{e}")
+    when .ok(raw) t.assert(raw.len > 64, "compiled shared library is non-empty")
+    end
+  end
+
+  match builder.resolve_sample_native_script(repo_root, sample_dir, out_dir)
+  when .err(e)
+    _ = fs.remove_all(tmp)
+    t.fail("resolve_sample_native_script failed: #{e}")
+    return
+  when .ok(ns_name)
+    t.assert(ns_name != "", "produced native_script filename")
+    t.assert(str.contains(ns_name, "main_script"), "named after main_script")
+    t.assert(fs.is_file(path.join(out_dir, ns_name)), "packaged native script exists in out_dir")
+  end
+
+  _ = fs.remove_all(tmp)
+end
+
+def test_validate_scene_hierarchy_duplicates_and_assets() -> Void
+  tmp = path.join(fs.temp_dir(), "osmium_cli_validate_test_#{process.pid()}")
+  _ = fs.remove_all(tmp)
+  scenes_dir = path.join(tmp, "scenes")
+  assets_dir = path.join(tmp, "assets")
+  _ = bytes_io.mkdir_p(scenes_dir)
+  _ = bytes_io.mkdir_p(assets_dir)
+
+  # Create one real asset file so valid reference checks pass.
+  _ = bytes_io.write_text_checked(path.join(assets_dir, "hero.omesh"), "ORMS")
+
+  # 1. Valid 3D scene with existing asset and valid parent/constraint links
+  good3d = path.join(scenes_dir, "good3d.osmium.json")
+  _ = bytes_io.write_text_checked(good3d, "{\"mode\":\"3d\",\"entities\":[{\"name\":\"Root\"},{\"name\":\"Child\",\"parent\":\"Root\",\"mesh3d\":{\"mesh\":\"assets/hero.omesh\"}}],\"constraints\":[{\"entity_a\":\"Root\",\"entity_b\":\"Child\"}]}\n")
+  rep_ok = validate_scene.validate_single_scene(good3d)
+  t.assert_eq_i64(rep_ok.errors.len.to_i64, 0, "valid 3D scene has 0 errors")
+  t.assert_eq_i64(rep_ok.warnings.len.to_i64, 0, "valid 3D scene has 0 warnings")
+  t.assert_eq_i64(rep_ok.asset_refs_checked.to_i64, 1, "checked 1 asset reference")
+
+  # 2. Broken 3D scene: duplicate name, parent cycle, missing constraint entity, missing asset
+  bad3d = path.join(scenes_dir, "bad3d.osmium.json")
+  _ = bytes_io.write_text_checked(bad3d, "{\"mode\":\"3d\",\"entities\":[{\"name\":\"A\",\"parent\":\"B\",\"mesh3d\":{\"mesh\":\"assets/missing.omesh\"}},{\"name\":\"B\",\"parent\":\"A\"},{\"name\":\"A\"}],\"constraints\":[{\"entity_a\":\"A\",\"entity_b\":\"Ghost\"}]}\n")
+  rep_bad = validate_scene.validate_single_scene(bad3d)
+  t.assert(rep_bad.errors.len >= 3, "reports duplicate, cycle, and missing constraint endpoint")
+  t.assert_eq_i64(rep_bad.warnings.len.to_i64, 1, "reports missing mesh asset warning")
+
+  # 3. 2D scene with missing camera_follow target and missing atlas
+  warn2d = path.join(scenes_dir, "warn2d.osmium.json")
+  _ = bytes_io.write_text_checked(warn2d, "{\"name\":\"Arena\",\"camera_follow\":{\"target\":\"Player\"},\"atlases\":[\"assets/missing.oatlas\"],\"entities\":[{\"name\":\"Wall\"}]}\n")
+  rep_w = validate_scene.validate_single_scene(warn2d)
+  t.assert_eq_i64(rep_w.errors.len.to_i64, 0, "warnings-only 2D scene has 0 errors")
+  t.assert_eq_i64(rep_w.warnings.len.to_i64, 2, "missing camera_follow target + missing atlas warned")
+
+  match validate_scene.validate_scene_cmd(warn2d, false, false)
+  when .err(e) t.fail("non-strict validate_scene_cmd should allow warnings: #{e}")
+  else end
+
+  match validate_scene.validate_scene_cmd(warn2d, true, false)
+  when .ok(_) t.fail("strict validate_scene_cmd must reject warnings")
+  when .err(msg) t.assert(str.contains(msg, "warning"), "strict failure mentions warnings")
+  end
+
+  # 4. Non-existent target returns error
+  match validate_scene.validate_scene_cmd(path.join(tmp, "nope.osmium.json"), false, false)
+  when .ok(_) t.fail("expected missing target error")
+  else end
+
+  _ = fs.remove_all(tmp)
+end
+
+def test_scene3d_extended_features_and_oext_roundtrip() -> Void
+  tmp = path.join(fs.temp_dir(), "osmium_cli_oext_test_#{process.pid()}")
+  _ = fs.remove_all(tmp)
+  scenes_dir = path.join(tmp, "scenes")
+  assets_dir = path.join(tmp, "assets")
+  _ = bytes_io.mkdir_p(scenes_dir)
+  _ = bytes_io.mkdir_p(assets_dir)
+
+  # Write distinct 2x2 PNGs for ao_map (R=180), roughness_map (G=100), metallic_map (B=50)
+  ao_rgba = png_wav.rgba_buf_new(2, 2)
+  r_rgba = png_wav.rgba_buf_new(2, 2)
+  m_rgba = png_wav.rgba_buf_new(2, 2)
+  dum_rgba = png_wav.rgba_buf_new(2, 2)
+  y: I32 = 0
+  while y < 2
+    x: I32 = 0
+    while x < 2
+      png_wav.put_px(ao_rgba, 2, 2, x, y, 180, 180, 180, 255)
+      png_wav.put_px(r_rgba, 2, 2, x, y, 100, 100, 100, 255)
+      png_wav.put_px(m_rgba, 2, 2, x, y, 50, 50, 50, 255)
+      png_wav.put_px(dum_rgba, 2, 2, x, y, 220, 210, 200, 255)
+      x += 1
+    end
+    y += 1
+  end
+  _ = png_wav.write_png_file(path.join(assets_dir, "ao.png"), 2, 2, ao_rgba.as_slice)
+  _ = png_wav.write_png_file(path.join(assets_dir, "rough.png"), 2, 2, r_rgba.as_slice)
+  _ = png_wav.write_png_file(path.join(assets_dir, "metal.png"), 2, 2, m_rgba.as_slice)
+  _ = png_wav.write_png_file(path.join(assets_dir, "sky.png"), 2, 2, dum_rgba.as_slice)
+  _ = png_wav.write_png_file(path.join(assets_dir, "decal.png"), 2, 2, dum_rgba.as_slice)
+  _ = png_wav.write_png_file(path.join(assets_dir, "alb.png"), 2, 2, dum_rgba.as_slice)
+  _ = bytes_io.write_text_checked(path.join(assets_dir, "hi.omesh"), "ORMS")
+  _ = bytes_io.write_text_checked(path.join(assets_dir, "lo.omesh"), "ORMS")
+
+  sc_p = path.join(scenes_dir, "oext.osmium.json")
+  sc_json = "{\n  \"mode\": \"3d\",\n  \"name\": \"OextTest\",\n  \"camera3d\": {\n    \"fog_start\": 4.0,\n    \"fog_density\": 0.012,\n    \"skybox\": {\"texture\": \"assets/sky.png\", \"exposure\": 1.35, \"rotation_deg\": 30.0}\n  },\n  \"sun\": {\"cascade_count\": 4, \"shadows_enabled\": true},\n  \"atmosphere3d\": {\"ssao_radius\": 1.6, \"ssao_strength\": 0.8, \"cloud_coverage\": 0.7, \"clouds_enabled\": true},\n  \"environment3d\": {\"enabled\": true, \"weather_kind\": \"rain\", \"weather_intensity\": 0.5},\n  \"entities\": [\n    {\n      \"name\": \"Floor\",\n      \"mesh3d\": {\n        \"mesh\": \"assets/hi.omesh\", \"lod1_mesh\": \"assets/lo.omesh\", \"lod1_distance\": 25.0, \"max_draw_distance\": 180.0,\n        \"uv_mode\": \"triplanar\", \"albedo\": \"assets/alb.png\",\n        \"ao_map\": \"assets/ao.png\", \"roughness_map\": \"assets/rough.png\", \"metallic_map\": \"assets/metal.png\"\n      }\n    },\n    {\n      \"name\": \"CanalWater\",\n      \"water3d\": {\"surface_y\": -1.0, \"half_extents\": [20.0, 2.0, 20.0], \"color\": [62, 82, 54, 210], \"murkiness\": 0.85, \"foam_intensity\": 0.3, \"wave_scale\": 0.5}\n    },\n    {\n      \"name\": \"StencilSign\",\n      \"transform3d\": {\"pos\": [0.0, 1.0, 0.0]},\n      \"decal3d\": {\"texture\": \"assets/decal.png\", \"blend_mode\": \"emissive\", \"half_extents\": [1.0, 0.25, 1.0]}\n    }\n  ],\n  \"instancers\": [\n    {\n      \"primitive\": \"box\", \"lod1_primitive\": \"sphere\", \"albedo\": \"assets/alb.png\",\n      \"lod1_distance\": 15.0, \"max_draw_distance\": 120.0,\n      \"instances\": [{\"pos\": [1.0, 0.0, 2.0]}, {\"pos\": [3.0, 0.0, 4.0]}],\n      \"scatter\": {\"count\": 4, \"seed\": 99, \"min\": [-5.0, 0.0, -5.0], \"max\": [5.0, 0.0, 5.0], \"y\": 0.0}\n    }\n  ]\n}\n"
+  _ = bytes_io.write_text_checked(sc_p, sc_json)
+
+  rep = validate_scene.validate_single_scene(sc_p)
+  t.assert_eq_i64(rep.errors.len.to_i64, 0, "extended OEXT 3D scene has 0 validation errors")
+  t.assert_eq_i64(rep.warnings.len.to_i64, 0, "extended OEXT 3D scene has 0 warnings")
+
+  root = json.j_null()
+  match bytes_io.json_parse_file(sc_p)
+  when .err(e) t.fail("parse json failed: #{e}"); _ = fs.remove_all(tmp); return
+  when .ok(v) root = v
+  end
+
+  sc_res = scene_3d.parse_scene3d_json(root, sc_p)
+  match sc_res
+  when .err(e) t.fail("parse_scene3d_json failed: #{e}"); _ = fs.remove_all(tmp); return
+  when .ok(sc3)
+    t.assert_eq_i64(sc3.sun_cascades.to_i64, 4, "cascade_count clamped up to 4")
+    t.assert(sc3.cam_fog_start == 4.0.to_f32, "fog_start allows values < 20")
+    t.assert(sc3.has_skybox and sc3.skybox_tex == "assets/sky.png", "skybox parsed")
+    t.assert(sc3.has_atmos and sc3.atmo_clouds_enabled, "atmosphere3d parsed")
+    t.assert(sc3.has_env and sc3.env_weather_kind == 2, "environment3d weather_kind parsed")
+    t.assert_eq_i64(sc3.entities[0].mat.uv_mode.to_i64, 3, "triplanar uv_mode == 3")
+    t.assert(sc3.entities[1].has_wt_style and sc3.entities[1].wt_murkiness > 0.8.to_f32, "water3d custom style parsed")
+    t.assert_eq_i64(sc3.decals.len.to_i64, 1, "entity decal3d parsed")
+    t.assert_eq_i64(sc3.decals[0].kind.to_i64, 5, "textured decal auto kind == 5")
+    t.assert_eq_i64(sc3.decals[0].blend_mode.to_i64, 3, "emissive decal blend_mode == 3")
+    t.assert_eq_i64(sc3.instancers.len.to_i64, 1, "instancer group parsed")
+    t.assert_eq_i64(sc3.instancers[0].instances.len.to_i64, 6, "2 explicit + 4 scattered instances == 6")
+
+    bin = scene_3d.scene3d_to_oscene(sc3)
+    found_oext = false
+    bi: Usize = 0
+    while bi + 4 <= bin.len
+      if bin[bi] == 79 and bin[bi + 1] == 69 and bin[bi + 2] == 88 and bin[bi + 3] == 84
+        found_oext = true
+        break
+      end
+      bi += 1
+    end
+    t.assert(found_oext, "serialized .oscene contains OEXT extended trailer")
+  end
+
+  _ = fs.remove_all(tmp)
+end
+
+
+

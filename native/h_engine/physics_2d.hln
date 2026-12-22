@@ -1,0 +1,816 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - 2D AABB rigid-body integration, one-way platform & impulse solver,
+# raycast, and box overlap queries in @[nogc] H (replaces native/cpp_engine/physics_2d.cpp).
+
+import "math_3d"
+
+extern "C" def osm_p2d_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_p2d_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_p2d_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8] = "memset"
+
+@[repr(C)]
+struct OsmiumVec2
+  x: F32
+  y: F32
+end
+
+@[repr(C)]
+struct OsmiumPhysBody2D
+  id: U64
+  pos_x: F32
+  pos_y: F32
+  scale_x: F32
+  scale_y: F32
+  vel_x: F32
+  vel_y: F32
+  hx: F32
+  hy: F32
+  restitution: F32
+  gravity_scale: F32
+  layer: U32
+  mask: U32
+  is_static: U8
+  is_trigger: U8
+  is_one_way: U8
+  pad0: U8
+  pad1: U32
+end
+
+@[repr(C)]
+struct OsmiumContact2D
+  entity_a: U64
+  entity_b: U64
+  nx: F32
+  ny: F32
+  depth: F32
+  is_trigger: U8
+  pad: StaticArray[U8, 3]
+end
+
+# Matches 40-byte OsmiumRaycastHit2D in include/osmium/osmium_2d.h
+@[repr(C)]
+struct OsmiumRaycastHit2D
+  entity: U64
+  point: OsmiumVec2
+  normal: OsmiumVec2
+  distance: F32
+  fraction: F32
+  hit: U8
+  is_trigger: U8
+  reserved: StaticArray[U8, 6]
+end
+
+@[nogc]
+def osm_p2d_push_contact(
+  out_contacts: Ptr[OsmiumContact2D]?,
+  max_contacts: U32,
+  written: Ptr[U32],
+  a: U64,
+  b: U64,
+  nx: F32,
+  ny: F32,
+  depth: F32,
+  is_trigger: U8
+) -> Void
+  if out_contacts == nil or written.* >= max_contacts
+    return
+  end
+  oc: Ptr[OsmiumContact2D] = out_contacts
+  c = OsmiumContact2D.zero()
+  c.entity_a = a
+  c.entity_b = b
+  c.nx = nx
+  c.ny = ny
+  c.depth = depth
+  c.is_trigger = is_trigger
+  oc[written.*.to_usize] = c
+  written.* = written.* + 1
+end
+
+@[nogc]
+@[export("osmium_h_phys2d_step")]
+def osmium_h_phys2d_step(
+  bodies: Ptr[OsmiumPhysBody2D]?,
+  count: U32,
+  dt_sec: F32,
+  gravity_y: F32,
+  out_contacts: Ptr[OsmiumContact2D]?,
+  max_contacts: U32
+) -> U32
+  if bodies == nil or count == 0 or dt_sec <= 0.0.to_f32
+    return 0
+  end
+  bs: Ptr[OsmiumPhysBody2D] = bodies
+  prev_raw_opt = osm_p2d_malloc(count.to_usize * 4)
+  if prev_raw_opt == nil
+    return 0
+  end
+  prev_y = bitcast[Ptr[F32]](prev_raw_opt)
+
+  # Record previous Y and integrate dynamic bodies
+  i: U32 = 0
+  while i < count
+    iu = i.to_usize
+    prev_y[iu] = bs[iu].pos_y
+    if bs[iu].is_static == 0
+      bs[iu].vel_y = bs[iu].vel_y + gravity_y * bs[iu].gravity_scale * dt_sec
+      bs[iu].pos_x = bs[iu].pos_x + bs[iu].vel_x * dt_sec
+      bs[iu].pos_y = bs[iu].pos_y + bs[iu].vel_y * dt_sec
+    end
+    i += 1
+  end
+
+  written: U32 = 0
+  i = 0
+  while i < count
+    iu = i.to_usize
+    if bs[iu].is_static != 0
+      i += 1
+      next
+    end
+    hx_a = bs[iu].hx * osm_fabsf(bs[iu].scale_x)
+    hy_a = bs[iu].hy * osm_fabsf(bs[iu].scale_y)
+
+    j: U32 = 0
+    while j < count
+      if i == j
+        j += 1
+        next
+      end
+      ju = j.to_usize
+      if bs[ju].is_static == 0 and j < i
+        j += 1
+        next
+      end
+      if (bs[iu].layer & bs[ju].mask) == 0 or (bs[ju].layer & bs[iu].mask) == 0
+        j += 1
+        next
+      end
+
+      hx_b = bs[ju].hx * osm_fabsf(bs[ju].scale_x)
+      hy_b = bs[ju].hy * osm_fabsf(bs[ju].scale_y)
+      dx = bs[iu].pos_x - bs[ju].pos_x
+      dy = bs[iu].pos_y - bs[ju].pos_y
+      ox = (hx_a + hx_b) - osm_fabsf(dx)
+      oy = (hy_a + hy_b) - osm_fabsf(dy)
+      if ox <= 0.0.to_f32 or oy <= 0.0.to_f32
+        j += 1
+        next
+      end
+
+      is_trig: U8 = 0
+      if bs[iu].is_trigger != 0 or bs[ju].is_trigger != 0
+        is_trig = 1
+      end
+      other_ow = bs[ju].is_one_way != 0 and bs[iu].is_one_way == 0
+      dyn_ow = bs[iu].is_one_way != 0 and bs[ju].is_one_way == 0
+
+      if other_ow
+        prev_bottom = prev_y[iu] - hy_a
+        plat_top = bs[ju].pos_y + hy_b
+        if bs[iu].vel_y > 0.0.to_f32 or prev_bottom < plat_top - 0.08.to_f32
+          j += 1
+          next
+        end
+        if is_trig == 0
+          e = osm_f32_clamp(osm_f32_max(bs[iu].restitution, bs[ju].restitution), 0.0.to_f32, 1.0.to_f32)
+          bs[iu].pos_y = plat_top + hy_a
+          if bs[iu].vel_y < 0.0.to_f32
+            bs[iu].vel_y = -bs[iu].vel_y * e
+          end
+        end
+        osm_p2d_push_contact(out_contacts, max_contacts, &written, bs[iu].id, bs[ju].id, 0.0.to_f32, 1.0.to_f32, oy, is_trig)
+        j += 1
+        next
+      end
+
+      if dyn_ow and bs[ju].is_static == 0
+        prev_bottom = prev_y[ju] - hy_b
+        plat_top = bs[iu].pos_y + hy_a
+        if bs[ju].vel_y > 0.0.to_f32 or prev_bottom < plat_top - 0.08.to_f32
+          j += 1
+          next
+        end
+        if is_trig == 0
+          e = osm_f32_clamp(osm_f32_max(bs[iu].restitution, bs[ju].restitution), 0.0.to_f32, 1.0.to_f32)
+          bs[ju].pos_y = plat_top + hy_b
+          if bs[ju].vel_y < 0.0.to_f32
+            bs[ju].vel_y = -bs[ju].vel_y * e
+          end
+        end
+        osm_p2d_push_contact(out_contacts, max_contacts, &written, bs[iu].id, bs[ju].id, 0.0.to_f32, -1.0.to_f32, oy, is_trig)
+        j += 1
+        next
+      end
+
+      nx: F32 = 0.0.to_f32
+      ny: F32 = 0.0.to_f32
+      depth: F32 = 0.0.to_f32
+      if ox < oy
+        sign: F32 = 1.0.to_f32
+        if dx < 0.0.to_f32
+          sign = -1.0.to_f32
+        end
+        nx = sign
+        depth = ox
+        if is_trig == 0
+          e = osm_f32_clamp(osm_f32_max(bs[iu].restitution, bs[ju].restitution), 0.0.to_f32, 1.0.to_f32)
+          if bs[ju].is_static != 0
+            bs[iu].pos_x = bs[iu].pos_x + sign * ox
+            if (sign > 0.0.to_f32 and bs[iu].vel_x < 0.0.to_f32) or (sign < 0.0.to_f32 and bs[iu].vel_x > 0.0.to_f32)
+              bs[iu].vel_x = -bs[iu].vel_x * e
+            end
+          else
+            half = 0.5.to_f32 * ox
+            bs[iu].pos_x = bs[iu].pos_x + sign * half
+            bs[ju].pos_x = bs[ju].pos_x - sign * half
+            rel_vx = bs[iu].vel_x - bs[ju].vel_x
+            if rel_vx * sign < 0.0.to_f32
+              imp = -(1.0.to_f32 + e) * rel_vx * 0.5.to_f32
+              bs[iu].vel_x = bs[iu].vel_x + imp
+              bs[ju].vel_x = bs[ju].vel_x - imp
+            end
+          end
+        end
+      else
+        sign: F32 = 1.0.to_f32
+        if dy < 0.0.to_f32
+          sign = -1.0.to_f32
+        end
+        ny = sign
+        depth = oy
+        if is_trig == 0
+          e = osm_f32_clamp(osm_f32_max(bs[iu].restitution, bs[ju].restitution), 0.0.to_f32, 1.0.to_f32)
+          if bs[ju].is_static != 0
+            bs[iu].pos_y = bs[iu].pos_y + sign * oy
+            if (sign > 0.0.to_f32 and bs[iu].vel_y < 0.0.to_f32) or (sign < 0.0.to_f32 and bs[iu].vel_y > 0.0.to_f32)
+              bs[iu].vel_y = -bs[iu].vel_y * e
+            end
+          else
+            half = 0.5.to_f32 * oy
+            bs[iu].pos_y = bs[iu].pos_y + sign * half
+            bs[ju].pos_y = bs[ju].pos_y - sign * half
+            rel_vy = bs[iu].vel_y - bs[ju].vel_y
+            if rel_vy * sign < 0.0.to_f32
+              imp = -(1.0.to_f32 + e) * rel_vy * 0.5.to_f32
+              bs[iu].vel_y = bs[iu].vel_y + imp
+              bs[ju].vel_y = bs[ju].vel_y - imp
+            end
+          end
+        end
+      end
+
+      osm_p2d_push_contact(out_contacts, max_contacts, &written, bs[iu].id, bs[ju].id, nx, ny, depth, is_trig)
+      j += 1
+    end
+    i += 1
+  end
+
+  osm_p2d_free(prev_raw_opt)
+  written
+end
+
+@[nogc]
+@[export("osmium_h_phys2d_raycast")]
+def osmium_h_phys2d_raycast(
+  bodies: Ptr[OsmiumPhysBody2D]?,
+  count: U32,
+  ox: F32,
+  oy: F32,
+  dx: F32,
+  dy: F32,
+  max_distance: F32,
+  layer_mask: U32,
+  out_hit: Ptr[OsmiumRaycastHit2D]?
+) -> I32
+  if out_hit == nil
+    return 0
+  end
+  oh: Ptr[OsmiumRaycastHit2D] = out_hit
+  _ = osm_p2d_memset(bitcast[Ptr[U8]](oh), 0, sizeof[OsmiumRaycastHit2D]())
+  if bodies == nil or count == 0 or max_distance <= 0.0.to_f32
+    return 0
+  end
+  len_sq = dx * dx + dy * dy
+  if len_sq < 0.000000000001.to_f32
+    return 0
+  end
+  inv_len = 1.0.to_f32 / osm_sqrtf(len_sq)
+  ndx = dx * inv_len
+  ndy = dy * inv_len
+  bs: Ptr[OsmiumPhysBody2D] = bodies
+  neg_inf = bitcast[F32](0xFF800000.to_u32)
+  pos_inf = bitcast[F32](0x7F800000.to_u32)
+
+  best_t = max_distance
+  found: I32 = 0
+  i: U32 = 0
+  while i < count
+    iu = i.to_usize
+    if (bs[iu].layer & layer_mask) == 0
+      i += 1
+      next
+    end
+    hx = bs[iu].hx * osm_fabsf(bs[iu].scale_x)
+    hy = bs[iu].hy * osm_fabsf(bs[iu].scale_y)
+    min_x = bs[iu].pos_x - hx
+    max_x = bs[iu].pos_x + hx
+    min_y = bs[iu].pos_y - hy
+    max_y = bs[iu].pos_y + hy
+
+    tx_min = neg_inf
+    tx_max = pos_inf
+    nx_hit: F32 = 0.0.to_f32
+    if osm_fabsf(ndx) < 0.0000001.to_f32
+      if ox < min_x or ox > max_x
+        i += 1
+        next
+      end
+    else
+      t1 = (min_x - ox) / ndx
+      t2 = (max_x - ox) / ndx
+      if t1 <= t2
+        tx_min = t1; tx_max = t2; nx_hit = -1.0.to_f32
+      else
+        tx_min = t2; tx_max = t1; nx_hit = 1.0.to_f32
+      end
+    end
+
+    ty_min = neg_inf
+    ty_max = pos_inf
+    ny_hit: F32 = 0.0.to_f32
+    if osm_fabsf(ndy) < 0.0000001.to_f32
+      if oy < min_y or oy > max_y
+        i += 1
+        next
+      end
+    else
+      t1 = (min_y - oy) / ndy
+      t2 = (max_y - oy) / ndy
+      if t1 <= t2
+        ty_min = t1; ty_max = t2; ny_hit = -1.0.to_f32
+      else
+        ty_min = t2; ty_max = t1; ny_hit = 1.0.to_f32
+      end
+    end
+
+    t_enter = osm_f32_max(tx_min, ty_min)
+    t_exit = osm_f32_min(tx_max, ty_max)
+    if t_exit < 0.0.to_f32 or t_enter > t_exit
+      i += 1
+      next
+    end
+    t_hit: F32 = 0.0.to_f32
+    if t_enter >= 0.0.to_f32
+      t_hit = t_enter
+    end
+    if t_hit > best_t
+      i += 1
+      next
+    end
+
+    best_t = t_hit
+    found = 1
+    oh.entity = bs[iu].id
+    oh.point = OsmiumVec2 { x: ox + ndx * t_hit, y: oy + ndy * t_hit }
+    if t_enter < 0.0.to_f32
+      oh.normal = OsmiumVec2 { x: -ndx, y: -ndy }
+    elsif tx_min > ty_min
+      oh.normal = OsmiumVec2 { x: nx_hit, y: 0.0.to_f32 }
+    else
+      oh.normal = OsmiumVec2 { x: 0.0.to_f32, y: ny_hit }
+    end
+    oh.distance = t_hit
+    oh.fraction = t_hit / max_distance
+    oh.hit = 1
+    oh.is_trigger = bs[iu].is_trigger
+    i += 1
+  end
+  found
+end
+
+@[nogc]
+@[export("osmium_h_phys2d_overlap_box")]
+def osmium_h_phys2d_overlap_box(
+  bodies: Ptr[OsmiumPhysBody2D]?,
+  count: U32,
+  cx: F32,
+  cy: F32,
+  qhx_in: F32,
+  qhy_in: F32,
+  layer_mask: U32,
+  out_entities: Ptr[U64]?,
+  max_entities: U32
+) -> U32
+  if bodies == nil or count == 0
+    return 0
+  end
+  bs: Ptr[OsmiumPhysBody2D] = bodies
+  qhx = osm_fabsf(qhx_in)
+  qhy = osm_fabsf(qhy_in)
+  total: U32 = 0
+  written: U32 = 0
+  i: U32 = 0
+  while i < count
+    iu = i.to_usize
+    if (bs[iu].layer & layer_mask) != 0
+      hx = bs[iu].hx * osm_fabsf(bs[iu].scale_x)
+      hy = bs[iu].hy * osm_fabsf(bs[iu].scale_y)
+      dx = osm_fabsf(cx - bs[iu].pos_x)
+      dy = osm_fabsf(cy - bs[iu].pos_y)
+      if dx < hx + qhx and dy < hy + qhy
+        if out_entities != nil and written < max_entities
+          oe: Ptr[U64] = out_entities
+          oe[written.to_usize] = bs[iu].id
+          written += 1
+        end
+        total += 1
+      end
+    end
+    i += 1
+  end
+  if out_entities != nil and max_entities > 0
+    return written
+  end
+  total
+end
+
+# ── Stateful 2D Contact Pair Enter/Exit Diff Tracker ───────────────────────────
+extern "C" def osm_p2d_realloc(p: Ptr[U8]?, sz: Usize) -> Ptr[U8]? = "realloc"
+
+@[repr(C)]
+struct OsmiumCollisionEvent2D
+  entity_a: U64
+  entity_b: U64
+  nx: F32
+  ny: F32
+  penetration: F32
+  is_trigger: U8
+  is_exit: U8
+  reserved: StaticArray[U8, 2]
+end
+
+static_assert(sizeof[OsmiumCollisionEvent2D]() == 32, "OsmiumCollisionEvent2D must be 32 bytes")
+
+struct OsmiumActivePair2D
+  key_a: U64
+  key_b: U64
+  entity_a: U64
+  entity_b: U64
+  nx: F32
+  ny: F32
+  depth: F32
+  is_trigger: U8
+  pad: StaticArray[U8, 3]
+end
+
+struct OsmiumPhys2DContacts
+  pairs: Ptr[OsmiumActivePair2D]?
+  len: Usize
+  cap: Usize
+end
+
+@[export("osmium_h_phys2d_contacts_create")]
+@[nogc]
+def osmium_h_phys2d_contacts_create() -> Ptr[OsmiumPhys2DContacts]?
+  raw = osm_p2d_malloc(sizeof[OsmiumPhys2DContacts]())
+  if raw == nil return nil end
+  c = bitcast[Ptr[OsmiumPhys2DContacts]](raw)
+  c.pairs = nil
+  c.len = 0
+  c.cap = 0
+  c
+end
+
+@[export("osmium_h_phys2d_contacts_destroy")]
+@[nogc]
+def osmium_h_phys2d_contacts_destroy(c_opt: Ptr[OsmiumPhys2DContacts]?) -> Void
+  if c_opt == nil return end
+  c: Ptr[OsmiumPhys2DContacts] = c_opt
+  if c.pairs != nil
+    osm_p2d_free(bitcast[Ptr[U8]?](c.pairs))
+    c.pairs = nil
+  end
+  osm_p2d_free(bitcast[Ptr[U8]?](c))
+end
+
+@[export("osmium_h_phys2d_contacts_clear")]
+@[nogc]
+def osmium_h_phys2d_contacts_clear(c_opt: Ptr[OsmiumPhys2DContacts]?) -> Void
+  if c_opt == nil return end
+  c: Ptr[OsmiumPhys2DContacts] = c_opt
+  c.len = 0
+end
+
+@[nogc]
+def osm_p2d_find_pair(arr_opt: Ptr[OsmiumActivePair2D]?, len: Usize, ka: U64, kb: U64) -> I64
+  if arr_opt == nil return -1 end
+  arr: Ptr[OsmiumActivePair2D] = arr_opt
+  i: Usize = 0
+  while i < len
+    if arr[i].key_a == ka and arr[i].key_b == kb return i.to_i64 end
+    i += 1
+  end
+  -1
+end
+
+@[export("osmium_h_phys2d_contacts_diff")]
+@[nogc]
+def osmium_h_phys2d_contacts_diff(
+  c_opt: Ptr[OsmiumPhys2DContacts]?,
+  raw_contacts_opt: Ptr[OsmiumContact2D]?,
+  raw_count: U32,
+  out_events_opt: Ptr[OsmiumCollisionEvent2D]?,
+  max_events: U32
+) -> U32
+  if c_opt == nil return 0 end
+  c: Ptr[OsmiumPhys2DContacts] = c_opt
+
+  # Deduplicate current frame contacts into a temporary list
+  cur_cap: Usize = raw_count.to_usize
+  cur_raw: Ptr[U8]? = nil
+  if cur_cap > 0
+    cur_raw = osm_p2d_malloc(cur_cap * sizeof[OsmiumActivePair2D]())
+  end
+  cur_pairs = bitcast[Ptr[OsmiumActivePair2D]?](cur_raw)
+  cur_len: Usize = 0
+  written: U32 = 0
+
+  if raw_contacts_opt != nil and cur_pairs != nil
+    rcs: Ptr[OsmiumContact2D] = raw_contacts_opt
+    cp: Ptr[OsmiumActivePair2D] = cur_pairs
+    i: U32 = 0
+    while i < raw_count
+      rc = rcs[i.to_usize]
+      ka = rc.entity_a
+      kb = rc.entity_b
+      if kb < ka
+        tmp = ka
+        ka = kb
+        kb = tmp
+      end
+      if osm_p2d_find_pair(cp, cur_len, ka, kb) < 0
+        cp[cur_len] = OsmiumActivePair2D {
+          key_a: ka, key_b: kb,
+          entity_a: rc.entity_a, entity_b: rc.entity_b,
+          nx: rc.nx, ny: rc.ny, depth: rc.depth,
+          is_trigger: rc.is_trigger, pad: StaticArray[U8, 3].zero()
+        }
+        cur_len += 1
+        if osm_p2d_find_pair(c.pairs, c.len, ka, kb) < 0
+          if out_events_opt != nil and written < max_events
+            oe: Ptr[OsmiumCollisionEvent2D] = out_events_opt
+            oe[written.to_usize] = OsmiumCollisionEvent2D {
+              entity_a: rc.entity_a, entity_b: rc.entity_b,
+              nx: rc.nx, ny: rc.ny, penetration: rc.depth,
+              is_trigger: rc.is_trigger, is_exit: 0, reserved: StaticArray[U8, 2].zero()
+            }
+          end
+          written += 1
+        end
+      end
+      i += 1
+    end
+  end
+
+  # Emit exit events for pairs present previously but absent now
+  prev_opt = c.pairs
+  if prev_opt != nil
+    prev: Ptr[OsmiumActivePair2D] = prev_opt
+    p: Usize = 0
+    while p < c.len
+      if osm_p2d_find_pair(cur_pairs, cur_len, prev[p].key_a, prev[p].key_b) < 0
+        if out_events_opt != nil and written < max_events
+          oe: Ptr[OsmiumCollisionEvent2D] = out_events_opt
+          oe[written.to_usize] = OsmiumCollisionEvent2D {
+            entity_a: prev[p].entity_a, entity_b: prev[p].entity_b,
+            nx: prev[p].nx, ny: prev[p].ny, penetration: 0.0.to_f32,
+            is_trigger: prev[p].is_trigger, is_exit: 1, reserved: StaticArray[U8, 2].zero()
+          }
+        end
+        written += 1
+      end
+      p += 1
+    end
+  end
+
+  # Swap active pair buffer
+  if c.pairs != nil
+    osm_p2d_free(bitcast[Ptr[U8]?](c.pairs))
+  end
+  c.pairs = cur_pairs
+  c.len = cur_len
+  c.cap = cur_cap
+  written
+end
+
+@[nogc]
+@[export("osmium_h_phys2d_point_query")]
+def osmium_h_phys2d_point_query(
+  bodies: Ptr[OsmiumPhysBody2D]?,
+  count: U32,
+  px: F32,
+  py: F32,
+  layer_mask: U32,
+  out_entities: Ptr[U64]?,
+  max_entities: U32
+) -> U32
+  if bodies == nil or count == 0 return 0 end
+  bs: Ptr[OsmiumPhysBody2D] = bodies
+  total: U32 = 0
+  written: U32 = 0
+  i: U32 = 0
+  while i < count
+    iu = i.to_usize
+    if (bs[iu].layer & layer_mask) != 0
+      hx = bs[iu].hx * osm_fabsf(bs[iu].scale_x)
+      hy = bs[iu].hy * osm_fabsf(bs[iu].scale_y)
+      if osm_fabsf(px - bs[iu].pos_x) <= hx and osm_fabsf(py - bs[iu].pos_y) <= hy
+        if out_entities != nil and written < max_entities
+          oe: Ptr[U64] = out_entities
+          oe[written.to_usize] = bs[iu].id
+          written += 1
+        end
+        total += 1
+      end
+    end
+    i += 1
+  end
+  if out_entities != nil and max_entities > 0
+    return written
+  end
+  total
+end
+
+@[nogc]
+@[export("osmium_h_phys2d_overlap_circle")]
+def osmium_h_phys2d_overlap_circle(
+  bodies: Ptr[OsmiumPhysBody2D]?,
+  count: U32,
+  cx: F32,
+  cy: F32,
+  radius: F32,
+  layer_mask: U32,
+  out_entities: Ptr[U64]?,
+  max_entities: U32
+) -> U32
+  if bodies == nil or count == 0 or radius < 0.0.to_f32 return 0 end
+  bs: Ptr[OsmiumPhysBody2D] = bodies
+  r2 = radius * radius
+  total: U32 = 0
+  written: U32 = 0
+  i: U32 = 0
+  while i < count
+    iu = i.to_usize
+    if (bs[iu].layer & layer_mask) != 0
+      hx = bs[iu].hx * osm_fabsf(bs[iu].scale_x)
+      hy = bs[iu].hy * osm_fabsf(bs[iu].scale_y)
+      near_x = osm_f32_clamp(cx, bs[iu].pos_x - hx, bs[iu].pos_x + hx)
+      near_y = osm_f32_clamp(cy, bs[iu].pos_y - hy, bs[iu].pos_y + hy)
+      dx = cx - near_x
+      dy = cy - near_y
+      if dx * dx + dy * dy <= r2
+        if out_entities != nil and written < max_entities
+          oe: Ptr[U64] = out_entities
+          oe[written.to_usize] = bs[iu].id
+          written += 1
+        end
+        total += 1
+      end
+    end
+    i += 1
+  end
+  if out_entities != nil and max_entities > 0
+    return written
+  end
+  total
+end
+
+# Sweeps an axis-aligned box (cx, cy, qhx, qhy) along (dx, dy) up to max_distance using
+# Minkowski-expanded slab tests against matching bodies.
+@[nogc]
+@[export("osmium_h_phys2d_sweep_box")]
+def osmium_h_phys2d_sweep_box(
+  bodies: Ptr[OsmiumPhysBody2D]?,
+  count: U32,
+  cx: F32,
+  cy: F32,
+  qhx_in: F32,
+  qhy_in: F32,
+  dx: F32,
+  dy: F32,
+  max_distance: F32,
+  layer_mask: U32,
+  out_hit: Ptr[OsmiumRaycastHit2D]?
+) -> I32
+  if out_hit == nil return 0 end
+  oh: Ptr[OsmiumRaycastHit2D] = out_hit
+  _ = osm_p2d_memset(bitcast[Ptr[U8]](oh), 0, sizeof[OsmiumRaycastHit2D]())
+  if bodies == nil or count == 0 or max_distance <= 0.0.to_f32 return 0 end
+  len_sq = dx * dx + dy * dy
+  if len_sq < 0.000000000001.to_f32 return 0 end
+  inv_len = 1.0.to_f32 / osm_sqrtf(len_sq)
+  ndx = dx * inv_len
+  ndy = dy * inv_len
+  qhx = osm_fabsf(qhx_in)
+  qhy = osm_fabsf(qhy_in)
+  bs: Ptr[OsmiumPhysBody2D] = bodies
+  neg_inf = bitcast[F32](0xFF800000.to_u32)
+  pos_inf = bitcast[F32](0x7F800000.to_u32)
+
+  best_t = max_distance
+  found: I32 = 0
+  i: U32 = 0
+  while i < count
+    iu = i.to_usize
+    if (bs[iu].layer & layer_mask) == 0
+      i += 1
+      next
+    end
+    ehx = bs[iu].hx * osm_fabsf(bs[iu].scale_x) + qhx
+    ehy = bs[iu].hy * osm_fabsf(bs[iu].scale_y) + qhy
+    min_x = bs[iu].pos_x - ehx
+    max_x = bs[iu].pos_x + ehx
+    min_y = bs[iu].pos_y - ehy
+    max_y = bs[iu].pos_y + ehy
+
+    tx_min = neg_inf
+    tx_max = pos_inf
+    nx_hit: F32 = 0.0.to_f32
+    if osm_fabsf(ndx) < 0.0000001.to_f32
+      if cx < min_x or cx > max_x
+        i += 1
+        next
+      end
+    else
+      t1 = (min_x - cx) / ndx
+      t2 = (max_x - cx) / ndx
+      if t1 <= t2
+        tx_min = t1; tx_max = t2; nx_hit = -1.0.to_f32
+      else
+        tx_min = t2; tx_max = t1; nx_hit = 1.0.to_f32
+      end
+    end
+
+    ty_min = neg_inf
+    ty_max = pos_inf
+    ny_hit: F32 = 0.0.to_f32
+    if osm_fabsf(ndy) < 0.0000001.to_f32
+      if cy < min_y or cy > max_y
+        i += 1
+        next
+      end
+    else
+      t1 = (min_y - cy) / ndy
+      t2 = (max_y - cy) / ndy
+      if t1 <= t2
+        ty_min = t1; ty_max = t2; ny_hit = -1.0.to_f32
+      else
+        ty_min = t2; ty_max = t1; ny_hit = 1.0.to_f32
+      end
+    end
+
+    t_enter = osm_f32_max(tx_min, ty_min)
+    t_exit = osm_f32_min(tx_max, ty_max)
+    if t_exit < 0.0.to_f32 or t_enter > t_exit
+      i += 1
+      next
+    end
+    t_hit: F32 = 0.0.to_f32
+    if t_enter >= 0.0.to_f32 t_hit = t_enter end
+    if t_hit > best_t
+      i += 1
+      next
+    end
+
+    best_t = t_hit
+    found = 1
+    hit_nx: F32 = -ndx
+    hit_ny: F32 = -ndy
+    if t_enter >= 0.0.to_f32
+      if tx_min > ty_min
+        hit_nx = nx_hit
+        hit_ny = 0.0.to_f32
+      else
+        hit_nx = 0.0.to_f32
+        hit_ny = ny_hit
+      end
+    end
+    pt_x = cx + ndx * t_hit
+    pt_y = cy + ndy * t_hit
+    if t_enter >= 0.0.to_f32
+      pt_x = pt_x - hit_nx * qhx
+      pt_y = pt_y - hit_ny * qhy
+    end
+    oh.entity = bs[iu].id
+    oh.point = OsmiumVec2 { x: pt_x, y: pt_y }
+    oh.normal = OsmiumVec2 { x: hit_nx, y: hit_ny }
+    oh.distance = t_hit
+    oh.fraction = t_hit / max_distance
+    oh.hit = 1
+    oh.is_trigger = bs[iu].is_trigger
+    i += 1
+  end
+  found
+end

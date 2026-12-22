@@ -1,0 +1,2262 @@
+# Interactive 2D & 3D software scene viewport renderer, gizmo manipulator,
+# Play-in-Editor preview physics stepper, and pure-H PNG framebuffer exporter.
+
+import "std/compress/flate" as flate
+import "std/fs" as fs
+import "std/hash/adler32" as adler32
+import "std/hash/crc32" as crc32
+import "std/math" as math
+import "std/path" as path
+import "std/result"
+import "hlgraphics/color"
+import "hlgraphics/canvas"
+import "hlwin/events"
+import "hlgui/ui"
+import "hlgui/widgets_ext" as wx
+import "scene_doc" as sd
+
+struct ScreenPt2D
+  x: I32
+  y: I32
+end
+
+struct ProjectedPt3D
+  x: I32
+  y: I32
+  z_cam: F32
+  valid: Bool
+end
+
+struct CamBasis3D
+  eye_x: F32
+  eye_y: F32
+  eye_z: F32
+  fwd_x: F32
+  fwd_y: F32
+  fwd_z: F32
+  right_x: F32
+  right_y: F32
+  right_z: F32
+  up_x: F32
+  up_y: F32
+  up_z: F32
+  focal_px: F32
+  cx: F32
+  cy: F32
+end
+
+class EntitySimSnapshot
+  tx: F32
+  ty: F32
+  rot: F32
+  pos3d_x: F32
+  pos3d_y: F32
+  pos3d_z: F32
+  rot3d_y: F32
+  light_intensity: F32
+
+  def initialize(e: sd.SceneEntity)
+    @tx = e.tx
+    @ty = e.ty
+    @rot = e.rot
+    @pos3d_x = e.pos3d_x
+    @pos3d_y = e.pos3d_y
+    @pos3d_z = e.pos3d_z
+    @rot3d_y = e.rot3d_y
+    @light_intensity = e.light_intensity
+  end
+end
+
+class ViewportState
+  # 2D viewport camera
+  cam2d_x: F32
+  cam2d_y: F32
+  cam2d_ppm: F32
+
+  # 3D orbit camera
+  target3d_x: F32
+  target3d_y: F32
+  target3d_z: F32
+  orbit_yaw: F32
+  orbit_pitch: F32
+  orbit_dist: F32
+  fov_deg: F32
+
+  # Overlays & Grid Snapping
+  show_grid: Bool
+  show_colliders: Bool
+  snap_enabled: Bool
+  snap_step: F32
+  snap_mode_3d: Bool
+
+  # Mouse interaction state
+  # drag_mode: 0=none, 1=pan, 2=orbit3d, 3=move_free, 4=move_x, 5=move_y, 6=move_z
+  drag_mode: I32
+  drag_did_move: Bool
+  drag_raw_x: F32
+  drag_raw_y: F32
+  drag_raw_z: F32
+  last_mx: I32
+  last_my: I32
+  cursor_in_vp: Bool
+  cursor_wx: F32
+  cursor_wy: F32
+  cursor_wz: F32
+  last_rect: Rect
+  pick_boxes: Array[Rect]
+  pick_indices: Array[I32]
+
+  # Play-in-Editor preview simulation
+  playing: Bool
+  play_time: F32
+  saved_dirty: Bool
+  snapshots: Array[EntitySimSnapshot]
+  sim_vx: Array[F32]
+  sim_vy: Array[F32]
+  sim_vz: Array[F32]
+
+  # Performance HUD sparkline
+  fps_display: I32
+  frame_ms_history: Array[F32]
+
+  def initialize()
+    @cam2d_x = 0.0.to_f32
+    @cam2d_y = -0.4.to_f32
+    @cam2d_ppm = 56.0.to_f32
+
+    @target3d_x = 0.0.to_f32
+    @target3d_y = 1.2.to_f32
+    @target3d_z = 0.0.to_f32
+    @orbit_yaw = 0.52.to_f32
+    @orbit_pitch = 0.42.to_f32
+    @orbit_dist = 24.0.to_f32
+    @fov_deg = 60.0.to_f32
+
+    @show_grid = true
+    @show_colliders = true
+    @snap_enabled = false
+    @snap_step = 16.0.to_f32
+    @snap_mode_3d = false
+
+    @drag_mode = 0
+    @drag_did_move = false
+    @drag_raw_x = 0.0.to_f32
+    @drag_raw_y = 0.0.to_f32
+    @drag_raw_z = 0.0.to_f32
+    @last_mx = 0
+    @last_my = 0
+    @cursor_in_vp = false
+    @cursor_wx = 0.0.to_f32
+    @cursor_wy = 0.0.to_f32
+    @cursor_wz = 0.0.to_f32
+    @last_rect = Rect.new(0, 0, 0, 0)
+    @pick_boxes = Array[Rect].new()
+    @pick_indices = Array[I32].new()
+
+    @playing = false
+    @play_time = 0.0.to_f32
+    @saved_dirty = false
+    @snapshots = Array[EntitySimSnapshot].new()
+    @sim_vx = Array[F32].new()
+    @sim_vy = Array[F32].new()
+    @sim_vz = Array[F32].new()
+
+    @fps_display = 60
+    @frame_ms_history = Array[F32].new()
+    @frame_ms_history.push(16.6.to_f32)
+    @frame_ms_history.push(16.3.to_f32)
+    @frame_ms_history.push(16.8.to_f32)
+    @frame_ms_history.push(16.4.to_f32)
+    @frame_ms_history.push(16.5.to_f32)
+    @frame_ms_history.push(16.2.to_f32)
+  end
+
+  def push_frame_ms(ms: F32) -> Void
+    if !(ms == ms)
+      return
+    end
+    clamped = ms
+    if clamped < 0.2.to_f32
+      clamped = 0.2.to_f32
+    elsif clamped > 250.0.to_f32
+      clamped = 250.0.to_f32
+    end
+    if @frame_ms_history.len >= 48
+      next_arr = Array[F32].new()
+      i: Usize = 1
+      while i < @frame_ms_history.len
+        next_arr.push(@frame_ms_history[i])
+        i += 1
+      end
+      @frame_ms_history = next_arr
+    end
+    @frame_ms_history.push(clamped)
+    if clamped > 1.0.to_f32
+      fps_est = (1000.0.to_f32 / clamped + 0.5.to_f32).to_i32
+      if fps_est < 1
+        fps_est = 1
+      elsif fps_est > 999
+        fps_est = 999
+      end
+      @fps_display = fps_est
+    end
+  end
+end
+
+@[nogc]
+def abs_f32(v: F32) -> F32
+  if v < 0.0.to_f32
+    return 0.0.to_f32 - v
+  end
+  v
+end
+
+@[nogc]
+def clamp_f32(v: F32, lo: F32, hi: F32) -> F32
+  if !(v == v)
+    return lo
+  end
+  if v < lo
+    return lo
+  elsif v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+def snap_f32(val: F32, step: F32) -> F32
+  if !(val == val) or !(step == step) or step <= 0.0001.to_f32
+    return val
+  end
+  scaled = val / step
+  if scaled >= 0.0.to_f32
+    return ((scaled + 0.5.to_f32).to_i64).to_f32 * step
+  end
+  (0 - ((0.0.to_f32 - scaled + 0.5.to_f32).to_i64)).to_f32 * step
+end
+
+@[nogc]
+def min_i32(a: I32, b: I32) -> I32
+  if a < b
+    return a
+  end
+  b
+end
+
+@[nogc]
+def max_i32(a: I32, b: I32) -> I32
+  if a > b
+    return a
+  end
+  b
+end
+
+def resolve_entity_world_pos3d(doc: sd.SceneDoc, idx: Usize) -> Array[F32]
+  out = Array[F32].new()
+  e = doc.entities[idx]
+  wx = e.pos3d_x
+  wy = e.pos3d_y
+  wz = e.pos3d_z
+  visited = Array[Usize].new()
+  visited.push(idx)
+  cur_parent = e.parent
+  depth: I32 = 0
+  while cur_parent.len > 0 and depth < 32
+    pidx = sd.find_entity_index_by_name(doc, cur_parent)
+    if pidx < 0
+      break
+    end
+    pu = pidx.to_usize
+    seen = false
+    vi: Usize = 0
+    while vi < visited.len
+      if visited[vi] == pu
+        seen = true
+        break
+      end
+      vi += 1
+    end
+    if seen
+      break
+    end
+    visited.push(pu)
+    pe = doc.entities[pu]
+    wx = wx + pe.pos3d_x
+    wy = wy + pe.pos3d_y
+    wz = wz + pe.pos3d_z
+    cur_parent = pe.parent
+    depth += 1
+  end
+  out.push(wx)
+  out.push(wy)
+  out.push(wz)
+  out
+end
+
+def sync_camera_from_doc(vp_st: ViewportState, doc: sd.SceneDoc) -> Void
+  vp_st.drag_mode = 0
+  vp_st.drag_did_move = false
+  if vp_st.snap_mode_3d != doc.is_3d()
+    vp_st.snap_mode_3d = doc.is_3d()
+    if doc.is_3d()
+      vp_st.snap_step = 0.5.to_f32
+    else
+      vp_st.snap_step = 16.0.to_f32
+    end
+  end
+  if !doc.is_3d()
+    vp_st.cam2d_x = doc.cam_x
+    vp_st.cam2d_y = doc.cam_y - 0.35.to_f32
+    z = doc.cam_zoom
+    if z < 0.1.to_f32
+      z = 1.0.to_f32
+    end
+    vp_st.cam2d_ppm = clamp_f32(56.0.to_f32 * z, 14.0.to_f32, 240.0.to_f32)
+    return
+  end
+
+  vp_st.fov_deg = clamp_f32(doc.cam3d_fov, 30.0.to_f32, 100.0.to_f32)
+  if doc.has_camera3d
+    vp_st.target3d_x = doc.cam3d_target_x
+    vp_st.target3d_y = doc.cam3d_target_y
+    vp_st.target3d_z = doc.cam3d_target_z
+    dx = (doc.cam3d_pos_x - doc.cam3d_target_x).to_f64
+    dy = (doc.cam3d_pos_y - doc.cam3d_target_y).to_f64
+    dz = (doc.cam3d_pos_z - doc.cam3d_target_z).to_f64
+    dist = math.sqrt(dx * dx + dy * dy + dz * dz).to_f32
+    if dist < 14.0.to_f32
+      dist = 24.0.to_f32
+    end
+    vp_st.orbit_dist = clamp_f32(dist, 4.0.to_f32, 300.0.to_f32)
+    vp_st.orbit_yaw = 0.52.to_f32
+    vp_st.orbit_pitch = 0.42.to_f32
+  else
+    tx: F32 = 0.0.to_f32
+    ty: F32 = 1.0.to_f32
+    tz: F32 = 0.0.to_f32
+    i: Usize = 0
+    while i < doc.entities.len
+      e = doc.entities[i]
+      if !e.hint_has_terrain
+        tx = e.pos3d_x
+        ty = e.pos3d_y
+        tz = e.pos3d_z
+        break
+      end
+      tx = e.pos3d_x
+      ty = e.pos3d_y
+      tz = e.pos3d_z
+      i += 1
+    end
+    vp_st.target3d_x = tx
+    vp_st.target3d_y = ty
+    vp_st.target3d_z = tz
+    vp_st.orbit_yaw = 0.55.to_f32
+    vp_st.orbit_pitch = 0.42.to_f32
+    vp_st.orbit_dist = 22.0.to_f32
+  end
+end
+
+def frame_selected_entity(vp_st: ViewportState, doc: sd.SceneDoc, sel_idx: I32) -> Void
+  if sel_idx < 0 or sel_idx >= doc.entities.len.to_i32
+    sync_camera_from_doc(vp_st, doc)
+    return
+  end
+  e = doc.entities[sel_idx.to_usize]
+  if !doc.is_3d()
+    vp_st.cam2d_x = e.tx
+    vp_st.cam2d_y = e.ty
+  else
+    wp = resolve_entity_world_pos3d(doc, sel_idx.to_usize)
+    vp_st.target3d_x = wp[0]
+    vp_st.target3d_y = wp[1]
+    vp_st.target3d_z = wp[2]
+    if vp_st.orbit_dist > 36.0.to_f32
+      vp_st.orbit_dist = 18.0.to_f32
+    end
+  end
+end
+
+def start_play_preview(vp_st: ViewportState, doc: sd.SceneDoc) -> Void
+  if vp_st.playing
+    return
+  end
+  vp_st.snapshots = Array[EntitySimSnapshot].new()
+  vp_st.sim_vx = Array[F32].new()
+  vp_st.sim_vy = Array[F32].new()
+  vp_st.sim_vz = Array[F32].new()
+  i: Usize = 0
+  while i < doc.entities.len
+    vp_st.snapshots.push(EntitySimSnapshot.new(doc.entities[i]))
+    vp_st.sim_vx.push(0.0.to_f32)
+    vp_st.sim_vy.push(0.0.to_f32)
+    vp_st.sim_vz.push(0.0.to_f32)
+    i += 1
+  end
+  vp_st.saved_dirty = doc.dirty
+  vp_st.play_time = 0.0.to_f32
+  vp_st.playing = true
+end
+
+def stop_play_preview(vp_st: ViewportState, doc: sd.SceneDoc) -> Void
+  if !vp_st.playing
+    return
+  end
+  n = doc.entities.len
+  if vp_st.snapshots.len < n
+    n = vp_st.snapshots.len
+  end
+  i: Usize = 0
+  while i < n
+    snap = vp_st.snapshots[i]
+    e = doc.entities[i]
+    e.tx = snap.tx
+    e.ty = snap.ty
+    e.rot = snap.rot
+    e.pos3d_x = snap.pos3d_x
+    e.pos3d_y = snap.pos3d_y
+    e.pos3d_z = snap.pos3d_z
+    e.rot3d_y = snap.rot3d_y
+    e.light_intensity = snap.light_intensity
+    i += 1
+  end
+  doc.dirty = vp_st.saved_dirty
+  vp_st.drag_mode = 0
+  vp_st.playing = false
+  vp_st.play_time = 0.0.to_f32
+end
+
+def step_play_preview(vp_st: ViewportState, doc: sd.SceneDoc, dt_raw: F32) -> Void
+  if !vp_st.playing
+    return
+  end
+  dt = clamp_f32(dt_raw, 0.001.to_f32, 0.05.to_f32)
+  vp_st.play_time = vp_st.play_time + dt
+
+  while vp_st.sim_vy.len < doc.entities.len
+    vp_st.sim_vx.push(0.0.to_f32)
+    vp_st.sim_vy.push(0.0.to_f32)
+    vp_st.sim_vz.push(0.0.to_f32)
+  end
+
+  if !doc.is_3d()
+    i: Usize = 0
+    while i < doc.entities.len
+      e = doc.entities[i]
+      if e.has_rb and !e.rb_static and !e.rb_trigger
+        vy = vp_st.sim_vy[i] - 9.8.to_f32 * e.rb_gravity_scale * dt
+        next_y = e.ty + vy * dt
+
+        # Collide against static non-trigger 2D rigidbodies
+        j: Usize = 0
+        while j < doc.entities.len
+          if j != i
+            st_e = doc.entities[j]
+            if st_e.has_rb and st_e.rb_static and !st_e.rb_trigger
+              overlap_x = abs_f32(e.tx - st_e.tx) < (e.rb_half_w + st_e.rb_half_w)
+              top_surface = st_e.ty + st_e.rb_half_h + e.rb_half_h
+              if overlap_x and e.ty >= top_surface - 0.15.to_f32 and next_y < top_surface and vy < 0.0.to_f32
+                next_y = top_surface
+                bounce = 0.0.to_f32 - vy * clamp_f32(e.rb_restitution, 0.0.to_f32, 0.95.to_f32)
+                if bounce < 0.35.to_f32
+                  vy = 0.0.to_f32
+                else
+                  vy = bounce
+                end
+              end
+            end
+          end
+          j += 1
+        end
+        e.ty = next_y
+        vp_st.sim_vy[i] = vy
+      elsif e.has_rb and e.rb_trigger and i < vp_st.snapshots.len
+        # Gentle bobbing preview for collectible triggers
+        base_y = vp_st.snapshots[i].ty
+        bob = math.sin((vp_st.play_time * 3.2.to_f32 + i.to_f32).to_f64).to_f32 * 0.08.to_f32
+        e.ty = base_y + bob
+      end
+
+      if e.has_light and i < vp_st.snapshots.len
+        base_int = vp_st.snapshots[i].light_intensity
+        pulse = 1.0.to_f32 + 0.18.to_f32 * math.sin((vp_st.play_time * 4.5.to_f32 + i.to_f32 * 0.7.to_f32).to_f64).to_f32
+        e.light_intensity = base_int * pulse
+      end
+      i += 1
+    end
+  else
+    i: Usize = 0
+    while i < doc.entities.len
+      e = doc.entities[i]
+      if e.has_rb3d and e.rb3d_motion == "dynamic" and !e.rb3d_trigger
+        vy = vp_st.sim_vy[i] - 9.8.to_f32 * dt
+        next_y = e.pos3d_y + vy * dt
+        min_y = e.rb3d_hy
+        if min_y < 0.25.to_f32
+          min_y = 0.35.to_f32
+        end
+        if next_y < min_y and vy < 0.0.to_f32
+          next_y = min_y
+          vy = 0.0.to_f32 - vy * 0.25.to_f32
+          if vy < 0.35.to_f32
+            vy = 0.0.to_f32
+          end
+        end
+        e.pos3d_y = next_y
+        vp_st.sim_vy[i] = vy
+      end
+      i += 1
+    end
+  end
+end
+
+@[nogc]
+def world2d_to_screen(vp_st: ViewportState, vp: Rect, wx: F32, wy: F32) -> ScreenPt2D
+  cx = vp.x.to_f32 + vp.w.to_f32 * 0.5.to_f32
+  cy = vp.y.to_f32 + vp.h.to_f32 * 0.5.to_f32
+  sx = (cx + (wx - vp_st.cam2d_x) * vp_st.cam2d_ppm + 0.5.to_f32).to_i32
+  sy = (cy - (wy - vp_st.cam2d_y) * vp_st.cam2d_ppm + 0.5.to_f32).to_i32
+  ScreenPt2D.new(sx, sy)
+end
+
+@[nogc]
+def screen_to_world2d_x(vp_st: ViewportState, vp: Rect, sx: I32) -> F32
+  cx = vp.x.to_f32 + vp.w.to_f32 * 0.5.to_f32
+  vp_st.cam2d_x + (sx.to_f32 - cx) / vp_st.cam2d_ppm
+end
+
+@[nogc]
+def screen_to_world2d_y(vp_st: ViewportState, vp: Rect, sy: I32) -> F32
+  cy = vp.y.to_f32 + vp.h.to_f32 * 0.5.to_f32
+  vp_st.cam2d_y - (sy.to_f32 - cy) / vp_st.cam2d_ppm
+end
+
+def build_cam_basis_3d(vp_st: ViewportState, vp: Rect) -> CamBasis3D
+  cyaw = math.cos(vp_st.orbit_yaw.to_f64).to_f32
+  syaw = math.sin(vp_st.orbit_yaw.to_f64).to_f32
+  cpit = math.cos(vp_st.orbit_pitch.to_f64).to_f32
+  spit = math.sin(vp_st.orbit_pitch.to_f64).to_f32
+
+  # Camera eye orbits around target3d
+  ox = cpit * syaw * vp_st.orbit_dist
+  oy = spit * vp_st.orbit_dist
+  oz = cpit * cyaw * vp_st.orbit_dist
+  eye_x = vp_st.target3d_x + ox
+  eye_y = vp_st.target3d_y + oy
+  eye_z = vp_st.target3d_z + oz
+
+  # Forward vector (from eye to target)
+  fx = 0.0.to_f32 - cpit * syaw
+  fy = 0.0.to_f32 - spit
+  fz = 0.0.to_f32 - cpit * cyaw
+
+  # Right = normalize(cross(fwd, world_up(0,1,0))) = normalize((-fz, 0, fx))
+  rx = cyaw
+  ry = 0.0.to_f32
+  rz = 0.0.to_f32 - syaw
+
+  # Up = cross(right, fwd)
+  ux = ry * fz - rz * fy
+  uy = rz * fx - rx * fz
+  uz = rx * fy - ry * fx
+
+  fov_rad = (vp_st.fov_deg.to_f64 * 3.141592653589793) / 180.0
+  half_tan = (math.sin(fov_rad * 0.5) / math.cos(fov_rad * 0.5)).to_f32
+  if half_tan < 0.15.to_f32
+    half_tan = 0.577.to_f32
+  end
+  vp_h = vp.h.to_f32
+  if vp_h < 1.0.to_f32
+    vp_h = 1.0.to_f32
+  end
+  focal = (vp_h * 0.5.to_f32) / half_tan
+
+  CamBasis3D.new(
+    eye_x, eye_y, eye_z,
+    fx, fy, fz,
+    rx, ry, rz,
+    ux, uy, uz,
+    focal,
+    vp.x.to_f32 + vp.w.to_f32 * 0.5.to_f32,
+    vp.y.to_f32 + vp.h.to_f32 * 0.5.to_f32
+  )
+end
+
+@[nogc]
+def project_point_3d(cam: Ptr[CamBasis3D], wx: F32, wy: F32, wz: F32) -> ProjectedPt3D
+  dx = wx - cam.eye_x
+  dy = wy - cam.eye_y
+  dz = wz - cam.eye_z
+  xc = dx * cam.right_x + dy * cam.right_y + dz * cam.right_z
+  yc = dx * cam.up_x + dy * cam.up_y + dz * cam.up_z
+  zc = dx * cam.fwd_x + dy * cam.fwd_y + dz * cam.fwd_z
+  if zc <= 0.15.to_f32
+    return ProjectedPt3D.new(0, 0, zc, false)
+  end
+  inv_z = cam.focal_px / zc
+  sx = (cam.cx + xc * inv_z + 0.5.to_f32).to_i32
+  sy = (cam.cy - yc * inv_z + 0.5.to_f32).to_i32
+  ProjectedPt3D.new(sx, sy, zc, true)
+end
+
+def project_world3d_to_screen(vp_st: ViewportState, vp: Rect, wx: F32, wy: F32, wz: F32) -> ProjectedPt3D
+  cam = build_cam_basis_3d(vp_st, vp)
+  project_point_3d(&cam, wx, wy, wz)
+end
+
+# Near-plane clipped 3D line drawer so behind-camera endpoints never distort.
+@[nogc]
+def draw_line_3d_clipped(
+    c: Ptr[Canvas],
+    cam: Ptr[CamBasis3D],
+    x0: F32, y0: F32, z0: F32,
+    x1: F32, y1: F32, z1: F32,
+    thickness: F32,
+    col: Color
+  ) -> Void
+  dx0 = x0 - cam.eye_x
+  dy0 = y0 - cam.eye_y
+  dz0 = z0 - cam.eye_z
+  ax = dx0 * cam.right_x + dy0 * cam.right_y + dz0 * cam.right_z
+  ay = dx0 * cam.up_x + dy0 * cam.up_y + dz0 * cam.up_z
+  az = dx0 * cam.fwd_x + dy0 * cam.fwd_y + dz0 * cam.fwd_z
+
+  dx1 = x1 - cam.eye_x
+  dy1 = y1 - cam.eye_y
+  dz1 = z1 - cam.eye_z
+  bx = dx1 * cam.right_x + dy1 * cam.right_y + dz1 * cam.right_z
+  by = dx1 * cam.up_x + dy1 * cam.up_y + dz1 * cam.up_z
+  bz = dx1 * cam.fwd_x + dy1 * cam.fwd_y + dz1 * cam.fwd_z
+
+  near_z = 0.18.to_f32
+  if az < near_z and bz < near_z
+    return
+  end
+  if az < near_z
+    t = (near_z - az) / (bz - az)
+    ax = ax + (bx - ax) * t
+    ay = ay + (by - ay) * t
+    az = near_z
+  elsif bz < near_z
+    t = (near_z - bz) / (az - bz)
+    bx = bx + (ax - bx) * t
+    by = by + (ay - by) * t
+    bz = near_z
+  end
+
+  s0x = (cam.cx + (ax * cam.focal_px) / az + 0.5.to_f32).to_i32
+  s0y = (cam.cy - (ay * cam.focal_px) / az + 0.5.to_f32).to_i32
+  s1x = (cam.cx + (bx * cam.focal_px) / bz + 0.5.to_f32).to_i32
+  s1y = (cam.cy - (by * cam.focal_px) / bz + 0.5.to_f32).to_i32
+
+  if s0x < -4096 or s0x > 8192 or s1x < -4096 or s1x > 8192 or \
+     s0y < -4096 or s0y > 8192 or s1y < -4096 or s1y > 8192
+    return
+  end
+  canvas_draw_line_aa(c, s0x, s0y, s1x, s1y, thickness, col)
+end
+
+# Clipped screen-space 2D filled triangle rasterizer for shaded 3D primitives and gizmo arrowheads.
+@[nogc]
+def fill_tri_2d(c: Ptr[Canvas], x0: I32, y0: I32, x1: I32, y1: I32, x2: I32, y2: I32, col: Color) -> Void
+  if col.a == 0
+    return
+  end
+  area2: I64 = (x1 - x0).to_i64 * (y2 - y0).to_i64 - (y1 - y0).to_i64 * (x2 - x0).to_i64
+  if area2 == 0
+    return
+  end
+  ax = x0
+  ay = y0
+  bx = x1
+  by = y1
+  cx_p = x2
+  cy_p = y2
+  if area2 < 0
+    bx = x2
+    by = y2
+    cx_p = x1
+    cy_p = y1
+  end
+
+  clip = canvas_clip(c)
+  min_x = max_i32(min_i32(ax, min_i32(bx, cx_p)), clip.x)
+  min_y = max_i32(min_i32(ay, min_i32(by, cy_p)), clip.y)
+  max_x = min_i32(max_i32(ax, max_i32(bx, cx_p)), clip.x + clip.w - 1)
+  max_y = min_i32(max_i32(ay, max_i32(by, cy_p)), clip.y + clip.h - 1)
+  if min_x > max_x or min_y > max_y
+    return
+  end
+  if (max_x - min_x) > 2048 or (max_y - min_y) > 2048
+    return
+  end
+
+  e01_dx: I64 = (bx - ax).to_i64
+  e01_dy: I64 = (by - ay).to_i64
+  e12_dx: I64 = (cx_p - bx).to_i64
+  e12_dy: I64 = (cy_p - by).to_i64
+  e20_dx: I64 = (ax - cx_p).to_i64
+  e20_dy: I64 = (ay - cy_p).to_i64
+
+  solid = (col.a == 255)
+  solid_px = color_to_argb(col)
+
+  y = min_y
+  while y <= max_y
+    row_off = y * c.stride
+    x = min_x
+    while x <= max_x
+      w0: I64 = (x - bx).to_i64 * e12_dy - (y - by).to_i64 * e12_dx
+      w1: I64 = (x - cx_p).to_i64 * e20_dy - (y - cy_p).to_i64 * e20_dx
+      w2: I64 = (x - ax).to_i64 * e01_dy - (y - ay).to_i64 * e01_dx
+      if w0 <= 0 and w1 <= 0 and w2 <= 0
+        idx = (row_off + x).to_usize
+        if solid
+          c.pixels[idx] = solid_px
+        else
+          c.pixels[idx] = blend_argb_over(c.pixels[idx], col, col.a)
+        end
+      elsif w0 >= 0 and w1 >= 0 and w2 >= 0
+        idx = (row_off + x).to_usize
+        if solid
+          c.pixels[idx] = solid_px
+        else
+          c.pixels[idx] = blend_argb_over(c.pixels[idx], col, col.a)
+        end
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def fill_quad_2d(
+    c: Ptr[Canvas],
+    p0: ProjectedPt3D,
+    p1: ProjectedPt3D,
+    p2: ProjectedPt3D,
+    p3: ProjectedPt3D,
+    col: Color
+  ) -> Void
+  if !p0.valid or !p1.valid or !p2.valid or !p3.valid
+    return
+  end
+  fill_tri_2d(c, p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, col)
+  fill_tri_2d(c, p0.x, p0.y, p2.x, p2.y, p3.x, p3.y, col)
+end
+
+@[nogc]
+def draw_rect_outline(c: Ptr[Canvas], r: Rect, bw: I32, col: Color) -> Void
+  if r.w <= 0 or r.h <= 0 or bw <= 0
+    return
+  end
+  canvas_fill_rect(c, Rect.new(r.x, r.y, r.w, bw), col)
+  canvas_fill_rect(c, Rect.new(r.x, r.y + r.h - bw, r.w, bw), col)
+  canvas_fill_rect(c, Rect.new(r.x, r.y, bw, r.h), col)
+  canvas_fill_rect(c, Rect.new(r.x + r.w - bw, r.y, bw, r.h), col)
+end
+
+@[nogc]
+def draw_dashed_rect_outline(c: Ptr[Canvas], r: Rect, col: Color) -> Void
+  if r.w <= 2 or r.h <= 2
+    return
+  end
+  dash: I32 = 7
+  gap: I32 = 5
+  step = dash + gap
+  x = r.x
+  while x < r.x + r.w
+    seg = dash
+    if x + seg > r.x + r.w
+      seg = (r.x + r.w) - x
+    end
+    canvas_fill_rect(c, Rect.new(x, r.y, seg, 2), col)
+    canvas_fill_rect(c, Rect.new(x, r.y + r.h - 2, seg, 2), col)
+    x += step
+  end
+  y = r.y
+  while y < r.y + r.h
+    seg = dash
+    if y + seg > r.y + r.h
+      seg = (r.y + r.h) - y
+    end
+    canvas_fill_rect(c, Rect.new(r.x, y, 2, seg), col)
+    canvas_fill_rect(c, Rect.new(r.x + r.w - 2, y, 2, seg), col)
+    y += step
+  end
+end
+
+def draw_circle_ring(c: Ptr[Canvas], cx: I32, cy: I32, rad: I32, segments: I32, thickness: F32, col: Color) -> Void
+  if rad <= 1 or segments < 6
+    return
+  end
+  prev_x = cx + rad
+  prev_y = cy
+  i: I32 = 1
+  while i <= segments
+    ang = (i.to_f64 * 6.283185307179586) / segments.to_f64
+    nx = cx + (math.cos(ang) * rad.to_f64 + 0.5).to_i32
+    ny = cy + (math.sin(ang) * rad.to_f64 + 0.5).to_i32
+    canvas_draw_line_aa(c, prev_x, prev_y, nx, ny, thickness, col)
+    prev_x = nx
+    prev_y = ny
+    i += 1
+  end
+end
+
+priv def sprite_display_color(e: sd.SceneEntity) -> Color
+  sc = e.spr_color
+  # When an atlas-textured sprite has pure white multiplier [255,255,255], tint subtly by name hash
+  # so distinct sprites stand out clearly in software schematic mode while custom colors show verbatim.
+  if sc.r == 255 and sc.g == 255 and sc.b == 255 and e.spr_atlas.len > 0
+    h: U32 = 2166136261
+    i: Usize = 0
+    while i < e.name.len
+      h = (h ^ e.name[i].to_u32) * 16777619
+      i += 1
+    end
+    pal_idx = (h % 6).to_i32
+    if pal_idx == 0
+      return Color.new(96, 178, 250, sc.a)
+    elsif pal_idx == 1
+      return Color.new(244, 182, 86, sc.a)
+    elsif pal_idx == 2
+      return Color.new(168, 132, 250, sc.a)
+    elsif pal_idx == 3
+      return Color.new(82, 214, 168, sc.a)
+    elsif pal_idx == 4
+      return Color.new(246, 126, 112, sc.a)
+    end
+    return Color.new(110, 218, 244, sc.a)
+  end
+  sc
+end
+
+priv def entity2d_sort_key(e: sd.SceneEntity) -> I32
+  if e.has_sprite
+    return e.spr_sort_order
+  elsif e.hint_has_tilemap
+    return e.hint_tm_sort_order
+  elsif e.has_light
+    return 15
+  end
+  0
+end
+
+priv def entity2d_screen_bounds(vp_st: ViewportState, vp: Rect, e: sd.SceneEntity) -> Rect
+  center = world2d_to_screen(vp_st, vp, e.tx, e.ty)
+  if e.has_sprite
+    hw = abs_f32(e.spr_w * e.sx) * 0.5.to_f32 * vp_st.cam2d_ppm
+    hh = abs_f32(e.spr_h * e.sy) * 0.5.to_f32 * vp_st.cam2d_ppm
+    iw = (hw * 2.0.to_f32 + 0.5.to_f32).to_i32
+    ih = (hh * 2.0.to_f32 + 0.5.to_f32).to_i32
+    if iw < 10
+      iw = 10
+    end
+    if ih < 10
+      ih = 10
+    end
+    return Rect.new(center.x - iw / 2, center.y - ih / 2, iw, ih)
+  elsif e.has_rb
+    hw = abs_f32(e.rb_half_w) * vp_st.cam2d_ppm
+    hh = abs_f32(e.rb_half_h) * vp_st.cam2d_ppm
+    iw = max_i32((hw * 2.0.to_f32 + 0.5.to_f32).to_i32, 12)
+    ih = max_i32((hh * 2.0.to_f32 + 0.5.to_f32).to_i32, 12)
+    return Rect.new(center.x - iw / 2, center.y - ih / 2, iw, ih)
+  elsif e.hint_has_tilemap and e.hint_tm_cols > 0 and e.hint_tm_rows > 0
+    tw = e.hint_tm_cols.to_f32 * e.hint_tm_tile_size * vp_st.cam2d_ppm
+    th = e.hint_tm_rows.to_f32 * e.hint_tm_tile_size * vp_st.cam2d_ppm
+    top_left = world2d_to_screen(vp_st, vp, e.tx, e.ty + e.hint_tm_rows.to_f32 * e.hint_tm_tile_size)
+    return Rect.new(top_left.x, top_left.y, max_i32(tw.to_i32, 16), max_i32(th.to_i32, 16))
+  end
+  Rect.new(center.x - 12, center.y - 12, 24, 24)
+end
+
+priv def render_and_interact_2d(
+    c: Ptr[Canvas],
+    theme: Theme,
+    inp: InputState,
+    vp: Rect,
+    doc: sd.SceneDoc,
+    vp_st: ViewportState,
+    sel_idx_ptr: Ptr[I32],
+    allow_input: Bool
+  ) -> Void
+  if !(vp_st.cam2d_ppm >= 14.0.to_f32 and vp_st.cam2d_ppm <= 240.0.to_f32)
+    vp_st.cam2d_ppm = 56.0.to_f32
+  end
+  # 1. Background gradient from clear_color
+  bg_top = doc.clear_color
+  if !doc.has_clear_color
+    bg_top = rgb(18, 22, 31)
+  end
+  bg_top = Color.new(bg_top.r, bg_top.g, bg_top.b, 255)
+  bg_bot = color_lerp(bg_top, rgb(6, 9, 15), 0.38.to_f32)
+  canvas_fill_rounded_gradient(c, vp, 8, bg_top, bg_bot, false, 0, bg_top, rgba(0, 0, 0, 0))
+
+  hovered_vp = allow_input and rect_contains(vp, inp.mouse_x, inp.mouse_y)
+  vp_st.cursor_in_vp = hovered_vp
+  if hovered_vp
+    vp_st.cursor_wx = screen_to_world2d_x(vp_st, vp, inp.mouse_x)
+    vp_st.cursor_wy = screen_to_world2d_y(vp_st, vp, inp.mouse_y)
+    vp_st.cursor_wz = 0.0.to_f32
+  end
+
+  # Scroll zoom around cursor
+  if hovered_vp and inp.scroll_y != 0
+    before_wx = screen_to_world2d_x(vp_st, vp, inp.mouse_x)
+    before_wy = screen_to_world2d_y(vp_st, vp, inp.mouse_y)
+    zoom_factor = 1.0.to_f32 - inp.scroll_y.to_f32 * 0.10.to_f32
+    zoom_factor = clamp_f32(zoom_factor, 0.65.to_f32, 1.45.to_f32)
+    vp_st.cam2d_ppm = clamp_f32(vp_st.cam2d_ppm * zoom_factor, 14.0.to_f32, 240.0.to_f32)
+    after_wx = screen_to_world2d_x(vp_st, vp, inp.mouse_x)
+    after_wy = screen_to_world2d_y(vp_st, vp, inp.mouse_y)
+    vp_st.cam2d_x = vp_st.cam2d_x + (before_wx - after_wx)
+    vp_st.cam2d_y = vp_st.cam2d_y + (before_wy - after_wy)
+  end
+
+  # Sort entities by sort_order
+  order = Array[Usize].new()
+  ei: Usize = 0
+  while ei < doc.entities.len
+    order.push(ei)
+    ei += 1
+  end
+  si: Usize = 1
+  while si < order.len
+    cur = order[si]
+    cur_k = entity2d_sort_key(doc.entities[cur])
+    sj = si
+    while sj > 0 and cur_k < entity2d_sort_key(doc.entities[order[sj - 1]])
+      order[sj] = order[sj - 1]
+      sj -= 1
+    end
+    order[sj] = cur
+    si += 1
+  end
+
+  # Mouse press: pan (middle/right) or gizmo/entity pick (left)
+  if hovered_vp and (inp.middle_pressed or inp.right_pressed)
+    vp_st.drag_mode = 1
+    vp_st.last_mx = inp.mouse_x
+    vp_st.last_my = inp.mouse_y
+  elsif hovered_vp and inp.mouse_pressed
+    vp_st.last_mx = inp.mouse_x
+    vp_st.last_my = inp.mouse_y
+    hit_gizmo = false
+    cur_sel = sel_idx_ptr.*
+    if cur_sel >= 0 and cur_sel < doc.entities.len.to_i32
+      se = doc.entities[cur_sel.to_usize]
+      sc_pt = world2d_to_screen(vp_st, vp, se.tx, se.ty)
+      x_tip = Rect.new(sc_pt.x + 42, sc_pt.y - 9, 18, 18)
+      y_tip = Rect.new(sc_pt.x - 9, sc_pt.y - 60, 18, 18)
+      c_box = Rect.new(sc_pt.x - 10, sc_pt.y - 10, 20, 20)
+      if rect_contains(x_tip, inp.mouse_x, inp.mouse_y)
+        vp_st.drag_mode = 4
+        vp_st.drag_did_move = false
+        vp_st.drag_raw_x = se.tx
+        vp_st.drag_raw_y = se.ty
+        hit_gizmo = true
+      elsif rect_contains(y_tip, inp.mouse_x, inp.mouse_y)
+        vp_st.drag_mode = 5
+        vp_st.drag_did_move = false
+        vp_st.drag_raw_x = se.tx
+        vp_st.drag_raw_y = se.ty
+        hit_gizmo = true
+      elsif rect_contains(c_box, inp.mouse_x, inp.mouse_y)
+        vp_st.drag_mode = 3
+        vp_st.drag_did_move = false
+        vp_st.drag_raw_x = se.tx
+        vp_st.drag_raw_y = se.ty
+        hit_gizmo = true
+      end
+    end
+
+    if !hit_gizmo
+      picked: I32 = -1
+      # Pick top-most foreground entity first; fall back to negative sort_order backdrops last
+      pass: I32 = 0
+      while pass < 2 and picked < 0
+        ri = order.len
+        while ri > 0
+          ri -= 1
+          idx = order[ri]
+          e = doc.entities[idx]
+          sk = entity2d_sort_key(e)
+          if (pass == 0 and sk >= 0) or (pass == 1 and sk < 0)
+            eb = entity2d_screen_bounds(vp_st, vp, e)
+            if rect_contains(eb, inp.mouse_x, inp.mouse_y)
+              picked = idx.to_i32
+              break
+            end
+          end
+        end
+        pass += 1
+      end
+      sel_idx_ptr.* = picked
+      if picked >= 0
+        vp_st.drag_mode = 3
+        vp_st.drag_did_move = false
+        pe = doc.entities[picked.to_usize]
+        vp_st.drag_raw_x = pe.tx
+        vp_st.drag_raw_y = pe.ty
+      else
+        vp_st.drag_mode = 0
+      end
+    end
+  end
+
+  if vp_st.drag_mode == 1 and !inp.middle_down and !inp.right_down
+    vp_st.drag_mode = 0
+  elsif vp_st.drag_mode >= 3 and !inp.mouse_down
+    vp_st.drag_mode = 0
+  elsif !inp.mouse_down and !inp.middle_down and !inp.right_down
+    vp_st.drag_mode = 0
+  end
+
+  # Active drag handling
+  if vp_st.drag_mode == 1 and (inp.middle_down or inp.right_down)
+    dx = inp.mouse_x - vp_st.last_mx
+    dy = inp.mouse_y - vp_st.last_my
+    if dx != 0 or dy != 0
+      vp_st.cam2d_x = vp_st.cam2d_x - dx.to_f32 / vp_st.cam2d_ppm
+      vp_st.cam2d_y = vp_st.cam2d_y + dy.to_f32 / vp_st.cam2d_ppm
+      vp_st.last_mx = inp.mouse_x
+      vp_st.last_my = inp.mouse_y
+    end
+  elsif (vp_st.drag_mode == 3 or vp_st.drag_mode == 4 or vp_st.drag_mode == 5) and inp.mouse_down
+    cur_sel = sel_idx_ptr.*
+    if cur_sel >= 0 and cur_sel < doc.entities.len.to_i32 and !vp_st.playing
+      dx = inp.mouse_x - vp_st.last_mx
+      dy = inp.mouse_y - vp_st.last_my
+      if dx != 0 or dy != 0
+        se = doc.entities[cur_sel.to_usize]
+        se.has_transform2d = true
+        old_tx = se.tx
+        old_ty = se.ty
+        if vp_st.drag_mode == 3 or vp_st.drag_mode == 4
+          vp_st.drag_raw_x = vp_st.drag_raw_x + dx.to_f32 / vp_st.cam2d_ppm
+          if vp_st.snap_enabled
+            se.tx = snap_f32(vp_st.drag_raw_x, vp_st.snap_step)
+          else
+            se.tx = vp_st.drag_raw_x
+          end
+        end
+        if vp_st.drag_mode == 3 or vp_st.drag_mode == 5
+          vp_st.drag_raw_y = vp_st.drag_raw_y - dy.to_f32 / vp_st.cam2d_ppm
+          if vp_st.snap_enabled
+            se.ty = snap_f32(vp_st.drag_raw_y, vp_st.snap_step)
+          else
+            se.ty = vp_st.drag_raw_y
+          end
+        end
+        if se.tx != old_tx or se.ty != old_ty
+          vp_st.drag_did_move = true
+          doc.dirty = true
+        end
+        vp_st.last_mx = inp.mouse_x
+        vp_st.last_my = inp.mouse_y
+      end
+    end
+  end
+
+  # 2. World Grid & Origin Axes
+  if vp_st.show_grid
+    step_m = 1.0.to_f32
+    if vp_st.cam2d_ppm < 22.0.to_f32
+      step_m = 2.0.to_f32
+    end
+    left_wx = screen_to_world2d_x(vp_st, vp, vp.x)
+    right_wx = screen_to_world2d_x(vp_st, vp, vp.x + vp.w)
+    top_wy = screen_to_world2d_y(vp_st, vp, vp.y)
+    bot_wy = screen_to_world2d_y(vp_st, vp, vp.y + vp.h)
+
+    gx_i = math.floor((left_wx / step_m).to_f64).to_i32
+    gx_end = math.ceil((right_wx / step_m).to_f64).to_i32
+    if gx_end - gx_i > 256
+      gx_end = gx_i + 256
+    end
+    minor_col = rgba(148, 163, 184, 24)
+    major_col = rgba(148, 163, 184, 52)
+    gx_drawn: I32 = 0
+    while gx_i <= gx_end and gx_drawn < 256
+      wx = gx_i.to_f32 * step_m
+      sp = world2d_to_screen(vp_st, vp, wx, 0.0.to_f32)
+      if sp.x >= vp.x and sp.x < vp.x + vp.w
+        gcol = minor_col
+        if (gx_i % 5) == 0
+          gcol = major_col
+        end
+        canvas_fill_rect(c, Rect.new(sp.x, vp.y, 1, vp.h), gcol)
+      end
+      gx_i += 1
+      gx_drawn += 1
+    end
+
+    gy_i = math.floor((bot_wy / step_m).to_f64).to_i32
+    gy_end = math.ceil((top_wy / step_m).to_f64).to_i32
+    if gy_end - gy_i > 256
+      gy_end = gy_i + 256
+    end
+    gy_drawn: I32 = 0
+    while gy_i <= gy_end and gy_drawn < 256
+      wy = gy_i.to_f32 * step_m
+      sp = world2d_to_screen(vp_st, vp, 0.0.to_f32, wy)
+      if sp.y >= vp.y and sp.y < vp.y + vp.h
+        gcol = minor_col
+        if (gy_i % 5) == 0
+          gcol = major_col
+        end
+        canvas_fill_rect(c, Rect.new(vp.x, sp.y, vp.w, 1), gcol)
+      end
+      gy_i += 1
+      gy_drawn += 1
+    end
+
+    orig = world2d_to_screen(vp_st, vp, 0.0.to_f32, 0.0.to_f32)
+    if orig.y >= vp.y and orig.y < vp.y + vp.h
+      canvas_fill_rect(c, Rect.new(vp.x, orig.y, vp.w, 1), rgba(239, 68, 68, 165))
+      canvas_draw_text_px(c, vp.x + vp.w - 18, orig.y - 15, "X", 11, true, rgb(248, 113, 113))
+    end
+    if orig.x >= vp.x and orig.x < vp.x + vp.w
+      canvas_fill_rect(c, Rect.new(orig.x, vp.y, 1, vp.h), rgba(34, 197, 94, 165))
+      canvas_draw_text_px(c, orig.x + 5, vp.y + 42, "Y", 11, true, rgb(74, 222, 128))
+    end
+    canvas_fill_circle(c, orig.x, orig.y, 3, rgb(241, 245, 249))
+  end
+
+  # 3. 2D Camera Frustum Box Preview
+  cam_z = doc.cam_zoom
+  if !(cam_z >= 0.05.to_f32)
+    cam_z = 1.0.to_f32
+  end
+  frust_hw = 8.0.to_f32 / cam_z
+  frust_hh = 4.5.to_f32 / cam_z
+  ftl = world2d_to_screen(vp_st, vp, doc.cam_x - frust_hw, doc.cam_y + frust_hh)
+  fbr = world2d_to_screen(vp_st, vp, doc.cam_x + frust_hw, doc.cam_y - frust_hh)
+  frust_r = Rect.new(ftl.x, ftl.y, fbr.x - ftl.x, fbr.y - ftl.y)
+  if frust_r.w > 8 and frust_r.h > 8
+    draw_dashed_rect_outline(c, frust_r, rgba(167, 139, 250, 150))
+    cam_tag = Rect.new(frust_r.x + 4, frust_r.y + 4, 38, 16)
+    canvas_fill_rounded_rect(c, cam_tag, 4, rgba(76, 29, 149, 175), 1, rgba(167, 139, 250, 200))
+    canvas_draw_text_px(c, cam_tag.x + 6, cam_tag.y + 2, "CAM", 10, true, rgb(237, 233, 254))
+  end
+
+  # 4. Entities sorted by sort_order
+  vp_st.pick_boxes = Array[Rect].new()
+  vp_st.pick_indices = Array[I32].new()
+
+  oi: Usize = 0
+  while oi < order.len
+    idx = order[oi]
+    e = doc.entities[idx]
+    center = world2d_to_screen(vp_st, vp, e.tx, e.ty)
+    eb = entity2d_screen_bounds(vp_st, vp, e)
+    vp_st.pick_boxes.push(eb)
+    vp_st.pick_indices.push(idx.to_i32)
+
+    # Tilemap preview
+    if e.hint_has_tilemap and e.hint_tm_cols > 0 and e.hint_tm_rows > 0 and e.hint_tm_tile_size > 0.001.to_f32
+      ts = e.hint_tm_tile_size
+      max_r = min_i32(e.hint_tm_rows, 256)
+      max_c = min_i32(e.hint_tm_cols, 256)
+      r_i: I32 = 0
+      while r_i < max_r
+        c_i: I32 = 0
+        while c_i < max_c
+          t_idx = (r_i * e.hint_tm_cols + c_i).to_usize
+          tid: I32 = 0
+          if t_idx < e.hint_tm_tiles.len
+            tid = e.hint_tm_tiles[t_idx]
+          end
+          if tid > 0
+            # Tile row 0 is top row of tilemap
+            wy_top = e.ty + (e.hint_tm_rows - r_i).to_f32 * ts
+            wx_left = e.tx + c_i.to_f32 * ts
+            tl = world2d_to_screen(vp_st, vp, wx_left, wy_top)
+            br = world2d_to_screen(vp_st, vp, wx_left + ts, wy_top - ts)
+            tr = Rect.new(tl.x, tl.y, max_i32(br.x - tl.x - 1, 2), max_i32(br.y - tl.y - 1, 2))
+            tcol = rgba(71, 96, 128, 130)
+            if tid == 1
+              tcol = rgba(68, 132, 92, 155)
+            elsif tid == 2
+              tcol = rgba(112, 128, 156, 155)
+            elsif tid >= 3
+              tcol = rgba(92, 106, 138, 145)
+            end
+            canvas_fill_rounded_rect(c, tr, 3, tcol, 1, rgba(148, 163, 184, 75))
+          end
+          c_i += 1
+        end
+        r_i += 1
+      end
+    end
+
+    # Point light radial glow & rings
+    if e.has_light
+      lrad_px = (e.light_radius * vp_st.cam2d_ppm + 0.5.to_f32).to_i32
+      if lrad_px > 6
+        glow_a = clamp_f32(e.light_intensity * 18.0.to_f32, 12.0.to_f32, 54.0.to_f32).to_u8
+        canvas_fill_circle(c, center.x, center.y, min_i32(lrad_px / 2, 120), color_with_alpha(e.light_color, glow_a))
+        draw_circle_ring(c, center.x, center.y, min_i32(lrad_px, 420), 28, 1.4.to_f32, color_with_alpha(e.light_color, 155))
+        draw_circle_ring(c, center.x, center.y, min_i32(lrad_px / 2, 210), 20, 1.0.to_f32, color_with_alpha(e.light_color, 90))
+      end
+      canvas_fill_circle(c, center.x, center.y, 5, e.light_color)
+    end
+
+    # Sprite rectangle
+    if e.has_sprite
+      base_col = sprite_display_color(e)
+      if e.spr_sort_order < 0
+        # Translucent backdrop so grid and foreground remain crisp
+        fill_c = color_with_alpha(base_col, 34)
+        bdr_c = color_with_alpha(base_col, 85)
+        canvas_fill_rounded_rect(c, eb, 4, fill_c, 1, bdr_c)
+      else
+        top_c = color_lerp(base_col, rgb(255, 255, 255), 0.16.to_f32)
+        bot_c = color_lerp(base_col, rgb(12, 18, 28), 0.24.to_f32)
+        bdr_c = color_lerp(base_col, rgb(255, 255, 255), 0.35.to_f32)
+        canvas_fill_rounded_gradient(c, eb, 4, top_c, bot_c, false, 1, bdr_c, rgba(255, 255, 255, 45))
+      end
+    end
+
+    # Rigidbody collider outline
+    if vp_st.show_colliders and e.has_rb
+      rb_hw = (abs_f32(e.rb_half_w) * vp_st.cam2d_ppm + 0.5.to_f32).to_i32
+      rb_hh = (abs_f32(e.rb_half_h) * vp_st.cam2d_ppm + 0.5.to_f32).to_i32
+      rbr = Rect.new(center.x - rb_hw, center.y - rb_hh, max_i32(rb_hw * 2, 4), max_i32(rb_hh * 2, 4))
+      if e.rb_trigger
+        draw_dashed_rect_outline(c, rbr, rgb(250, 204, 21))
+      elsif e.rb_static
+        draw_rect_outline(c, rbr, 2, rgb(74, 222, 128))
+      else
+        draw_rect_outline(c, rbr, 2, rgb(34, 211, 238))
+      end
+    end
+
+    # Entity name label (skip negative sort_order backdrops unless selected)
+    is_sel = (idx.to_i32 == sel_idx_ptr.*)
+    if entity2d_sort_key(e) >= 0 or is_sel
+      lw = canvas_measure_text_px(c, e.name, 11, is_sel)
+      lx = center.x - lw / 2
+      ly = eb.y - 17
+      if ly < vp.y + 38
+        ly = eb.y + 4
+      end
+      pill = Rect.new(lx - 5, ly - 1, lw + 10, 15)
+      p_bg = rgba(11, 15, 25, 185)
+      p_fg = rgb(226, 232, 240)
+      if is_sel
+        p_bg = color_with_alpha(theme.accent, 220)
+        p_fg = theme.accent_text
+      end
+      canvas_fill_rounded_rect(c, pill, 4, p_bg, 0, p_bg)
+      canvas_draw_text_px(c, lx, ly + 1, e.name, 11, is_sel, p_fg)
+    end
+    oi += 1
+  end
+
+  # 5. Selected entity gizmo handles
+  cur_sel = sel_idx_ptr.*
+  if cur_sel >= 0 and cur_sel < doc.entities.len.to_i32
+    se = doc.entities[cur_sel.to_usize]
+    eb = entity2d_screen_bounds(vp_st, vp, se)
+    sel_box = Rect.new(eb.x - 3, eb.y - 3, eb.w + 6, eb.h + 6)
+    draw_rect_outline(c, sel_box, 2, rgb(250, 204, 21))
+    # Corner handles
+    canvas_fill_rect(c, Rect.new(sel_box.x - 3, sel_box.y - 3, 6, 6), rgb(250, 204, 21))
+    canvas_fill_rect(c, Rect.new(sel_box.x + sel_box.w - 3, sel_box.y - 3, 6, 6), rgb(250, 204, 21))
+    canvas_fill_rect(c, Rect.new(sel_box.x - 3, sel_box.y + sel_box.h - 3, 6, 6), rgb(250, 204, 21))
+    canvas_fill_rect(c, Rect.new(sel_box.x + sel_box.w - 3, sel_box.y + sel_box.h - 3, 6, 6), rgb(250, 204, 21))
+
+    sc_pt = world2d_to_screen(vp_st, vp, se.tx, se.ty)
+    # +X Red arrow
+    canvas_draw_line_aa(c, sc_pt.x, sc_pt.y, sc_pt.x + 48, sc_pt.y, 2.6.to_f32, rgb(239, 68, 68))
+    fill_tri_2d(c, sc_pt.x + 56, sc_pt.y, sc_pt.x + 45, sc_pt.y - 6, sc_pt.x + 45, sc_pt.y + 6, rgb(239, 68, 68))
+    # +Y Green arrow
+    canvas_draw_line_aa(c, sc_pt.x, sc_pt.y, sc_pt.x, sc_pt.y - 48, 2.6.to_f32, rgb(34, 197, 94))
+    fill_tri_2d(c, sc_pt.x, sc_pt.y - 56, sc_pt.x - 6, sc_pt.y - 45, sc_pt.x + 6, sc_pt.y - 45, rgb(34, 197, 94))
+    # Center free-move handle
+    canvas_fill_rounded_rect(c, Rect.new(sc_pt.x - 5, sc_pt.y - 5, 10, 10), 2, rgb(255, 255, 255), 2, rgb(250, 204, 21))
+  end
+end
+
+priv def entity3d_half_extents(e: sd.SceneEntity) -> Array[F32]
+  out = Array[F32].new()
+  if e.hint_has_water
+    out.push(e.hint_water_hx)
+    out.push(0.15.to_f32)
+    out.push(e.hint_water_hz)
+    return out
+  end
+  if e.hint_has_veh
+    out.push(e.hint_veh_hx)
+    out.push(e.hint_veh_hy + 0.15.to_f32)
+    out.push(e.hint_veh_hz)
+    return out
+  end
+  if e.hint_has_char
+    out.push(e.hint_char_r)
+    out.push(e.hint_char_h * 0.5.to_f32)
+    out.push(e.hint_char_r)
+    return out
+  end
+  if e.has_rb3d and e.had_rb3d_he and !e.had_scale3d
+    out.push(max_f32_val(e.rb3d_hx, 0.2.to_f32))
+    out.push(max_f32_val(e.rb3d_hy, 0.2.to_f32))
+    out.push(max_f32_val(e.rb3d_hz, 0.2.to_f32))
+    return out
+  end
+  if e.has_rb3d and e.had_rb3d_radius and !e.had_scale3d
+    r = max_f32_val(e.rb3d_radius, 0.25.to_f32)
+    hy = r + e.rb3d_height * 0.5.to_f32
+    out.push(r)
+    out.push(hy)
+    out.push(r)
+    return out
+  end
+  hx = abs_f32(e.scale3d_x) * 0.5.to_f32
+  hy = abs_f32(e.scale3d_y) * 0.5.to_f32
+  hz = abs_f32(e.scale3d_z) * 0.5.to_f32
+  out.push(max_f32_val(hx, 0.2.to_f32))
+  out.push(max_f32_val(hy, 0.15.to_f32))
+  out.push(max_f32_val(hz, 0.2.to_f32))
+  out
+end
+
+@[nogc]
+priv def max_f32_val(a: F32, b: F32) -> F32
+  if a > b
+    return a
+  end
+  b
+end
+
+priv def rotate_local_euler_deg(lx: F32, ly: F32, lz: F32, rx_deg: F32, ry_deg: F32, rz_deg: F32) -> Array[F32]
+  out = Array[F32].new()
+  if rx_deg == 0.0.to_f32 and ry_deg == 0.0.to_f32 and rz_deg == 0.0.to_f32
+    out.push(lx)
+    out.push(ly)
+    out.push(lz)
+    return out
+  end
+  d2r = 3.141592653589793 / 180.0
+  cx = math.cos(rx_deg.to_f64 * d2r).to_f32
+  sx = math.sin(rx_deg.to_f64 * d2r).to_f32
+  cy = math.cos(ry_deg.to_f64 * d2r).to_f32
+  sy = math.sin(ry_deg.to_f64 * d2r).to_f32
+  cz = math.cos(rz_deg.to_f64 * d2r).to_f32
+  sz = math.sin(rz_deg.to_f64 * d2r).to_f32
+
+  # Z -> X -> Y rotation
+  x1 = lx * cz - ly * sz
+  y1 = lx * sz + ly * cz
+  z1 = lz
+
+  x2 = x1
+  y2 = y1 * cx - z1 * sx
+  z2 = y1 * sx + z1 * cx
+
+  x3 = x2 * cy + z2 * sy
+  y3 = y2
+  z3 = 0.0.to_f32 - x2 * sy + z2 * cy
+
+  out.push(x3)
+  out.push(y3)
+  out.push(z3)
+  out
+end
+
+@[nogc]
+priv def shade_face_color(base: Color, nx: F32, ny: F32, nz: F32, sun_dx: F32, sun_dy: F32, sun_dz: F32) -> Color
+  # Light vector points toward sun = -sun_dir
+  lx = 0.0.to_f32 - sun_dx
+  ly = 0.0.to_f32 - sun_dy
+  lz = 0.0.to_f32 - sun_dz
+  len = fast_sqrt_f32(lx * lx + ly * ly + lz * lz)
+  if len > 0.001.to_f32
+    lx = lx / len
+    ly = ly / len
+    lz = lz / len
+  end
+  ndotl = nx * lx + ny * ly + nz * lz
+  if ndotl < 0.0.to_f32
+    ndotl = 0.0.to_f32
+  end
+  lit = clamp_f32(0.38.to_f32 + 0.68.to_f32 * ndotl, 0.25.to_f32, 1.18.to_f32)
+  rr = clamp_f32(base.r.to_f32 * lit, 0.0.to_f32, 255.0.to_f32).to_u8
+  gg = clamp_f32(base.g.to_f32 * lit, 0.0.to_f32, 255.0.to_f32).to_u8
+  bb = clamp_f32(base.b.to_f32 * lit, 0.0.to_f32, 255.0.to_f32).to_u8
+  Color.new(rr, gg, bb, base.a)
+end
+
+priv def draw_shaded_box_3d(
+    c: Ptr[Canvas],
+    cam: Ptr[CamBasis3D],
+    wx: F32, wy: F32, wz: F32,
+    hx: F32, hy: F32, hz: F32,
+    rx_deg: F32, ry_deg: F32, rz_deg: F32,
+    base_col: Color,
+    edge_col: Color,
+    sun_dx: F32, sun_dy: F32, sun_dz: F32,
+    fill_faces: Bool
+  ) -> Rect
+  # 8 corners of [-hx..hx] x [-hy..hy] x [-hz..hz]
+  pts = Array[ProjectedPt3D].new()
+  wxs = Array[F32].new()
+  wys = Array[F32].new()
+  wzs = Array[F32].new()
+
+  ci: I32 = 0
+  while ci < 8
+    lx = 0.0.to_f32 - hx
+    if (ci & 1) != 0
+      lx = hx
+    end
+    ly = 0.0.to_f32 - hy
+    if (ci & 2) != 0
+      ly = hy
+    end
+    lz = 0.0.to_f32 - hz
+    if (ci & 4) != 0
+      lz = hz
+    end
+    rot_p = rotate_local_euler_deg(lx, ly, lz, rx_deg, ry_deg, rz_deg)
+    px_w = wx + rot_p[0]
+    py_w = wy + rot_p[1]
+    pz_w = wz + rot_p[2]
+    wxs.push(px_w)
+    wys.push(py_w)
+    wzs.push(pz_w)
+    pts.push(project_point_3d(cam, px_w, py_w, pz_w))
+    ci += 1
+  end
+
+  if fill_faces
+    # 6 box faces (outward Winding)
+    # +Y top (2, 6, 7, 3)
+    if (cam.eye_y - wy) > (0.0.to_f32 - hy * 0.5.to_f32)
+      fill_quad_2d(c, pts[2], pts[6], pts[7], pts[3], shade_face_color(base_col, 0.0.to_f32, 1.0.to_f32, 0.0.to_f32, sun_dx, sun_dy, sun_dz))
+    else
+      fill_quad_2d(c, pts[0], pts[1], pts[5], pts[4], shade_face_color(base_col, 0.0.to_f32, -1.0.to_f32, 0.0.to_f32, sun_dx, sun_dy, sun_dz))
+    end
+    # +X / -X
+    if cam.eye_x >= wx
+      fill_quad_2d(c, pts[1], pts[3], pts[7], pts[5], shade_face_color(base_col, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32, sun_dx, sun_dy, sun_dz))
+    else
+      fill_quad_2d(c, pts[4], pts[6], pts[2], pts[0], shade_face_color(base_col, -1.0.to_f32, 0.0.to_f32, 0.0.to_f32, sun_dx, sun_dy, sun_dz))
+    end
+    # +Z / -Z
+    if cam.eye_z >= wz
+      fill_quad_2d(c, pts[4], pts[5], pts[7], pts[6], shade_face_color(base_col, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, sun_dx, sun_dy, sun_dz))
+    else
+      fill_quad_2d(c, pts[1], pts[0], pts[2], pts[3], shade_face_color(base_col, 0.0.to_f32, 0.0.to_f32, -1.0.to_f32, sun_dx, sun_dy, sun_dz))
+    end
+  end
+
+  # 12 wireframe edges
+  edges_a: Array[Usize] = [0, 1, 3, 2, 4, 5, 7, 6, 0, 1, 2, 3]
+  edges_b: Array[Usize] = [1, 3, 2, 0, 5, 7, 6, 4, 4, 5, 6, 7]
+  ei: Usize = 0
+  while ei < 12
+    ia = edges_a[ei]
+    ib = edges_b[ei]
+    draw_line_3d_clipped(c, cam, wxs[ia], wys[ia], wzs[ia], wxs[ib], wys[ib], wzs[ib], 1.3.to_f32, edge_col)
+    ei += 1
+  end
+
+  # Compute 2D screen bounding rect from valid projected corners
+  min_sx: I32 = 999999
+  min_sy: I32 = 999999
+  max_sx: I32 = -999999
+  max_sy: I32 = -999999
+  any_valid = false
+  pi: Usize = 0
+  while pi < 8
+    if pts[pi].valid
+      any_valid = true
+      if pts[pi].x < min_sx
+        min_sx = pts[pi].x
+      end
+      if pts[pi].y < min_sy
+        min_sy = pts[pi].y
+      end
+      if pts[pi].x > max_sx
+        max_sx = pts[pi].x
+      end
+      if pts[pi].y > max_sy
+        max_sy = pts[pi].y
+      end
+    end
+    pi += 1
+  end
+  if !any_valid
+    return Rect.new(0, 0, 0, 0)
+  end
+  Rect.new(min_sx, min_sy, max_i32(max_sx - min_sx, 8), max_i32(max_sy - min_sy, 8))
+end
+
+priv def draw_shaded_pillar_3d(
+    c: Ptr[Canvas],
+    cam: Ptr[CamBasis3D],
+    wx: F32, wy: F32, wz: F32,
+    rad: F32, hy: F32,
+    base_col: Color,
+    edge_col: Color,
+    sun_dx: F32, sun_dy: F32, sun_dz: F32
+  ) -> Rect
+  sides: I32 = 8
+  bot_pts = Array[ProjectedPt3D].new()
+  top_pts = Array[ProjectedPt3D].new()
+  b_wx = Array[F32].new()
+  b_wz = Array[F32].new()
+
+  i: I32 = 0
+  while i < sides
+    ang = (i.to_f64 * 6.283185307179586) / sides.to_f64
+    px = wx + (math.cos(ang).to_f32 * rad)
+    pz = wz + (math.sin(ang).to_f32 * rad)
+    b_wx.push(px)
+    b_wz.push(pz)
+    bot_pts.push(project_point_3d(cam, px, wy - hy, pz))
+    top_pts.push(project_point_3d(cam, px, wy + hy, pz))
+    i += 1
+  end
+  top_center = project_point_3d(cam, wx, wy + hy, wz)
+
+  min_sx: I32 = 999999
+  min_sy: I32 = 999999
+  max_sx: I32 = -999999
+  max_sy: I32 = -999999
+  any_valid = false
+
+  k: Usize = 0
+  while k < sides.to_usize
+    nxt = (k + 1) % sides.to_usize
+    mx = (b_wx[k] + b_wx[nxt]) * 0.5.to_f32
+    mz = (b_wz[k] + b_wz[nxt]) * 0.5.to_f32
+    nx = mx - wx
+    nz = mz - wz
+    view_dot = (cam.eye_x - mx) * nx + (cam.eye_z - mz) * nz
+    if view_dot >= 0.0.to_f32
+      fcol = shade_face_color(base_col, nx, 0.1.to_f32, nz, sun_dx, sun_dy, sun_dz)
+      fill_quad_2d(c, bot_pts[k], bot_pts[nxt], top_pts[nxt], top_pts[k], fcol)
+    end
+    if cam.eye_y > wy + hy and top_center.valid and top_pts[k].valid and top_pts[nxt].valid
+      tcol = shade_face_color(base_col, 0.0.to_f32, 1.0.to_f32, 0.0.to_f32, sun_dx, sun_dy, sun_dz)
+      fill_tri_2d(c, top_center.x, top_center.y, top_pts[k].x, top_pts[k].y, top_pts[nxt].x, top_pts[nxt].y, tcol)
+    end
+    draw_line_3d_clipped(c, cam, b_wx[k], wy - hy, b_wz[k], b_wx[nxt], wy - hy, b_wz[nxt], 1.2.to_f32, edge_col)
+    draw_line_3d_clipped(c, cam, b_wx[k], wy + hy, b_wz[k], b_wx[nxt], wy + hy, b_wz[nxt], 1.2.to_f32, edge_col)
+    if (k % 2) == 0
+      draw_line_3d_clipped(c, cam, b_wx[k], wy - hy, b_wz[k], b_wx[k], wy + hy, b_wz[k], 1.1.to_f32, edge_col)
+    end
+    if bot_pts[k].valid
+      any_valid = true
+      min_sx = min_i32(min_sx, bot_pts[k].x)
+      min_sy = min_i32(min_sy, bot_pts[k].y)
+      max_sx = max_i32(max_sx, bot_pts[k].x)
+      max_sy = max_i32(max_sy, bot_pts[k].y)
+    end
+    if top_pts[k].valid
+      any_valid = true
+      min_sx = min_i32(min_sx, top_pts[k].x)
+      min_sy = min_i32(min_sy, top_pts[k].y)
+      max_sx = max_i32(max_sx, top_pts[k].x)
+      max_sy = max_i32(max_sy, top_pts[k].y)
+    end
+    k += 1
+  end
+
+  if !any_valid
+    return Rect.new(0, 0, 0, 0)
+  end
+  Rect.new(min_sx, min_sy, max_i32(max_sx - min_sx, 10), max_i32(max_sy - min_sy, 10))
+end
+
+priv def render_and_interact_3d(
+    c: Ptr[Canvas],
+    theme: Theme,
+    inp: InputState,
+    vp: Rect,
+    doc: sd.SceneDoc,
+    vp_st: ViewportState,
+    sel_idx_ptr: Ptr[I32],
+    allow_input: Bool
+  ) -> Void
+  hovered_vp = allow_input and rect_contains(vp, inp.mouse_x, inp.mouse_y)
+  vp_st.cursor_in_vp = hovered_vp
+
+  # Wheel zoom in 3D
+  if hovered_vp and inp.scroll_y != 0
+    factor = 1.0.to_f32 + inp.scroll_y.to_f32 * 0.10.to_f32
+    factor = clamp_f32(factor, 0.72.to_f32, 1.38.to_f32)
+    vp_st.orbit_dist = clamp_f32(vp_st.orbit_dist * factor, 3.0.to_f32, 360.0.to_f32)
+  end
+
+  # Right-drag orbits, Middle-drag pans target
+  if hovered_vp and inp.right_pressed
+    vp_st.drag_mode = 2
+    vp_st.last_mx = inp.mouse_x
+    vp_st.last_my = inp.mouse_y
+  elsif hovered_vp and inp.middle_pressed
+    vp_st.drag_mode = 1
+    vp_st.last_mx = inp.mouse_x
+    vp_st.last_my = inp.mouse_y
+  end
+
+  cam_pre = build_cam_basis_3d(vp_st, vp)
+  if vp_st.drag_mode == 2 and inp.right_down
+    dx = inp.mouse_x - vp_st.last_mx
+    dy = inp.mouse_y - vp_st.last_my
+    if dx != 0 or dy != 0
+      vp_st.orbit_yaw = vp_st.orbit_yaw - dx.to_f32 * 0.008.to_f32
+      vp_st.orbit_pitch = clamp_f32(vp_st.orbit_pitch + dy.to_f32 * 0.007.to_f32, -1.42.to_f32, 1.45.to_f32)
+      vp_st.last_mx = inp.mouse_x
+      vp_st.last_my = inp.mouse_y
+    end
+  elsif vp_st.drag_mode == 1 and inp.middle_down
+    dx = inp.mouse_x - vp_st.last_mx
+    dy = inp.mouse_y - vp_st.last_my
+    if dx != 0 or dy != 0
+      pan_scale = vp_st.orbit_dist / max_f32_val(cam_pre.focal_px, 120.0.to_f32)
+      vp_st.target3d_x = vp_st.target3d_x - (cam_pre.right_x * dx.to_f32 - cam_pre.up_x * dy.to_f32) * pan_scale
+      vp_st.target3d_y = vp_st.target3d_y - (cam_pre.right_y * dx.to_f32 - cam_pre.up_y * dy.to_f32) * pan_scale
+      vp_st.target3d_z = vp_st.target3d_z - (cam_pre.right_z * dx.to_f32 - cam_pre.up_z * dy.to_f32) * pan_scale
+      vp_st.last_mx = inp.mouse_x
+      vp_st.last_my = inp.mouse_y
+    end
+  end
+
+  cam = build_cam_basis_3d(vp_st, vp)
+
+  # Estimate cursor 3D ground plane intersection (y = 0)
+  if hovered_vp
+    ndc_x = (inp.mouse_x.to_f32 - cam.cx) / cam.focal_px
+    ndc_y = (cam.cy - inp.mouse_y.to_f32) / cam.focal_px
+    rd_x = cam.fwd_x + cam.right_x * ndc_x + cam.up_x * ndc_y
+    rd_y = cam.fwd_y + cam.right_y * ndc_x + cam.up_y * ndc_y
+    rd_z = cam.fwd_z + cam.right_z * ndc_x + cam.up_z * ndc_y
+    if abs_f32(rd_y) > 0.01.to_f32
+      t_hit = (0.0.to_f32 - cam.eye_y) / rd_y
+      if t_hit > 0.0.to_f32 and t_hit < 600.0.to_f32
+        vp_st.cursor_wx = cam.eye_x + rd_x * t_hit
+        vp_st.cursor_wy = 0.0.to_f32
+        vp_st.cursor_wz = cam.eye_z + rd_z * t_hit
+      end
+    end
+  end
+
+  # 1. Sky-to-horizon & ground gradient (horizon projects at cy - tan(pitch) * focal_px)
+  sky_top = Color.new(doc.env_sky_top.r, doc.env_sky_top.g, doc.env_sky_top.b, 255)
+  sky_hor = Color.new(doc.env_sky_horizon.r, doc.env_sky_horizon.g, doc.env_sky_horizon.b, 255)
+  cp_h = math.cos(vp_st.orbit_pitch.to_f64).to_f32
+  if abs_f32(cp_h) < 0.08.to_f32
+    cp_h = 0.08.to_f32
+  end
+  tan_pitch = math.sin(vp_st.orbit_pitch.to_f64).to_f32 / cp_h
+  horizon_y = clamp_f32(cam.cy - tan_pitch * cam.focal_px, (vp.y + 24).to_f32, (vp.y + vp.h - 24).to_f32).to_i32
+
+  sky_r = Rect.new(vp.x, vp.y, vp.w, horizon_y - vp.y)
+  gnd_r = Rect.new(vp.x, horizon_y, vp.w, (vp.y + vp.h) - horizon_y)
+  gnd_top = color_lerp(sky_hor, rgb(30, 41, 56), 0.72.to_f32)
+  gnd_bot = rgb(16, 22, 32)
+  canvas_fill_rect(c, vp, gnd_bot)
+  if sky_r.h > 0
+    canvas_fill_rounded_gradient(c, sky_r, 0, sky_top, sky_hor, false, 0, sky_top, rgba(0, 0, 0, 0))
+  end
+  if gnd_r.h > 0
+    canvas_fill_rounded_gradient(c, gnd_r, 0, gnd_top, gnd_bot, false, 0, gnd_top, rgba(0, 0, 0, 0))
+  end
+  canvas_fill_rect(c, Rect.new(vp.x, horizon_y, vp.w, 1), color_with_alpha(sky_hor, 140))
+
+  # 2. Sun direction indicator
+  sun_cx = vp.x + vp.w - 46
+  sun_cy = vp.y + 78
+  canvas_fill_circle(c, sun_cx, sun_cy, 15, rgba(15, 23, 42, 155))
+  canvas_fill_circle(c, sun_cx, sun_cy, 6, rgb(253, 224, 71))
+  sd_len = fast_sqrt_f32(doc.env_sun_dx * doc.env_sun_dx + doc.env_sun_dy * doc.env_sun_dy + doc.env_sun_dz * doc.env_sun_dz)
+  if sd_len > 0.001.to_f32
+    sx_dir = (doc.env_sun_dx / sd_len) * 14.0.to_f32
+    sy_dir = (0.0.to_f32 - doc.env_sun_dy / sd_len) * 14.0.to_f32
+    canvas_draw_line_aa(c, sun_cx, sun_cy, sun_cx + sx_dir.to_i32, sun_cy + sy_dir.to_i32, 2.0.to_f32, rgb(250, 204, 21))
+  end
+
+  # 3. Projected 3D Ground Grid + Origin XYZ Axes
+  if vp_st.show_grid
+    snap_x = (math.floor((vp_st.target3d_x / 4.0.to_f32).to_f64).to_f32) * 4.0.to_f32
+    snap_z = (math.floor((vp_st.target3d_z / 4.0.to_f32).to_f64).to_f32) * 4.0.to_f32
+    half_span: I32 = 40
+    gi: I32 = 0 - half_span
+    while gi <= half_span
+      off = gi.to_f32
+      gcol = rgba(148, 163, 184, 38)
+      if (gi % 16) == 0
+        gcol = rgba(186, 204, 228, 72)
+      end
+      draw_line_3d_clipped(
+        c, &cam,
+        snap_x + off, 0.0.to_f32, snap_z - half_span.to_f32,
+        snap_x + off, 0.0.to_f32, snap_z + half_span.to_f32,
+        1.0.to_f32, gcol
+      )
+      draw_line_3d_clipped(
+        c, &cam,
+        snap_x - half_span.to_f32, 0.0.to_f32, snap_z + off,
+        snap_x + half_span.to_f32, 0.0.to_f32, snap_z + off,
+        1.0.to_f32, gcol
+      )
+      gi += 4
+    end
+
+    # World origin XYZ axes
+    draw_line_3d_clipped(c, &cam, 0.0.to_f32, 0.02.to_f32, 0.0.to_f32, 5.0.to_f32, 0.02.to_f32, 0.0.to_f32, 2.2.to_f32, rgb(239, 68, 68))
+    draw_line_3d_clipped(c, &cam, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 5.0.to_f32, 0.0.to_f32, 2.2.to_f32, rgb(34, 197, 94))
+    draw_line_3d_clipped(c, &cam, 0.0.to_f32, 0.02.to_f32, 0.0.to_f32, 0.0.to_f32, 0.02.to_f32, 5.0.to_f32, 2.2.to_f32, rgb(59, 130, 246))
+  end
+
+  # 4. Depth-sort 3D entities (painter's algorithm: farthest z_cam first)
+  order = Array[Usize].new()
+  depths = Array[F32].new()
+  ei: Usize = 0
+  while ei < doc.entities.len
+    wp = resolve_entity_world_pos3d(doc, ei)
+    dx = wp[0] - cam.eye_x
+    dy = wp[1] - cam.eye_y
+    dz = wp[2] - cam.eye_z
+    zc = dx * cam.fwd_x + dy * cam.fwd_y + dz * cam.fwd_z
+    # Push terrain chunks behind props so props always render & pick cleanly on top
+    if doc.entities[ei].hint_has_terrain
+      zc = zc + 5000.0.to_f32
+    elsif doc.entities[ei].hint_has_water
+      zc = zc + 1500.0.to_f32
+    end
+    order.push(ei)
+    depths.push(zc)
+    ei += 1
+  end
+
+  si: Usize = 1
+  while si < order.len
+    cur_o = order[si]
+    cur_d = depths[si]
+    sj = si
+    while sj > 0 and cur_d > depths[sj - 1]
+      order[sj] = order[sj - 1]
+      depths[sj] = depths[sj - 1]
+      sj -= 1
+    end
+    order[sj] = cur_o
+    depths[sj] = cur_d
+    si += 1
+  end
+
+  # Render sorted 3D entities and record pick rectangles
+  vp_st.pick_boxes = Array[Rect].new()
+  vp_st.pick_indices = Array[I32].new()
+
+  di: Usize = 0
+  while di < order.len
+    idx = order[di]
+    e = doc.entities[idx]
+    wp = resolve_entity_world_pos3d(doc, idx)
+    wx = wp[0]
+    wy = wp[1]
+    wz = wp[2]
+
+    if e.hint_has_terrain
+      # Draw terrain chunk boundary outline
+      half_t = clamp_f32(e.hint_ter_span * 0.5.to_f32, 16.0.to_f32, 64.0.to_f32)
+      tcol = rgba(74, 222, 128, 70)
+      draw_line_3d_clipped(c, &cam, wx - half_t, wy, wz - half_t, wx + half_t, wy, wz - half_t, 1.3.to_f32, tcol)
+      draw_line_3d_clipped(c, &cam, wx + half_t, wy, wz - half_t, wx + half_t, wy, wz + half_t, 1.3.to_f32, tcol)
+      draw_line_3d_clipped(c, &cam, wx + half_t, wy, wz + half_t, wx - half_t, wy, wz + half_t, 1.3.to_f32, tcol)
+      draw_line_3d_clipped(c, &cam, wx - half_t, wy, wz + half_t, wx - half_t, wy, wz - half_t, 1.3.to_f32, tcol)
+      tc = project_point_3d(&cam, wx, wy, wz)
+      if tc.valid
+        vp_st.pick_boxes.push(Rect.new(tc.x - 16, tc.y - 10, 32, 20))
+        vp_st.pick_indices.push(idx.to_i32)
+      end
+    else
+      he = entity3d_half_extents(e)
+      hx = he[0]
+      hy = he[1]
+      hz = he[2]
+      mcol = e.mesh_color
+      if !e.has_mesh3d
+        mcol = rgba(148, 163, 184, 220)
+      end
+      if e.hint_has_water
+        mcol = rgba(34, 138, 204, 145)
+      end
+      ecol = color_lerp(mcol, rgb(255, 255, 255), 0.36.to_f32)
+      ecol = Color.new(ecol.r, ecol.g, ecol.b, 220)
+
+      prim = e.mesh_primitive
+      sbox = Rect.new(0, 0, 0, 0)
+      if prim == "sphere"
+        cp = project_point_3d(&cam, wx, wy, wz)
+        if cp.valid
+          rad_m = max_f32_val(hx, max_f32_val(hy, hz))
+          rad_px = min_i32(max_i32(((rad_m * cam.focal_px) / cp.z_cam + 0.5.to_f32).to_i32, 6), 1024)
+          lit_c = shade_face_color(mcol, 0.3.to_f32, 0.8.to_f32, 0.4.to_f32, doc.env_sun_dx, doc.env_sun_dy, doc.env_sun_dz)
+          canvas_fill_circle(c, cp.x, cp.y, rad_px, lit_c)
+          canvas_fill_circle(c, cp.x - rad_px / 3, cp.y - rad_px / 3, max_i32(rad_px / 4, 2), rgba(255, 255, 255, 70))
+          draw_circle_ring(c, cp.x, cp.y, rad_px, 20, 1.3.to_f32, ecol)
+          sbox = Rect.new(cp.x - rad_px, cp.y - rad_px, rad_px * 2, rad_px * 2)
+        end
+      elsif prim == "cylinder" or prim == "capsule"
+        rad_m = max_f32_val(hx, hz)
+        # Streetlights have unit scale + rb3d height
+        pil_hy = hy
+        if e.hint_has_light3d and pil_hy < 1.5.to_f32
+          pil_hy = 2.1.to_f32
+          rad_m = 0.20.to_f32
+          wy = wy + pil_hy
+        end
+        sbox = draw_shaded_pillar_3d(
+          c, &cam, wx, wy, wz, rad_m, pil_hy,
+          mcol, ecol, doc.env_sun_dx, doc.env_sun_dy, doc.env_sun_dz
+        )
+      elsif prim == "plane" or e.hint_has_water
+        sbox = draw_shaded_box_3d(
+          c, &cam, wx, wy, wz, hx, 0.05.to_f32, hz,
+          e.rot3d_x, e.rot3d_y, e.rot3d_z,
+          mcol, rgba(125, 211, 252, 160), doc.env_sun_dx, doc.env_sun_dy, doc.env_sun_dz, true
+        )
+      else
+        sbox = draw_shaded_box_3d(
+          c, &cam, wx, wy, wz, hx, hy, hz,
+          e.rot3d_x, e.rot3d_y, e.rot3d_z,
+          mcol, ecol, doc.env_sun_dx, doc.env_sun_dy, doc.env_sun_dz, true
+        )
+      end
+
+      # 3D point light bulb halo
+      if e.hint_has_light3d
+        lx = wp[0] + e.hint_lt3d_ox
+        ly = wp[1] + e.hint_lt3d_oy
+        lz = wp[2] + e.hint_lt3d_oz
+        lp = project_point_3d(&cam, lx, ly, lz)
+        if lp.valid
+          canvas_fill_circle(c, lp.x, lp.y, 12, color_with_alpha(e.hint_lt3d_color, 65))
+          canvas_fill_circle(c, lp.x, lp.y, 5, e.hint_lt3d_color)
+        end
+      end
+
+      # 3D collider wireframe overlay
+      if vp_st.show_colliders and e.has_rb3d and !e.hint_has_water
+        ccol = rgb(34, 211, 238)
+        if e.rb3d_motion == "static"
+          ccol = rgb(74, 222, 128)
+        elsif e.rb3d_trigger
+          ccol = rgb(250, 204, 21)
+        end
+        _ = draw_shaded_box_3d(
+          c, &cam, wx, wy, wz, hx * 1.02.to_f32, hy * 1.02.to_f32, hz * 1.02.to_f32,
+          e.rot3d_x, e.rot3d_y, e.rot3d_z,
+          rgba(0, 0, 0, 0), color_with_alpha(ccol, 130),
+          doc.env_sun_dx, doc.env_sun_dy, doc.env_sun_dz, false
+        )
+      end
+
+      if sbox.w > 0 and sbox.h > 0
+        vp_st.pick_boxes.push(sbox)
+        vp_st.pick_indices.push(idx.to_i32)
+
+        is_sel = (idx.to_i32 == sel_idx_ptr.*)
+        if (is_sel or (e.parent.len == 0 and !e.hint_has_water)) and depths[di] < 65.0.to_f32
+          cp = project_point_3d(&cam, wx, wy + hy + 0.35.to_f32, wz)
+          if cp.valid
+            lw = canvas_measure_text_px(c, e.name, 11, is_sel)
+            lx = cp.x - lw / 2
+            ly = cp.y - 14
+            pill = Rect.new(lx - 4, ly - 1, lw + 8, 15)
+            p_bg = rgba(11, 15, 25, 175)
+            p_fg = rgb(226, 232, 240)
+            if is_sel
+              p_bg = color_with_alpha(theme.accent, 225)
+              p_fg = theme.accent_text
+            end
+            canvas_fill_rounded_rect(c, pill, 4, p_bg, 0, p_bg)
+            canvas_draw_text_px(c, lx, ly + 1, e.name, 11, is_sel, p_fg)
+          end
+        end
+      end
+    end
+    di += 1
+  end
+
+  # 5. Click-to-select & 3D XYZ axis gizmo interaction
+  cur_sel = sel_idx_ptr.*
+  giz_x_pt = ProjectedPt3D.new(0, 0, 0.0.to_f32, false)
+  giz_y_pt = ProjectedPt3D.new(0, 0, 0.0.to_f32, false)
+  giz_z_pt = ProjectedPt3D.new(0, 0, 0.0.to_f32, false)
+  giz_c_pt = ProjectedPt3D.new(0, 0, 0.0.to_f32, false)
+
+  if cur_sel >= 0 and cur_sel < doc.entities.len.to_i32
+    se = doc.entities[cur_sel.to_usize]
+    wp = resolve_entity_world_pos3d(doc, cur_sel.to_usize)
+    he = entity3d_half_extents(se)
+    _ = draw_shaded_box_3d(
+      c, &cam, wp[0], wp[1], wp[2],
+      he[0] * 1.08.to_f32, he[1] * 1.08.to_f32, he[2] * 1.08.to_f32,
+      se.rot3d_x, se.rot3d_y, se.rot3d_z,
+      rgba(0, 0, 0, 0), rgb(250, 204, 21),
+      doc.env_sun_dx, doc.env_sun_dy, doc.env_sun_dz, false
+    )
+
+    giz_c_pt = project_point_3d(&cam, wp[0], wp[1], wp[2])
+    axis_len = clamp_f32(giz_c_pt.z_cam * 0.11.to_f32, 1.2.to_f32, 8.0.to_f32)
+    giz_x_pt = project_point_3d(&cam, wp[0] + axis_len, wp[1], wp[2])
+    giz_y_pt = project_point_3d(&cam, wp[0], wp[1] + axis_len, wp[2])
+    giz_z_pt = project_point_3d(&cam, wp[0], wp[1], wp[2] + axis_len)
+
+    draw_line_3d_clipped(c, &cam, wp[0], wp[1], wp[2], wp[0] + axis_len, wp[1], wp[2], 2.8.to_f32, rgb(239, 68, 68))
+    draw_line_3d_clipped(c, &cam, wp[0], wp[1], wp[2], wp[0], wp[1] + axis_len, wp[2], 2.8.to_f32, rgb(34, 197, 94))
+    draw_line_3d_clipped(c, &cam, wp[0], wp[1], wp[2], wp[0], wp[1], wp[2] + axis_len, 2.8.to_f32, rgb(59, 130, 246))
+
+    if giz_x_pt.valid
+      canvas_fill_circle(c, giz_x_pt.x, giz_x_pt.y, 5, rgb(239, 68, 68))
+      canvas_draw_text_px(c, giz_x_pt.x + 6, giz_x_pt.y - 6, "X", 11, true, rgb(248, 113, 113))
+    end
+    if giz_y_pt.valid
+      canvas_fill_circle(c, giz_y_pt.x, giz_y_pt.y, 5, rgb(34, 197, 94))
+      canvas_draw_text_px(c, giz_y_pt.x + 6, giz_y_pt.y - 6, "Y", 11, true, rgb(74, 222, 128))
+    end
+    if giz_z_pt.valid
+      canvas_fill_circle(c, giz_z_pt.x, giz_z_pt.y, 5, rgb(59, 130, 246))
+      canvas_draw_text_px(c, giz_z_pt.x + 6, giz_z_pt.y - 6, "Z", 11, true, rgb(96, 165, 250))
+    end
+    if giz_c_pt.valid
+      canvas_fill_rounded_rect(c, Rect.new(giz_c_pt.x - 5, giz_c_pt.y - 5, 10, 10), 2, rgb(255, 255, 255), 2, rgb(250, 204, 21))
+    end
+  end
+
+  if hovered_vp and inp.mouse_pressed
+    vp_st.last_mx = inp.mouse_x
+    vp_st.last_my = inp.mouse_y
+    hit_giz = false
+    if giz_x_pt.valid and rect_contains(Rect.new(giz_x_pt.x - 10, giz_x_pt.y - 10, 20, 20), inp.mouse_x, inp.mouse_y)
+      vp_st.drag_mode = 4
+      hit_giz = true
+    elsif giz_y_pt.valid and rect_contains(Rect.new(giz_y_pt.x - 10, giz_y_pt.y - 10, 20, 20), inp.mouse_x, inp.mouse_y)
+      vp_st.drag_mode = 5
+      hit_giz = true
+    elsif giz_z_pt.valid and rect_contains(Rect.new(giz_z_pt.x - 10, giz_z_pt.y - 10, 20, 20), inp.mouse_x, inp.mouse_y)
+      vp_st.drag_mode = 6
+      hit_giz = true
+    elsif giz_c_pt.valid and rect_contains(Rect.new(giz_c_pt.x - 10, giz_c_pt.y - 10, 20, 20), inp.mouse_x, inp.mouse_y)
+      vp_st.drag_mode = 3
+      hit_giz = true
+    end
+
+    if hit_giz and cur_sel >= 0 and cur_sel < doc.entities.len.to_i32
+      ge = doc.entities[cur_sel.to_usize]
+      vp_st.drag_did_move = false
+      vp_st.drag_raw_x = ge.pos3d_x
+      vp_st.drag_raw_y = ge.pos3d_y
+      vp_st.drag_raw_z = ge.pos3d_z
+    end
+
+    if !hit_giz
+      # Pick front-to-back (last drawn in pick_boxes is nearest!)
+      picked: I32 = -1
+      pi = vp_st.pick_boxes.len
+      while pi > 0
+        pi -= 1
+        eidx = vp_st.pick_indices[pi]
+        if !doc.entities[eidx.to_usize].hint_has_terrain and rect_contains(vp_st.pick_boxes[pi], inp.mouse_x, inp.mouse_y)
+          picked = eidx
+          break
+        end
+      end
+      sel_idx_ptr.* = picked
+      if picked >= 0
+        vp_st.drag_mode = 3
+        vp_st.drag_did_move = false
+        pe3 = doc.entities[picked.to_usize]
+        vp_st.drag_raw_x = pe3.pos3d_x
+        vp_st.drag_raw_y = pe3.pos3d_y
+        vp_st.drag_raw_z = pe3.pos3d_z
+      else
+        vp_st.drag_mode = 0
+      end
+    end
+  end
+
+  if vp_st.drag_mode == 2 and !inp.right_down
+    vp_st.drag_mode = 0
+  elsif vp_st.drag_mode == 1 and !inp.middle_down
+    vp_st.drag_mode = 0
+  elsif vp_st.drag_mode >= 3 and !inp.mouse_down
+    vp_st.drag_mode = 0
+  elsif !inp.mouse_down and !inp.middle_down and !inp.right_down
+    vp_st.drag_mode = 0
+  end
+
+  if (vp_st.drag_mode >= 3 and vp_st.drag_mode <= 6) and inp.mouse_down and !vp_st.playing
+    cs = sel_idx_ptr.*
+    if cs >= 0 and cs < doc.entities.len.to_i32
+      dx = inp.mouse_x - vp_st.last_mx
+      dy = inp.mouse_y - vp_st.last_my
+      if dx != 0 or dy != 0
+        se = doc.entities[cs.to_usize]
+        se.has_transform3d = true
+        old_px = se.pos3d_x
+        old_py = se.pos3d_y
+        old_pz = se.pos3d_z
+        move_scale = vp_st.orbit_dist / max_f32_val(cam.focal_px, 120.0.to_f32)
+        if vp_st.drag_mode == 4
+          vp_st.drag_raw_x = vp_st.drag_raw_x + (dx.to_f32 * cam.right_x - dy.to_f32 * cam.up_x) * move_scale
+          if vp_st.snap_enabled
+            se.pos3d_x = snap_f32(vp_st.drag_raw_x, vp_st.snap_step)
+          else
+            se.pos3d_x = vp_st.drag_raw_x
+          end
+        elsif vp_st.drag_mode == 5
+          vp_st.drag_raw_y = vp_st.drag_raw_y - dy.to_f32 * move_scale
+          if vp_st.snap_enabled
+            se.pos3d_y = snap_f32(vp_st.drag_raw_y, vp_st.snap_step)
+          else
+            se.pos3d_y = vp_st.drag_raw_y
+          end
+        elsif vp_st.drag_mode == 6
+          vp_st.drag_raw_z = vp_st.drag_raw_z + (dx.to_f32 * cam.right_z - dy.to_f32 * cam.up_z) * move_scale
+          if vp_st.snap_enabled
+            se.pos3d_z = snap_f32(vp_st.drag_raw_z, vp_st.snap_step)
+          else
+            se.pos3d_z = vp_st.drag_raw_z
+          end
+        else
+          vp_st.drag_raw_x = vp_st.drag_raw_x + (cam.right_x * dx.to_f32) * move_scale
+          vp_st.drag_raw_z = vp_st.drag_raw_z + (cam.right_z * dx.to_f32) * move_scale
+          vp_st.drag_raw_y = vp_st.drag_raw_y - (dy.to_f32 * 0.65.to_f32) * move_scale
+          if vp_st.snap_enabled
+            se.pos3d_x = snap_f32(vp_st.drag_raw_x, vp_st.snap_step)
+            se.pos3d_y = snap_f32(vp_st.drag_raw_y, vp_st.snap_step)
+            se.pos3d_z = snap_f32(vp_st.drag_raw_z, vp_st.snap_step)
+          else
+            se.pos3d_x = vp_st.drag_raw_x
+            se.pos3d_y = vp_st.drag_raw_y
+            se.pos3d_z = vp_st.drag_raw_z
+          end
+        end
+        if se.pos3d_x != old_px or se.pos3d_y != old_py or se.pos3d_z != old_pz
+          vp_st.drag_did_move = true
+          doc.dirty = true
+        end
+        vp_st.last_mx = inp.mouse_x
+        vp_st.last_my = inp.mouse_y
+      end
+    end
+  end
+end
+
+priv def render_viewport_hud(
+    c: Ptr[Canvas],
+    theme: Theme,
+    vp: Rect,
+    doc: sd.SceneDoc,
+    vp_st: ViewportState
+  ) -> Void
+  # Top-left HUD badges: Mode (2D/3D), PLAYING/EDIT pill, Entity count, Cursor world coords
+  mode_txt = "2D"
+  mode_col = rgb(56, 189, 248)
+  if doc.is_3d()
+    mode_txt = "3D"
+    mode_col = rgb(168, 85, 247)
+  end
+  mode_r = Rect.new(vp.x + 10, vp.y + 10, 40, 24)
+  canvas_fill_rounded_rect(c, mode_r, 7, rgba(11, 15, 25, 215), 1, mode_col)
+  canvas_draw_text_px(c, mode_r.x + 11, mode_r.y + 5, mode_txt, 12, true, mode_col)
+
+  state_txt = "EDIT"
+  state_col = theme.accent
+  if vp_st.playing
+    state_txt = "PLAYING"
+    state_col = rgb(52, 211, 153)
+  end
+  sw = canvas_measure_text_px(c, state_txt, 11, true) + 24
+  state_r = Rect.new(mode_r.x + mode_r.w + 6, vp.y + 10, sw, 24)
+  canvas_fill_rounded_rect(c, state_r, 12, rgba(11, 15, 25, 215), 1, color_with_alpha(state_col, 175))
+  canvas_fill_circle(c, state_r.x + 10, state_r.y + 12, 3, state_col)
+  canvas_draw_text_px(c, state_r.x + 17, state_r.y + 6, state_txt, 11, true, rgb(241, 245, 249))
+
+  coord_str = "World: (#{wx.ui_format_f32_2(vp_st.cursor_wx)}, #{wx.ui_format_f32_2(vp_st.cursor_wy)})"
+  if doc.is_3d()
+    coord_str = "World: (#{wx.ui_format_f32_2(vp_st.cursor_wx)}, #{wx.ui_format_f32_2(vp_st.cursor_wy)}, #{wx.ui_format_f32_2(vp_st.cursor_wz)})"
+  end
+  info_txt = "Entities: #{doc.entities.len}  |  #{coord_str}"
+  if vp_st.snap_enabled
+    info_txt = "#{info_txt}  |  Snap: #{wx.ui_format_f32_2(vp_st.snap_step)}"
+  end
+  iw = canvas_measure_text_px(c, info_txt, 11, false) + 18
+  info_r = Rect.new(state_r.x + state_r.w + 6, vp.y + 10, iw, 24)
+  if info_r.x + info_r.w < vp.x + vp.w - 175
+    canvas_fill_rounded_rect(c, info_r, 7, rgba(11, 15, 25, 200), 1, rgba(148, 163, 184, 70))
+    canvas_draw_text_px(c, info_r.x + 9, info_r.y + 6, info_txt, 11, false, rgb(203, 213, 225))
+  end
+
+  # Top-right FPS & frame-time sparkline HUD card
+  card_w: I32 = 160
+  card_h: I32 = 44
+  if vp.w > 260
+    card_r = Rect.new(vp.x + vp.w - card_w - 10, vp.y + 10, card_w, card_h)
+    canvas_fill_rounded_rect(c, card_r, 8, rgba(11, 15, 25, 215), 1, rgba(148, 163, 184, 80))
+    last_ms: F32 = 16.5.to_f32
+    if vp_st.frame_ms_history.len > 0
+      last_ms = vp_st.frame_ms_history[vp_st.frame_ms_history.len - 1]
+    end
+    fps_lbl = "#{vp_st.fps_display} FPS  #{wx.ui_format_f32_2(last_ms)}ms"
+    canvas_draw_text_px(c, card_r.x + 8, card_r.y + 4, fps_lbl, 10, true, rgb(226, 232, 240))
+    spark_r = Rect.new(card_r.x + 6, card_r.y + 18, card_r.w - 12, 21)
+    wx.draw_sparkline_canvas(c, spark_r, vp_st.frame_ms_history, rgb(52, 211, 153))
+  end
+
+  # Subtle bottom viewport controls hint
+  hint = "LMB: Select / Move  |  RMB / MMB: Pan  |  Wheel: Zoom"
+  if doc.is_3d()
+    hint = "LMB: Select / Move Gizmo  |  RMB: Orbit  |  MMB: Pan  |  Wheel: Zoom"
+  end
+  if vp.h > 140
+    canvas_draw_text_px(c, vp.x + 12, vp.y + vp.h - 18, hint, 11, false, rgba(203, 213, 225, 175))
+  end
+end
+
+def render_and_interact_viewport(
+    c: Ptr[Canvas],
+    theme: Theme,
+    inp: InputState,
+    vp: Rect,
+    doc: sd.SceneDoc,
+    vp_st: ViewportState,
+    sel_idx_ptr: Ptr[I32],
+    allow_input: Bool
+  ) -> Void
+  vp_st.last_rect = vp
+  if vp.w <= 8 or vp.h <= 8
+    vp_st.drag_mode = 0
+    return
+  end
+  canvas_push_clip(c, vp)
+  if doc.is_3d()
+    render_and_interact_3d(c, theme, inp, vp, doc, vp_st, sel_idx_ptr, allow_input)
+  else
+    render_and_interact_2d(c, theme, inp, vp, doc, vp_st, sel_idx_ptr, allow_input)
+  end
+  render_viewport_hud(c, theme, vp, doc, vp_st)
+  canvas_fill_rounded_rect(c, vp, 8, rgba(0, 0, 0, 0), 1, theme.panel_border)
+  canvas_pop_clip(c)
+end
+
+# Pure-H compressed RGBA8 PNG framebuffer exporter.
+priv def push_u32_be(buf: Array[U8], v: U32) -> Void
+  buf.push(((v >> 24) & 0xFF).to_u8)
+  buf.push(((v >> 16) & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+  buf.push((v & 0xFF).to_u8)
+end
+
+priv def write_png_chunk(out: Array[U8], tag: String, payload: Slice[U8]) -> Void
+  push_u32_be(out, payload.len.to_u32)
+  crc_buf = Array[U8].new()
+  crc_buf.push(tag[0])
+  crc_buf.push(tag[1])
+  crc_buf.push(tag[2])
+  crc_buf.push(tag[3])
+  i: Usize = 0
+  while i < payload.len
+    crc_buf.push(payload[i])
+    i += 1
+  end
+  ti: Usize = 0
+  while ti < crc_buf.len
+    out.push(crc_buf[ti])
+    ti += 1
+  end
+  push_u32_be(out, crc32.checksum(crc_buf.as_slice))
+end
+
+def export_canvas_png(c: Ptr[Canvas], out_path: String) -> Result[Bool, String]
+  if c.width <= 0 or c.height <= 0
+    return Result[Bool, String].err("invalid canvas dimensions #{c.width}x#{c.height}")
+  end
+  parent_dir = path.dirname(out_path)
+  if parent_dir.len > 0 and parent_dir != "." and !fs.is_dir(parent_dir)
+    if !fs.mkdir_all(parent_dir)
+      return Result[Bool, String].err("failed creating directory '#{parent_dir}'")
+    end
+  end
+
+  out = Array[U8].new()
+  # 8-byte PNG signature
+  out.push(137)
+  out.push(80)
+  out.push(78)
+  out.push(71)
+  out.push(13)
+  out.push(10)
+  out.push(26)
+  out.push(10)
+
+  # IHDR chunk (13 bytes, 8-bit RGBA color_type=6)
+  ihdr = Array[U8].new()
+  push_u32_be(ihdr, c.width.to_u32)
+  push_u32_be(ihdr, c.height.to_u32)
+  ihdr.push(8)
+  ihdr.push(6)
+  ihdr.push(0)
+  ihdr.push(0)
+  ihdr.push(0)
+  write_png_chunk(out, "IHDR", ihdr.as_slice)
+
+  # Build raw scanlines with filter byte 0 (None)
+  raw = Array[U8].new()
+  y: I32 = 0
+  while y < c.height
+    raw.push(0)
+    row_off = y * c.stride
+    x: I32 = 0
+    while x < c.width
+      px = c.pixels[(row_off + x).to_usize]
+      r = ((px >> 16) & 0xFF).to_u8
+      g = ((px >> 8) & 0xFF).to_u8
+      b = (px & 0xFF).to_u8
+      a_raw = ((px >> 24) & 0xFF).to_u8
+      if a_raw == 0
+        a_raw = 255
+      end
+      raw.push(r)
+      raw.push(g)
+      raw.push(b)
+      raw.push(a_raw)
+      x += 1
+    end
+    y += 1
+  end
+
+  # Zlib stream (0x78 0x9C + RFC 1951 fixed DEFLATE + Adler-32 BE)
+  deflated = flate.compress_fixed(raw.as_slice)
+  zlib_data = Array[U8].new()
+  zlib_data.push(0x78)
+  zlib_data.push(0x9C)
+  di: Usize = 0
+  while di < deflated.len
+    zlib_data.push(deflated[di])
+    di += 1
+  end
+  push_u32_be(zlib_data, adler32.checksum(raw.as_slice))
+  write_png_chunk(out, "IDAT", zlib_data.as_slice)
+
+  # IEND chunk
+  empty = Array[U8].new()
+  write_png_chunk(out, "IEND", empty.as_slice)
+
+  if !fs.write_bytes(out_path, out.as_slice)
+    return Result[Bool, String].err("failed writing PNG '#{out_path}'")
+  end
+  Result[Bool, String].ok(true)
+end

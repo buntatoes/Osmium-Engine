@@ -1,0 +1,1746 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - 13-part humanoid ragdoll anatomical zone mapping, active
+# stagger/getting-up/hit-recoil joint pose solver, and stateful articulated
+# ragdoll system in @[nogc] H.
+
+import "math_3d"
+
+extern "C" def osm_rag_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_rag_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def osm_rag_free(ptr: Ptr[U8]?) -> Void = "free"
+
+# PhysicsWorld3D subbody & constraint C-ABI bindings
+extern "C" def osm_rag_p3d_create_sub(
+  w: Ptr[Void]?, owner: U64, zone: U8, grp: U32,
+  tx: Ptr[OsmiumTransform3D]?, rb: Ptr[OsmRagRigidBody3D]?
+) -> U32 = "osmium_h_phys3d_create_subbody"
+extern "C" def osm_rag_p3d_remove_sub(w: Ptr[Void]?, bid: U32) -> Void = "osmium_h_phys3d_remove_subbody"
+extern "C" def osm_rag_p3d_get_sub_tx(w: Ptr[Void]?, bid: U32, out_tx: Ptr[OsmiumTransform3D]?) -> I32 = "osmium_h_phys3d_get_subbody_transform"
+extern "C" def osm_rag_p3d_set_sub_tx(w: Ptr[Void]?, bid: U32, tx: Ptr[OsmiumTransform3D]?) -> Void = "osmium_h_phys3d_set_subbody_transform"
+extern "C" def osm_rag_p3d_get_sub_lv(w: Ptr[Void]?, bid: U32, out_v: Ptr[OsmiumVec3]?) -> Void = "osmium_h_phys3d_get_subbody_linvel"
+extern "C" def osm_rag_p3d_get_sub_av(w: Ptr[Void]?, bid: U32, out_v: Ptr[OsmiumVec3]?) -> Void = "osmium_h_phys3d_get_subbody_angvel"
+extern "C" def osm_rag_p3d_add_sub_force(w: Ptr[Void]?, bid: U32, f: Ptr[OsmiumVec3]?) -> Void = "osmium_h_phys3d_add_subbody_force"
+extern "C" def osm_rag_p3d_add_sub_torque(w: Ptr[Void]?, bid: U32, t: Ptr[OsmiumVec3]?) -> Void = "osmium_h_phys3d_add_subbody_torque"
+extern "C" def osm_rag_p3d_add_sub_imp(w: Ptr[Void]?, bid: U32, imp: Ptr[OsmiumVec3]?) -> Void = "osmium_h_phys3d_add_subbody_impulse"
+extern "C" def osm_rag_p3d_add_sub_ang_imp(w: Ptr[Void]?, bid: U32, imp: Ptr[OsmiumVec3]?) -> Void = "osmium_h_phys3d_add_subbody_ang_impulse"
+extern "C" def osm_rag_p3d_create_sub_con(w: Ptr[Void]?, ba: U32, bb: U32, pivot: Ptr[OsmiumVec3d]?) -> U32 = "osmium_h_phys3d_create_subbody_constraint"
+extern "C" def osm_rag_p3d_remove_con(w: Ptr[Void]?, cid: U32) -> Void = "osmium_h_phys3d_remove_constraint"
+extern "C" def osm_rag_p3d_recent_imp(w: Ptr[Void]?, entity: U64, out_imp: Ptr[F32]?, out_dir: Ptr[OsmiumVec3]?) -> Void = "osmium_h_phys3d_get_recent_impulse"
+
+# OsmiumRagdollMode3D values
+const osm_rag_kinematic: U32      = 0
+const osm_rag_active_stagger: U32 = 1
+const osm_rag_full_ragdoll: U32   = 2
+const osm_rag_getting_up: U32     = 3
+
+# OsmiumRagdollLimbZone3D values
+const osm_rag_zone_pelvis: U32    = 0
+const osm_rag_zone_chest: U32     = 1
+const osm_rag_zone_head: U32      = 2
+const osm_rag_zone_left_arm: U32  = 3
+const osm_rag_zone_right_arm: U32 = 4
+const osm_rag_zone_left_leg: U32  = 5
+const osm_rag_zone_right_leg: U32 = 6
+
+@[repr(C)]
+struct OsmRagRigidBody3D
+  shape: U8
+  motion_type: U8
+  is_trigger: U8
+  use_ccd: U8
+  lock_rot_x: U8
+  lock_rot_y: U8
+  lock_rot_z: U8
+  surface_type: U8
+  half_extents: OsmiumVec3
+  radius: F32
+  height: F32
+  mass: F32
+  friction: F32
+  restitution: F32
+  linear_damping: F32
+  angular_damping: F32
+  layer_mask: U32
+end
+
+@[repr(C)]
+struct OsmRagDesc3D
+  total_mass: F32
+  motor_stiffness: F32
+  motor_damping: F32
+  max_torque: F32
+  stumble_impulse_threshold: F32
+  get_up_delay_sec: F32
+end
+
+@[repr(C)]
+struct OsmRagState3D
+  center_of_mass: OsmiumVec3d
+  mode: U32
+  balance_error: F32
+end
+
+@[repr(C)]
+struct OsmRagPartRender3D
+  transform: OsmiumTransform3D
+  half_extents: OsmiumVec3
+  pad: F32
+end
+
+@[repr(C)]
+struct OsmRagExplosionDesc3D
+  center: OsmiumVec3d
+  radius: F32
+  peak_impulse: F32
+  upward_lift: F32
+  break_constraint_radius: F32
+  layer_mask: U32
+  affect_ragdolls: U8
+  affect_vehicles: U8
+  reserved: StaticArray[U8, 2]
+end
+
+@[repr(C)]
+struct OsmRagDebugLine
+  a: OsmiumVec3d
+  b: OsmiumVec3d
+  color: OsmiumColorRgba8
+  pad: U32
+end
+
+# Anatomical angular joint limit specification in parent-local space.
+# joint_kind: 0 = ball_cone, 1 = hinge_cone, 2 = root.
+@[repr(C)]
+struct OsmRagJointLimit3D
+  swing_axis: OsmiumVec3
+  cone_half_rad: F32
+  hinge_min_rad: F32
+  hinge_max_rad: F32
+  twist_limit_rad: F32
+  joint_kind: U8
+  reserved: StaticArray[U8, 3]
+end
+
+static_assert(sizeof[OsmRagDesc3D]() == 24, "OsmRagDesc3D must be 24 bytes")
+static_assert(sizeof[OsmRagState3D]() == 32, "OsmRagState3D must be 32 bytes")
+static_assert(sizeof[OsmRagPartRender3D]() == 72, "OsmRagPartRender3D must be 72 bytes")
+static_assert(sizeof[OsmRagExplosionDesc3D]() == 48, "OsmRagExplosionDesc3D must be 48 bytes")
+static_assert(sizeof[OsmRagDebugLine]() == 56, "OsmRagDebugLine must be 56 bytes")
+static_assert(sizeof[OsmRagJointLimit3D]() == 32, "OsmRagJointLimit3D must be 32 bytes")
+
+# ---------------------------------------------------------------------------
+# Exported Anatomical Zone & Active Pose Kernels (ABI preserved)
+# ---------------------------------------------------------------------------
+
+# OsmiumRagdollLimbZone3D values (Pelvis=0, Chest=1, Head=2, LArm=3, RArm=4, LLeg=5, RLeg=6)
+@[nogc]
+@[export("osmium_h_ragdoll_part_to_zone")]
+def osmium_h_ragdoll_part_to_zone(part_idx: I32) -> U8
+  if part_idx == 0 return 0 end # PELVIS
+  if part_idx == 1 return 1 end # CHEST
+  if part_idx == 2 return 2 end # HEAD
+  if part_idx == 3 or part_idx == 4 return 3 end # LEFT_ARM
+  if part_idx == 5 or part_idx == 6 return 4 end # RIGHT_ARM
+  if part_idx == 7 or part_idx == 8 or part_idx == 9 return 5 end # LEFT_LEG
+  if part_idx == 10 or part_idx == 11 or part_idx == 12 return 6 end # RIGHT_LEG
+  1
+end
+
+# Computes local XYZ Euler angles (radians) for all 13 humanoid ragdoll joints
+# (out_euler13[0..12]) for active stagger, getting-up recovery, hit recoil, or idle breathing.
+@[nogc]
+@[export("osmium_h_ragdoll_eval_active_pose")]
+def osmium_h_ragdoll_eval_active_pose(
+  mode: U32,
+  mode_timer: F32,
+  time_sec: F32,
+  hit_react_timer: F32,
+  last_hit_zone: U32,
+  com_vel_x: F32,
+  com_vel_z: F32,
+  out_euler13: Ptr[OsmiumVec3]?
+) -> Void
+  if out_euler13 == nil return end
+  e: Ptr[OsmiumVec3] = out_euler13
+  i: Usize = 0
+  while i < 13
+    e[i] = OsmiumVec3.zero()
+    i += 1
+  end
+
+  lean_pitch = osm_f32_clamp(-com_vel_z * 0.14.to_f32, -0.45.to_f32, 0.45.to_f32)
+  lean_roll = osm_f32_clamp(com_vel_x * 0.14.to_f32, -0.45.to_f32, 0.45.to_f32)
+  phase = time_sec * 8.0.to_f32
+  breath = osm_sinf(time_sec * 2.2.to_f32) * 0.03.to_f32
+  z0: F32 = 0.0.to_f32
+
+  # Part 0: Pelvis lean delta (applied on top of root_yaw)
+  e[0] = OsmiumVec3 { x: lean_pitch * 0.35.to_f32, y: z0, z: lean_roll * 0.35.to_f32 }
+
+  if mode == osm_rag_getting_up
+    t = osm_f32_clamp(mode_timer, z0, 1.0.to_f32)
+    crouch = 1.0.to_f32 - t
+    e[1] = OsmiumVec3 { x: 0.45.to_f32 * crouch, y: z0, z: z0 }
+    e[7] = OsmiumVec3 { x: -0.75.to_f32 * crouch, y: z0, z: z0 }
+    e[8] = OsmiumVec3 { x: 1.1.to_f32 * crouch, y: z0, z: z0 }
+    e[10] = OsmiumVec3 { x: -0.45.to_f32 * crouch, y: z0, z: z0 }
+    e[11] = OsmiumVec3 { x: 0.8.to_f32 * crouch, y: z0, z: z0 }
+  elsif mode == osm_rag_active_stagger
+    step_swing = osm_sinf(phase) * 0.48.to_f32
+    cp = osm_cosf(phase) * 0.25.to_f32
+    e[1] = OsmiumVec3 { x: lean_pitch, y: z0, z: lean_roll }
+    e[2] = OsmiumVec3 { x: -lean_pitch * 0.5.to_f32, y: z0, z: -lean_roll * 0.5.to_f32 }
+    e[3] = OsmiumVec3 { x: -0.65.to_f32, y: z0, z: -0.55.to_f32 + cp }
+    e[4] = OsmiumVec3 { x: -0.45.to_f32, y: z0, z: z0 }
+    e[5] = OsmiumVec3 { x: -0.65.to_f32, y: z0, z: 0.55.to_f32 - cp }
+    e[6] = OsmiumVec3 { x: -0.45.to_f32, y: z0, z: z0 }
+    e[7] = OsmiumVec3 { x: step_swing, y: z0, z: -0.08.to_f32 }
+    e[8] = OsmiumVec3 { x: osm_f32_max(z0, -step_swing * 0.9.to_f32), y: z0, z: z0 }
+    e[10] = OsmiumVec3 { x: -step_swing, y: z0, z: 0.08.to_f32 }
+    e[11] = OsmiumVec3 { x: osm_f32_max(z0, step_swing * 0.9.to_f32), y: z0, z: z0 }
+    if hit_react_timer > z0
+      if last_hit_zone == 5 # LEFT_LEG
+        e[7] = OsmiumVec3 { x: -0.78.to_f32, y: z0, z: -0.15.to_f32 }
+        e[8] = OsmiumVec3 { x: 1.15.to_f32, y: z0, z: z0 }
+      elsif last_hit_zone == 6 # RIGHT_LEG
+        e[10] = OsmiumVec3 { x: -0.78.to_f32, y: z0, z: 0.15.to_f32 }
+        e[11] = OsmiumVec3 { x: 1.15.to_f32, y: z0, z: z0 }
+      elsif last_hit_zone == 2 or last_hit_zone == 1 # HEAD or CHEST
+        e[2] = OsmiumVec3 { x: -0.42.to_f32, y: z0, z: z0 }
+        e[3] = OsmiumVec3 { x: -1.05.to_f32, y: z0, z: 0.35.to_f32 }
+        e[5] = OsmiumVec3 { x: -1.05.to_f32, y: z0, z: -0.35.to_f32 }
+      end
+    end
+  else
+    e[1] = OsmiumVec3 { x: breath, y: z0, z: z0 }
+    e[3] = OsmiumVec3 { x: 0.05.to_f32, y: z0, z: -0.10.to_f32 }
+    e[5] = OsmiumVec3 { x: 0.05.to_f32, y: z0, z: 0.10.to_f32 }
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Stateful 13-Part Humanoid Ragdoll System
+# ---------------------------------------------------------------------------
+
+struct OsmRagPartSpec
+  parent: I32
+  bind_pos: OsmiumVec3
+  pivot_to_parent: OsmiumVec3
+  radius: F32
+  half_height: F32
+  mass_fraction: F32
+end
+
+struct OsmRagRecord
+  entity: U64
+  alive: U8
+  pad: StaticArray[U8, 3]
+  group_id: U32
+  part_body_ids: StaticArray[U32, 13]
+  joint_con_ids: StaticArray[U32, 13]
+  desc: OsmRagDesc3D
+  mode: U32
+  state: OsmRagState3D
+  anchor_pos: OsmiumVec3d
+  mode_timer: F32
+  calm_timer: F32
+  time_sec: F32
+  last_push_dir: OsmiumVec3
+  last_hit_zone: U32
+  hit_react_timer: F32
+  motor_gain: F32
+  motor_damp: F32
+  motor_max_tq: F32
+  severed_mask: U32
+  fractured_mask: U32
+  part_severed_mask: U32
+  zone_hp: StaticArray[F32, 7]
+  part_tx: StaticArray[OsmiumTransform3D, 13]
+end
+
+struct OsmiumRagdollSystem3D
+  next_group_id: U32
+  active_cnt: U32
+  records: Ptr[OsmRagRecord]?
+  len: U32
+  cap: U32
+end
+
+@[nogc]
+def osm_rag_part_spec(idx: I32) -> OsmRagPartSpec
+  if idx == 0
+    return OsmRagPartSpec { parent: -1, bind_pos: OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }, pivot_to_parent: OsmiumVec3.zero(), radius: 0.14.to_f32, half_height: 0.06.to_f32, mass_fraction: 0.16.to_f32 }
+  elsif idx == 1
+    return OsmRagPartSpec { parent: 0, bind_pos: OsmiumVec3 { x: 0.0.to_f32, y: 0.30.to_f32, z: 0.0.to_f32 }, pivot_to_parent: OsmiumVec3 { x: 0.0.to_f32, y: 0.14.to_f32, z: 0.0.to_f32 }, radius: 0.16.to_f32, half_height: 0.14.to_f32, mass_fraction: 0.24.to_f32 }
+  elsif idx == 2
+    return OsmRagPartSpec { parent: 1, bind_pos: OsmiumVec3 { x: 0.0.to_f32, y: 0.64.to_f32, z: 0.0.to_f32 }, pivot_to_parent: OsmiumVec3 { x: 0.0.to_f32, y: 0.50.to_f32, z: 0.0.to_f32 }, radius: 0.12.to_f32, half_height: 0.06.to_f32, mass_fraction: 0.08.to_f32 }
+  elsif idx == 3
+    return OsmRagPartSpec { parent: 1, bind_pos: OsmiumVec3 { x: -0.27.to_f32, y: 0.42.to_f32, z: 0.0.to_f32 }, pivot_to_parent: OsmiumVec3 { x: -0.19.to_f32, y: 0.46.to_f32, z: 0.0.to_f32 }, radius: 0.065.to_f32, half_height: 0.11.to_f32, mass_fraction: 0.05.to_f32 }
+  elsif idx == 4
+    return OsmRagPartSpec { parent: 3, bind_pos: OsmiumVec3 { x: -0.27.to_f32, y: 0.16.to_f32, z: 0.0.to_f32 }, pivot_to_parent: OsmiumVec3 { x: -0.27.to_f32, y: 0.29.to_f32, z: 0.0.to_f32 }, radius: 0.055.to_f32, half_height: 0.10.to_f32, mass_fraction: 0.04.to_f32 }
+  elsif idx == 5
+    return OsmRagPartSpec { parent: 1, bind_pos: OsmiumVec3 { x: 0.27.to_f32, y: 0.42.to_f32, z: 0.0.to_f32 }, pivot_to_parent: OsmiumVec3 { x: 0.19.to_f32, y: 0.46.to_f32, z: 0.0.to_f32 }, radius: 0.065.to_f32, half_height: 0.11.to_f32, mass_fraction: 0.05.to_f32 }
+  elsif idx == 6
+    return OsmRagPartSpec { parent: 5, bind_pos: OsmiumVec3 { x: 0.27.to_f32, y: 0.16.to_f32, z: 0.0.to_f32 }, pivot_to_parent: OsmiumVec3 { x: 0.27.to_f32, y: 0.29.to_f32, z: 0.0.to_f32 }, radius: 0.055.to_f32, half_height: 0.10.to_f32, mass_fraction: 0.04.to_f32 }
+  elsif idx == 7
+    return OsmRagPartSpec { parent: 0, bind_pos: OsmiumVec3 { x: -0.11.to_f32, y: -0.26.to_f32, z: 0.0.to_f32 }, pivot_to_parent: OsmiumVec3 { x: -0.11.to_f32, y: -0.06.to_f32, z: 0.0.to_f32 }, radius: 0.085.to_f32, half_height: 0.15.to_f32, mass_fraction: 0.11.to_f32 }
+  elsif idx == 8
+    return OsmRagPartSpec { parent: 7, bind_pos: OsmiumVec3 { x: -0.11.to_f32, y: -0.62.to_f32, z: 0.0.to_f32 }, pivot_to_parent: OsmiumVec3 { x: -0.11.to_f32, y: -0.45.to_f32, z: 0.0.to_f32 }, radius: 0.070.to_f32, half_height: 0.14.to_f32, mass_fraction: 0.07.to_f32 }
+  elsif idx == 9
+    return OsmRagPartSpec { parent: 8, bind_pos: OsmiumVec3 { x: -0.11.to_f32, y: -0.86.to_f32, z: -0.04.to_f32 }, pivot_to_parent: OsmiumVec3 { x: -0.11.to_f32, y: -0.82.to_f32, z: 0.0.to_f32 }, radius: 0.060.to_f32, half_height: 0.07.to_f32, mass_fraction: 0.03.to_f32 }
+  elsif idx == 10
+    return OsmRagPartSpec { parent: 0, bind_pos: OsmiumVec3 { x: 0.11.to_f32, y: -0.26.to_f32, z: 0.0.to_f32 }, pivot_to_parent: OsmiumVec3 { x: 0.11.to_f32, y: -0.06.to_f32, z: 0.0.to_f32 }, radius: 0.085.to_f32, half_height: 0.15.to_f32, mass_fraction: 0.11.to_f32 }
+  elsif idx == 11
+    return OsmRagPartSpec { parent: 10, bind_pos: OsmiumVec3 { x: 0.11.to_f32, y: -0.62.to_f32, z: 0.0.to_f32 }, pivot_to_parent: OsmiumVec3 { x: 0.11.to_f32, y: -0.45.to_f32, z: 0.0.to_f32 }, radius: 0.070.to_f32, half_height: 0.14.to_f32, mass_fraction: 0.07.to_f32 }
+  end
+  OsmRagPartSpec { parent: 11, bind_pos: OsmiumVec3 { x: 0.11.to_f32, y: -0.86.to_f32, z: -0.04.to_f32 }, pivot_to_parent: OsmiumVec3 { x: 0.11.to_f32, y: -0.82.to_f32, z: 0.0.to_f32 }, radius: 0.060.to_f32, half_height: 0.07.to_f32, mass_fraction: 0.03.to_f32 }
+end
+
+@[nogc]
+def osm_rag_joint_limit_for_part(idx: I32) -> OsmRagJointLimit3D
+  z0: F32 = 0.0.to_f32
+  r0 = StaticArray[U8, 3].zero()
+  if idx == 0
+    return OsmRagJointLimit3D { swing_axis: OsmiumVec3 { x: z0, y: 1.0.to_f32, z: z0 }, cone_half_rad: z0, hinge_min_rad: z0, hinge_max_rad: z0, twist_limit_rad: z0, joint_kind: 2, reserved: r0 }
+  elsif idx == 1 # Spine/Chest
+    return OsmRagJointLimit3D { swing_axis: OsmiumVec3 { x: z0, y: 1.0.to_f32, z: z0 }, cone_half_rad: 0.62.to_f32, hinge_min_rad: z0, hinge_max_rad: z0, twist_limit_rad: 0.45.to_f32, joint_kind: 0, reserved: r0 }
+  elsif idx == 2 # Neck/Head
+    return OsmRagJointLimit3D { swing_axis: OsmiumVec3 { x: z0, y: 1.0.to_f32, z: z0 }, cone_half_rad: 0.85.to_f32, hinge_min_rad: z0, hinge_max_rad: z0, twist_limit_rad: 0.68.to_f32, joint_kind: 0, reserved: r0 }
+  elsif idx == 3 # Left Shoulder
+    ax = osm_vec3_normalize(OsmiumVec3 { x: -0.55.to_f32, y: -0.78.to_f32, z: -0.25.to_f32 }, OsmiumVec3 { x: z0, y: -1.0.to_f32, z: z0 })
+    return OsmRagJointLimit3D { swing_axis: ax, cone_half_rad: 1.85.to_f32, hinge_min_rad: z0, hinge_max_rad: z0, twist_limit_rad: 1.05.to_f32, joint_kind: 0, reserved: r0 }
+  elsif idx == 4 # Left Elbow (one-way forward/inward hinge)
+    return OsmRagJointLimit3D { swing_axis: OsmiumVec3 { x: z0, y: z0, z: -1.0.to_f32 }, cone_half_rad: 2.45.to_f32, hinge_min_rad: z0, hinge_max_rad: 2.45.to_f32, twist_limit_rad: 0.35.to_f32, joint_kind: 1, reserved: r0 }
+  elsif idx == 5 # Right Shoulder
+    ax = osm_vec3_normalize(OsmiumVec3 { x: 0.55.to_f32, y: -0.78.to_f32, z: -0.25.to_f32 }, OsmiumVec3 { x: z0, y: -1.0.to_f32, z: z0 })
+    return OsmRagJointLimit3D { swing_axis: ax, cone_half_rad: 1.85.to_f32, hinge_min_rad: z0, hinge_max_rad: z0, twist_limit_rad: 1.05.to_f32, joint_kind: 0, reserved: r0 }
+  elsif idx == 6 # Right Elbow (one-way forward/inward hinge)
+    return OsmRagJointLimit3D { swing_axis: OsmiumVec3 { x: z0, y: z0, z: -1.0.to_f32 }, cone_half_rad: 2.45.to_f32, hinge_min_rad: z0, hinge_max_rad: 2.45.to_f32, twist_limit_rad: 0.35.to_f32, joint_kind: 1, reserved: r0 }
+  elsif idx == 7 # Left Hip
+    ax = osm_vec3_normalize(OsmiumVec3 { x: -0.14.to_f32, y: -0.96.to_f32, z: -0.22.to_f32 }, OsmiumVec3 { x: z0, y: -1.0.to_f32, z: z0 })
+    return OsmRagJointLimit3D { swing_axis: ax, cone_half_rad: 1.42.to_f32, hinge_min_rad: z0, hinge_max_rad: z0, twist_limit_rad: 0.55.to_f32, joint_kind: 0, reserved: r0 }
+  elsif idx == 8 # Left Knee (one-way backward-only hinge)
+    return OsmRagJointLimit3D { swing_axis: OsmiumVec3 { x: z0, y: z0, z: 1.0.to_f32 }, cone_half_rad: 2.38.to_f32, hinge_min_rad: z0, hinge_max_rad: 2.38.to_f32, twist_limit_rad: 0.15.to_f32, joint_kind: 1, reserved: r0 }
+  elsif idx == 9 # Left Ankle
+    return OsmRagJointLimit3D { swing_axis: OsmiumVec3 { x: z0, y: -1.0.to_f32, z: z0 }, cone_half_rad: 0.52.to_f32, hinge_min_rad: -0.35.to_f32, hinge_max_rad: 0.55.to_f32, twist_limit_rad: 0.25.to_f32, joint_kind: 1, reserved: r0 }
+  elsif idx == 10 # Right Hip
+    ax = osm_vec3_normalize(OsmiumVec3 { x: 0.14.to_f32, y: -0.96.to_f32, z: -0.22.to_f32 }, OsmiumVec3 { x: z0, y: -1.0.to_f32, z: z0 })
+    return OsmRagJointLimit3D { swing_axis: ax, cone_half_rad: 1.42.to_f32, hinge_min_rad: z0, hinge_max_rad: z0, twist_limit_rad: 0.55.to_f32, joint_kind: 0, reserved: r0 }
+  elsif idx == 11 # Right Knee (one-way backward-only hinge)
+    return OsmRagJointLimit3D { swing_axis: OsmiumVec3 { x: z0, y: z0, z: 1.0.to_f32 }, cone_half_rad: 2.38.to_f32, hinge_min_rad: z0, hinge_max_rad: 2.38.to_f32, twist_limit_rad: 0.15.to_f32, joint_kind: 1, reserved: r0 }
+  end
+  OsmRagJointLimit3D { swing_axis: OsmiumVec3 { x: z0, y: -1.0.to_f32, z: z0 }, cone_half_rad: 0.52.to_f32, hinge_min_rad: -0.35.to_f32, hinge_max_rad: 0.55.to_f32, twist_limit_rad: 0.25.to_f32, joint_kind: 1, reserved: r0 }
+end
+
+@[nogc]
+def osm_rag_zone_primary_part(zone: U32) -> I32
+  if zone == osm_rag_zone_pelvis return 0 end
+  if zone == osm_rag_zone_chest return 1 end
+  if zone == osm_rag_zone_head return 2 end
+  if zone == osm_rag_zone_left_arm return 3 end
+  if zone == osm_rag_zone_right_arm return 5 end
+  if zone == osm_rag_zone_left_leg return 7 end
+  if zone == osm_rag_zone_right_leg return 10 end
+  -1
+end
+
+@[nogc]
+def osm_rag_zone_part_mask(zone: U32) -> U32
+  if zone == osm_rag_zone_head return 1 << 2 end
+  if zone == osm_rag_zone_left_arm return (1 << 3) | (1 << 4) end
+  if zone == osm_rag_zone_right_arm return (1 << 5) | (1 << 6) end
+  if zone == osm_rag_zone_left_leg return (1 << 7) | (1 << 8) | (1 << 9) end
+  if zone == osm_rag_zone_right_leg return (1 << 10) | (1 << 11) | (1 << 12) end
+  0
+end
+
+@[nogc]
+def osm_rag_find(sys: Ptr[OsmiumRagdollSystem3D], entity: U64) -> I32
+  if entity == 0 or sys.records == nil return -1 end
+  rs_opt = sys.records
+  if rs_opt == nil return -1 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  i: U32 = 0
+  while i < sys.len
+    if rs[i.to_usize].alive != 0 and rs[i.to_usize].entity == entity
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def osm_rag_alloc_slot(sys: Ptr[OsmiumRagdollSystem3D]) -> I32
+  if sys.records != nil
+    rs_opt = sys.records
+    if rs_opt != nil
+      rs: Ptr[OsmRagRecord] = rs_opt
+      i: U32 = 0
+      while i < sys.len
+        if rs[i.to_usize].alive == 0 return i.to_i32 end
+        i += 1
+      end
+    end
+  end
+  if sys.len >= sys.cap
+    ncap = sys.cap * 2
+    if ncap < 8 ncap = 8 end
+    np = osm_rag_realloc(bitcast[Ptr[U8]?](sys.records), ncap.to_usize * sizeof[OsmRagRecord]())
+    if np == nil return -1 end
+    sys.records = bitcast[Ptr[OsmRagRecord]](np)
+    sys.cap = ncap
+  end
+  idx = sys.len
+  sys.len = sys.len + 1
+  idx.to_i32
+end
+
+@[nogc]
+def osm_rag_v3_len(v: OsmiumVec3) -> F32
+  osm_sqrtf(v.x * v.x + v.y * v.y + v.z * v.z)
+end
+
+@[nogc]
+def osm_rag_q_conj(q: OsmiumQuat) -> OsmiumQuat
+  OsmiumQuat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_create")]
+def osmium_h_rag_sys_create() -> Ptr[Void]?
+  mem = osm_rag_calloc(1, sizeof[OsmiumRagdollSystem3D]())
+  if mem == nil return nil end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](mem)
+  sys.next_group_id = 1
+  bitcast[Ptr[Void]?](sys)
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_destroy")]
+def osmium_h_rag_sys_destroy(sys_ptr: Ptr[Void]?) -> Void
+  if sys_ptr == nil return end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  if sys.records != nil
+    osm_rag_free(bitcast[Ptr[U8]?](sys.records))
+    sys.records = nil
+  end
+  osm_rag_free(bitcast[Ptr[U8]?](sys))
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_remove")]
+def osmium_h_rag_sys_remove(sys_ptr: Ptr[Void]?, phys: Ptr[Void]?, entity: U64) -> Void
+  if sys_ptr == nil or entity == 0 return end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return end
+  rs_opt = sys.records
+  if rs_opt == nil return end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  rec = &rs[idx.to_usize]
+  if phys != nil
+    pi: Usize = 0
+    while pi < 13
+      if rec.joint_con_ids[pi] != 0
+        osm_rag_p3d_remove_con(phys, rec.joint_con_ids[pi])
+        rec.joint_con_ids[pi] = 0
+      end
+      pi += 1
+    end
+    pi = 0
+    while pi < 13
+      if rec.part_body_ids[pi] != 0
+        osm_rag_p3d_remove_sub(phys, rec.part_body_ids[pi])
+        rec.part_body_ids[pi] = 0
+      end
+      pi += 1
+    end
+  end
+  rec.alive = 0
+  if sys.active_cnt > 0 sys.active_cnt = sys.active_cnt - 1 end
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_clear")]
+def osmium_h_rag_sys_clear(sys_ptr: Ptr[Void]?, phys: Ptr[Void]?) -> Void
+  if sys_ptr == nil return end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  rs_opt = sys.records
+  if rs_opt != nil
+    rs: Ptr[OsmRagRecord] = rs_opt
+    i: U32 = 0
+    while i < sys.len
+      if rs[i.to_usize].alive != 0
+        ent = rs[i.to_usize].entity
+        osmium_h_rag_sys_remove(sys_ptr, phys, ent)
+      end
+      i += 1
+    end
+  end
+  sys.len = 0
+  sys.active_cnt = 0
+end
+
+@[nogc]
+def osm_rag_apply_mode_gains(rec: Ptr[OsmRagRecord], phys: Ptr[Void]?, mode: U32) -> Void
+  rec.mode = mode
+  rec.mode_timer = 0.0.to_f32
+  rec.calm_timer = 0.0.to_f32
+  rec.state.mode = mode
+
+  freq = rec.desc.motor_stiffness
+  if freq <= 0.0.to_f32 freq = 11.0.to_f32 end
+  freq = osm_f32_clamp(freq, 1.5.to_f32, 25.0.to_f32)
+  damp = rec.desc.motor_damping
+  if damp <= 0.0.to_f32 damp = 0.85.to_f32 end
+  damp = osm_f32_clamp(damp, 0.2.to_f32, 2.0.to_f32)
+  max_tq = rec.desc.max_torque
+  if max_tq <= 0.0.to_f32 max_tq = 260.0.to_f32 end
+  max_tq = osm_f32_max(40.0.to_f32, max_tq)
+
+  if mode == osm_rag_kinematic
+    if phys != nil and rec.part_body_ids[0] != 0
+      ptx = OsmiumTransform3D.zero()
+      if osm_rag_p3d_get_sub_tx(phys, rec.part_body_ids[0], &ptx) != 0
+        rec.anchor_pos = ptx.world_position
+      end
+    end
+    rec.motor_gain = freq
+    rec.motor_damp = damp
+    rec.motor_max_tq = max_tq
+  elsif mode == osm_rag_active_stagger
+    rec.motor_gain = freq * 0.72.to_f32
+    rec.motor_damp = damp * 0.90.to_f32
+    rec.motor_max_tq = max_tq * 0.75.to_f32
+  elsif mode == osm_rag_full_ragdoll
+    rec.motor_gain = 0.0.to_f32
+    rec.motor_damp = 0.2.to_f32
+    rec.motor_max_tq = 0.0.to_f32
+  else
+    rec.motor_gain = freq * 0.45.to_f32
+    rec.motor_damp = damp
+    rec.motor_max_tq = max_tq * 0.55.to_f32
+  end
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_create_or_update")]
+def osmium_h_rag_sys_create_or_update(
+  sys_ptr: Ptr[Void]?,
+  phys: Ptr[Void]?,
+  entity: U64,
+  tx: Ptr[OsmiumTransform3D]?,
+  desc: Ptr[OsmRagDesc3D]?
+) -> I32
+  if sys_ptr == nil or phys == nil or entity == 0 or tx == nil or desc == nil return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  osmium_h_rag_sys_remove(sys_ptr, phys, entity)
+
+  slot = osm_rag_alloc_slot(sys)
+  if slot < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  rec = &rs[slot.to_usize]
+  rec.* = OsmRagRecord.zero()
+  rec.entity = entity
+  rec.alive = 1
+  rec.desc = desc.*
+  rec.group_id = sys.next_group_id
+  sys.next_group_id = sys.next_group_id + 1
+  rec.last_push_dir = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -1.0.to_f32 }
+  rec.last_hit_zone = 255
+
+  total_mass = desc.total_mass
+  if total_mass <= 0.0.to_f32 total_mass = 78.0.to_f32 end
+  total_mass = osm_f32_max(30.0.to_f32, total_mass)
+
+  root_pos = tx.world_position
+  root_rot = osm_quat_normalize(tx.rotation)
+
+  # Create 13 limb subbodies
+  pi: I32 = 0
+  while pi < 13
+    sp = osm_rag_part_spec(pi)
+    off = osm_quat_rotate_vec3(root_rot, sp.bind_pos)
+    ptx = OsmiumTransform3D {
+      world_position: OsmiumVec3d {
+        x: root_pos.x + off.x.to_f64,
+        y: root_pos.y + off.y.to_f64,
+        z: root_pos.z + off.z.to_f64
+      },
+      rotation: root_rot,
+      scale: OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 },
+      pad0: 0.0.to_f32
+    }
+    rb = OsmRagRigidBody3D.zero()
+    if pi == 9 or pi == 12
+      rb.shape = 0 # BOX for feet
+      rb.half_extents = OsmiumVec3 { x: 0.055.to_f32, y: 0.04.to_f32, z: 0.11.to_f32 }
+    else
+      rb.shape = 2 # CAPSULE
+      rb.radius = sp.radius
+      rb.height = sp.half_height * 2.0.to_f32 + sp.radius * 2.0.to_f32
+    end
+    rb.motion_type = 2 # DYNAMIC
+    rb.surface_type = 3 # WOOD
+    rb.mass = osm_f32_max(1.5.to_f32, total_mass * sp.mass_fraction)
+    rb.friction = 0.78.to_f32
+    rb.restitution = 0.03.to_f32
+    rb.linear_damping = 0.18.to_f32
+    rb.angular_damping = 0.48.to_f32
+    rb.layer_mask = 0xFFFFFFFF
+
+    zone = osmium_h_ragdoll_part_to_zone(pi)
+    bid = osm_rag_p3d_create_sub(phys, entity, zone, rec.group_id, &ptx, &rb)
+    if bid == 0
+      osmium_h_rag_sys_remove(sys_ptr, phys, entity)
+      return 0
+    end
+    rec.part_body_ids[pi.to_usize] = bid
+    rec.part_tx[pi.to_usize] = ptx
+    pi += 1
+  end
+
+  zi: Usize = 0
+  while zi < 7
+    rec.zone_hp[zi] = 100.0.to_f32
+    zi += 1
+  end
+
+  # Create 12 joint constraints connecting each child to its parent
+  pi = 1
+  while pi < 13
+    sp = osm_rag_part_spec(pi)
+    if sp.parent >= 0
+      piv_off = osm_quat_rotate_vec3(root_rot, sp.pivot_to_parent)
+      piv = OsmiumVec3d {
+        x: root_pos.x + piv_off.x.to_f64,
+        y: root_pos.y + piv_off.y.to_f64,
+        z: root_pos.z + piv_off.z.to_f64
+      }
+      cid = osm_rag_p3d_create_sub_con(phys, rec.part_body_ids[sp.parent.to_usize], rec.part_body_ids[pi.to_usize], &piv)
+      rec.joint_con_ids[pi.to_usize] = cid
+    end
+    pi += 1
+  end
+
+  rec.anchor_pos = root_pos
+  rec.state.center_of_mass = root_pos
+  rec.state.balance_error = 0.0.to_f32
+  osm_rag_apply_mode_gains(rec, phys, osm_rag_kinematic)
+  sys.active_cnt = sys.active_cnt + 1
+  1
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_has")]
+def osmium_h_rag_sys_has(sys_ptr: Ptr[Void]?, entity: U64) -> I32
+  if sys_ptr == nil return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  if osm_rag_find(sys, entity) >= 0 return 1 end
+  0
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_set_mode")]
+def osmium_h_rag_sys_set_mode(sys_ptr: Ptr[Void]?, phys: Ptr[Void]?, entity: U64, mode: U32) -> Void
+  if sys_ptr == nil return end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return end
+  rs_opt = sys.records
+  if rs_opt == nil return end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  osm_rag_apply_mode_gains(&rs[idx.to_usize], phys, mode)
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_apply_impulse")]
+def osmium_h_rag_sys_apply_impulse(
+  sys_ptr: Ptr[Void]?,
+  phys: Ptr[Void]?,
+  entity: U64,
+  impulse: Ptr[OsmiumVec3]?,
+  world_point: Ptr[OsmiumVec3d]?
+) -> Void
+  if sys_ptr == nil or phys == nil or impulse == nil or world_point == nil return end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return end
+  rs_opt = sys.records
+  if rs_opt == nil return end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  rec = &rs[idx.to_usize]
+
+  wpt = world_point.*
+  best_bid = rec.part_body_ids[1]
+  best_d2: F64 = 1000000000000000000.0
+  pi: Usize = 0
+  while pi < 13
+    bid = rec.part_body_ids[pi]
+    if bid != 0
+      ptx = OsmiumTransform3D.zero()
+      if osm_rag_p3d_get_sub_tx(phys, bid, &ptx) != 0
+        dx = ptx.world_position.x - wpt.x
+        dy = ptx.world_position.y - wpt.y
+        dz = ptx.world_position.z - wpt.z
+        d2 = dx * dx + dy * dy + dz * dz
+        if d2 < best_d2
+          best_d2 = d2
+          best_bid = bid
+        end
+      end
+    end
+    pi += 1
+  end
+
+  imp = impulse.*
+  imp_p = OsmiumVec3 { x: imp.x * 0.75.to_f32, y: imp.y * 0.75.to_f32, z: imp.z * 0.75.to_f32 }
+  imp_r = OsmiumVec3 { x: imp.x * 0.25.to_f32, y: imp.y * 0.25.to_f32, z: imp.z * 0.25.to_f32 }
+  osm_rag_p3d_add_sub_imp(phys, best_bid, &imp_p)
+  osm_rag_p3d_add_sub_imp(phys, rec.part_body_ids[0], &imp_r)
+
+  mag = osm_rag_v3_len(imp)
+  rec.last_push_dir = osm_vec3_normalize(imp, OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -1.0.to_f32 })
+  thresh = rec.desc.stumble_impulse_threshold
+  if thresh <= 0.0.to_f32 thresh = 140.0.to_f32 end
+  if mag >= thresh * 2.8.to_f32
+    osm_rag_apply_mode_gains(rec, phys, osm_rag_full_ragdoll)
+  elsif mag >= thresh and rec.mode == osm_rag_kinematic
+    osm_rag_apply_mode_gains(rec, phys, osm_rag_active_stagger)
+  end
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_apply_limb_hit")]
+def osmium_h_rag_sys_apply_limb_hit(
+  sys_ptr: Ptr[Void]?,
+  phys: Ptr[Void]?,
+  entity: U64,
+  limb_zone: U32,
+  impulse: Ptr[OsmiumVec3]?
+) -> I32
+  if sys_ptr == nil or phys == nil or impulse == nil return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  rec = &rs[idx.to_usize]
+
+  primary: Usize = 1
+  secondary: Usize = 0
+  p_w: F32 = 0.70.to_f32
+  s_w: F32 = 0.30.to_f32
+  t_scale: F32 = 0.85.to_f32
+
+  if limb_zone == osm_rag_zone_pelvis
+    primary = 0; secondary = 1; p_w = 0.80.to_f32; s_w = 0.20.to_f32; t_scale = 0.90.to_f32
+  elsif limb_zone == osm_rag_zone_head
+    primary = 2; secondary = 1; p_w = 0.75.to_f32; s_w = 0.25.to_f32; t_scale = 0.55.to_f32
+  elsif limb_zone == osm_rag_zone_left_arm
+    primary = 3; secondary = 4; p_w = 0.60.to_f32; s_w = 0.40.to_f32; t_scale = 1.15.to_f32
+  elsif limb_zone == osm_rag_zone_right_arm
+    primary = 5; secondary = 6; p_w = 0.60.to_f32; s_w = 0.40.to_f32; t_scale = 1.15.to_f32
+  elsif limb_zone == osm_rag_zone_left_leg
+    primary = 8; secondary = 7; p_w = 0.58.to_f32; s_w = 0.42.to_f32; t_scale = 0.62.to_f32
+  elsif limb_zone == osm_rag_zone_right_leg
+    primary = 11; secondary = 10; p_w = 0.58.to_f32; s_w = 0.42.to_f32; t_scale = 0.62.to_f32
+  end
+
+  imp = impulse.*
+  ip = OsmiumVec3 { x: imp.x * p_w, y: imp.y * p_w, z: imp.z * p_w }
+  is2 = OsmiumVec3 { x: imp.x * s_w, y: imp.y * s_w, z: imp.z * s_w }
+  osm_rag_p3d_add_sub_imp(phys, rec.part_body_ids[primary], &ip)
+  osm_rag_p3d_add_sub_imp(phys, rec.part_body_ids[secondary], &is2)
+
+  mag = osm_rag_v3_len(imp)
+  if limb_zone == osm_rag_zone_left_leg or limb_zone == osm_rag_zone_right_leg
+    tax = osm_vec3_normalize(osm_vec3_cross(OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }, imp), OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 })
+    aimp = OsmiumVec3 { x: tax.x * mag * 0.22.to_f32, y: tax.y * mag * 0.22.to_f32, z: tax.z * mag * 0.22.to_f32 }
+    osm_rag_p3d_add_sub_ang_imp(phys, rec.part_body_ids[0], &aimp)
+  end
+
+  rec.last_hit_zone = limb_zone
+  rec.hit_react_timer = 0.90.to_f32
+  rec.last_push_dir = osm_vec3_normalize(imp, OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -1.0.to_f32 })
+
+  base_thresh = rec.desc.stumble_impulse_threshold
+  if base_thresh <= 0.0.to_f32 base_thresh = 140.0.to_f32 end
+  eff_thresh = base_thresh * t_scale
+  if mag >= eff_thresh * 2.4.to_f32
+    osm_rag_apply_mode_gains(rec, phys, osm_rag_full_ragdoll)
+  elsif mag >= eff_thresh * 0.75.to_f32 and rec.mode == osm_rag_kinematic
+    osm_rag_apply_mode_gains(rec, phys, osm_rag_active_stagger)
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_apply_explosion_impulse")]
+def osmium_h_rag_sys_apply_explosion_impulse(
+  sys_ptr: Ptr[Void]?,
+  phys: Ptr[Void]?,
+  desc: Ptr[OsmRagExplosionDesc3D]?
+) -> U32
+  if sys_ptr == nil or phys == nil or desc == nil return 0 end
+  if desc.radius <= 0.05.to_f32 or desc.peak_impulse <= 0.0.to_f32 return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+
+  center = desc.center
+  lift = osm_f32_clamp(desc.upward_lift, 0.0.to_f32, 3.0.to_f32)
+  affected: U32 = 0
+  i: U32 = 0
+  while i < sys.len
+    rec = &rs[i.to_usize]
+    if rec.alive != 0 and rec.part_body_ids[0] != 0
+      ptx = OsmiumTransform3D.zero()
+      if osm_rag_p3d_get_sub_tx(phys, rec.part_body_ids[0], &ptx) != 0
+        delta = osm_vec3d_diff_f32(ptx.world_position, center)
+        dist = osm_rag_v3_len(delta)
+        if dist < desc.radius
+          nd = dist / desc.radius
+          inv_sq = (1.0.to_f32 - nd) / (1.0.to_f32 + 4.0.to_f32 * nd * nd)
+          base_dir = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+          if dist > 0.0001.to_f32
+            inv_d = 1.0.to_f32 / dist
+            base_dir = OsmiumVec3 { x: delta.x * inv_d, y: delta.y * inv_d, z: delta.z * inv_d }
+          end
+          dir = osm_vec3_normalize(
+            OsmiumVec3 { x: base_dir.x, y: base_dir.y + lift, z: base_dir.z },
+            OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+          )
+          mag = desc.peak_impulse * inv_sq
+          i0 = OsmiumVec3 { x: dir.x * mag * 0.45.to_f32, y: dir.y * mag * 0.45.to_f32, z: dir.z * mag * 0.45.to_f32 }
+          i1 = OsmiumVec3 { x: dir.x * mag * 0.38.to_f32, y: dir.y * mag * 0.38.to_f32, z: dir.z * mag * 0.38.to_f32 }
+          i2 = OsmiumVec3 { x: dir.x * mag * 0.17.to_f32, y: dir.y * mag * 0.17.to_f32, z: dir.z * mag * 0.17.to_f32 }
+          osm_rag_p3d_add_sub_imp(phys, rec.part_body_ids[0], &i0)
+          osm_rag_p3d_add_sub_imp(phys, rec.part_body_ids[1], &i1)
+          osm_rag_p3d_add_sub_imp(phys, rec.part_body_ids[2], &i2)
+          rec.last_push_dir = dir
+
+          thresh = rec.desc.stumble_impulse_threshold
+          if thresh <= 0.0.to_f32 thresh = 140.0.to_f32 end
+          if mag >= thresh * 1.4.to_f32
+            osm_rag_apply_mode_gains(rec, phys, osm_rag_full_ragdoll)
+          elsif mag >= thresh * 0.5.to_f32 and rec.mode == osm_rag_kinematic
+            osm_rag_apply_mode_gains(rec, phys, osm_rag_active_stagger)
+          end
+          affected += 1
+        end
+      end
+    end
+    i += 1
+  end
+  affected
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_get_state")]
+def osmium_h_rag_sys_get_state(sys_ptr: Ptr[Void]?, entity: U64, out_state: Ptr[OsmRagState3D]?) -> I32
+  if sys_ptr == nil or out_state == nil return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  out_state.* = rs[idx.to_usize].state
+  1
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_get_part_transforms")]
+def osmium_h_rag_sys_get_part_transforms(
+  sys_ptr: Ptr[Void]?,
+  phys: Ptr[Void]?,
+  entity: U64,
+  out_parts13: Ptr[OsmRagPartRender3D]?
+) -> U32
+  if sys_ptr == nil or phys == nil or out_parts13 == nil return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  rec = &rs[idx.to_usize]
+  op: Ptr[OsmRagPartRender3D] = out_parts13
+
+  pi: I32 = 0
+  while pi < 13
+    ptx = OsmiumTransform3D.zero()
+    if osm_rag_p3d_get_sub_tx(phys, rec.part_body_ids[pi.to_usize], &ptx) != 0
+      rec.part_tx[pi.to_usize] = ptx
+    end
+    ptx.scale = OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+    sp = osm_rag_part_spec(pi)
+    op[pi.to_usize] = OsmRagPartRender3D {
+      transform: ptx,
+      half_extents: OsmiumVec3 { x: sp.radius, y: sp.half_height + sp.radius, z: sp.radius },
+      pad: 0.0.to_f32
+    }
+    pi += 1
+  end
+  13
+end
+
+@[nogc]
+def osm_rag_drive_pose_motors(
+  rec: Ptr[OsmRagRecord],
+  phys: Ptr[Void]?,
+  pelvis_rot: OsmiumQuat,
+  com_vel: OsmiumVec3,
+  gain_scale: F32
+) -> Void
+  if rec.motor_gain <= 0.01.to_f32 or rec.motor_max_tq <= 0.01.to_f32 return end
+  eulers = StaticArray[OsmiumVec3, 13].zero()
+  osmium_h_ragdoll_eval_active_pose(
+    rec.mode, rec.mode_timer, rec.time_sec,
+    rec.hit_react_timer, rec.last_hit_zone,
+    com_vel.x, com_vel.z, &eulers[0]
+  )
+
+  # Build target world orientations top-down
+  target_rots = StaticArray[OsmiumQuat, 13].zero()
+  q0 = OsmiumQuat.zero()
+  osmium_h_quat_from_euler(eulers[0].x, eulers[0].y, eulers[0].z, &q0)
+  target_rots[0] = osm_quat_normalize(osm_quat_mul(pelvis_rot, q0))
+
+  kp = rec.motor_gain * gain_scale * 2.5.to_f32
+  kd = rec.motor_damp * gain_scale * 3.0.to_f32
+  max_tq = rec.motor_max_tq * gain_scale
+
+  pi: I32 = 1
+  while pi < 13
+    sp = osm_rag_part_spec(pi)
+    ql = OsmiumQuat.zero()
+    osmium_h_quat_from_euler(eulers[pi.to_usize].x, eulers[pi.to_usize].y, eulers[pi.to_usize].z, &ql)
+    p_rot = target_rots[sp.parent.to_usize]
+    t_rot = osm_quat_normalize(osm_quat_mul(p_rot, ql))
+    target_rots[pi.to_usize] = t_rot
+
+    part_bit: U32 = 1 << pi.to_u32
+    if (rec.part_severed_mask & part_bit) == 0
+      bid = rec.part_body_ids[pi.to_usize]
+      ptx = OsmiumTransform3D.zero()
+      if osm_rag_p3d_get_sub_tx(phys, bid, &ptx) != 0
+        av = OsmiumVec3.zero()
+        osm_rag_p3d_get_sub_av(phys, bid, &av)
+        q_err = osm_quat_mul(t_rot, osm_rag_q_conj(osm_quat_normalize(ptx.rotation)))
+        if q_err.w < 0.0.to_f32
+          q_err = OsmiumQuat { x: -q_err.x, y: -q_err.y, z: -q_err.z, w: -q_err.w }
+        end
+        tq = OsmiumVec3 {
+          x: q_err.x * 2.0.to_f32 * kp - av.x * kd,
+          y: q_err.y * 2.0.to_f32 * kp - av.y * kd,
+          z: q_err.z * 2.0.to_f32 * kp - av.z * kd
+        }
+        tlen = osm_rag_v3_len(tq)
+        if tlen > max_tq and tlen > 0.0001.to_f32
+          sc = max_tq / tlen
+          tq = OsmiumVec3 { x: tq.x * sc, y: tq.y * sc, z: tq.z * sc }
+        end
+        osm_rag_p3d_add_sub_torque(phys, bid, &tq)
+      end
+    end
+    pi += 1
+  end
+end
+
+@[nogc]
+def osm_rag_apply_joint_torque_pair(
+  phys: Ptr[Void]?,
+  parent_bid: U32,
+  child_bid: U32,
+  tq_child: OsmiumVec3,
+  max_tq: F32,
+  parent_share: F32
+) -> Void
+  tlen = osm_rag_v3_len(tq_child)
+  if tlen <= 0.0001.to_f32 return end
+  tc = tq_child
+  if tlen > max_tq
+    sc = max_tq / tlen
+    tc = OsmiumVec3 { x: tc.x * sc, y: tc.y * sc, z: tc.z * sc }
+  end
+  osm_rag_p3d_add_sub_torque(phys, child_bid, &tc)
+  if parent_bid != 0 and parent_share > 0.0.to_f32
+    tp = OsmiumVec3 { x: -tc.x * parent_share, y: -tc.y * parent_share, z: -tc.z * parent_share }
+    osm_rag_p3d_add_sub_torque(phys, parent_bid, &tp)
+  end
+end
+
+@[nogc]
+def osm_rag_enforce_joint_limits(rec: Ptr[OsmRagRecord], phys: Ptr[Void]?) -> Void
+  if phys == nil return end
+  chest_tx = rec.part_tx[1]
+  chest_rot = osm_quat_normalize(chest_tx.rotation)
+  inv_chest = osm_rag_q_conj(chest_rot)
+
+  total_mass = rec.desc.total_mass
+  if total_mass <= 0.0.to_f32 total_mass = 78.0.to_f32 end
+  total_mass = osm_f32_max(30.0.to_f32, total_mass)
+
+  part_avs = StaticArray[OsmiumVec3, 13].zero()
+  ai: I32 = 0
+  while ai < 13
+    if rec.part_body_ids[ai.to_usize] != 0
+      av_tmp = OsmiumVec3.zero()
+      osm_rag_p3d_get_sub_av(phys, rec.part_body_ids[ai.to_usize], &av_tmp)
+      part_avs[ai.to_usize] = av_tmp
+    end
+    ai += 1
+  end
+
+  pi: I32 = 1
+  while pi < 13
+    part_bit: U32 = 1 << pi.to_u32
+    if (rec.part_severed_mask & part_bit) == 0 and rec.joint_con_ids[pi.to_usize] != 0
+      sp = osm_rag_part_spec(pi)
+      lim = osm_rag_joint_limit_for_part(pi)
+      p_tx = rec.part_tx[sp.parent.to_usize]
+      c_tx = rec.part_tx[pi.to_usize]
+      p_rot = osm_quat_normalize(p_tx.rotation)
+      c_rot = osm_quat_normalize(c_tx.rotation)
+      bid = rec.part_body_ids[pi.to_usize]
+      p_bid = rec.part_body_ids[sp.parent.to_usize]
+
+      child_mass = osm_f32_max(1.5.to_f32, total_mass * sp.mass_fraction)
+      lever = osm_f32_max(0.08.to_f32, sp.half_height + sp.radius)
+      inertia_scale = osm_f32_clamp(child_mass * (0.30.to_f32 * lever * lever + 0.018.to_f32), 0.03.to_f32, 1.4.to_f32)
+      max_lim_tq = inertia_scale * 220.0.to_f32
+      w_rel = OsmiumVec3 {
+        x: part_avs[pi.to_usize].x - part_avs[sp.parent.to_usize].x,
+        y: part_avs[pi.to_usize].y - part_avs[sp.parent.to_usize].y,
+        z: part_avs[pi.to_usize].z - part_avs[sp.parent.to_usize].z
+      }
+
+      bone_local = OsmiumVec3 { x: 0.0.to_f32, y: -1.0.to_f32, z: 0.0.to_f32 }
+      if pi <= 2
+        bone_local = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+      end
+      c_bone = osm_quat_rotate_vec3(c_rot, bone_local)
+      p_bone = osm_quat_rotate_vec3(p_rot, bone_local)
+      inv_p_rot = osm_rag_q_conj(p_rot)
+
+      # 1. Swing cone / hinge-splay limits
+      if lim.joint_kind == 0 or pi == 9 or pi == 12
+        if lim.cone_half_rad > 0.05.to_f32
+          ref_world = osm_quat_rotate_vec3(p_rot, lim.swing_axis)
+          pos_vec = osm_vec3d_diff_f32(c_tx.world_position, p_tx.world_position)
+          # Blend orientation axis with bone span so limits work even at small separation or flexed shoulders/hips
+          cur_axis = osm_vec3_normalize(
+            OsmiumVec3 {
+              x: c_bone.x * 0.65.to_f32 + pos_vec.x * 1.4.to_f32,
+              y: c_bone.y * 0.65.to_f32 + pos_vec.y * 1.4.to_f32,
+              z: c_bone.z * 0.65.to_f32 + pos_vec.z * 1.4.to_f32
+            },
+            c_bone
+          )
+          if pi <= 2 or pi == 9 or pi == 12
+            cur_axis = c_bone
+          end
+          d = osm_vec3_dot(cur_axis, ref_world)
+          cos_lim = osm_cosf(lim.cone_half_rad)
+          if d < cos_lim
+            corr = osm_vec3_cross(cur_axis, ref_world)
+            clen = osm_rag_v3_len(corr)
+            if clen > 0.0005.to_f32
+              cdir = OsmiumVec3 { x: corr.x / clen, y: corr.y / clen, z: corr.z / clen }
+              w_sw = osm_vec3_dot(w_rel, cdir)
+              tq_mag = ((cos_lim - d) * 210.0.to_f32 * osm_f32_max(1.0.to_f32, clen) - w_sw * 14.0.to_f32) * inertia_scale
+              if tq_mag > 0.0.to_f32
+                tq = OsmiumVec3 { x: cdir.x * tq_mag, y: cdir.y * tq_mag, z: cdir.z * tq_mag }
+                osm_rag_apply_joint_torque_pair(phys, p_bid, bid, tq, max_lim_tq, 0.70.to_f32)
+              end
+            end
+          end
+        end
+      elsif lim.joint_kind == 1 # True hinge limbs (elbows & knees): sagittal plane + 1-way bend clamp
+        c_loc_down = osm_quat_rotate_vec3(inv_p_rot, c_bone)
+        flex_world = osm_quat_rotate_vec3(p_rot, lim.swing_axis)
+
+        # Clamp sideways valgus/varus hinge splay in parent YZ plane
+        if osm_fabsf(c_loc_down.x) > 0.12.to_f32
+          lat_err = osm_fabsf(c_loc_down.x) - 0.12.to_f32
+          target_sag = osm_vec3_normalize(
+            osm_quat_rotate_vec3(p_rot, OsmiumVec3 { x: 0.0.to_f32, y: c_loc_down.y, z: c_loc_down.z }),
+            p_bone
+          )
+          lcorr = osm_vec3_cross(c_bone, target_sag)
+          llen = osm_rag_v3_len(lcorr)
+          if llen > 0.0005.to_f32
+            ldir = OsmiumVec3 { x: lcorr.x / llen, y: lcorr.y / llen, z: lcorr.z / llen }
+            w_lat = osm_vec3_dot(w_rel, ldir)
+            ltq = (lat_err * 240.0.to_f32 - w_lat * 16.0.to_f32) * inertia_scale
+            if ltq > 0.0.to_f32
+              osm_rag_apply_joint_torque_pair(phys, p_bid, bid, OsmiumVec3 { x: ldir.x * ltq, y: ldir.y * ltq, z: ldir.z * ltq }, max_lim_tq, 0.70.to_f32)
+            end
+          end
+        end
+
+        # Prevent hyperextension past straight (bend_sign < -0.02 against anatomical flexion direction)
+        bend_sign = osm_vec3_dot(c_bone, flex_world)
+        if bend_sign < -0.02.to_f32
+          corr = osm_vec3_cross(c_bone, flex_world)
+          clen = osm_rag_v3_len(corr)
+          if clen > 0.0005.to_f32
+            hdir = OsmiumVec3 { x: corr.x / clen, y: corr.y / clen, z: corr.z / clen }
+            w_h = osm_vec3_dot(w_rel, hdir)
+            htq = (osm_f32_min(1.6.to_f32, -bend_sign) * 260.0.to_f32 - w_h * 16.0.to_f32) * inertia_scale
+            if htq > 0.0.to_f32
+              osm_rag_apply_joint_torque_pair(phys, p_bid, bid, OsmiumVec3 { x: hdir.x * htq, y: hdir.y * htq, z: hdir.z * htq }, max_lim_tq, 0.70.to_f32)
+            end
+          end
+        end
+
+        # Max flexion clamp
+        cos_max = osm_cosf(lim.hinge_max_rad)
+        pd_dot = osm_vec3_dot(p_bone, c_bone)
+        if pd_dot < cos_max
+          fcorr = osm_vec3_cross(c_bone, p_bone)
+          flen = osm_rag_v3_len(fcorr)
+          if flen > 0.0005.to_f32
+            fdir = OsmiumVec3 { x: fcorr.x / flen, y: fcorr.y / flen, z: fcorr.z / flen }
+            w_fl = osm_vec3_dot(w_rel, fdir)
+            ftq = ((cos_max - pd_dot) * 220.0.to_f32 - w_fl * 14.0.to_f32) * inertia_scale
+            if ftq > 0.0.to_f32
+              osm_rag_apply_joint_torque_pair(phys, p_bid, bid, OsmiumVec3 { x: fdir.x * ftq, y: fdir.y * ftq, z: fdir.z * ftq }, max_lim_tq, 0.70.to_f32)
+            end
+          end
+        end
+      end
+
+      # 2. Gimbal-lock-free swing-twist limit enforcement along bone longitudinal axis
+      if lim.twist_limit_rad > 0.05.to_f32
+        d_bones = osm_vec3_dot(p_bone, c_bone)
+        if d_bones > -0.96.to_f32
+          sw_cross = osm_vec3_cross(p_bone, c_bone)
+          q_sw = osm_quat_normalize(OsmiumQuat { x: sw_cross.x, y: sw_cross.y, z: sw_cross.z, w: 1.0.to_f32 + d_bones })
+          p_right_aligned = osm_quat_rotate_vec3(q_sw, osm_quat_rotate_vec3(p_rot, OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }))
+          c_right = osm_quat_rotate_vec3(c_rot, OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 })
+          cos_tw = osm_vec3_dot(p_right_aligned, c_right)
+          cos_tw_lim = osm_cosf(lim.twist_limit_rad)
+          if cos_tw < cos_tw_lim
+            sin_tw = osm_vec3_dot(osm_vec3_cross(p_right_aligned, c_right), c_bone)
+            tw_sign: F32 = -1.0.to_f32
+            if sin_tw < 0.0.to_f32 tw_sign = 1.0.to_f32 end
+            w_tw = osm_vec3_dot(w_rel, c_bone) * (-tw_sign)
+            tw_tq_mag = ((cos_tw_lim - cos_tw) * 185.0.to_f32 - w_tw * 12.0.to_f32) * inertia_scale
+            if tw_tq_mag > 0.0.to_f32
+              tw_tq = OsmiumVec3 {
+                x: c_bone.x * tw_sign * tw_tq_mag,
+                y: c_bone.y * tw_sign * tw_tq_mag,
+                z: c_bone.z * tw_sign * tw_tq_mag
+              }
+              osm_rag_apply_joint_torque_pair(phys, p_bid, bid, tw_tq, max_lim_tq * 0.85.to_f32, 0.70.to_f32)
+            end
+          end
+        end
+      end
+
+      # 3. Passive joint viscous damping in limp full_ragdoll so limbs come to rest smoothly
+      if rec.mode == osm_rag_full_ragdoll
+        damp_gain = 3.2.to_f32 * inertia_scale
+        dtq = OsmiumVec3 { x: -w_rel.x * damp_gain, y: -w_rel.y * damp_gain, z: -w_rel.z * damp_gain }
+        osm_rag_apply_joint_torque_pair(phys, p_bid, bid, dtq, max_lim_tq * 0.45.to_f32, 0.65.to_f32)
+      end
+
+      # 4. Gentle torso ellipsoid push-out for distal arm/leg segments
+      if (pi >= 4 and pi <= 6) or (pi >= 8 and pi <= 12)
+        rel = osm_quat_rotate_vec3(inv_chest, osm_vec3d_diff_f32(c_tx.world_position, chest_tx.world_position))
+        qx = rel.x / (0.24.to_f32 + sp.radius)
+        qy = rel.y / (0.28.to_f32 + sp.radius)
+        qz = rel.z / (0.16.to_f32 + sp.radius)
+        dsq = qx * qx + qy * qy + qz * qz
+        if dsq < 1.0.to_f32 and dsq > 0.0001.to_f32
+          out_local = osm_vec3_normalize(rel, OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -1.0.to_f32 })
+          out_w = osm_quat_rotate_vec3(chest_rot, out_local)
+          pf = (1.0.to_f32 - osm_sqrtf(dsq)) * (child_mass * 24.0.to_f32)
+          fvec = OsmiumVec3 { x: out_w.x * pf, y: out_w.y * pf, z: out_w.z * pf }
+          osm_rag_p3d_add_sub_force(phys, bid, &fvec)
+        end
+      end
+    end
+    pi += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_step_active_control")]
+def osmium_h_rag_sys_step_active_control(
+  sys_ptr: Ptr[Void]?,
+  phys: Ptr[Void]?,
+  dt: F32,
+  out_entities: Ptr[U64]?,
+  out_transforms: Ptr[OsmiumTransform3D]?,
+  max_out: U32
+) -> U32
+  if sys_ptr == nil or phys == nil or dt <= 0.0.to_f32 return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+
+  cp_scale = osm_sqrtf(0.95.to_f32 / 9.81.to_f32)
+  out_cnt: U32 = 0
+  i: U32 = 0
+  while i < sys.len
+    rec = &rs[i.to_usize]
+    if rec.alive != 0 and rec.part_body_ids[0] != 0
+      rec.time_sec = rec.time_sec + dt
+      rec.mode_timer = rec.mode_timer + dt
+      if rec.hit_react_timer > 0.0.to_f32
+        rec.hit_react_timer = osm_f32_max(0.0.to_f32, rec.hit_react_timer - dt)
+      end
+
+      # Check world impact contacts recorded by PhysicsWorld3D
+      recent_imp: F32 = 0.0.to_f32
+      imp_dir = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -1.0.to_f32 }
+      osm_rag_p3d_recent_imp(phys, rec.entity, &recent_imp, &imp_dir)
+      stumble_thresh = rec.desc.stumble_impulse_threshold
+      if stumble_thresh <= 0.0.to_f32 stumble_thresh = 140.0.to_f32 end
+      if recent_imp >= stumble_thresh * 3.0.to_f32 and rec.mode != osm_rag_full_ragdoll
+        rec.last_push_dir = imp_dir
+        osm_rag_apply_mode_gains(rec, phys, osm_rag_full_ragdoll)
+      elsif recent_imp >= stumble_thresh and rec.mode == osm_rag_kinematic
+        rec.last_push_dir = imp_dir
+        osm_rag_apply_mode_gains(rec, phys, osm_rag_active_stagger)
+      end
+
+      # Compute COM, COM velocity, and foot support midpoint
+      com_x: F64 = 0.0; com_y: F64 = 0.0; com_z: F64 = 0.0
+      vx_s: F32 = 0.0.to_f32; vy_s: F32 = 0.0.to_f32; vz_s: F32 = 0.0.to_f32
+      msum: F32 = 0.0.to_f32
+      pelvis_tx = OsmiumTransform3D.zero()
+      foot_l = OsmiumVec3d.zero()
+      foot_r = OsmiumVec3d.zero()
+
+      pi: I32 = 0
+      while pi < 13
+        sp = osm_rag_part_spec(pi)
+        ptx = OsmiumTransform3D.zero()
+        lv = OsmiumVec3.zero()
+        _ = osm_rag_p3d_get_sub_tx(phys, rec.part_body_ids[pi.to_usize], &ptx)
+        rec.part_tx[pi.to_usize] = ptx
+        osm_rag_p3d_get_sub_lv(phys, rec.part_body_ids[pi.to_usize], &lv)
+        if pi == 0 pelvis_tx = ptx end
+        if pi == 9 foot_l = ptx.world_position end
+        if pi == 12 foot_r = ptx.world_position end
+        if (rec.part_severed_mask & (1 << pi.to_u32)) == 0
+          pm = sp.mass_fraction
+          com_x = com_x + ptx.world_position.x * pm.to_f64
+          com_y = com_y + ptx.world_position.y * pm.to_f64
+          com_z = com_z + ptx.world_position.z * pm.to_f64
+          vx_s = vx_s + lv.x * pm
+          vy_s = vy_s + lv.y * pm
+          vz_s = vz_s + lv.z * pm
+          msum = msum + pm
+        end
+        pi += 1
+      end
+      inv_m = 1.0.to_f32 / osm_f32_max(msum, 0.01.to_f32)
+      com = OsmiumVec3d { x: com_x * inv_m.to_f64, y: com_y * inv_m.to_f64, z: com_z * inv_m.to_f64 }
+      com_vel = OsmiumVec3 { x: vx_s * inv_m, y: vy_s * inv_m, z: vz_s * inv_m }
+      rec.state.center_of_mass = com
+
+      sup_x = (foot_l.x + foot_r.x) * 0.5
+      sup_y = (foot_l.y + foot_r.y) * 0.5
+      sup_z = (foot_l.z + foot_r.z) * 0.5
+      cp_dx = (com.x - sup_x).to_f32 + com_vel.x * cp_scale
+      cp_dz = (com.z - sup_z).to_f32 + com_vel.z * cp_scale
+      bal_err = osm_sqrtf(cp_dx * cp_dx + cp_dz * cp_dz)
+      rec.state.balance_error = bal_err
+
+      total_mass = rec.desc.total_mass
+      if total_mass <= 0.0.to_f32 total_mass = 78.0.to_f32 end
+      total_mass = osm_f32_max(30.0.to_f32, total_mass)
+
+      pelvis_bid = rec.part_body_ids[0]
+      pelvis_rot = osm_quat_normalize(pelvis_tx.rotation)
+      pelvis_pos = pelvis_tx.world_position
+      p_lv = OsmiumVec3.zero()
+      p_av = OsmiumVec3.zero()
+      osm_rag_p3d_get_sub_lv(phys, pelvis_bid, &p_lv)
+      osm_rag_p3d_get_sub_av(phys, pelvis_bid, &p_av)
+      cur_up = osm_quat_rotate_vec3(pelvis_rot, OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 })
+      osm_rag_enforce_joint_limits(rec, phys)
+
+      if rec.mode == osm_rag_kinematic
+        osm_rag_drive_pose_motors(rec, phys, pelvis_rot, com_vel, 1.0.to_f32)
+        up_cr = osm_vec3_cross(cur_up, OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 })
+        up_tq = OsmiumVec3 {
+          x: up_cr.x * total_mass * 18.0.to_f32 - p_av.x * total_mass * 3.5.to_f32,
+          y: up_cr.y * total_mass * 18.0.to_f32 - p_av.y * total_mass * 3.5.to_f32,
+          z: up_cr.z * total_mass * 18.0.to_f32 - p_av.z * total_mass * 3.5.to_f32
+        }
+        osm_rag_p3d_add_sub_torque(phys, pelvis_bid, &up_tq)
+        foot_lo = foot_l.y
+        if foot_r.y < foot_lo foot_lo = foot_r.y end
+        target_y = rec.anchor_pos.y
+        if foot_lo + 0.88 > target_y target_y = foot_lo + 0.88 end
+        hf = OsmiumVec3 {
+          x: (rec.anchor_pos.x - pelvis_pos.x).to_f32 * total_mass * 10.0.to_f32 - p_lv.x * total_mass * 3.5.to_f32,
+          y: (target_y - pelvis_pos.y).to_f32 * total_mass * 48.0.to_f32 - p_lv.y * total_mass * 9.0.to_f32 + total_mass * 9.81.to_f32,
+          z: (rec.anchor_pos.z - pelvis_pos.z).to_f32 * total_mass * 10.0.to_f32 - p_lv.z * total_mass * 3.5.to_f32
+        }
+        osm_rag_p3d_add_sub_force(phys, pelvis_bid, &hf)
+      elsif rec.mode == osm_rag_active_stagger
+        osm_rag_drive_pose_motors(rec, phys, pelvis_rot, com_vel, 0.72.to_f32)
+        up_cr = osm_vec3_cross(cur_up, OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 })
+        as_tq = OsmiumVec3 {
+          x: up_cr.x * total_mass * 9.0.to_f32 - p_av.x * total_mass * 2.2.to_f32,
+          y: up_cr.y * total_mass * 9.0.to_f32 - p_av.y * total_mass * 2.2.to_f32,
+          z: up_cr.z * total_mass * 9.0.to_f32 - p_av.z * total_mass * 2.2.to_f32
+        }
+        osm_rag_p3d_add_sub_torque(phys, pelvis_bid, &as_tq)
+        spd_xz = osm_sqrtf(com_vel.x * com_vel.x + com_vel.z * com_vel.z)
+        if bal_err > 0.62.to_f32 or cur_up.y < 0.35.to_f32
+          osm_rag_apply_mode_gains(rec, phys, osm_rag_full_ragdoll)
+        elsif bal_err < 0.16.to_f32 and spd_xz < 0.45.to_f32 and rec.mode_timer > 0.65.to_f32
+          osm_rag_apply_mode_gains(rec, phys, osm_rag_getting_up)
+        end
+      elsif rec.mode == osm_rag_full_ragdoll
+        spd = osm_rag_v3_len(com_vel)
+        if spd < 0.40.to_f32
+          rec.calm_timer = rec.calm_timer + dt
+          delay = rec.desc.get_up_delay_sec
+          if delay <= 0.0.to_f32 delay = 1.4.to_f32 end
+          if rec.calm_timer >= delay
+            osm_rag_apply_mode_gains(rec, phys, osm_rag_getting_up)
+          end
+        else
+          rec.calm_timer = 0.0.to_f32
+        end
+      elsif rec.mode == osm_rag_getting_up
+        ramp = osm_f32_clamp(rec.mode_timer, 0.0.to_f32, 1.0.to_f32)
+        osm_rag_drive_pose_motors(rec, phys, pelvis_rot, OsmiumVec3.zero(), 0.4.to_f32 + 0.6.to_f32 * ramp)
+        up_cr = osm_vec3_cross(cur_up, OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 })
+        g_tq = OsmiumVec3 {
+          x: up_cr.x * total_mass * (12.0.to_f32 + 12.0.to_f32 * ramp) - p_av.x * total_mass * 3.5.to_f32,
+          y: up_cr.y * total_mass * (12.0.to_f32 + 12.0.to_f32 * ramp) - p_av.y * total_mass * 3.5.to_f32,
+          z: up_cr.z * total_mass * (12.0.to_f32 + 12.0.to_f32 * ramp) - p_av.z * total_mass * 3.5.to_f32
+        }
+        osm_rag_p3d_add_sub_torque(phys, pelvis_bid, &g_tq)
+        stand_y = sup_y + 0.90
+        lift_err = (stand_y - pelvis_pos.y).to_f32
+        if lift_err > 0.0.to_f32
+          lf = OsmiumVec3 { x: 0.0.to_f32, y: lift_err * total_mass * (28.0.to_f32 + 30.0.to_f32 * ramp), z: 0.0.to_f32 }
+          osm_rag_p3d_add_sub_force(phys, pelvis_bid, &lf)
+        end
+        if ramp >= 1.0.to_f32 and cur_up.y > 0.85.to_f32
+          rec.anchor_pos = OsmiumVec3d { x: pelvis_pos.x, y: stand_y, z: pelvis_pos.z }
+          osm_rag_apply_mode_gains(rec, phys, osm_rag_kinematic)
+        end
+      end
+
+      if out_entities != nil and out_transforms != nil and out_cnt < max_out
+        oe: Ptr[U64] = out_entities
+        ot: Ptr[OsmiumTransform3D] = out_transforms
+        oe[out_cnt.to_usize] = rec.entity
+        ot[out_cnt.to_usize] = pelvis_tx
+      end
+      out_cnt += 1
+    end
+    i += 1
+  end
+  out_cnt
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_active_count")]
+def osmium_h_rag_sys_active_count(sys_ptr: Ptr[Void]?) -> U32
+  if sys_ptr == nil return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  sys.active_cnt
+end
+
+@[nogc]
+@[export("osmium_h_rag_sys_collect_debug_lines")]
+def osmium_h_rag_sys_collect_debug_lines(
+  sys_ptr: Ptr[Void]?,
+  phys: Ptr[Void]?,
+  out_lines: Ptr[OsmRagDebugLine]?,
+  max_lines: U32,
+  draw_ragdolls: U8
+) -> U32
+  if sys_ptr == nil or phys == nil or draw_ragdolls == 0 return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+
+  cnt: U32 = 0
+  i: U32 = 0
+  while i < sys.len
+    rec = &rs[i.to_usize]
+    if rec.alive != 0
+      col = OsmiumColorRgba8 { r: 100, g: 255, b: 130, a: 240 }
+      if rec.mode == osm_rag_full_ragdoll
+        col = OsmiumColorRgba8 { r: 255, g: 90, b: 90, a: 255 }
+      elsif rec.mode == osm_rag_active_stagger
+        col = OsmiumColorRgba8 { r: 255, g: 200, b: 60, a: 255 }
+      elsif rec.mode == osm_rag_getting_up
+        col = OsmiumColorRgba8 { r: 120, g: 220, b: 255, a: 255 }
+      end
+      pos13 = StaticArray[OsmiumVec3d, 13].zero()
+      pi: I32 = 0
+      while pi < 13
+        ptx = OsmiumTransform3D.zero()
+        _ = osm_rag_p3d_get_sub_tx(phys, rec.part_body_ids[pi.to_usize], &ptx)
+        pos13[pi.to_usize] = ptx.world_position
+        pi += 1
+      end
+      pi = 1
+      while pi < 13
+        sp = osm_rag_part_spec(pi)
+        if sp.parent >= 0 and rec.joint_con_ids[pi.to_usize] != 0
+          if out_lines != nil and cnt < max_lines
+            ol: Ptr[OsmRagDebugLine] = out_lines
+            ol[cnt.to_usize] = OsmRagDebugLine { a: pos13[sp.parent.to_usize], b: pos13[pi.to_usize], color: col, pad: 0 }
+          end
+          cnt += 1
+        end
+        pi += 1
+      end
+    end
+    i += 1
+  end
+  cnt
+end
+
+# ---------------------------------------------------------------------------
+# Additive Anatomical Limits, Zone Severing, Raycasting & Damage Lifecycle
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_ragdoll3d_get_joint_limit")]
+def osmium_h_ragdoll3d_get_joint_limit(part_idx: I32, out_limit: Ptr[OsmRagJointLimit3D]?) -> I32
+  if out_limit == nil or part_idx < 0 or part_idx >= 13 return 0 end
+  out_limit.* = osm_rag_joint_limit_for_part(part_idx)
+  1
+end
+
+@[nogc]
+@[export("osmium_h_ragdoll3d_sever_zone")]
+def osmium_h_ragdoll3d_sever_zone(
+  sys_ptr: Ptr[Void]?,
+  phys: Ptr[Void]?,
+  entity: U64,
+  zone: U32,
+  impulse: Ptr[OsmiumVec3]?
+) -> I32
+  if sys_ptr == nil or entity == 0 or zone < 2 or zone > 6 return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  rec = &rs[idx.to_usize]
+
+  zbit: U32 = 1 << zone
+  if (rec.severed_mask & zbit) != 0 return 0 end
+
+  root_part = osm_rag_zone_primary_part(zone)
+  if root_part < 1 or root_part >= 13 return 0 end
+  pmask = osm_rag_zone_part_mask(zone)
+
+  # Remove only the root attachment constraint so distal intra-limb joints stay articulated.
+  root_cid = rec.joint_con_ids[root_part.to_usize]
+  if phys != nil and root_cid != 0
+    osm_rag_p3d_remove_con(phys, root_cid)
+  end
+  rec.joint_con_ids[root_part.to_usize] = 0
+  rec.severed_mask = rec.severed_mask | zbit
+  rec.part_severed_mask = rec.part_severed_mask | pmask
+  rec.zone_hp[zone.to_usize] = 0.0.to_f32
+
+  if phys != nil and impulse != nil
+    imp = impulse.*
+    pi: I32 = 0
+    while pi < 13
+      if (pmask & (1 << pi.to_u32)) != 0 and rec.part_body_ids[pi.to_usize] != 0
+        osm_rag_p3d_add_sub_imp(phys, rec.part_body_ids[pi.to_usize], &imp)
+      end
+      pi += 1
+    end
+    sp = osm_rag_part_spec(root_part)
+    if sp.parent >= 0 and rec.part_body_ids[sp.parent.to_usize] != 0
+      rec_imp = OsmiumVec3 { x: -imp.x * 0.22.to_f32, y: -imp.y * 0.22.to_f32, z: -imp.z * 0.22.to_f32 }
+      osm_rag_p3d_add_sub_imp(phys, rec.part_body_ids[sp.parent.to_usize], &rec_imp)
+    end
+  end
+
+  if zone == osm_rag_zone_head
+    osm_rag_apply_mode_gains(rec, phys, osm_rag_full_ragdoll)
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_ragdoll3d_is_zone_severed")]
+def osmium_h_ragdoll3d_is_zone_severed(sys_ptr: Ptr[Void]?, entity: U64, zone: U32) -> I32
+  if sys_ptr == nil or entity == 0 or zone > 6 return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  if (rs[idx.to_usize].severed_mask & (1 << zone)) != 0 return 1 end
+  0
+end
+
+@[nogc]
+@[export("osmium_h_ragdoll3d_reset_zones")]
+def osmium_h_ragdoll3d_reset_zones(sys_ptr: Ptr[Void]?, phys: Ptr[Void]?, entity: U64) -> I32
+  if sys_ptr == nil or entity == 0 return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  rec = &rs[idx.to_usize]
+
+  pelvis_tx = rec.part_tx[0]
+  if phys != nil and rec.part_body_ids[0] != 0
+    _ = osm_rag_p3d_get_sub_tx(phys, rec.part_body_ids[0], &pelvis_tx)
+  end
+  root_pos = pelvis_tx.world_position
+  root_rot = osm_quat_normalize(pelvis_tx.rotation)
+
+  if phys != nil
+    pi: I32 = 1
+    while pi < 13
+      sp = osm_rag_part_spec(pi)
+      if (rec.part_severed_mask & (1 << pi.to_u32)) != 0 or rec.joint_con_ids[pi.to_usize] == 0
+        off = osm_quat_rotate_vec3(root_rot, sp.bind_pos)
+        ntx = OsmiumTransform3D {
+          world_position: OsmiumVec3d { x: root_pos.x + off.x.to_f64, y: root_pos.y + off.y.to_f64, z: root_pos.z + off.z.to_f64 },
+          rotation: root_rot,
+          scale: OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 },
+          pad0: 0.0.to_f32
+        }
+        osm_rag_p3d_set_sub_tx(phys, rec.part_body_ids[pi.to_usize], &ntx)
+        rec.part_tx[pi.to_usize] = ntx
+        if rec.joint_con_ids[pi.to_usize] == 0 and sp.parent >= 0
+          piv_off = osm_quat_rotate_vec3(root_rot, sp.pivot_to_parent)
+          piv = OsmiumVec3d { x: root_pos.x + piv_off.x.to_f64, y: root_pos.y + piv_off.y.to_f64, z: root_pos.z + piv_off.z.to_f64 }
+          rec.joint_con_ids[pi.to_usize] = osm_rag_p3d_create_sub_con(phys, rec.part_body_ids[sp.parent.to_usize], rec.part_body_ids[pi.to_usize], &piv)
+        end
+      end
+      pi += 1
+    end
+  end
+
+  rec.severed_mask = 0
+  rec.fractured_mask = 0
+  rec.part_severed_mask = 0
+  rec.last_hit_zone = 255
+  rec.hit_react_timer = 0.0.to_f32
+  zi: Usize = 0
+  while zi < 7
+    rec.zone_hp[zi] = 100.0.to_f32
+    zi += 1
+  end
+  1
+end
+
+@[nogc]
+def osm_rag_ray_capsule_hit(
+  orig: OsmiumVec3d,
+  dir: OsmiumVec3,
+  max_dist: F32,
+  center: OsmiumVec3d,
+  axis: OsmiumVec3,
+  half_h: F32,
+  rad: F32,
+  out_t: Ptr[F32]
+) -> Bool
+  # Sample segment A->B analytically against ray by computing closest approach along capsule axis
+  a = OsmiumVec3d { x: center.x - axis.x.to_f64 * half_h.to_f64, y: center.y - axis.y.to_f64 * half_h.to_f64, z: center.z - axis.z.to_f64 * half_h.to_f64 }
+  b = OsmiumVec3d { x: center.x + axis.x.to_f64 * half_h.to_f64, y: center.y + axis.y.to_f64 * half_h.to_f64, z: center.z + axis.z.to_f64 * half_h.to_f64 }
+  ab = osm_vec3d_diff_f32(b, a)
+  ao = osm_vec3d_diff_f32(orig, a)
+  d_ab = osm_vec3_dot(dir, ab)
+  ab_ab = osm_vec3_dot(ab, ab)
+  d_ao = osm_vec3_dot(dir, ao)
+  ab_ao = osm_vec3_dot(ab, ao)
+  denom = ab_ab - d_ab * d_ab
+  s: F32 = 0.0.to_f32
+  if denom > 0.00001.to_f32
+    s = osm_f32_clamp((ab_ao - d_ab * d_ao) / denom, 0.0.to_f32, 1.0.to_f32)
+  end
+  closest_seg = OsmiumVec3 { x: a.x.to_f32 + ab.x * s, y: a.y.to_f32 + ab.y * s, z: a.z.to_f32 + ab.z * s }
+  oc = OsmiumVec3 { x: orig.x.to_f32 - closest_seg.x, y: orig.y.to_f32 - closest_seg.y, z: orig.z.to_f32 - closest_seg.z }
+  proj = -osm_vec3_dot(oc, dir)
+  if proj < -rad or proj > max_dist + rad return false end
+  t_clamped = osm_f32_clamp(proj, 0.0.to_f32, max_dist)
+  rx = oc.x + dir.x * t_clamped
+  ry = oc.y + dir.y * t_clamped
+  rz = oc.z + dir.z * t_clamped
+  dist2 = rx * rx + ry * ry + rz * rz
+  rad2 = rad * rad
+  if dist2 > rad2 return false end
+  t_hit = osm_f32_max(0.0.to_f32, t_clamped - osm_sqrtf(rad2 - dist2))
+  out_t.* = t_hit
+  true
+end
+
+@[nogc]
+@[export("osmium_h_ragdoll3d_raycast_zone")]
+def osmium_h_ragdoll3d_raycast_zone(
+  sys_ptr: Ptr[Void]?,
+  entity: U64,
+  origin: Ptr[OsmiumVec3d]?,
+  dir: Ptr[OsmiumVec3]?,
+  max_dist: F32,
+  out_zone: Ptr[U32]?,
+  out_t: Ptr[F32]?,
+  out_hit_pos: Ptr[OsmiumVec3d]?
+) -> I32
+  if sys_ptr == nil or entity == 0 or origin == nil or dir == nil or max_dist <= 0.0.to_f32 return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  rec = &rs[idx.to_usize]
+
+  ray_o = origin.*
+  ray_d = osm_vec3_normalize(dir.*, OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: -1.0.to_f32 })
+  best_t = max_dist
+  best_zone: U32 = 255
+
+  pi: I32 = 0
+  while pi < 13
+    if (rec.part_severed_mask & (1 << pi.to_u32)) == 0
+      sp = osm_rag_part_spec(pi)
+      ptx = rec.part_tx[pi.to_usize]
+      rot = osm_quat_normalize(ptx.rotation)
+      ax = osm_quat_rotate_vec3(rot, OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 })
+      hit_t: F32 = 0.0.to_f32
+      if osm_rag_ray_capsule_hit(ray_o, ray_d, best_t, ptx.world_position, ax, sp.half_height, sp.radius * 1.15.to_f32, &hit_t)
+        best_t = hit_t
+        best_zone = osmium_h_ragdoll_part_to_zone(pi).to_u32
+      end
+    end
+    pi += 1
+  end
+
+  if best_zone == 255 return 0 end
+  if out_zone != nil out_zone.* = best_zone end
+  if out_t != nil out_t.* = best_t end
+  if out_hit_pos != nil
+    out_hit_pos.* = OsmiumVec3d {
+      x: ray_o.x + ray_d.x.to_f64 * best_t.to_f64,
+      y: ray_o.y + ray_d.y.to_f64 * best_t.to_f64,
+      z: ray_o.z + ray_d.z.to_f64 * best_t.to_f64
+    }
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_ragdoll3d_get_zone_pose")]
+def osmium_h_ragdoll3d_get_zone_pose(
+  sys_ptr: Ptr[Void]?,
+  phys: Ptr[Void]?,
+  entity: U64,
+  zone: U32,
+  out_tx: Ptr[OsmiumTransform3D]?
+) -> I32
+  if sys_ptr == nil or entity == 0 or zone > 6 or out_tx == nil return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  rec = &rs[idx.to_usize]
+  part = osm_rag_zone_primary_part(zone)
+  if part < 0 or part >= 13 return 0 end
+
+  if phys != nil and rec.part_body_ids[part.to_usize] != 0
+    tx = OsmiumTransform3D.zero()
+    if osm_rag_p3d_get_sub_tx(phys, rec.part_body_ids[part.to_usize], &tx) != 0
+      rec.part_tx[part.to_usize] = tx
+      out_tx.* = tx
+      return 1
+    end
+  end
+  out_tx.* = rec.part_tx[part.to_usize]
+  1
+end
+
+@[nogc]
+@[export("osmium_h_ragdoll3d_set_zone_fractured")]
+def osmium_h_ragdoll3d_set_zone_fractured(sys_ptr: Ptr[Void]?, entity: U64, zone: U32, fractured: U8) -> I32
+  if sys_ptr == nil or entity == 0 or zone > 6 return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  rec = &rs[idx.to_usize]
+  zbit: U32 = 1 << zone
+  if fractured != 0
+    rec.fractured_mask = rec.fractured_mask | zbit
+  else
+    rec.fractured_mask = rec.fractured_mask & (~zbit)
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_ragdoll3d_is_zone_fractured")]
+def osmium_h_ragdoll3d_is_zone_fractured(sys_ptr: Ptr[Void]?, entity: U64, zone: U32) -> I32
+  if sys_ptr == nil or entity == 0 or zone > 6 return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  if (rs[idx.to_usize].fractured_mask & (1 << zone)) != 0 return 1 end
+  0
+end
+
+@[nogc]
+@[export("osmium_h_ragdoll3d_set_zone_hp")]
+def osmium_h_ragdoll3d_set_zone_hp(sys_ptr: Ptr[Void]?, entity: U64, zone: U32, hp: F32) -> I32
+  if sys_ptr == nil or entity == 0 or zone > 6 return 0 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return 0 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  rs[idx.to_usize].zone_hp[zone.to_usize] = osm_f32_max(0.0.to_f32, hp)
+  1
+end
+
+@[nogc]
+@[export("osmium_h_ragdoll3d_get_zone_hp")]
+def osmium_h_ragdoll3d_get_zone_hp(sys_ptr: Ptr[Void]?, entity: U64, zone: U32) -> F32
+  if sys_ptr == nil or entity == 0 or zone > 6 return 0.0.to_f32 end
+  sys = bitcast[Ptr[OsmiumRagdollSystem3D]](sys_ptr)
+  idx = osm_rag_find(sys, entity)
+  if idx < 0 return 0.0.to_f32 end
+  rs_opt = sys.records
+  if rs_opt == nil return 0.0.to_f32 end
+  rs: Ptr[OsmRagRecord] = rs_opt
+  rs[idx.to_usize].zone_hp[zone.to_usize]
+end

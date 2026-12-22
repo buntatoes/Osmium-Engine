@@ -1,0 +1,1506 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Pure @[nogc] H game save/load system with versioned .osave binary
+# format, IEEE CRC32 integrity verification, atomic disk persistence, typed KV store,
+# and entity snapshot serialization.
+
+extern "C" def osm_save_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_save_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_save_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def osm_save_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_save_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def osm_save_memmove(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memmove"
+extern "C" def osm_save_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8] = "memset"
+extern "C" def osm_save_memcmp(a: Ptr[U8], b: Ptr[U8], n: Usize) -> I32 = "memcmp"
+extern "C" def osm_save_strlen(s: Ptr[U8]) -> Usize = "strlen"
+
+extern "C" def osm_save_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]? = "fopen"
+extern "C" def osm_save_fclose(fp: Ptr[Void]) -> I32 = "fclose"
+extern "C" def osm_save_fflush(fp: Ptr[Void]) -> I32 = "fflush"
+extern "C" def osm_save_fread(buf: Ptr[U8], sz: Usize, n: Usize, fp: Ptr[Void]) -> Usize = "fread"
+extern "C" def osm_save_fwrite(buf: Ptr[U8], sz: Usize, n: Usize, fp: Ptr[Void]) -> Usize = "fwrite"
+extern "C" def osm_save_rename(old_path: Ptr[U8], new_path: Ptr[U8]) -> I32 = "rename"
+extern "C" def osm_save_remove(path: Ptr[U8]) -> I32 = "remove"
+
+@[cfg(not(windows))]
+extern "C" def osm_save_fseek_raw(fp: Ptr[Void], off: I64, whence: I32) -> I32 = "fseek"
+@[cfg(not(windows))]
+extern "C" def osm_save_ftell_raw(fp: Ptr[Void]) -> I64 = "ftell"
+
+@[cfg(windows)]
+extern "C" def osm_save_fseek_raw(fp: Ptr[Void], off: I32, whence: I32) -> I32 = "fseek"
+@[cfg(windows)]
+extern "C" def osm_save_ftell_raw(fp: Ptr[Void]) -> I32 = "ftell"
+
+const osm_save_magic: U32 = 0x5641534F
+const osm_save_version: U32 = 1
+const osm_save_header_size: Usize = 40
+const osm_save_entity_wire_size: Usize = 160
+const osm_save_max_file_bytes: Usize = 268435456
+const osm_save_max_kv_count: U32 = 1048576
+const osm_save_max_entity_count: U32 = 1048576
+const osm_save_max_key_len: U32 = 4096
+const osm_save_scene_cap: Usize = 128
+const osm_save_label_cap: Usize = 64
+
+const osm_save_kv_i64: U8 = 1
+const osm_save_kv_f64: U8 = 2
+const osm_save_kv_bool: U8 = 3
+const osm_save_kv_str: U8 = 4
+const osm_save_kv_bytes: U8 = 5
+
+@[repr(C)]
+struct OsmiumSaveEntitySnapshot
+  entity_id: U64
+  name: StaticArray[U8, 64]
+  pos_x: F64
+  pos_y: F64
+  pos_z: F64
+  rot_x: F32
+  rot_y: F32
+  rot_z: F32
+  rot_w: F32
+  scale_x: F32
+  scale_y: F32
+  scale_z: F32
+  vel_x: F32
+  vel_y: F32
+  vel_z: F32
+  health: F32
+  max_health: F32
+  flags: U32
+  state_id: U32
+  user_tag: U64
+end
+
+static_assert(sizeof[OsmiumSaveEntitySnapshot]() == 160, "OsmiumSaveEntitySnapshot must be 160 bytes")
+
+@[repr(C)]
+struct OsmiumSaveSlotMeta
+  version: U32
+  kv_count: U32
+  entity_count: U32
+  valid: U32
+  timestamp_unix: U64
+  scene_path: StaticArray[U8, 128]
+  label: StaticArray[U8, 64]
+end
+
+static_assert(sizeof[OsmiumSaveSlotMeta]() == 216, "OsmiumSaveSlotMeta must be 216 bytes")
+
+priv struct OsmSaveKvEntry
+  key: Ptr[U8]?
+  key_len: U32
+  val_type: U8
+  pad0: StaticArray[U8, 3]
+  key_hash: U64
+  scalar_bits: U64
+  blob: Ptr[U8]?
+  blob_len: U32
+  pad1: U32
+end
+
+priv struct OsmSaveStore
+  timestamp_unix: U64
+  scene_path: StaticArray[U8, 128]
+  label: StaticArray[U8, 64]
+  kvs: Ptr[OsmSaveKvEntry]?
+  kv_count: U32
+  kv_cap: U32
+  entities: Ptr[OsmiumSaveEntitySnapshot]?
+  entity_count: U32
+  entity_cap: U32
+end
+
+@[cfg(not(windows))]
+@[nogc]
+priv def osm_save_fseek(fp: Ptr[Void], off: I64, whence: I32) -> I32
+  osm_save_fseek_raw(fp, off, whence)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+priv def osm_save_ftell(fp: Ptr[Void]) -> I64
+  osm_save_ftell_raw(fp)
+end
+
+@[cfg(windows)]
+@[nogc]
+priv def osm_save_fseek(fp: Ptr[Void], off: I64, whence: I32) -> I32
+  osm_save_fseek_raw(fp, off.to_i32, whence)
+end
+
+@[cfg(windows)]
+@[nogc]
+priv def osm_save_ftell(fp: Ptr[Void]) -> I64
+  osm_save_ftell_raw(fp).to_i64
+end
+
+@[cfg(windows)]
+@[nogc]
+priv def osm_save_replace_file(tmp_path: Ptr[U8], dst_path: Ptr[U8]) -> I32
+  if osm_save_rename(tmp_path, dst_path) == 0
+    return 1
+  end
+  _ = osm_save_remove(dst_path)
+  if osm_save_rename(tmp_path, dst_path) == 0
+    return 1
+  end
+  0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+priv def osm_save_replace_file(tmp_path: Ptr[U8], dst_path: Ptr[U8]) -> I32
+  if osm_save_rename(tmp_path, dst_path) == 0
+    return 1
+  end
+  0
+end
+
+@[nogc]
+priv def osm_save_fnv1a(data: Ptr[U8], len: Usize) -> U64
+  h: U64 = 14695981039346656037
+  i: Usize = 0
+  while i < len
+    h = h ^ data[i].to_u64
+    h = h * 1099511628211
+    i += 1
+  end
+  h
+end
+
+@[nogc]
+priv def osm_save_crc32_update(crc_in: U32, data: Ptr[U8], len: Usize) -> U32
+  crc: U32 = crc_in
+  i: Usize = 0
+  while i < len
+    crc = crc ^ data[i].to_u32
+    b: U32 = 0
+    while b < 8
+      if (crc & 1) != 0
+        crc = (crc >> 1) ^ 0xEDB88320
+      else
+        crc = crc >> 1
+      end
+      b += 1
+    end
+    i += 1
+  end
+  crc
+end
+
+@[nogc]
+priv def osm_save_image_crc32(buf: Ptr[U8], total_len: Usize) -> U32
+  if total_len < osm_save_header_size
+    return 0
+  end
+  # Hash full .osave image with the 4-byte payload_crc32 field at offset 32..35 treated as zero.
+  zeros = StaticArray[U8, 4].zero()
+  crc: U32 = 0xFFFFFFFF
+  crc = osm_save_crc32_update(crc, buf, 32)
+  crc = osm_save_crc32_update(crc, &zeros[0], 4)
+  crc = osm_save_crc32_update(crc, &buf[36], total_len - 36)
+  crc ^ 0xFFFFFFFF
+end
+
+@[nogc]
+priv def osm_save_write_u32_le(buf: Ptr[U8], off: Usize, v: U32) -> Void
+  buf[off] = (v & 0xFF).to_u8
+  buf[off + 1] = ((v >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((v >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+priv def osm_save_write_u64_le(buf: Ptr[U8], off: Usize, v: U64) -> Void
+  buf[off] = (v & 0xFF).to_u8
+  buf[off + 1] = ((v >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((v >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((v >> 24) & 0xFF).to_u8
+  buf[off + 4] = ((v >> 32) & 0xFF).to_u8
+  buf[off + 5] = ((v >> 40) & 0xFF).to_u8
+  buf[off + 6] = ((v >> 48) & 0xFF).to_u8
+  buf[off + 7] = ((v >> 56) & 0xFF).to_u8
+end
+
+@[nogc]
+priv def osm_save_read_u32_le(buf: Ptr[U8], off: Usize) -> U32
+  buf[off].to_u32 | (buf[off + 1].to_u32 << 8) | (buf[off + 2].to_u32 << 16) | (buf[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+priv def osm_save_read_u64_le(buf: Ptr[U8], off: Usize) -> U64
+  lo = osm_save_read_u32_le(buf, off).to_u64
+  hi = osm_save_read_u32_le(buf, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+priv def osm_save_copy_cstr_bounded(dst: Ptr[U8], cap: Usize, src: Ptr[U8]?) -> Void
+  if cap == 0
+    return
+  end
+  _ = osm_save_memset(dst, 0, cap)
+  if src == nil
+    return
+  end
+  sp: Ptr[U8] = src
+  max_copy = cap - 1
+  i: Usize = 0
+  while i < max_copy and sp[i] != 0
+    dst[i] = sp[i]
+    i += 1
+  end
+  dst[i] = 0
+end
+
+@[nogc]
+priv def osm_save_cstr_len_bounded(s: Ptr[U8], cap: Usize) -> Usize
+  i: Usize = 0
+  while i < cap and s[i] != 0
+    i += 1
+  end
+  i
+end
+
+@[nogc]
+priv def osm_save_free_kv_entry(e: Ptr[OsmSaveKvEntry]) -> Void
+  if e.key != nil
+    osm_save_free(e.key)
+    e.key = nil
+  end
+  if e.blob != nil
+    osm_save_free(e.blob)
+    e.blob = nil
+  end
+  e.key_len = 0
+  e.val_type = 0
+  e.key_hash = 0
+  e.scalar_bits = 0
+  e.blob_len = 0
+end
+
+@[nogc]
+priv def osm_save_release_store_contents(st: Ptr[OsmSaveStore]) -> Void
+  kvs_opt = st.kvs
+  if kvs_opt != nil
+    kvs: Ptr[OsmSaveKvEntry] = kvs_opt
+    i: U32 = 0
+    while i < st.kv_count
+      osm_save_free_kv_entry(&kvs[i.to_usize])
+      i += 1
+    end
+    osm_save_free(bitcast[Ptr[U8]?](kvs_opt))
+    st.kvs = nil
+  end
+  st.kv_count = 0
+  st.kv_cap = 0
+
+  ents_opt = st.entities
+  if ents_opt != nil
+    osm_save_free(bitcast[Ptr[U8]?](ents_opt))
+    st.entities = nil
+  end
+  st.entity_count = 0
+  st.entity_cap = 0
+  st.timestamp_unix = 0
+  _ = osm_save_memset(&st.scene_path[0], 0, osm_save_scene_cap)
+  _ = osm_save_memset(&st.label[0], 0, osm_save_label_cap)
+end
+
+@[nogc]
+priv def osm_save_find_kv(st: Ptr[OsmSaveStore], key: Ptr[U8], key_len: U32, hash: U64) -> I64
+  kvs_opt = st.kvs
+  if kvs_opt == nil
+    return -1
+  end
+  kvs: Ptr[OsmSaveKvEntry] = kvs_opt
+  i: U32 = 0
+  while i < st.kv_count
+    e = &kvs[i.to_usize]
+    if e.key_hash == hash and e.key_len == key_len
+      ek_opt = e.key
+      if ek_opt != nil
+        if osm_save_memcmp(ek_opt, key, key_len.to_usize) == 0
+          return i.to_i64
+        end
+      end
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+priv def osm_save_ensure_kv_cap(st: Ptr[OsmSaveStore], need: U32) -> Bool
+  if need <= st.kv_cap
+    return true
+  end
+  if need > osm_save_max_kv_count
+    return false
+  end
+  ncap: U32 = st.kv_cap
+  if ncap < 32
+    ncap = 32
+  end
+  while ncap < need
+    if ncap > osm_save_max_kv_count / 2
+      ncap = osm_save_max_kv_count
+    else
+      ncap = ncap * 2
+    end
+  end
+  bytes = ncap.to_usize * sizeof[OsmSaveKvEntry]()
+  np = osm_save_realloc(bitcast[Ptr[U8]?](st.kvs), bytes)
+  if np == nil
+    return false
+  end
+  st.kvs = bitcast[Ptr[OsmSaveKvEntry]?](np)
+  st.kv_cap = ncap
+  true
+end
+
+@[nogc]
+priv def osm_save_ensure_entity_cap(st: Ptr[OsmSaveStore], need: U32) -> Bool
+  if need <= st.entity_cap
+    return true
+  end
+  if need > osm_save_max_entity_count
+    return false
+  end
+  ncap: U32 = st.entity_cap
+  if ncap < 32
+    ncap = 32
+  end
+  while ncap < need
+    if ncap > osm_save_max_entity_count / 2
+      ncap = osm_save_max_entity_count
+    else
+      ncap = ncap * 2
+    end
+  end
+  bytes = ncap.to_usize * sizeof[OsmiumSaveEntitySnapshot]()
+  np = osm_save_realloc(bitcast[Ptr[U8]?](st.entities), bytes)
+  if np == nil
+    return false
+  end
+  st.entities = bitcast[Ptr[OsmiumSaveEntitySnapshot]?](np)
+  st.entity_cap = ncap
+  true
+end
+
+@[nogc]
+priv def osm_save_get_or_create_kv(st: Ptr[OsmSaveStore], key: Ptr[U8], key_len: U32) -> Ptr[OsmSaveKvEntry]?
+  if key_len == 0 or key_len > osm_save_max_key_len
+    return nil
+  end
+  hash = osm_save_fnv1a(key, key_len.to_usize)
+  idx = osm_save_find_kv(st, key, key_len, hash)
+  if idx >= 0
+    kvs_opt = st.kvs
+    if kvs_opt == nil
+      return nil
+    end
+    kvs: Ptr[OsmSaveKvEntry] = kvs_opt
+    return &kvs[idx.to_usize]
+  end
+
+  if !osm_save_ensure_kv_cap(st, st.kv_count + 1)
+    return nil
+  end
+  key_copy_opt = osm_save_malloc(key_len.to_usize + 1)
+  if key_copy_opt == nil
+    return nil
+  end
+  key_copy: Ptr[U8] = key_copy_opt
+  _ = osm_save_memcpy(key_copy, key, key_len.to_usize)
+  key_copy[key_len.to_usize] = 0
+
+  kvs_opt = st.kvs
+  if kvs_opt == nil
+    osm_save_free(key_copy_opt)
+    return nil
+  end
+  kvs: Ptr[OsmSaveKvEntry] = kvs_opt
+  slot = &kvs[st.kv_count.to_usize]
+  _ = osm_save_memset(bitcast[Ptr[U8]](slot), 0, sizeof[OsmSaveKvEntry]())
+  slot.key = key_copy_opt
+  slot.key_len = key_len
+  slot.key_hash = hash
+  st.kv_count = st.kv_count + 1
+  slot
+end
+
+@[nogc]
+priv def osm_save_set_scalar_internal(st: Ptr[OsmSaveStore], key: Ptr[U8], key_len: U32, vtype: U8, bits: U64) -> I32
+  slot_opt = osm_save_get_or_create_kv(st, key, key_len)
+  if slot_opt == nil
+    return 0
+  end
+  slot: Ptr[OsmSaveKvEntry] = slot_opt
+  if slot.blob != nil
+    osm_save_free(slot.blob)
+    slot.blob = nil
+  end
+  slot.blob_len = 0
+  slot.val_type = vtype
+  slot.scalar_bits = bits
+  1
+end
+
+@[nogc]
+priv def osm_save_set_blob_internal(st: Ptr[OsmSaveStore], key: Ptr[U8], key_len: U32, vtype: U8, data: Ptr[U8]?, len: U32) -> I32
+  if len > 0 and data == nil
+    return 0
+  end
+  if len.to_usize > osm_save_max_file_bytes
+    return 0
+  end
+  if key_len == 0 or key_len > osm_save_max_key_len
+    return 0
+  end
+
+  # Allocate the replacement payload before mutating any existing slot so OOM preserves prior state.
+  alloc_size = len.to_usize + 1
+  buf_opt = osm_save_malloc(alloc_size)
+  if buf_opt == nil
+    return 0
+  end
+  buf: Ptr[U8] = buf_opt
+  if len > 0 and data != nil
+    _ = osm_save_memcpy(buf, data, len.to_usize)
+  end
+  buf[len.to_usize] = 0
+
+  slot_opt = osm_save_get_or_create_kv(st, key, key_len)
+  if slot_opt == nil
+    osm_save_free(buf_opt)
+    return 0
+  end
+  slot: Ptr[OsmSaveKvEntry] = slot_opt
+  if slot.blob != nil
+    osm_save_free(slot.blob)
+  end
+  slot.blob = buf_opt
+  slot.blob_len = len
+  slot.val_type = vtype
+  slot.scalar_bits = 0
+  1
+end
+
+@[nogc]
+priv def osm_save_lookup_kv(st: Ptr[OsmSaveStore], key: Ptr[U8]?) -> Ptr[OsmSaveKvEntry]?
+  if key == nil
+    return nil
+  end
+  kp: Ptr[U8] = key
+  klen = osm_save_strlen(kp)
+  if klen == 0 or klen > osm_save_max_key_len.to_usize
+    return nil
+  end
+  hash = osm_save_fnv1a(kp, klen)
+  idx = osm_save_find_kv(st, kp, klen.to_u32, hash)
+  if idx < 0
+    return nil
+  end
+  kvs_opt = st.kvs
+  if kvs_opt == nil
+    return nil
+  end
+  kvs: Ptr[OsmSaveKvEntry] = kvs_opt
+  &kvs[idx.to_usize]
+end
+
+@[nogc]
+priv def osm_save_add_entity_internal(st: Ptr[OsmSaveStore], snap: Ptr[OsmiumSaveEntitySnapshot]) -> I32
+  if !osm_save_ensure_entity_cap(st, st.entity_count + 1)
+    return 0
+  end
+  ents_opt = st.entities
+  if ents_opt == nil
+    return 0
+  end
+  ents: Ptr[OsmiumSaveEntitySnapshot] = ents_opt
+  dst = &ents[st.entity_count.to_usize]
+  dst.* = snap.*
+  dst.name[63] = 0
+  st.entity_count = st.entity_count + 1
+  1
+end
+
+@[nogc]
+priv def osm_save_read_entire_file(path: Ptr[U8], out_buf: Ptr[Ptr[U8]?], out_len: Ptr[Usize]) -> Bool
+  out_buf.* = nil
+  out_len.* = 0
+  fp_opt = osm_save_fopen(path, "rb")
+  if fp_opt == nil
+    return false
+  end
+  fp: Ptr[Void] = fp_opt
+
+  if osm_save_fseek(fp, 0, 2) != 0
+    _ = osm_save_fclose(fp)
+    return false
+  end
+  sz_i64 = osm_save_ftell(fp)
+  if sz_i64 < osm_save_header_size.to_i64 or sz_i64 > osm_save_max_file_bytes.to_i64
+    _ = osm_save_fclose(fp)
+    return false
+  end
+  if osm_save_fseek(fp, 0, 0) != 0
+    _ = osm_save_fclose(fp)
+    return false
+  end
+
+  fsize = sz_i64.to_usize
+  buf_opt = osm_save_malloc(fsize)
+  if buf_opt == nil
+    _ = osm_save_fclose(fp)
+    return false
+  end
+  buf: Ptr[U8] = buf_opt
+  got = osm_save_fread(buf, 1, fsize, fp)
+  _ = osm_save_fclose(fp)
+  if got != fsize
+    osm_save_free(buf_opt)
+    return false
+  end
+  out_buf.* = buf_opt
+  out_len.* = fsize
+  true
+end
+
+@[nogc]
+priv def osm_save_serialize_entity(buf: Ptr[U8], off: Usize, e: Ptr[OsmiumSaveEntitySnapshot]) -> Void
+  osm_save_write_u64_le(buf, off, e.entity_id)
+  _ = osm_save_memcpy(&buf[off + 8], &e.name[0], 64)
+  osm_save_write_u64_le(buf, off + 72, bitcast[U64](e.pos_x))
+  osm_save_write_u64_le(buf, off + 80, bitcast[U64](e.pos_y))
+  osm_save_write_u64_le(buf, off + 88, bitcast[U64](e.pos_z))
+  osm_save_write_u32_le(buf, off + 96, bitcast[U32](e.rot_x))
+  osm_save_write_u32_le(buf, off + 100, bitcast[U32](e.rot_y))
+  osm_save_write_u32_le(buf, off + 104, bitcast[U32](e.rot_z))
+  osm_save_write_u32_le(buf, off + 108, bitcast[U32](e.rot_w))
+  osm_save_write_u32_le(buf, off + 112, bitcast[U32](e.scale_x))
+  osm_save_write_u32_le(buf, off + 116, bitcast[U32](e.scale_y))
+  osm_save_write_u32_le(buf, off + 120, bitcast[U32](e.scale_z))
+  osm_save_write_u32_le(buf, off + 124, bitcast[U32](e.vel_x))
+  osm_save_write_u32_le(buf, off + 128, bitcast[U32](e.vel_y))
+  osm_save_write_u32_le(buf, off + 132, bitcast[U32](e.vel_z))
+  osm_save_write_u32_le(buf, off + 136, bitcast[U32](e.health))
+  osm_save_write_u32_le(buf, off + 140, bitcast[U32](e.max_health))
+  osm_save_write_u32_le(buf, off + 144, e.flags)
+  osm_save_write_u32_le(buf, off + 148, e.state_id)
+  osm_save_write_u64_le(buf, off + 152, e.user_tag)
+end
+
+@[nogc]
+priv def osm_save_deserialize_entity(buf: Ptr[U8], off: Usize, out_e: Ptr[OsmiumSaveEntitySnapshot]) -> Void
+  _ = osm_save_memset(bitcast[Ptr[U8]](out_e), 0, sizeof[OsmiumSaveEntitySnapshot]())
+  out_e.entity_id = osm_save_read_u64_le(buf, off)
+  _ = osm_save_memcpy(&out_e.name[0], &buf[off + 8], 64)
+  out_e.name[63] = 0
+  out_e.pos_x = bitcast[F64](osm_save_read_u64_le(buf, off + 72))
+  out_e.pos_y = bitcast[F64](osm_save_read_u64_le(buf, off + 80))
+  out_e.pos_z = bitcast[F64](osm_save_read_u64_le(buf, off + 88))
+  out_e.rot_x = bitcast[F32](osm_save_read_u32_le(buf, off + 96))
+  out_e.rot_y = bitcast[F32](osm_save_read_u32_le(buf, off + 100))
+  out_e.rot_z = bitcast[F32](osm_save_read_u32_le(buf, off + 104))
+  out_e.rot_w = bitcast[F32](osm_save_read_u32_le(buf, off + 108))
+  out_e.scale_x = bitcast[F32](osm_save_read_u32_le(buf, off + 112))
+  out_e.scale_y = bitcast[F32](osm_save_read_u32_le(buf, off + 116))
+  out_e.scale_z = bitcast[F32](osm_save_read_u32_le(buf, off + 120))
+  out_e.vel_x = bitcast[F32](osm_save_read_u32_le(buf, off + 124))
+  out_e.vel_y = bitcast[F32](osm_save_read_u32_le(buf, off + 128))
+  out_e.vel_z = bitcast[F32](osm_save_read_u32_le(buf, off + 132))
+  out_e.health = bitcast[F32](osm_save_read_u32_le(buf, off + 136))
+  out_e.max_health = bitcast[F32](osm_save_read_u32_le(buf, off + 140))
+  out_e.flags = osm_save_read_u32_le(buf, off + 144)
+  out_e.state_id = osm_save_read_u32_le(buf, off + 148)
+  out_e.user_tag = osm_save_read_u64_le(buf, off + 152)
+end
+
+# ---------------------------------------------------------------------------
+# Exported Lifecycle & Metadata API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_save_create")]
+def osmium_save_create() -> Ptr[Void]?
+  p = osm_save_calloc(1, sizeof[OsmSaveStore]())
+  if p == nil
+    return nil
+  end
+  bitcast[Ptr[Void]?](p)
+end
+
+@[nogc]
+@[export("osmium_save_destroy")]
+def osmium_save_destroy(s: Ptr[Void]?) -> Void
+  if s == nil
+    return
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  osm_save_release_store_contents(st)
+  osm_save_free(bitcast[Ptr[U8]?](s))
+end
+
+@[nogc]
+@[export("osmium_save_clear")]
+def osmium_save_clear(s: Ptr[Void]?) -> Void
+  if s == nil
+    return
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  osm_save_release_store_contents(st)
+end
+
+@[nogc]
+@[export("osmium_save_set_meta")]
+def osmium_save_set_meta(s: Ptr[Void]?, scene_path: Ptr[U8]?, label: Ptr[U8]?, timestamp_unix: U64) -> I32
+  if s == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  osm_save_copy_cstr_bounded(&st.scene_path[0], osm_save_scene_cap, scene_path)
+  osm_save_copy_cstr_bounded(&st.label[0], osm_save_label_cap, label)
+  st.timestamp_unix = timestamp_unix
+  1
+end
+
+@[nogc]
+@[export("osmium_save_get_meta")]
+def osmium_save_get_meta(s: Ptr[Void]?, out_meta: Ptr[OsmiumSaveSlotMeta]?) -> I32
+  if s == nil or out_meta == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  m: Ptr[OsmiumSaveSlotMeta] = out_meta
+  _ = osm_save_memset(bitcast[Ptr[U8]](m), 0, sizeof[OsmiumSaveSlotMeta]())
+  m.version = osm_save_version
+  m.kv_count = st.kv_count
+  m.entity_count = st.entity_count
+  m.valid = 1
+  m.timestamp_unix = st.timestamp_unix
+  _ = osm_save_memcpy(&m.scene_path[0], &st.scene_path[0], osm_save_scene_cap)
+  m.scene_path[osm_save_scene_cap - 1] = 0
+  _ = osm_save_memcpy(&m.label[0], &st.label[0], osm_save_label_cap)
+  m.label[osm_save_label_cap - 1] = 0
+  1
+end
+
+# ---------------------------------------------------------------------------
+# Exported Typed Key-Value API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_save_set_i64")]
+def osmium_save_set_i64(s: Ptr[Void]?, key: Ptr[U8]?, val: I64) -> I32
+  if s == nil or key == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  kp: Ptr[U8] = key
+  klen = osm_save_strlen(kp)
+  if klen == 0 or klen > osm_save_max_key_len.to_usize
+    return 0
+  end
+  osm_save_set_scalar_internal(st, kp, klen.to_u32, osm_save_kv_i64, bitcast[U64](val))
+end
+
+@[nogc]
+@[export("osmium_save_get_i64")]
+def osmium_save_get_i64(s: Ptr[Void]?, key: Ptr[U8]?, out_val: Ptr[I64]?) -> I32
+  if s == nil or key == nil or out_val == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  slot_opt = osm_save_lookup_kv(st, key)
+  if slot_opt == nil
+    return 0
+  end
+  slot: Ptr[OsmSaveKvEntry] = slot_opt
+  if slot.val_type != osm_save_kv_i64
+    return 0
+  end
+  ov: Ptr[I64] = out_val
+  ov.* = bitcast[I64](slot.scalar_bits)
+  1
+end
+
+@[nogc]
+@[export("osmium_save_set_f64")]
+def osmium_save_set_f64(s: Ptr[Void]?, key: Ptr[U8]?, val: F64) -> I32
+  if s == nil or key == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  kp: Ptr[U8] = key
+  klen = osm_save_strlen(kp)
+  if klen == 0 or klen > osm_save_max_key_len.to_usize
+    return 0
+  end
+  osm_save_set_scalar_internal(st, kp, klen.to_u32, osm_save_kv_f64, bitcast[U64](val))
+end
+
+@[nogc]
+@[export("osmium_save_get_f64")]
+def osmium_save_get_f64(s: Ptr[Void]?, key: Ptr[U8]?, out_val: Ptr[F64]?) -> I32
+  if s == nil or key == nil or out_val == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  slot_opt = osm_save_lookup_kv(st, key)
+  if slot_opt == nil
+    return 0
+  end
+  slot: Ptr[OsmSaveKvEntry] = slot_opt
+  if slot.val_type != osm_save_kv_f64
+    return 0
+  end
+  ov: Ptr[F64] = out_val
+  ov.* = bitcast[F64](slot.scalar_bits)
+  1
+end
+
+@[nogc]
+@[export("osmium_save_set_bool")]
+def osmium_save_set_bool(s: Ptr[Void]?, key: Ptr[U8]?, val: I32) -> I32
+  if s == nil or key == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  kp: Ptr[U8] = key
+  klen = osm_save_strlen(kp)
+  if klen == 0 or klen > osm_save_max_key_len.to_usize
+    return 0
+  end
+  b: U64 = 0
+  if val != 0
+    b = 1
+  end
+  osm_save_set_scalar_internal(st, kp, klen.to_u32, osm_save_kv_bool, b)
+end
+
+@[nogc]
+@[export("osmium_save_get_bool")]
+def osmium_save_get_bool(s: Ptr[Void]?, key: Ptr[U8]?, out_val: Ptr[I32]?) -> I32
+  if s == nil or key == nil or out_val == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  slot_opt = osm_save_lookup_kv(st, key)
+  if slot_opt == nil
+    return 0
+  end
+  slot: Ptr[OsmSaveKvEntry] = slot_opt
+  if slot.val_type != osm_save_kv_bool
+    return 0
+  end
+  ov: Ptr[I32] = out_val
+  if slot.scalar_bits != 0
+    ov.* = 1
+  else
+    ov.* = 0
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_save_set_str")]
+def osmium_save_set_str(s: Ptr[Void]?, key: Ptr[U8]?, val: Ptr[U8]?) -> I32
+  if s == nil or key == nil or val == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  kp: Ptr[U8] = key
+  vp: Ptr[U8] = val
+  klen = osm_save_strlen(kp)
+  if klen == 0 or klen > osm_save_max_key_len.to_usize
+    return 0
+  end
+  vlen = osm_save_strlen(vp)
+  if vlen > osm_save_max_file_bytes
+    return 0
+  end
+  osm_save_set_blob_internal(st, kp, klen.to_u32, osm_save_kv_str, val, vlen.to_u32)
+end
+
+@[nogc]
+@[export("osmium_save_get_str")]
+def osmium_save_get_str(s: Ptr[Void]?, key: Ptr[U8]?, out_buf: Ptr[U8]?, cap: U32) -> I32
+  if s == nil or key == nil
+    return -1
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  slot_opt = osm_save_lookup_kv(st, key)
+  if slot_opt == nil
+    return -1
+  end
+  slot: Ptr[OsmSaveKvEntry] = slot_opt
+  if slot.val_type != osm_save_kv_str
+    return -1
+  end
+  if out_buf == nil
+    return slot.blob_len.to_i32
+  end
+  if cap == 0
+    return 0
+  end
+  dst: Ptr[U8] = out_buf
+  copy_len = slot.blob_len
+  if copy_len >= cap
+    copy_len = cap - 1
+  end
+  blob_opt = slot.blob
+  if copy_len > 0 and blob_opt != nil
+    _ = osm_save_memcpy(dst, blob_opt, copy_len.to_usize)
+  end
+  dst[copy_len.to_usize] = 0
+  copy_len.to_i32
+end
+
+@[nogc]
+@[export("osmium_save_set_bytes")]
+def osmium_save_set_bytes(s: Ptr[Void]?, key: Ptr[U8]?, data: Ptr[U8]?, len: U32) -> I32
+  if s == nil or key == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  kp: Ptr[U8] = key
+  klen = osm_save_strlen(kp)
+  if klen == 0 or klen > osm_save_max_key_len.to_usize
+    return 0
+  end
+  osm_save_set_blob_internal(st, kp, klen.to_u32, osm_save_kv_bytes, data, len)
+end
+
+@[nogc]
+@[export("osmium_save_get_bytes")]
+def osmium_save_get_bytes(s: Ptr[Void]?, key: Ptr[U8]?, out_buf: Ptr[U8]?, cap: U32) -> I32
+  if s == nil or key == nil
+    return -1
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  slot_opt = osm_save_lookup_kv(st, key)
+  if slot_opt == nil
+    return -1
+  end
+  slot: Ptr[OsmSaveKvEntry] = slot_opt
+  if slot.val_type != osm_save_kv_bytes
+    return -1
+  end
+  if out_buf == nil
+    return slot.blob_len.to_i32
+  end
+  dst: Ptr[U8] = out_buf
+  copy_len = slot.blob_len
+  if copy_len > cap
+    copy_len = cap
+  end
+  blob_opt = slot.blob
+  if copy_len > 0 and blob_opt != nil
+    _ = osm_save_memcpy(dst, blob_opt, copy_len.to_usize)
+  end
+  copy_len.to_i32
+end
+
+@[nogc]
+@[export("osmium_save_has_key")]
+def osmium_save_has_key(s: Ptr[Void]?, key: Ptr[U8]?) -> I32
+  if s == nil or key == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  if osm_save_lookup_kv(st, key) != nil
+    return 1
+  end
+  0
+end
+
+@[nogc]
+@[export("osmium_save_remove_key")]
+def osmium_save_remove_key(s: Ptr[Void]?, key: Ptr[U8]?) -> I32
+  if s == nil or key == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  kp: Ptr[U8] = key
+  klen = osm_save_strlen(kp)
+  if klen == 0 or klen > osm_save_max_key_len.to_usize
+    return 0
+  end
+  hash = osm_save_fnv1a(kp, klen)
+  idx = osm_save_find_kv(st, kp, klen.to_u32, hash)
+  if idx < 0
+    return 0
+  end
+  kvs_opt = st.kvs
+  if kvs_opt == nil
+    return 0
+  end
+  kvs: Ptr[OsmSaveKvEntry] = kvs_opt
+  ui = idx.to_u32
+  osm_save_free_kv_entry(&kvs[ui.to_usize])
+  tail_count = st.kv_count - ui - 1
+  if tail_count > 0
+    _ = osm_save_memmove(
+      bitcast[Ptr[U8]](&kvs[ui.to_usize]),
+      bitcast[Ptr[U8]](&kvs[(ui + 1).to_usize]),
+      tail_count.to_usize * sizeof[OsmSaveKvEntry]()
+    )
+  end
+  st.kv_count = st.kv_count - 1
+  1
+end
+
+@[nogc]
+@[export("osmium_save_kv_count")]
+def osmium_save_kv_count(s: Ptr[Void]?) -> U32
+  if s == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  st.kv_count
+end
+
+# ---------------------------------------------------------------------------
+# Exported Entity Snapshot API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_save_clear_entities")]
+def osmium_save_clear_entities(s: Ptr[Void]?) -> Void
+  if s == nil
+    return
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  st.entity_count = 0
+end
+
+@[nogc]
+@[export("osmium_save_add_entity")]
+def osmium_save_add_entity(s: Ptr[Void]?, snap: Ptr[OsmiumSaveEntitySnapshot]?) -> I32
+  if s == nil or snap == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  osm_save_add_entity_internal(st, snap)
+end
+
+@[nogc]
+@[export("osmium_save_entity_count")]
+def osmium_save_entity_count(s: Ptr[Void]?) -> U32
+  if s == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  st.entity_count
+end
+
+@[nogc]
+@[export("osmium_save_get_entity")]
+def osmium_save_get_entity(s: Ptr[Void]?, idx: U32, out_snap: Ptr[OsmiumSaveEntitySnapshot]?) -> I32
+  if s == nil or out_snap == nil
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  if idx >= st.entity_count
+    return 0
+  end
+  ents_opt = st.entities
+  if ents_opt == nil
+    return 0
+  end
+  ents: Ptr[OsmiumSaveEntitySnapshot] = ents_opt
+  dst: Ptr[OsmiumSaveEntitySnapshot] = out_snap
+  dst.* = ents[idx.to_usize]
+  1
+end
+
+# ---------------------------------------------------------------------------
+# Exported File Persistence API (.osave v1)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_save_write_file")]
+def osmium_save_write_file(s: Ptr[Void]?, path: Ptr[U8]?) -> I32
+  if s == nil or path == nil
+    return 0
+  end
+  pp: Ptr[U8] = path
+  plen = osm_save_strlen(pp)
+  if plen == 0
+    return 0
+  end
+  st = bitcast[Ptr[OsmSaveStore]](s)
+
+  scene_len = osm_save_cstr_len_bounded(&st.scene_path[0], osm_save_scene_cap - 1)
+  label_len = osm_save_cstr_len_bounded(&st.label[0], osm_save_label_cap - 1)
+
+  # Compute exact total serialized byte length with overflow protection.
+  total_len: Usize = osm_save_header_size + scene_len + label_len
+  kvs_opt = st.kvs
+  i: U32 = 0
+  while i < st.kv_count
+    if kvs_opt == nil
+      return 0
+    end
+    kvs: Ptr[OsmSaveKvEntry] = kvs_opt
+    e = &kvs[i.to_usize]
+    vlen: Usize = 0
+    if e.val_type == osm_save_kv_i64 or e.val_type == osm_save_kv_f64
+      vlen = 8
+    elsif e.val_type == osm_save_kv_bool
+      vlen = 1
+    elsif e.val_type == osm_save_kv_str or e.val_type == osm_save_kv_bytes
+      vlen = e.blob_len.to_usize
+    else
+      return 0
+    end
+    rec_len: Usize = 9 + e.key_len.to_usize + vlen
+    if rec_len > osm_save_max_file_bytes or total_len > osm_save_max_file_bytes - rec_len
+      return 0
+    end
+    total_len = total_len + rec_len
+    i += 1
+  end
+
+  ent_bytes = st.entity_count.to_usize * osm_save_entity_wire_size
+  if ent_bytes > osm_save_max_file_bytes or total_len > osm_save_max_file_bytes - ent_bytes
+    return 0
+  end
+  total_len = total_len + ent_bytes
+
+  buf_opt = osm_save_malloc(total_len)
+  if buf_opt == nil
+    return 0
+  end
+  buf: Ptr[U8] = buf_opt
+
+  # Header (40 bytes, little-endian)
+  osm_save_write_u32_le(buf, 0, osm_save_magic)
+  osm_save_write_u32_le(buf, 4, osm_save_version)
+  osm_save_write_u64_le(buf, 8, st.timestamp_unix)
+  osm_save_write_u32_le(buf, 16, st.kv_count)
+  osm_save_write_u32_le(buf, 20, st.entity_count)
+  osm_save_write_u32_le(buf, 24, scene_len.to_u32)
+  osm_save_write_u32_le(buf, 28, label_len.to_u32)
+  osm_save_write_u32_le(buf, 32, 0)
+  osm_save_write_u32_le(buf, 36, 0)
+
+  off: Usize = osm_save_header_size
+  if scene_len > 0
+    _ = osm_save_memcpy(&buf[off], &st.scene_path[0], scene_len)
+    off = off + scene_len
+  end
+  if label_len > 0
+    _ = osm_save_memcpy(&buf[off], &st.label[0], label_len)
+    off = off + label_len
+  end
+
+  # KV records
+  i = 0
+  while i < st.kv_count
+    if kvs_opt == nil
+      osm_save_free(buf_opt)
+      return 0
+    end
+    kvs: Ptr[OsmSaveKvEntry] = kvs_opt
+    e = &kvs[i.to_usize]
+    vlen32: U32 = 0
+    if e.val_type == osm_save_kv_i64 or e.val_type == osm_save_kv_f64
+      vlen32 = 8
+    elsif e.val_type == osm_save_kv_bool
+      vlen32 = 1
+    else
+      vlen32 = e.blob_len
+    end
+
+    osm_save_write_u32_le(buf, off, e.key_len)
+    buf[off + 4] = e.val_type
+    osm_save_write_u32_le(buf, off + 5, vlen32)
+    off = off + 9
+
+    ek_opt = e.key
+    if ek_opt == nil
+      osm_save_free(buf_opt)
+      return 0
+    end
+    _ = osm_save_memcpy(&buf[off], ek_opt, e.key_len.to_usize)
+    off = off + e.key_len.to_usize
+
+    if e.val_type == osm_save_kv_i64 or e.val_type == osm_save_kv_f64
+      osm_save_write_u64_le(buf, off, e.scalar_bits)
+      off = off + 8
+    elsif e.val_type == osm_save_kv_bool
+      if e.scalar_bits != 0
+        buf[off] = 1
+      else
+        buf[off] = 0
+      end
+      off = off + 1
+    else
+      eb_opt = e.blob
+      if vlen32 > 0 and eb_opt != nil
+        _ = osm_save_memcpy(&buf[off], eb_opt, vlen32.to_usize)
+      end
+      off = off + vlen32.to_usize
+    end
+    i += 1
+  end
+
+  # Entity snapshots
+  ents_opt = st.entities
+  i = 0
+  while i < st.entity_count
+    if ents_opt == nil
+      osm_save_free(buf_opt)
+      return 0
+    end
+    ents: Ptr[OsmiumSaveEntitySnapshot] = ents_opt
+    osm_save_serialize_entity(buf, off, &ents[i.to_usize])
+    off = off + osm_save_entity_wire_size
+    i += 1
+  end
+
+  # Compute and stamp IEEE CRC32
+  crc = osm_save_image_crc32(buf, total_len)
+  osm_save_write_u32_le(buf, 32, crc)
+
+  # Build "<path>.tmp" for atomic write + rename
+  tmp_opt = osm_save_malloc(plen + 5)
+  if tmp_opt == nil
+    osm_save_free(buf_opt)
+    return 0
+  end
+  tmp_path: Ptr[U8] = tmp_opt
+  _ = osm_save_memcpy(tmp_path, pp, plen)
+  tmp_path[plen] = 46
+  tmp_path[plen + 1] = 116
+  tmp_path[plen + 2] = 109
+  tmp_path[plen + 3] = 112
+  tmp_path[plen + 4] = 0
+
+  fp_opt = osm_save_fopen(tmp_path, "wb")
+  if fp_opt == nil
+    osm_save_free(tmp_opt)
+    osm_save_free(buf_opt)
+    return 0
+  end
+  fp: Ptr[Void] = fp_opt
+
+  written = osm_save_fwrite(buf, 1, total_len, fp)
+  flush_rc = osm_save_fflush(fp)
+  close_rc = osm_save_fclose(fp)
+  osm_save_free(buf_opt)
+
+  if written != total_len or flush_rc != 0 or close_rc != 0
+    _ = osm_save_remove(tmp_path)
+    osm_save_free(tmp_opt)
+    return 0
+  end
+
+  ok = osm_save_replace_file(tmp_path, pp)
+  if ok == 0
+    _ = osm_save_remove(tmp_path)
+    osm_save_free(tmp_opt)
+    return 0
+  end
+
+  osm_save_free(tmp_opt)
+  1
+end
+
+@[nogc]
+@[export("osmium_save_read_file")]
+def osmium_save_read_file(s: Ptr[Void]?, path: Ptr[U8]?) -> I32
+  if s == nil or path == nil
+    return 0
+  end
+  pp: Ptr[U8] = path
+  if pp[0] == 0
+    return 0
+  end
+
+  buf_opt: Ptr[U8]? = nil
+  fsize: Usize = 0
+  if !osm_save_read_entire_file(pp, &buf_opt, &fsize)
+    return 0
+  end
+  if buf_opt == nil
+    return 0
+  end
+  buf: Ptr[U8] = buf_opt
+
+  magic = osm_save_read_u32_le(buf, 0)
+  version = osm_save_read_u32_le(buf, 4)
+  timestamp_unix = osm_save_read_u64_le(buf, 8)
+  kv_count = osm_save_read_u32_le(buf, 16)
+  entity_count = osm_save_read_u32_le(buf, 20)
+  scene_len = osm_save_read_u32_le(buf, 24)
+  label_len = osm_save_read_u32_le(buf, 28)
+  stored_crc = osm_save_read_u32_le(buf, 32)
+  reserved = osm_save_read_u32_le(buf, 36)
+
+  if magic != osm_save_magic or version != osm_save_version or reserved != 0
+    osm_save_free(buf_opt)
+    return 0
+  end
+  if kv_count > osm_save_max_kv_count or entity_count > osm_save_max_entity_count
+    osm_save_free(buf_opt)
+    return 0
+  end
+  calc_crc = osm_save_image_crc32(buf, fsize)
+  if calc_crc != stored_crc
+    osm_save_free(buf_opt)
+    return 0
+  end
+
+  # Parse into a staging store so any error leaves caller's store intact and leaks nothing.
+  tmp = OsmSaveStore.zero()
+  tmp.timestamp_unix = timestamp_unix
+
+  off: Usize = osm_save_header_size
+  if scene_len.to_usize > fsize - off
+    osm_save_free(buf_opt)
+    return 0
+  end
+  copy_scene = scene_len.to_usize
+  if copy_scene >= osm_save_scene_cap
+    copy_scene = osm_save_scene_cap - 1
+  end
+  if copy_scene > 0
+    _ = osm_save_memcpy(&tmp.scene_path[0], &buf[off], copy_scene)
+  end
+  tmp.scene_path[copy_scene] = 0
+  off = off + scene_len.to_usize
+
+  if label_len.to_usize > fsize - off
+    osm_save_free(buf_opt)
+    return 0
+  end
+  copy_label = label_len.to_usize
+  if copy_label >= osm_save_label_cap
+    copy_label = osm_save_label_cap - 1
+  end
+  if copy_label > 0
+    _ = osm_save_memcpy(&tmp.label[0], &buf[off], copy_label)
+  end
+  tmp.label[copy_label] = 0
+  off = off + label_len.to_usize
+
+  if kv_count > 0
+    if !osm_save_ensure_kv_cap(&tmp, kv_count)
+      osm_save_release_store_contents(&tmp)
+      osm_save_free(buf_opt)
+      return 0
+    end
+  end
+
+  i: U32 = 0
+  while i < kv_count
+    if 9 > fsize - off
+      osm_save_release_store_contents(&tmp)
+      osm_save_free(buf_opt)
+      return 0
+    end
+    klen = osm_save_read_u32_le(buf, off)
+    vtype = buf[off + 4]
+    vlen = osm_save_read_u32_le(buf, off + 5)
+    off = off + 9
+
+    if klen == 0 or klen > osm_save_max_key_len or klen.to_usize > fsize - off
+      osm_save_release_store_contents(&tmp)
+      osm_save_free(buf_opt)
+      return 0
+    end
+    key_ptr = &buf[off]
+    off = off + klen.to_usize
+
+    if vlen.to_usize > fsize - off
+      osm_save_release_store_contents(&tmp)
+      osm_save_free(buf_opt)
+      return 0
+    end
+
+    ok_kv: I32 = 0
+    if vtype == osm_save_kv_i64 or vtype == osm_save_kv_f64
+      if vlen != 8
+        osm_save_release_store_contents(&tmp)
+        osm_save_free(buf_opt)
+        return 0
+      end
+      bits = osm_save_read_u64_le(buf, off)
+      ok_kv = osm_save_set_scalar_internal(&tmp, key_ptr, klen, vtype, bits)
+    elsif vtype == osm_save_kv_bool
+      if vlen != 1 or buf[off] > 1
+        osm_save_release_store_contents(&tmp)
+        osm_save_free(buf_opt)
+        return 0
+      end
+      ok_kv = osm_save_set_scalar_internal(&tmp, key_ptr, klen, vtype, buf[off].to_u64)
+    elsif vtype == osm_save_kv_str or vtype == osm_save_kv_bytes
+      val_ptr: Ptr[U8]? = nil
+      if vlen > 0
+        val_ptr = &buf[off]
+      end
+      ok_kv = osm_save_set_blob_internal(&tmp, key_ptr, klen, vtype, val_ptr, vlen)
+    else
+      osm_save_release_store_contents(&tmp)
+      osm_save_free(buf_opt)
+      return 0
+    end
+
+    if ok_kv == 0
+      osm_save_release_store_contents(&tmp)
+      osm_save_free(buf_opt)
+      return 0
+    end
+    off = off + vlen.to_usize
+    i += 1
+  end
+
+  need_ent_bytes = entity_count.to_usize * osm_save_entity_wire_size
+  if need_ent_bytes > fsize - off
+    osm_save_release_store_contents(&tmp)
+    osm_save_free(buf_opt)
+    return 0
+  end
+  if entity_count > 0
+    if !osm_save_ensure_entity_cap(&tmp, entity_count)
+      osm_save_release_store_contents(&tmp)
+      osm_save_free(buf_opt)
+      return 0
+    end
+  end
+
+  i = 0
+  while i < entity_count
+    snap = OsmiumSaveEntitySnapshot.zero()
+    osm_save_deserialize_entity(buf, off, &snap)
+    if osm_save_add_entity_internal(&tmp, &snap) == 0
+      osm_save_release_store_contents(&tmp)
+      osm_save_free(buf_opt)
+      return 0
+    end
+    off = off + osm_save_entity_wire_size
+    i += 1
+  end
+
+  osm_save_free(buf_opt)
+
+  if off != fsize
+    osm_save_release_store_contents(&tmp)
+    return 0
+  end
+
+  st = bitcast[Ptr[OsmSaveStore]](s)
+  osm_save_release_store_contents(st)
+  st.* = tmp
+  1
+end
+
+@[nogc]
+@[export("osmium_save_read_meta_file")]
+def osmium_save_read_meta_file(path: Ptr[U8]?, out_meta: Ptr[OsmiumSaveSlotMeta]?) -> I32
+  if out_meta == nil
+    return 0
+  end
+  m: Ptr[OsmiumSaveSlotMeta] = out_meta
+  _ = osm_save_memset(bitcast[Ptr[U8]](m), 0, sizeof[OsmiumSaveSlotMeta]())
+  if path == nil
+    return 0
+  end
+  pp: Ptr[U8] = path
+  if pp[0] == 0
+    return 0
+  end
+
+  buf_opt: Ptr[U8]? = nil
+  fsize: Usize = 0
+  if !osm_save_read_entire_file(pp, &buf_opt, &fsize)
+    return 0
+  end
+  if buf_opt == nil
+    return 0
+  end
+  buf: Ptr[U8] = buf_opt
+
+  magic = osm_save_read_u32_le(buf, 0)
+  version = osm_save_read_u32_le(buf, 4)
+  timestamp_unix = osm_save_read_u64_le(buf, 8)
+  kv_count = osm_save_read_u32_le(buf, 16)
+  entity_count = osm_save_read_u32_le(buf, 20)
+  scene_len = osm_save_read_u32_le(buf, 24)
+  label_len = osm_save_read_u32_le(buf, 28)
+  stored_crc = osm_save_read_u32_le(buf, 32)
+  reserved = osm_save_read_u32_le(buf, 36)
+
+  if magic != osm_save_magic or version != osm_save_version or reserved != 0
+    osm_save_free(buf_opt)
+    return 0
+  end
+  if kv_count > osm_save_max_kv_count or entity_count > osm_save_max_entity_count
+    osm_save_free(buf_opt)
+    return 0
+  end
+  if scene_len.to_usize > fsize - osm_save_header_size
+    osm_save_free(buf_opt)
+    return 0
+  end
+  if label_len.to_usize > fsize - osm_save_header_size - scene_len.to_usize
+    osm_save_free(buf_opt)
+    return 0
+  end
+  if osm_save_image_crc32(buf, fsize) != stored_crc
+    osm_save_free(buf_opt)
+    return 0
+  end
+
+  m.version = version
+  m.kv_count = kv_count
+  m.entity_count = entity_count
+  m.valid = 1
+  m.timestamp_unix = timestamp_unix
+
+  off: Usize = osm_save_header_size
+  copy_scene = scene_len.to_usize
+  if copy_scene >= osm_save_scene_cap
+    copy_scene = osm_save_scene_cap - 1
+  end
+  if copy_scene > 0
+    _ = osm_save_memcpy(&m.scene_path[0], &buf[off], copy_scene)
+  end
+  m.scene_path[copy_scene] = 0
+  off = off + scene_len.to_usize
+
+  copy_label = label_len.to_usize
+  if copy_label >= osm_save_label_cap
+    copy_label = osm_save_label_cap - 1
+  end
+  if copy_label > 0
+    _ = osm_save_memcpy(&m.label[0], &buf[off], copy_label)
+  end
+  m.label[copy_label] = 0
+
+  osm_save_free(buf_opt)
+  1
+end
+
+@[nogc]
+@[export("osmium_save_delete_file")]
+def osmium_save_delete_file(path: Ptr[U8]?) -> I32
+  if path == nil
+    return 0
+  end
+  pp: Ptr[U8] = path
+  if pp[0] == 0
+    return 0
+  end
+  if osm_save_remove(pp) == 0
+    return 1
+  end
+  0
+end

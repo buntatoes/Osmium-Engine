@@ -1,0 +1,302 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - 3D renderer CPU hot loops: double-precision texel-snapped CSM
+# shadow cascades and parallel Forward+ 32x32 screen-space tiled light binning
+# in @[nogc] H (replaces CPU culling/shadow math of native/cpp_engine/vk_renderer_3d.cpp).
+
+import "math_3d"
+import "job_system"
+
+extern "C" def osm_rm_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_rm_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_rm_floor(x: F64) -> F64 = "floor"
+extern "C" def osm_rm_ceilf(x: F32) -> F32 = "ceilf"
+
+# Matches GpuPointLight3D (64 bytes)
+@[repr(C)]
+struct OsmiumGpuPointLight3D
+  pos_rad: StaticArray[F32, 4]
+  col_int: StaticArray[F32, 4]
+  dir_spot: StaticArray[F32, 4]
+  params: StaticArray[F32, 4]
+end
+
+# Matches GpuLightTile3D (256 bytes)
+@[repr(C)]
+struct OsmiumGpuLightTile3D
+  count: U32
+  indices: StaticArray[U32, 63]
+end
+
+static_assert(sizeof[OsmiumGpuPointLight3D]() == 64, "OsmiumGpuPointLight3D must be 64 bytes")
+static_assert(sizeof[OsmiumGpuLightTile3D]() == 256, "OsmiumGpuLightTile3D must be 256 bytes")
+
+struct OsmLightScreenRect
+  min_tx: U32
+  max_tx: U32
+  min_ty: U32
+  max_ty: U32
+  visible: U8
+end
+
+struct OsmTileBinCtx
+  rects: Ptr[OsmLightScreenRect]
+  lcnt: U32
+  tile_cols: U32
+  out_tiles: Ptr[OsmiumGpuLightTile3D]
+end
+
+@[nogc]
+def osm_rm_v3_add(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+def osm_rm_v3_sub(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+def osm_rm_v3_scale(a: OsmiumVec3, s: F32) -> OsmiumVec3
+  OsmiumVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+@[export("osmium_h_render_build_cascades")]
+def osmium_h_render_build_cascades(
+  cam: Ptr[OsmiumCamera3D]?,
+  sun_dir_in: Ptr[OsmiumVec3]?,
+  aspect: F32,
+  shadow_map_size: U32,
+  cascade_dist: Ptr[F32]?,
+  out_vp: Ptr[OsmiumMat4]?
+) -> Void
+  if cam == nil or sun_dir_in == nil or cascade_dist == nil or out_vp == nil return end
+  c_ref: Ptr[OsmiumCamera3D] = cam
+  sun_dir = sun_dir_in.*
+  cd: Ptr[F32] = cascade_dist
+  ovp: Ptr[OsmiumMat4] = out_vp
+
+  fwd = osm_camera3d_forward(c_ref.yaw_rad, c_ref.pitch_rad)
+  right = osm_vec3_normalize(
+    OsmiumVec3 { x: osm_cosf(c_ref.yaw_rad), y: 0.0.to_f32, z: osm_sinf(c_ref.yaw_rad) },
+    OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  )
+  up = osm_vec3_cross(right, fwd)
+  fov = osm_f32_clamp(c_ref.fov_y_deg, 15.0.to_f32, 120.0.to_f32) * (3.14159265359.to_f32 / 180.0.to_f32)
+  tan_half_y = osm_tanf(fov * 0.5.to_f32)
+  tan_half_x = tan_half_y * osm_f32_max(aspect, 0.25.to_f32)
+
+  splits = StaticArray[F32, 5].zero()
+  splits[0] = osm_f32_max(c_ref.near_z, 0.05.to_f32)
+  ci: Usize = 0
+  while ci < 4
+    splits[ci + 1] = cd[ci]
+    ci += 1
+  end
+
+  l_up_hint = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  if osm_fabsf(osm_vec3_dot(sun_dir, l_up_hint)) > 0.96.to_f32
+    l_up_hint = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 1.0.to_f32 }
+  end
+  zero_v = OsmiumVec3.zero()
+  neg_sun = osm_rm_v3_scale(sun_dir, -1.0.to_f32)
+  light_basis = OsmiumMat4.zero()
+  osmium_h_mat4_look_at(&zero_v, &neg_sun, &l_up_hint, &light_basis)
+  l_right = OsmiumVec3 { x: light_basis.m[0], y: light_basis.m[4], z: light_basis.m[8] }
+  l_up = OsmiumVec3 { x: light_basis.m[1], y: light_basis.m[5], z: light_basis.m[9] }
+
+  sms = shadow_map_size
+  if sms == 0 sms = 2048 end
+  sms_f64 = sms.to_f64
+
+  c: Usize = 0
+  while c < 4
+    zn = splits[0]
+    if c > 0 zn = splits[c] * 0.86.to_f32 end
+    zf = splits[c + 1]
+
+    corners = StaticArray[OsmiumVec3, 8].zero()
+    k: Usize = 0
+    s: I32 = 0
+    while s < 2
+      z = zn
+      if s == 1 z = zf end
+      hy = z * tan_half_y
+      hx = z * tan_half_x
+      fc = osm_rm_v3_scale(fwd, z)
+      corners[k] = osm_rm_v3_add(fc, osm_rm_v3_add(osm_rm_v3_scale(right, -hx), osm_rm_v3_scale(up, -hy))); k += 1
+      corners[k] = osm_rm_v3_add(fc, osm_rm_v3_add(osm_rm_v3_scale(right,  hx), osm_rm_v3_scale(up, -hy))); k += 1
+      corners[k] = osm_rm_v3_add(fc, osm_rm_v3_add(osm_rm_v3_scale(right,  hx), osm_rm_v3_scale(up,  hy))); k += 1
+      corners[k] = osm_rm_v3_add(fc, osm_rm_v3_add(osm_rm_v3_scale(right, -hx), osm_rm_v3_scale(up,  hy))); k += 1
+      s += 1
+    end
+
+    center = OsmiumVec3.zero()
+    i: Usize = 0
+    while i < 8
+      center = osm_rm_v3_add(center, corners[i])
+      i += 1
+    end
+    center = osm_rm_v3_scale(center, 0.125.to_f32)
+
+    radius: F32 = 0.0.to_f32
+    i = 0
+    while i < 8
+      d = osm_rm_v3_sub(corners[i], center)
+      len = osm_sqrtf(osm_vec3_dot(d, d))
+      if len > radius radius = len end
+      i += 1
+    end
+    radius = osm_rm_ceilf(radius * 4.0.to_f32) * 0.25.to_f32
+
+    texel_world = (radius * 2.0.to_f32).to_f64 / sms_f64
+    wx = c_ref.position.x + center.x.to_f64
+    wy = c_ref.position.y + center.y.to_f64
+    wz = c_ref.position.z + center.z.to_f64
+    proj_u = wx * l_right.x.to_f64 + wy * l_right.y.to_f64 + wz * l_right.z.to_f64
+    proj_v = wx * l_up.x.to_f64 + wy * l_up.y.to_f64 + wz * l_up.z.to_f64
+    snap_u = osm_rm_floor(proj_u / texel_world) * texel_world
+    snap_v = osm_rm_floor(proj_v / texel_world) * texel_world
+    du = (snap_u - proj_u).to_f32
+    dv = (snap_v - proj_v).to_f32
+    center = osm_rm_v3_add(center, osm_rm_v3_add(osm_rm_v3_scale(l_right, du), osm_rm_v3_scale(l_up, dv)))
+
+    back_pull = 240.0.to_f32 + radius
+    light_eye = osm_rm_v3_add(center, osm_rm_v3_scale(sun_dir, back_pull))
+    lv = OsmiumMat4.zero()
+    lp = OsmiumMat4.zero()
+    osmium_h_mat4_look_at(&light_eye, &center, &l_up_hint, &lv)
+    osmium_h_mat4_ortho_vk(-radius, radius, -radius, radius, 1.0.to_f32, back_pull + radius * 1.5.to_f32, &lp)
+    osm_mat4_mul(&lp, &lv, &ovp[c])
+    c += 1
+  end
+end
+
+@[nogc]
+def osm_tile_bin_rows_cb(user: Ptr[Void]?, beg_row: U32, end_row: U32) -> Void
+  if user == nil return end
+  ctx = bitcast[Ptr[OsmTileBinCtx]](user)
+  tc = ctx.tile_cols
+  lcnt = ctx.lcnt
+  rects = ctx.rects
+  tiles = ctx.out_tiles
+
+  ty = beg_row
+  while ty < end_row
+    tx: U32 = 0
+    while tx < tc
+      tidx = (ty * tc + tx).to_usize
+      cnt: U32 = 0
+      li: U32 = 0
+      while li < lcnt
+        rc = rects[li.to_usize]
+        if rc.visible != 0 and tx >= rc.min_tx and tx <= rc.max_tx and ty >= rc.min_ty and ty <= rc.max_ty
+          tiles[tidx].indices[cnt.to_usize] = li
+          cnt += 1
+          if cnt >= 63 break end
+        end
+        li += 1
+      end
+      tiles[tidx].count = cnt
+      tx += 1
+    end
+    ty += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_render_bin_lights_tiles")]
+def osmium_h_render_bin_lights_tiles(
+  lights: Ptr[OsmiumGpuPointLight3D]?,
+  lcnt: U32,
+  cam_fwd_in: Ptr[OsmiumVec3]?,
+  cam_right_in: Ptr[OsmiumVec3]?,
+  cam_up_in: Ptr[OsmiumVec3]?,
+  tan_half_y: F32,
+  aspect: F32,
+  near_z: F32,
+  tile_cols: U32,
+  tile_rows: U32,
+  out_tiles: Ptr[OsmiumGpuLightTile3D]?,
+  jobs: Ptr[OsmiumJobSystem]?
+) -> Void
+  total_tiles = (tile_cols * tile_rows).to_usize
+  if total_tiles == 0 or out_tiles == nil return end
+  ot: Ptr[OsmiumGpuLightTile3D] = out_tiles
+  if lcnt == 0 or lights == nil or cam_fwd_in == nil or cam_right_in == nil or cam_up_in == nil
+    t: Usize = 0
+    while t < total_tiles
+      ot[t].count = 0
+      t += 1
+    end
+    return
+  end
+
+  ls: Ptr[OsmiumGpuPointLight3D] = lights
+  cam_fwd = cam_fwd_in.*
+  cam_right = cam_right_in.*
+  cam_up = cam_up_in.*
+
+  rects_raw = osm_rm_malloc(lcnt.to_usize * sizeof[OsmLightScreenRect]())
+  if rects_raw == nil return end
+  rects = bitcast[Ptr[OsmLightScreenRect]](rects_raw)
+
+  tan_half_x = tan_half_y * osm_f32_max(aspect, 0.25.to_f32)
+  tc_m1 = tile_cols - 1
+  tr_m1 = tile_rows - 1
+  tc_f = tile_cols.to_f32
+  tr_f = tile_rows.to_f32
+
+  i: U32 = 0
+  while i < lcnt
+    iu = i.to_usize
+    rects[iu] = OsmLightScreenRect { min_tx: 0, max_tx: 0, min_ty: 0, max_ty: 0, visible: 0 }
+    l = ls[iu]
+    rel = OsmiumVec3 { x: l.pos_rad[0], y: l.pos_rad[1], z: l.pos_rad[2] }
+    r = osm_f32_max(l.pos_rad[3], 0.1.to_f32)
+    vz = osm_vec3_dot(rel, cam_fwd)
+    if vz + r > near_z
+      dist2 = rel.x * rel.x + rel.y * rel.y + rel.z * rel.z
+      thresh = r + near_z + 0.5.to_f32
+      if dist2 <= thresh * thresh or (vz - r) <= near_z
+        rects[iu] = OsmLightScreenRect { min_tx: 0, max_tx: tc_m1, min_ty: 0, max_ty: tr_m1, visible: 1 }
+      else
+        vx = osm_vec3_dot(rel, cam_right)
+        vy = osm_vec3_dot(rel, cam_up)
+        z_min = osm_f32_max(vz - r, near_z)
+        inv_x = 1.0.to_f32 / (z_min * tan_half_x)
+        inv_y = 1.0.to_f32 / (z_min * tan_half_y)
+        ndc_min_x = (vx - r) * inv_x
+        ndc_max_x = (vx + r) * inv_x
+        ndc_min_y = (vy - r) * inv_y
+        ndc_max_y = (vy + r) * inv_y
+        if ndc_max_x >= -1.0.to_f32 and ndc_min_x <= 1.0.to_f32 and ndc_max_y >= -1.0.to_f32 and ndc_min_y <= 1.0.to_f32
+          u0 = osm_f32_clamp(ndc_min_x * 0.5.to_f32 + 0.5.to_f32, 0.0.to_f32, 1.0.to_f32)
+          u1 = osm_f32_clamp(ndc_max_x * 0.5.to_f32 + 0.5.to_f32, 0.0.to_f32, 1.0.to_f32)
+          v0 = osm_f32_clamp(0.5.to_f32 - ndc_max_y * 0.5.to_f32, 0.0.to_f32, 1.0.to_f32)
+          v1 = osm_f32_clamp(0.5.to_f32 - ndc_min_y * 0.5.to_f32, 0.0.to_f32, 1.0.to_f32)
+          tx0 = (u0 * tc_f).to_u32
+          tx1 = (u1 * tc_f).to_u32
+          ty0 = (v0 * tr_f).to_u32
+          ty1 = (v1 * tr_f).to_u32
+          if tx0 > tc_m1 tx0 = tc_m1 end
+          if tx1 > tc_m1 tx1 = tc_m1 end
+          if ty0 > tr_m1 ty0 = tr_m1 end
+          if ty1 > tr_m1 ty1 = tr_m1 end
+          rects[iu] = OsmLightScreenRect { min_tx: tx0, max_tx: tx1, min_ty: ty0, max_ty: ty1, visible: 1 }
+        end
+      end
+    end
+    i += 1
+  end
+
+  ctx = OsmTileBinCtx { rects: rects, lcnt: lcnt, tile_cols: tile_cols, out_tiles: ot }
+  if jobs != nil and tile_rows >= 8 and lcnt >= 16
+    osmium_h_jobs_parallel_for(jobs, tile_rows, 4, bitcast[Ptr[Void]?](&osm_tile_bin_rows_cb), bitcast[Ptr[Void]?](&ctx))
+  else
+    osm_tile_bin_rows_cb(bitcast[Ptr[Void]?](&ctx), 0, tile_rows)
+  end
+
+  osm_rm_free(rects_raw)
+end

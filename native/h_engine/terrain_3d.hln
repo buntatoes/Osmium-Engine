@@ -1,0 +1,470 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Terrain heightfield sampling and chunk mesh generation in @[nogc] H
+# (replaces native/cpp_engine/terrain_3d.cpp logic).
+
+import "math_3d"
+
+@[nogc]
+def osm_clamp_i32(v: I32, lo: I32, hi: I32) -> I32
+  if v < lo
+    return lo
+  end
+  if v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+@[export("osmium_h_terrain_sample_height")]
+def osmium_h_terrain_sample_height(
+  desc: Ptr[OsmiumTerrainChunk3D]?,
+  heights: Ptr[F32]?,
+  height_count: Usize,
+  local_x: F32,
+  local_z: F32
+) -> F32
+  if desc == nil or heights == nil
+    return 0.0.to_f32
+  end
+  d: Ptr[OsmiumTerrainChunk3D] = desc
+  h: Ptr[F32] = heights
+  n = d.grid_size
+  if n < 2 or height_count < (n.to_usize * n.to_usize)
+    return 0.0.to_f32
+  end
+  gs = (n - 1).to_f32
+  cm = osm_f32_max(d.cell_meters, 0.1.to_f32)
+  gx = osm_f32_clamp(local_x / cm + gs * 0.5.to_f32, 0.0.to_f32, gs)
+  gz = osm_f32_clamp(local_z / cm + gs * 0.5.to_f32, 0.0.to_f32, gs)
+
+  x0 = osm_floorf(gx).to_u32
+  z0 = osm_floorf(gz).to_u32
+  x1 = x0 + 1
+  if x1 > n - 1
+    x1 = n - 1
+  end
+  z1 = z0 + 1
+  if z1 > n - 1
+    z1 = n - 1
+  end
+  tx = gx - x0.to_f32
+  tz = gz - z0.to_f32
+
+  stride = n.to_usize
+  h00 = h[z0.to_usize * stride + x0.to_usize]
+  h10 = h[z0.to_usize * stride + x1.to_usize]
+  h01 = h[z1.to_usize * stride + x0.to_usize]
+  h11 = h[z1.to_usize * stride + x1.to_usize]
+  hx0 = h00 + (h10 - h00) * tx
+  hx1 = h01 + (h11 - h01) * tx
+  (hx0 + (hx1 - hx0) * tz) * d.height_scale
+end
+
+@[nogc]
+def osm_terrain_h_at(heights: Ptr[F32], n: I32, height_scale: F32, x: I32, z: I32) -> F32
+  cx = osm_clamp_i32(x, 0, n - 1)
+  cz = osm_clamp_i32(z, 0, n - 1)
+  heights[(cz * n + cx).to_usize] * height_scale
+end
+
+# Populates pre-sized out_verts[n*n] and out_indices[(n-1)*(n-1)*6].
+# Returns 1 on success, 0 on invalid arguments.
+@[nogc]
+@[export("osmium_h_terrain_build_mesh")]
+def osmium_h_terrain_build_mesh(
+  desc: Ptr[OsmiumTerrainChunk3D]?,
+  heights: Ptr[F32]?,
+  height_count: Usize,
+  out_verts: Ptr[OsmiumVertex3D]?,
+  out_indices: Ptr[U32]?
+) -> I32
+  if desc == nil or heights == nil or out_verts == nil or out_indices == nil
+    return 0
+  end
+  d: Ptr[OsmiumTerrainChunk3D] = desc
+  h: Ptr[F32] = heights
+  ov: Ptr[OsmiumVertex3D] = out_verts
+  oi: Ptr[U32] = out_indices
+
+  n = d.grid_size
+  if n < 2 or height_count < (n.to_usize * n.to_usize)
+    return 0
+  end
+
+  ni = n.to_i32
+  cm = d.cell_meters
+  hs = d.height_scale
+  half_span = (n - 1).to_f32 * cm * 0.5.to_f32
+  inv_nm1 = 1.0.to_f32 / (n - 1).to_f32
+  up_fb = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  tan_fb = OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+
+  vi: Usize = 0
+  z: U32 = 0
+  while z < n
+    x: U32 = 0
+    while x < n
+      xi = x.to_i32
+      zi = z.to_i32
+      wx = x.to_f32 * cm - half_span
+      wz = z.to_f32 * cm - half_span
+      wy = osm_terrain_h_at(h, ni, hs, xi, zi)
+
+      hL = osm_terrain_h_at(h, ni, hs, xi - 1, zi)
+      hR = osm_terrain_h_at(h, ni, hs, xi + 1, zi)
+      hD = osm_terrain_h_at(h, ni, hs, xi, zi - 1)
+      hU = osm_terrain_h_at(h, ni, hs, xi, zi + 1)
+
+      norm = osm_vec3_normalize(OsmiumVec3 { x: hL - hR, y: 2.0.to_f32 * cm, z: hD - hU }, up_fb)
+      tan = osm_vec3_normalize(OsmiumVec3 { x: 2.0.to_f32 * cm, y: hR - hL, z: 0.0.to_f32 }, tan_fb)
+
+      v = OsmiumVertex3D.zero()
+      v.pos = OsmiumVec3 { x: wx, y: wy, z: wz }
+      v.normal = norm
+      v.tangent = OsmiumVec4 { x: tan.x, y: tan.y, z: tan.z, w: 1.0.to_f32 }
+      v.u = x.to_f32 * inv_nm1
+      v.v = z.to_f32 * inv_nm1
+      ov[vi] = v
+      vi += 1
+      x += 1
+    end
+    z += 1
+  end
+
+  ii: Usize = 0
+  z = 0
+  while z < n - 1
+    x: U32 = 0
+    while x < n - 1
+      i00 = z * n + x
+      i10 = i00 + 1
+      i01 = i00 + n
+      i11 = i01 + 1
+      oi[ii] = i00; oi[ii + 1] = i01; oi[ii + 2] = i10
+      oi[ii + 3] = i10; oi[ii + 4] = i01; oi[ii + 5] = i11
+      ii += 6
+      x += 1
+    end
+    z += 1
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_terrain_sample_normal")]
+def osmium_h_terrain_sample_normal(
+  desc: Ptr[OsmiumTerrainChunk3D]?,
+  heights: Ptr[F32]?,
+  height_count: Usize,
+  local_x: F32,
+  local_z: F32,
+  out_normal: Ptr[OsmiumVec3]?
+) -> I32
+  if desc == nil or heights == nil or out_normal == nil
+    return 0
+  end
+  d: Ptr[OsmiumTerrainChunk3D] = desc
+  on: Ptr[OsmiumVec3] = out_normal
+  n = d.grid_size
+  if n < 2 or height_count < (n.to_usize * n.to_usize)
+    return 0
+  end
+  cm = osm_f32_max(d.cell_meters, 0.1.to_f32)
+  eps = cm * 0.5.to_f32
+  hL = osmium_h_terrain_sample_height(desc, heights, height_count, local_x - eps, local_z)
+  hR = osmium_h_terrain_sample_height(desc, heights, height_count, local_x + eps, local_z)
+  hD = osmium_h_terrain_sample_height(desc, heights, height_count, local_x, local_z - eps)
+  hU = osmium_h_terrain_sample_height(desc, heights, height_count, local_x, local_z + eps)
+  up_fb = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  on.* = osm_vec3_normalize(OsmiumVec3 { x: hL - hR, y: 2.0.to_f32 * eps, z: hD - hU }, up_fb)
+  1
+end
+
+@[nogc]
+@[export("osmium_h_terrain_sample_slope_deg")]
+def osmium_h_terrain_sample_slope_deg(
+  desc: Ptr[OsmiumTerrainChunk3D]?,
+  heights: Ptr[F32]?,
+  height_count: Usize,
+  local_x: F32,
+  local_z: F32
+) -> F32
+  nrm = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  if osmium_h_terrain_sample_normal(desc, heights, height_count, local_x, local_z, &nrm) == 0
+    return 0.0.to_f32
+  end
+  ny = osm_f32_clamp(nrm.y, -1.0.to_f32, 1.0.to_f32)
+  osm_acosf(ny) * (180.0.to_f32 / 3.141592653589793.to_f32)
+end
+
+@[nogc]
+@[export("osmium_h_terrain_compute_bounds")]
+def osmium_h_terrain_compute_bounds(
+  desc: Ptr[OsmiumTerrainChunk3D]?,
+  heights: Ptr[F32]?,
+  height_count: Usize,
+  out_min: Ptr[OsmiumVec3]?,
+  out_max: Ptr[OsmiumVec3]?
+) -> I32
+  if desc == nil or heights == nil or out_min == nil or out_max == nil
+    return 0
+  end
+  d: Ptr[OsmiumTerrainChunk3D] = desc
+  h: Ptr[F32] = heights
+  omin: Ptr[OsmiumVec3] = out_min
+  omax: Ptr[OsmiumVec3] = out_max
+  n = d.grid_size
+  total = n.to_usize * n.to_usize
+  if n < 2 or height_count < total
+    return 0
+  end
+  cm = osm_f32_max(d.cell_meters, 0.1.to_f32)
+  half_span = (n - 1).to_f32 * cm * 0.5.to_f32
+  hs = d.height_scale
+  min_y = h[0] * hs
+  max_y = min_y
+  i: Usize = 1
+  while i < total
+    wy = h[i] * hs
+    if wy < min_y min_y = wy end
+    if wy > max_y max_y = wy end
+    i += 1
+  end
+  omin.* = OsmiumVec3 { x: -half_span, y: min_y, z: -half_span }
+  omax.* = OsmiumVec3 { x: half_span, y: max_y, z: half_span }
+  1
+end
+
+# Raycasts against a terrain chunk in chunk-local space using AABB clipping,
+# coarse marching, and binary refinement over the bilinear heightfield.
+@[nogc]
+@[export("osmium_h_terrain_raycast")]
+def osmium_h_terrain_raycast(
+  desc: Ptr[OsmiumTerrainChunk3D]?,
+  heights: Ptr[F32]?,
+  height_count: Usize,
+  origin: Ptr[OsmiumVec3]?,
+  dir: Ptr[OsmiumVec3]?,
+  max_dist: F32,
+  out_t: Ptr[F32]?,
+  out_point: Ptr[OsmiumVec3]?,
+  out_normal: Ptr[OsmiumVec3]?
+) -> I32
+  if desc == nil or heights == nil or origin == nil or dir == nil or max_dist <= 0.0.to_f32
+    return 0
+  end
+  d: Ptr[OsmiumTerrainChunk3D] = desc
+  op: Ptr[OsmiumVec3] = origin
+  dp: Ptr[OsmiumVec3] = dir
+  n = d.grid_size
+  if n < 2 or height_count < (n.to_usize * n.to_usize)
+    return 0
+  end
+  d_len_sq = osm_vec3_dot(dp.*, dp.*)
+  if d_len_sq < 0.000000000001.to_f32
+    return 0
+  end
+  inv_len = 1.0.to_f32 / osm_sqrtf(d_len_sq)
+  nd = OsmiumVec3 { x: dp.x * inv_len, y: dp.y * inv_len, z: dp.z * inv_len }
+
+  bmin = OsmiumVec3.zero()
+  bmax = OsmiumVec3.zero()
+  if osmium_h_terrain_compute_bounds(desc, heights, height_count, &bmin, &bmax) == 0
+    return 0
+  end
+  # Slightly pad Y bounds so rays grazing flat terrain hit reliably.
+  bmin.y = bmin.y - 0.01.to_f32
+  bmax.y = bmax.y + 0.01.to_f32
+
+  o_arr: StaticArray[F32, 3] = [op.x, op.y, op.z]
+  d_arr: StaticArray[F32, 3] = [nd.x, nd.y, nd.z]
+  mn_arr: StaticArray[F32, 3] = [bmin.x, bmin.y, bmin.z]
+  mx_arr: StaticArray[F32, 3] = [bmax.x, bmax.y, bmax.z]
+  t_enter: F32 = 0.0.to_f32
+  t_exit = max_dist
+  ai: Usize = 0
+  while ai < 3
+    if osm_fabsf(d_arr[ai]) < 0.000001.to_f32
+      if o_arr[ai] < mn_arr[ai] or o_arr[ai] > mx_arr[ai]
+        return 0
+      end
+    else
+      inv_a = 1.0.to_f32 / d_arr[ai]
+      t1 = (mn_arr[ai] - o_arr[ai]) * inv_a
+      t2 = (mx_arr[ai] - o_arr[ai]) * inv_a
+      if t1 > t2
+        tmp = t1; t1 = t2; t2 = tmp
+      end
+      t_enter = osm_f32_max(t_enter, t1)
+      t_exit = osm_f32_min(t_exit, t2)
+      if t_enter > t_exit
+        return 0
+      end
+    end
+    ai += 1
+  end
+
+  span = t_exit - t_enter
+  cm = osm_f32_max(d.cell_meters, 0.1.to_f32)
+  step = osm_f32_max(cm * 0.5.to_f32, span / 1024.0.to_f32)
+  if step < 0.05.to_f32 step = 0.05.to_f32 end
+
+  px = op.x + nd.x * t_enter
+  py = op.y + nd.y * t_enter
+  pz = op.z + nd.z * t_enter
+  prev_diff = py - osmium_h_terrain_sample_height(desc, heights, height_count, px, pz)
+  if prev_diff <= 0.0.to_f32
+    if out_t != nil out_t.* = t_enter end
+    if out_point != nil out_point.* = OsmiumVec3 { x: px, y: py, z: pz } end
+    if out_normal != nil _ = osmium_h_terrain_sample_normal(desc, heights, height_count, px, pz, out_normal) end
+    return 1
+  end
+
+  prev_t = t_enter
+  cur_t = t_enter
+  while cur_t < t_exit
+    next_t = osm_f32_min(cur_t + step, t_exit)
+    cx = op.x + nd.x * next_t
+    cy = op.y + nd.y * next_t
+    cz = op.z + nd.z * next_t
+    diff = cy - osmium_h_terrain_sample_height(desc, heights, height_count, cx, cz)
+    if diff <= 0.0.to_f32
+      lo = prev_t
+      hi = next_t
+      iter: U32 = 0
+      while iter < 10
+        mid = (lo + hi) * 0.5.to_f32
+        mx = op.x + nd.x * mid
+        my = op.y + nd.y * mid
+        mz = op.z + nd.z * mid
+        md = my - osmium_h_terrain_sample_height(desc, heights, height_count, mx, mz)
+        if md <= 0.0.to_f32
+          hi = mid
+        else
+          lo = mid
+        end
+        iter += 1
+      end
+      hit_t = (lo + hi) * 0.5.to_f32
+      hx = op.x + nd.x * hit_t
+      hz = op.z + nd.z * hit_t
+      hy = osmium_h_terrain_sample_height(desc, heights, height_count, hx, hz)
+      if out_t != nil out_t.* = hit_t end
+      if out_point != nil out_point.* = OsmiumVec3 { x: hx, y: hy, z: hz } end
+      if out_normal != nil _ = osmium_h_terrain_sample_normal(desc, heights, height_count, hx, hz, out_normal) end
+      return 1
+    end
+    prev_t = next_t
+    cur_t = next_t
+  end
+  0
+end
+
+# Builds a decimated terrain LOD mesh while always preserving the outer border (n - 1).
+# Pass nil out_verts/out_indices to query required counts via out_vcount/out_icount.
+@[nogc]
+@[export("osmium_h_terrain_build_mesh_lod")]
+def osmium_h_terrain_build_mesh_lod(
+  desc: Ptr[OsmiumTerrainChunk3D]?,
+  heights: Ptr[F32]?,
+  height_count: Usize,
+  step_in: U32,
+  out_verts: Ptr[OsmiumVertex3D]?,
+  max_verts: U32,
+  out_indices: Ptr[U32]?,
+  max_indices: U32,
+  out_vcount: Ptr[U32]?,
+  out_icount: Ptr[U32]?
+) -> I32
+  if desc == nil or heights == nil
+    return 0
+  end
+  d: Ptr[OsmiumTerrainChunk3D] = desc
+  h: Ptr[F32] = heights
+  n = d.grid_size
+  if n < 2 or height_count < (n.to_usize * n.to_usize)
+    return 0
+  end
+  step = step_in
+  if step < 1 step = 1 end
+  last = n - 1
+  if step > last step = last end
+  cells = (last + step - 1) / step
+  dim = cells + 1
+  vcount = dim * dim
+  icount = cells * cells * 6
+  if out_vcount != nil out_vcount.* = vcount end
+  if out_icount != nil out_icount.* = icount end
+  if out_verts == nil or out_indices == nil
+    return 1
+  end
+  if max_verts < vcount or max_indices < icount
+    return 0
+  end
+
+  ov: Ptr[OsmiumVertex3D] = out_verts
+  oi: Ptr[U32] = out_indices
+  ni = n.to_i32
+  cm = d.cell_meters
+  hs = d.height_scale
+  half_span = last.to_f32 * cm * 0.5.to_f32
+  inv_nm1 = 1.0.to_f32 / last.to_f32
+  up_fb = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  tan_fb = OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+
+  vi: Usize = 0
+  rz: U32 = 0
+  while rz < dim
+    z = rz * step
+    if z > last z = last end
+    zi = z.to_i32
+    rx: U32 = 0
+    while rx < dim
+      x = rx * step
+      if x > last x = last end
+      xi = x.to_i32
+      wx = x.to_f32 * cm - half_span
+      wz = z.to_f32 * cm - half_span
+      wy = osm_terrain_h_at(h, ni, hs, xi, zi)
+
+      hL = osm_terrain_h_at(h, ni, hs, xi - 1, zi)
+      hR = osm_terrain_h_at(h, ni, hs, xi + 1, zi)
+      hD = osm_terrain_h_at(h, ni, hs, xi, zi - 1)
+      hU = osm_terrain_h_at(h, ni, hs, xi, zi + 1)
+
+      norm = osm_vec3_normalize(OsmiumVec3 { x: hL - hR, y: 2.0.to_f32 * cm, z: hD - hU }, up_fb)
+      tan = osm_vec3_normalize(OsmiumVec3 { x: 2.0.to_f32 * cm, y: hR - hL, z: 0.0.to_f32 }, tan_fb)
+
+      v = OsmiumVertex3D.zero()
+      v.pos = OsmiumVec3 { x: wx, y: wy, z: wz }
+      v.normal = norm
+      v.tangent = OsmiumVec4 { x: tan.x, y: tan.y, z: tan.z, w: 1.0.to_f32 }
+      v.u = x.to_f32 * inv_nm1
+      v.v = z.to_f32 * inv_nm1
+      ov[vi] = v
+      vi += 1
+      rx += 1
+    end
+    rz += 1
+  end
+
+  ii: Usize = 0
+  rz = 0
+  while rz < cells
+    rx: U32 = 0
+    while rx < cells
+      i00 = rz * dim + rx
+      i10 = i00 + 1
+      i01 = i00 + dim
+      i11 = i01 + 1
+      oi[ii] = i00; oi[ii + 1] = i01; oi[ii + 2] = i10
+      oi[ii + 3] = i10; oi[ii + 4] = i01; oi[ii + 5] = i11
+      ii += 6
+      rx += 1
+    end
+    rz += 1
+  end
+  1
+end

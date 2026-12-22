@@ -1,0 +1,660 @@
+import env
+import fs
+import json
+import path
+import process
+import result
+import str
+
+import abi_verify
+import atlas
+import builder
+import bytes_io
+import mesh_3d
+import png_wav
+import release_gate
+import scene_2d
+import scene_3d
+import starter_gen
+import validate_scene
+
+def print_usage() -> Void
+  builder.out_ln("Osmium Engine CLI (Pure H toolchain)")
+  builder.out_ln("Usage: osmium <command> [options]")
+  builder.out_ln("")
+  builder.out_ln("Build & Verification:")
+  builder.out_ln("  doctor                                  Check H compiler, linker, and GLSL/SPIR-V")
+  builder.out_ln("  verify-abi [--json]                     Verify 100% Engine <-> Pure-H SDK ABI v13 layout parity")
+  builder.out_ln("  verify-release <file-or-dir>            Scan release binaries/archives for secrets, paths, and SDK leaks")
+  builder.out_ln("  build [--require-shaders] [--skip-editor]")
+  builder.out_ln("                                          Compile shaders, H engine libs/bins, scripts, and bake scenes")
+  builder.out_ln("  build-script <script.hln> [-o <out>]    Compile pure-H gameplay script to native shared library")
+  builder.out_ln("  test                                    Run ABI, CLI, H unit, editor, and native integration tests")
+  builder.out_ln("  editor                                  Build and launch Pure-H Osmium Editor")
+  builder.out_ln("")
+  builder.out_ln("Scenes, Prefabs & Assets:")
+  builder.out_ln("  bake [project_dir|scene.osmium.json]    Compile .osmium.json -> binary .oscene")
+  builder.out_ln("  validate-scene <scene|project_dir> [--strict] [--json]")
+  builder.out_ln("                                          Validate scene schema, hierarchy, and asset references")
+  builder.out_ln("  gen-assets [project_dir]                Generate starter 2D & 3D sample textures, atlases, meshes, WAVs")
+  builder.out_ln("  gen-starter-assets [out_dir]            Generate CC0 starter asset pack + catalog.json in pure H")
+  builder.out_ln("  save-scene <scene.osmium.json> <edit.json>")
+  builder.out_ln("                                          Validate, save scene JSON snapshot, and re-bake .oscene")
+  builder.out_ln("  prefab-json <file.prefab.json>          Resolve atlas UVs and print normalized prefab JSON")
+  builder.out_ln("  scene-meta <scene.osmium.json>          Print scene entities, scripts, and animation states JSON")
+  builder.out_ln("  slice-sheet <png> --cols C --rows R [--out out.oatlas] [--prefix P] [--padding N] [--trim-empty]")
+  builder.out_ln("  pack-atlas <dir> <out.oatlas> [--padding N] [--preview-png out.png]")
+  builder.out_ln("  import-asset <src> [project_dir] [--subdir S] [--slice-cols C --slice-rows R] [--prefix P] [--trim-empty]")
+  builder.out_ln("  import-mesh <src.glb|omesh> [project_dir]")
+  builder.out_ln("")
+  builder.out_ln("Agent & Packaging:")
+  builder.out_ln("  agent-schema                            Print JSON automation command & CLI schema")
+  builder.out_ln("  agent-assets [query] [--type 3d|pbr|2d|audio] [--limit N]")
+  builder.out_ln("  render-preview <scene.oscene|scene.osmium.json|cmd.json> <out.png> [--out-json snap.json] [--steps N]")
+  builder.out_ln("  agent-send <cmd.json|inline_json>       Execute JSON scene commands in engine")
+  builder.out_ln("  package [sample_dir] [--out dir] [--backend auto|vulkan|d3d11] [--skip-build]")
+  builder.out_ln("  release-unix [version] [platform] [--skip-build] [--starter-assets dir]")
+  builder.out_ln("  release-win64 [version] [--starter-assets dir]")
+end
+
+def resolve_input_path(repo_root: String, p: String) -> String
+  if path.is_abs_path(p) return p end
+  from_cwd = path.join(env.cwd(), p)
+  if fs.exists(from_cwd) return from_cwd end
+  from_root = path.join(repo_root, p)
+  if fs.exists(from_root) return from_root end
+  from_cwd
+end
+
+def suggest_command(bad_cmd: String) -> String
+  known: Array[String] = [
+    "doctor", "verify-abi", "verify-release", "build", "build-script",
+    "test", "editor", "bake", "validate-scene", "gen-assets", "gen-starter-assets",
+    "save-scene", "prefab-json", "scene-meta", "slice-sheet", "pack-atlas",
+    "import-asset", "import-mesh", "agent-schema",
+    "agent-assets", "render-preview", "agent-send", "package",
+    "release-unix", "release-win64"
+  ]
+  best = ""
+  best_dist: I64 = 999
+  i: Usize = 0
+  while i < known.len
+    d = bytes_io.edit_distance(str.to_lower(bad_cmd), known[i])
+    if d < best_dist
+      best_dist = d
+      best = known[i]
+    end
+    i += 1
+  end
+  if best_dist <= 3
+    return "did you mean '#{best}'?"
+  end
+  "run 'osmium --help' to list all valid commands"
+end
+
+def parse_kv_flag(arg: String, prefix: String) -> String?
+  if str.starts_with(arg, prefix)
+    return arg.slice(prefix.len, arg.len).to_string
+  end
+  nil
+end
+
+def cmd_agent_schema() -> Void
+  cmds = Array[json.JsonField].new()
+  cmds.push(bytes_io.jf("agent-schema", json.j_str("osmium agent-schema")))
+  cmds.push(bytes_io.jf("agent-assets", json.j_str("osmium agent-assets [query] [--type 3d|pbr|2d|audio] [--limit 25]")))
+  cmds.push(bytes_io.jf("render-preview", json.j_str("osmium render-preview <scene.oscene|cmd.json> <out.png> [--out-json snap.json] [--steps 5]")))
+  cmds.push(bytes_io.jf("agent-send", json.j_str("osmium agent-send <cmd.json|inline_json>")))
+
+  ops = Array[JsonValue].new()
+  op_specs: Array[String] = [
+    "set_mode", "clear_scene", "spawn_3d", "scatter_3d", "set_camera_3d",
+    "frame_entity", "set_environment_3d", "huge_map", "texture_filter",
+    "swap_texture", "ballistic_ray", "explode", "load_native_script",
+    "reload_native_script", "unload_native_script", "step", "capture_png"
+  ]
+  oi: Usize = 0
+  while oi < op_specs.len
+    of = Array[json.JsonField].new()
+    of.push(bytes_io.jf("op", json.j_str(op_specs[oi])))
+    ops.push(json.j_obj(of))
+    oi += 1
+  end
+
+  root_f = Array[json.JsonField].new()
+  root_f.push(bytes_io.jf("engine", json.j_str("Osmium Engine")))
+  root_f.push(bytes_io.jf("abi_version", json.j_int(11)))
+  root_f.push(bytes_io.jf("agent_inbox_dir", json.j_str(".osmium_agent")))
+  root_f.push(bytes_io.jf("cli_commands", json.j_obj(cmds)))
+  root_f.push(bytes_io.jf("json_ops", json.j_arr(ops)))
+  process.print(bytes_io.json_pretty(json.j_obj(root_f)))
+end
+
+def walk_collect_assets(root_base: String, cur_dir: String, query: String, type_filter: String, limit: Usize, out: Array[JsonValue]) -> Void
+  if out.len >= limit or !fs.is_dir(cur_dir) return end
+  entries_res = fs.list_dir(cur_dir)
+  match entries_res
+  when .err(_) return
+  when .ok(entries)
+    i: Usize = 0
+    while i < entries.len and out.len < limit
+      ent = entries[i]
+      if ent.name != "." and ent.name != ".."
+        full = path.join(cur_dir, ent.name)
+        match ent.kind
+        when .dir
+          walk_collect_assets(root_base, full, query, type_filter, limit, out)
+        else
+          ext = str.to_lower(path.extension(ent.name))
+          if ext == ".png" or ext == ".glb" or ext == ".omesh" or ext == ".wav" or ext == ".hlav" or ext == ".oatlas"
+            rel = bytes_io.norm_slashes(full)
+            rb_norm = bytes_io.norm_slashes(root_base) + "/"
+            if str.starts_with(rel, rb_norm)
+              rel = rel.slice(rb_norm.len, rel.len).to_string
+            end
+            kind = "2d"
+            if str.contains(rel, "/3d_models/") or ext == ".glb" or ext == ".omesh"
+              kind = "3d"
+            elsif str.contains(rel, "/pbr_textures/")
+              kind = "pbr"
+            elsif ext == ".wav" or ext == ".hlav"
+              kind = "audio"
+            end
+            ok_type = type_filter == "" or type_filter == kind
+            ok_q = query == "" or str.contains(str.to_lower(rel), query)
+            if ok_type and ok_q
+              f = Array[json.JsonField].new()
+              f.push(bytes_io.jf("path", json.j_str(rel)))
+              f.push(bytes_io.jf("type", json.j_str(kind)))
+              f.push(bytes_io.jf("ext", json.j_str(ext)))
+              out.push(json.j_obj(f))
+            end
+          end
+        end
+      end
+      i += 1
+    end
+  end
+end
+
+def run_cli(args: Array[String]) -> Result[Bool, String]
+  if args.len == 0 or args[0] == "-h" or args[0] == "--help" or args[0] == "help"
+    print_usage()
+    return Result[Bool, String].ok(true)
+  end
+  if args[0] == "-V" or args[0] == "--version" or args[0] == "version"
+    builder.out_ln("osmium 0.0.14 (Osmium Engine Pure-H CLI, ABI v10)")
+    return Result[Bool, String].ok(true)
+  end
+
+  cmd = args[0]
+  rest = Array[String].new()
+  ai: Usize = 1
+  while ai < args.len
+    rest.push(args[ai])
+    ai += 1
+  end
+
+  if cmd == "verify-release"
+    if rest.len < 1
+      return Result[Bool, String].err("verify-release: missing artifact file or directory path\nusage: osmium verify-release <file-or-dir> [...]")
+    end
+    root_fallback = env.cwd()
+    match bytes_io.find_repo_root()
+    when .ok(r) root_fallback = r
+    else
+    end
+    vi: Usize = 0
+    while vi < rest.len
+      tp = resolve_input_path(root_fallback, rest[vi])
+      _ = release_gate.verify_release_artifact(tp)?
+      vi += 1
+    end
+    return Result[Bool, String].ok(true)
+  end
+
+  repo_root = bytes_io.find_repo_root()?
+
+  if cmd == "doctor"
+    return builder.cmd_doctor(repo_root)
+
+  elsif cmd == "verify-abi"
+    emit_j = false
+    i: Usize = 0
+    while i < rest.len
+      if rest[i] == "--json"
+        emit_j = true
+      else
+        return Result[Bool, String].err("verify-abi: unknown option '#{rest[i]}'\nusage: osmium verify-abi [--json]")
+      end
+      i += 1
+    end
+    return abi_verify.verify_abi_cmd(repo_root, emit_j)
+
+  elsif cmd == "build-script"
+    script_arg = ""
+    out_arg = ""
+    i: Usize = 0
+    while i < rest.len
+      a = rest[i]
+      if (a == "-o" or a == "--out") and i + 1 < rest.len
+        out_arg = rest[i + 1]; i += 2
+      elsif str.starts_with(a, "--out=")
+        out_arg = parse_kv_flag(a, "--out=") ?? ""; i += 1
+      elsif str.starts_with(a, "-")
+        return Result[Bool, String].err("build-script: unknown option '#{a}'\nusage: osmium build-script <script.hln> [-o <out.so|.dll>]")
+      elsif script_arg == ""
+        script_arg = a; i += 1
+      else
+        return Result[Bool, String].err("build-script: unexpected argument '#{a}'\nusage: osmium build-script <script.hln> [-o <out.so|.dll>]")
+      end
+    end
+    if script_arg == ""
+      return Result[Bool, String].err("build-script: missing '.hln' script path\nusage: osmium build-script <script.hln> [-o <out.so|.dll>]")
+    end
+    _ = builder.cmd_build_script(repo_root, resolve_input_path(repo_root, script_arg), out_arg)?
+    return Result[Bool, String].ok(true)
+
+  elsif cmd == "build"
+    req_sh = false
+    skip_ed = false
+    i: Usize = 0
+    while i < rest.len
+      if rest[i] == "--require-shaders" req_sh = true
+      elsif rest[i] == "--skip-editor" skip_ed = true
+      elsif rest[i] == "--skip-dotnet"
+      else
+        return Result[Bool, String].err("build: unknown option '#{rest[i]}'\nusage: osmium build [--require-shaders] [--skip-editor]")
+      end
+      i += 1
+    end
+    return builder.cmd_build(repo_root, req_sh, skip_ed)
+
+  elsif cmd == "test"
+    i: Usize = 0
+    while i < rest.len
+      if rest[i] != "--skip-dotnet"
+        return Result[Bool, String].err("test: unknown option '#{rest[i]}'\nusage: osmium test")
+      end
+      i += 1
+    end
+    return builder.cmd_test(repo_root)
+
+  elsif cmd == "gen-starter-assets"
+    out_dir = path.join(repo_root, "dist/starter_assets")
+    if rest.len > 0 out_dir = resolve_input_path(repo_root, rest[0]) end
+    return starter_gen.generate_starter_assets(out_dir)
+
+  elsif cmd == "editor"
+    return builder.cmd_editor(repo_root, rest)
+
+  elsif cmd == "bake"
+    target = path.join(repo_root, "samples/sandbox_2d")
+    if rest.len > 0 target = resolve_input_path(repo_root, rest[0]) end
+    if fs.is_dir(target)
+      _ = builder.bake_directory(target)?
+      return Result[Bool, String].ok(true)
+    elsif fs.is_file(target)
+      _ = builder.bake_single_scene(target)?
+      return Result[Bool, String].ok(true)
+    else
+      return Result[Bool, String].err("bake: target not found '#{target}'\nhint: pass a sample project directory (e.g. 'samples/sandbox_2d') or scene file ('arena.osmium.json')")
+    end
+
+  elsif cmd == "validate-scene"
+    target_arg = ""
+    strict = false
+    emit_j = false
+    i: Usize = 0
+    while i < rest.len
+      if rest[i] == "--strict"
+        strict = true
+      elsif rest[i] == "--json"
+        emit_j = true
+      elsif str.starts_with(rest[i], "-")
+        return Result[Bool, String].err("validate-scene: unknown option '#{rest[i]}'\nusage: osmium validate-scene <scene.osmium.json|project_dir> [--strict] [--json]")
+      elsif target_arg == ""
+        target_arg = rest[i]
+      else
+        return Result[Bool, String].err("validate-scene: unexpected argument '#{rest[i]}'\nusage: osmium validate-scene <scene.osmium.json|project_dir> [--strict] [--json]")
+      end
+      i += 1
+    end
+    target = path.join(repo_root, "samples/sandbox_2d")
+    if target_arg != "" target = resolve_input_path(repo_root, target_arg) end
+    return validate_scene.validate_scene_cmd(target, strict, emit_j)
+
+  elsif cmd == "gen-assets"
+    target = path.join(repo_root, "samples/sandbox_2d")
+    if rest.len > 0 target = resolve_input_path(repo_root, rest[0]) end
+    assets_dir = target
+    if fs.is_dir(path.join(target, "scenes")) assets_dir = path.join(target, "assets") end
+    _ = atlas.generate_sandbox_assets_2d(assets_dir)?
+    _ = png_wav.generate_pbr_textures3d(assets_dir)?
+    _ = mesh_3d.generate_sample_meshes_3d(assets_dir)?
+    builder.out_ln("Generated sample assets in #{assets_dir}")
+    return Result[Bool, String].ok(true)
+
+  elsif cmd == "save-scene"
+    if rest.len < 2
+      return Result[Bool, String].err("save-scene: expected 2 arguments\nusage: osmium save-scene <scene.osmium.json> <edit.json>")
+    end
+    return builder.save_scene_from_json(resolve_input_path(repo_root, rest[0]), resolve_input_path(repo_root, rest[1]))
+
+  elsif cmd == "prefab-json"
+    if rest.len < 1
+      return Result[Bool, String].err("prefab-json: missing prefab path\nusage: osmium prefab-json <path.prefab.json>")
+    end
+    p = resolve_input_path(repo_root, rest[0])
+    root = bytes_io.json_parse_file(p, "pass a valid .prefab.json file")?
+    out = scene_2d.prefab_to_json(root, p)?
+    process.print(out)
+    return Result[Bool, String].ok(true)
+
+  elsif cmd == "scene-meta"
+    if rest.len < 1
+      return Result[Bool, String].err("scene-meta: missing scene path\nusage: osmium scene-meta <path.osmium.json>")
+    end
+    out = builder.scene_meta_cmd_json(resolve_input_path(repo_root, rest[0]))?
+    process.print(out)
+    return Result[Bool, String].ok(true)
+
+  elsif cmd == "slice-sheet"
+    png_arg = ""; out_arg = ""; cols: I32 = 0; rows: I32 = 0; prefix = ""; padding: I32 = 0; trim = false
+    i: Usize = 0
+    while i < rest.len
+      a = rest[i]
+      if a == "--cols" and i + 1 < rest.len
+        cols = (str.parse_i64(rest[i + 1]) ?? 0).to_i32; i += 2
+      elsif str.starts_with(a, "--cols=")
+        vs = parse_kv_flag(a, "--cols=") ?? "0"; cols = (str.parse_i64(vs) ?? 0).to_i32; i += 1
+      elsif a == "--rows" and i + 1 < rest.len
+        rows = (str.parse_i64(rest[i + 1]) ?? 0).to_i32; i += 2
+      elsif str.starts_with(a, "--rows=")
+        vs = parse_kv_flag(a, "--rows=") ?? "0"; rows = (str.parse_i64(vs) ?? 0).to_i32; i += 1
+      elsif a == "--out" and i + 1 < rest.len
+        out_arg = rest[i + 1]; i += 2
+      elsif str.starts_with(a, "--out=")
+        out_arg = parse_kv_flag(a, "--out=") ?? ""; i += 1
+      elsif a == "--prefix" and i + 1 < rest.len
+        prefix = rest[i + 1]; i += 2
+      elsif str.starts_with(a, "--prefix=")
+        prefix = parse_kv_flag(a, "--prefix=") ?? ""; i += 1
+      elsif a == "--padding" and i + 1 < rest.len
+        padding = (str.parse_i64(rest[i + 1]) ?? 0).to_i32; i += 2
+      elsif a == "--trim-empty"
+        trim = true; i += 1
+      elsif str.starts_with(a, "-")
+        return Result[Bool, String].err("slice-sheet: unknown option '#{a}'")
+      elsif png_arg == ""
+        png_arg = a; i += 1
+      else
+        return Result[Bool, String].err("slice-sheet: unexpected positional argument '#{a}'")
+      end
+    end
+    if png_arg == "" or cols <= 0 or rows <= 0
+      return Result[Bool, String].err("slice-sheet: missing PNG or grid dimensions\nusage: osmium slice-sheet <png> --cols C --rows R [--out out.oatlas] [--prefix name] [--padding N] [--trim-empty]")
+    end
+    res_j = atlas.slice_sheet_to_oatlas(resolve_input_path(repo_root, png_arg), out_arg, cols, rows, prefix, padding, trim)?
+    process.print(bytes_io.json_pretty(res_j))
+    return Result[Bool, String].ok(true)
+
+  elsif cmd == "pack-atlas"
+    if rest.len < 2
+      return Result[Bool, String].err("pack-atlas: missing arguments\nusage: osmium pack-atlas <input_dir> <out.oatlas> [--padding N] [--preview-png out.png]")
+    end
+    in_dir = resolve_input_path(repo_root, rest[0])
+    out_p = rest[1]
+    pad: I32 = 1
+    prev_png = ""
+    i: Usize = 2
+    while i < rest.len
+      if rest[i] == "--padding" and i + 1 < rest.len
+        pad = (str.parse_i64(rest[i + 1]) ?? 1).to_i32; i += 2
+      elsif rest[i] == "--preview-png" and i + 1 < rest.len
+        prev_png = rest[i + 1]; i += 2
+      else
+        return Result[Bool, String].err("pack-atlas: unknown option '#{rest[i]}'")
+      end
+    end
+    res_j = atlas.pack_directory_to_oatlas(in_dir, out_p, pad, prev_png)?
+    process.print(bytes_io.json_pretty(res_j))
+    return Result[Bool, String].ok(true)
+
+  elsif cmd == "import-asset"
+    src_arg = ""; proj_arg = ""; subdir = ""; cols: I32 = 0; rows: I32 = 0; prefix = ""; trim = false
+    i: Usize = 0
+    while i < rest.len
+      a = rest[i]
+      if a == "--subdir" and i + 1 < rest.len
+        subdir = rest[i + 1]; i += 2
+      elsif str.starts_with(a, "--subdir=")
+        subdir = parse_kv_flag(a, "--subdir=") ?? ""; i += 1
+      elsif (a == "--slice-cols" or a == "--cols") and i + 1 < rest.len
+        cols = (str.parse_i64(rest[i + 1]) ?? 0).to_i32; i += 2
+      elsif (a == "--slice-rows" or a == "--rows") and i + 1 < rest.len
+        rows = (str.parse_i64(rest[i + 1]) ?? 0).to_i32; i += 2
+      elsif a == "--prefix" and i + 1 < rest.len
+        prefix = rest[i + 1]; i += 2
+      elsif a == "--trim-empty"
+        trim = true; i += 1
+      elsif str.starts_with(a, "-")
+        return Result[Bool, String].err("import-asset: unknown option '#{a}'")
+      elsif src_arg == ""
+        src_arg = a; i += 1
+      elsif proj_arg == ""
+        proj_arg = a; i += 1
+      else
+        return Result[Bool, String].err("import-asset: unexpected argument '#{a}'")
+      end
+    end
+    if src_arg == ""
+      return Result[Bool, String].err("import-asset: missing source asset path\nusage: osmium import-asset <src> [project_dir] [--subdir S] [--slice-cols C --slice-rows R]")
+    end
+    proj = path.join(repo_root, "samples/sandbox_2d")
+    if proj_arg != "" proj = resolve_input_path(repo_root, proj_arg) end
+    res_j = builder.import_asset_file(resolve_input_path(repo_root, src_arg), proj, subdir, cols, rows, prefix, trim)?
+    process.print(bytes_io.json_pretty(res_j))
+    return Result[Bool, String].ok(true)
+
+  elsif cmd == "import-mesh"
+    if rest.len < 1
+      return Result[Bool, String].err("import-mesh: missing mesh file path\nusage: osmium import-mesh <src.glb|omesh> [project_dir]")
+    end
+    proj = path.join(repo_root, "samples/open_world_sandbox")
+    if rest.len > 1 proj = resolve_input_path(repo_root, rest[1]) end
+    res_j = builder.import_mesh_file(repo_root, resolve_input_path(repo_root, rest[0]), proj)?
+    process.print(bytes_io.json_pretty(res_j))
+    return Result[Bool, String].ok(true)
+
+  elsif cmd == "agent-schema"
+    cmd_agent_schema()
+    return Result[Bool, String].ok(true)
+
+  elsif cmd == "agent-assets"
+    q = ""; tf = ""; lim: Usize = 30
+    i: Usize = 0
+    while i < rest.len
+      if rest[i] == "--type" and i + 1 < rest.len
+        tf = str.to_lower(rest[i + 1]); i += 2
+      elsif rest[i] == "--limit" and i + 1 < rest.len
+        v = str.parse_i64(rest[i + 1]) ?? 30
+        lim = 1
+        if v > 0 lim = v.to_usize end
+        i += 2
+      elsif !str.starts_with(rest[i], "-")
+        q = str.to_lower(rest[i]); i += 1
+      else
+        return Result[Bool, String].err("agent-assets: unknown option '#{rest[i]}'")
+      end
+    end
+    items = Array[JsonValue].new()
+    walk_collect_assets(repo_root, path.join(repo_root, "starter_assets"), q, tf, lim, items)
+    f = Array[json.JsonField].new()
+    f.push(bytes_io.jf("count", json.j_int(items.len.to_i64)))
+    q_j = json.j_null()
+    if q != "" q_j = json.j_str(q) end
+    tf_j = json.j_null()
+    if tf != "" tf_j = json.j_str(tf) end
+    f.push(bytes_io.jf("query", q_j))
+    f.push(bytes_io.jf("type", tf_j))
+    f.push(bytes_io.jf("assets", json.j_arr(items)))
+    process.print(bytes_io.json_pretty(json.j_obj(f)))
+    return Result[Bool, String].ok(true)
+
+  elsif cmd == "render-preview"
+    if rest.len < 2
+      return Result[Bool, String].err("render-preview: expected input and output PNG path\nusage: osmium render-preview <scene.oscene|scene.osmium.json|cmd.json> <out.png> [--out-json snap.json] [--steps N]")
+    end
+    in_p = resolve_input_path(repo_root, rest[0])
+    out_png = rest[1]
+    out_json = ""
+    steps = "2"
+    i: Usize = 2
+    while i < rest.len
+      if rest[i] == "--out-json" and i + 1 < rest.len
+        out_json = rest[i + 1]; i += 2
+      elsif rest[i] == "--steps" and i + 1 < rest.len
+        steps = rest[i + 1]; i += 2
+      else
+        return Result[Bool, String].err("render-preview: unknown option '#{rest[i]}'")
+      end
+    end
+    bdir = builder.native_bin_dir(repo_root)
+    runner = path.join(bdir, "osmium_agent_runner" + builder.exe_suffix())
+    if !fs.is_file(runner)
+      _ = builder.cmd_build(repo_root, false, true)?
+    end
+    _ = builder.copy_shaders(path.join(repo_root, "build"), path.join(bdir, "shaders"))?
+    argv = Array[String].new()
+    low_in = str.to_lower(in_p)
+    if str.ends_with(low_in, ".osmium.json")
+      osc = builder.bake_single_scene(in_p)?
+      argv.push("--scene"); argv.push(osc)
+    elsif str.ends_with(low_in, ".json")
+      argv.push("--cmd"); argv.push(in_p)
+    else
+      argv.push("--scene"); argv.push(in_p)
+    end
+    argv.push("--out-png"); argv.push(out_png)
+    argv.push("--steps"); argv.push(steps)
+    if out_json != "" argv.push("--out-json"); argv.push(out_json) end
+    _ = builder.run_tool(runner, argv)?
+    builder.out_ln("Rendered GPU preview -> #{out_png}")
+    return Result[Bool, String].ok(true)
+
+  elsif cmd == "agent-send"
+    if rest.len < 1
+      return Result[Bool, String].err("agent-send: missing JSON file path or inline JSON string\nusage: osmium agent-send <cmd.json|inline_json>")
+    end
+    payload = rest[0]
+    if fs.is_file(rest[0]) payload = bytes_io.read_text_checked(rest[0])? end
+    bdir = builder.native_bin_dir(repo_root)
+    runner = path.join(bdir, "osmium_agent_runner" + builder.exe_suffix())
+    if !fs.is_file(runner)
+      _ = builder.cmd_build(repo_root, false, true)?
+    end
+    _ = builder.copy_shaders(path.join(repo_root, "build"), path.join(bdir, "shaders"))?
+    inbox = path.join(repo_root, ".osmium_agent")
+    _ = bytes_io.mkdir_p(inbox)?
+    _ = builder.run_tool(runner, ["--exec", payload, "--out-png", path.join(inbox, "viewport.png"), "--out-json", path.join(inbox, "scene.json"), "--steps", "2"])?
+    return Result[Bool, String].ok(true)
+
+  elsif cmd == "package"
+    sample_arg = ""; out_arg = ""; backend = "vulkan"; skip_b = false
+    i: Usize = 0
+    while i < rest.len
+      a = rest[i]
+      if a == "--out" and i + 1 < rest.len
+        out_arg = rest[i + 1]; i += 2
+      elsif str.starts_with(a, "--out=")
+        out_arg = parse_kv_flag(a, "--out=") ?? ""; i += 1
+      elsif a == "--backend" and i + 1 < rest.len
+        backend = str.to_lower(rest[i + 1]); i += 2
+      elsif str.starts_with(a, "--backend=")
+        backend = str.to_lower(parse_kv_flag(a, "--backend=") ?? "vulkan"); i += 1
+      elsif a == "--skip-build"
+        skip_b = true; i += 1
+      elsif str.starts_with(a, "-")
+        return Result[Bool, String].err("package: unknown option '#{a}'")
+      elsif sample_arg == ""
+        sample_arg = a; i += 1
+      else
+        return Result[Bool, String].err("package: unexpected argument '#{a}'")
+      end
+    end
+    sdir = path.join(repo_root, "samples/sandbox_2d")
+    if sample_arg != "" sdir = resolve_input_path(repo_root, sample_arg) end
+    odir = path.join(repo_root, "dist/#{path.basename(sdir)}")
+    if out_arg != "" odir = out_arg end
+    return builder.cmd_package(repo_root, sdir, odir, backend, skip_b)
+
+  elsif cmd == "release-unix"
+    ver = "0.0.14"
+    plat = "linux-x86_64"
+    if env.os_name() == "freebsd" plat = "freebsd-x86_64" end
+    skip_b = false
+    st = ""
+    pos_idx = 0
+    i: Usize = 0
+    while i < rest.len
+      a = rest[i]
+      if a == "--skip-build"
+        skip_b = true; i += 1
+      elsif a == "--starter-assets" and i + 1 < rest.len
+        st = rest[i + 1]; i += 2
+      elsif !str.starts_with(a, "-")
+        if pos_idx == 0 ver = a
+        elsif pos_idx == 1 plat = a
+        end
+        pos_idx += 1
+        i += 1
+      else
+        return Result[Bool, String].err("release-unix: unknown option '#{a}'")
+      end
+    end
+    return builder.cmd_release_unix(repo_root, ver, plat, skip_b, st)
+
+  elsif cmd == "release-win64"
+    ver = "0.0.14"
+    st = ""
+    skip_b = false
+    i: Usize = 0
+    while i < rest.len
+      a = rest[i]
+      if a == "--skip-build"
+        skip_b = true; i += 1
+      elsif a == "--starter-assets" and i + 1 < rest.len
+        st = rest[i + 1]; i += 2
+      elsif !str.starts_with(a, "-")
+        ver = a; i += 1
+      else
+        return Result[Bool, String].err("release-win64: unknown option '#{a}'")
+      end
+    end
+    return builder.cmd_release_win64(repo_root, ver, st, skip_b)
+  end
+
+  Result[Bool, String].err("unknown osmium command '#{cmd}' — #{suggest_command(cmd)}")
+end
+
+def main() -> I32
+  raw_args = process.args()
+  if raw_args.len > 0
+    _ = env.set("OSMIUM_EXE_PATH", raw_args[0])
+  end
+  cli_args = Array[String].new()
+  i: Usize = 1
+  while i < raw_args.len
+    cli_args.push(raw_args[i])
+    i += 1
+  end
+
+  match run_cli(cli_args)
+  when .ok(_)
+    return 0
+  when .err(msg)
+    builder.err_ln("error: #{msg}")
+    return 1
+  end
+end

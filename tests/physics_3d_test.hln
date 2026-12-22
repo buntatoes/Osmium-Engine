@@ -1,0 +1,843 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Comprehensive tests for Osmium's pure-H 3D rigid body physics engine:
+# 1D SAP broadphase, 4-point clipped OBB-OBB manifolds, warm-started 2-axis
+# Coulomb friction, body sleeping & wake propagation, per-mesh Triangle BVH,
+# true 3D Convex Hull GJK+EPA narrowphase, and swept TOI CCD.
+
+import "std/test" as t
+import "math_3d"
+import "terrain_3d"
+import "gameplay_kernels"
+import "physics_3d"
+
+const p3d_t_shape_box: U8         = 0
+const p3d_t_shape_sphere: U8      = 1
+const p3d_t_shape_convex_hull: U8 = 3
+const p3d_t_shape_mesh: U8        = 4
+
+const p3d_t_motion_static: U8  = 0
+const p3d_t_motion_dynamic: U8 = 2
+
+def p3d_make_tx(x: F64, y: F64, z: F64) -> OsmiumTransform3D
+  OsmiumTransform3D {
+    world_position: OsmiumVec3d { x: x, y: y, z: z },
+    rotation: OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 },
+    scale: OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 },
+    pad0: 0.0.to_f32
+  }
+end
+
+def p3d_make_box_rb(hx: F32, hy: F32, hz: F32, motion: U8, mass: F32) -> OsmP3dRigidBody3D
+  OsmP3dRigidBody3D {
+    shape: p3d_t_shape_box,
+    motion_type: motion,
+    is_trigger: 0,
+    use_ccd: 0,
+    lock_rot_x: 0,
+    lock_rot_y: 0,
+    lock_rot_z: 0,
+    surface_type: 0,
+    half_extents: OsmiumVec3 { x: hx, y: hy, z: hz },
+    radius: 0.0.to_f32,
+    height: 0.0.to_f32,
+    mass: mass,
+    friction: 0.75.to_f32,
+    restitution: 0.05.to_f32,
+    linear_damping: 0.05.to_f32,
+    angular_damping: 0.08.to_f32,
+    layer_mask: 0xFFFFFFFF
+  }
+end
+
+def p3d_make_sphere_rb(radius: F32, motion: U8, mass: F32, use_ccd: U8) -> OsmP3dRigidBody3D
+  OsmP3dRigidBody3D {
+    shape: p3d_t_shape_sphere,
+    motion_type: motion,
+    is_trigger: 0,
+    use_ccd: use_ccd,
+    lock_rot_x: 0,
+    lock_rot_y: 0,
+    lock_rot_z: 0,
+    surface_type: 0,
+    half_extents: OsmiumVec3 { x: radius, y: radius, z: radius },
+    radius: radius,
+    height: 0.0.to_f32,
+    mass: mass,
+    friction: 0.5.to_f32,
+    restitution: 0.1.to_f32,
+    linear_damping: 0.02.to_f32,
+    angular_damping: 0.05.to_f32,
+    layer_mask: 0xFFFFFFFF
+  }
+end
+
+def test_box_tower_stacking_stability() -> Void
+  w = osmium_h_phys3d_create()
+  t.assert(w != nil, "phys3d_create succeeds")
+
+  # Static floor with top at y = 0.0
+  floor_tx = p3d_make_tx(0.0, -0.5, 0.0)
+  floor_rb = p3d_make_box_rb(20.0.to_f32, 0.5.to_f32, 20.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  t.assert_eq_i64(osmium_h_phys3d_create_or_update_rigidbody(w, 1, &floor_tx, &floor_rb, nil, 0, nil, 0).to_i64, 1, "floor created")
+
+  # Stack 5 unit boxes vertically (centers at y = 0.5, 1.5, 2.5, 3.5, 4.5)
+  i: U64 = 0
+  while i < 5
+    btx = p3d_make_tx(0.0, 0.5 + i.to_f64, 0.0)
+    brb = p3d_make_box_rb(0.5.to_f32, 0.5.to_f32, 0.5.to_f32, p3d_t_motion_dynamic, 10.0.to_f32)
+    t.assert_eq_i64(osmium_h_phys3d_create_or_update_rigidbody(w, 10 + i, &btx, &brb, nil, 0, nil, 0).to_i64, 1, "stack box created")
+    i += 1
+  end
+
+  # Simulate 4.0 seconds (240 frames @ 60Hz)
+  step: U32 = 0
+  while step < 240
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    step += 1
+  end
+
+  # Verify all 5 boxes remain upright, aligned, and settled on top of one another
+  i = 0
+  while i < 5
+    tx = OsmiumTransform3D.zero()
+    t.assert_eq_i64(osmium_h_phys3d_get_body_transform(w, 10 + i, &tx).to_i64, 1, "get box transform")
+    expected_y = 0.5 + i.to_f64
+    dy = tx.world_position.y - expected_y
+    if dy < 0.0 dy = -dy end
+    dx = tx.world_position.x
+    if dx < 0.0 dx = -dx end
+    dz = tx.world_position.z
+    if dz < 0.0 dz = -dz end
+    t.assert(dy < 0.12, "stacked box stays at expected height")
+    t.assert(dx < 0.10 and dz < 0.10, "stacked box does not topple horizontally")
+    i += 1
+  end
+
+  osmium_h_phys3d_destroy(w)
+end
+
+def test_sleeping_and_wake_propagation() -> Void
+  w = osmium_h_phys3d_create()
+  t.assert(w != nil, "phys3d_create succeeds")
+
+  # Floor + removable support slab + dynamic box resting on top of slab
+  floor_tx = p3d_make_tx(0.0, -0.5, 0.0)
+  floor_rb = p3d_make_box_rb(20.0.to_f32, 0.5.to_f32, 20.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 1, &floor_tx, &floor_rb, nil, 0, nil, 0)
+
+  slab_tx = p3d_make_tx(0.0, 2.0, 0.0)
+  slab_rb = p3d_make_box_rb(2.0.to_f32, 0.25.to_f32, 2.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 2, &slab_tx, &slab_rb, nil, 0, nil, 0)
+
+  box_tx = p3d_make_tx(0.0, 2.75, 0.0)
+  box_rb = p3d_make_box_rb(0.5.to_f32, 0.5.to_f32, 0.5.to_f32, p3d_t_motion_dynamic, 5.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 3, &box_tx, &box_rb, nil, 0, nil, 0)
+
+  # Step 1.5s -> box settles and enters sleep with exact zero linear velocity
+  s: U32 = 0
+  while s < 90
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+
+  v_sleep = OsmiumVec3.zero()
+  osmium_h_phys3d_get_body_linear_velocity(w, 3, &v_sleep)
+  t.assert(v_sleep.x == 0.0.to_f32 and v_sleep.y == 0.0.to_f32 and v_sleep.z == 0.0.to_f32, "settled box enters sleep with zero velocity")
+
+  # Removing the support slab must wake the sleeping box above it so it drops to the floor
+  osmium_h_phys3d_remove_rigidbody(w, 2)
+  s = 0
+  while s < 90
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+
+  after_tx = OsmiumTransform3D.zero()
+  _ = osmium_h_phys3d_get_body_transform(w, 3, &after_tx)
+  t.assert(after_tx.world_position.y < 1.0, "box woke on support removal and fell to floor")
+
+  # Let it sleep again on the floor, then strike it with a fast falling sphere to verify impact wake
+  s = 0
+  while s < 90
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+  osmium_h_phys3d_get_body_linear_velocity(w, 3, &v_sleep)
+  t.assert(v_sleep.x == 0.0.to_f32 and v_sleep.y == 0.0.to_f32 and v_sleep.z == 0.0.to_f32, "box re-sleeps on floor")
+
+  ball_tx = p3d_make_tx(-1.5, 0.55, 0.0)
+  ball_rb = p3d_make_sphere_rb(0.4.to_f32, p3d_t_motion_dynamic, 15.0.to_f32, 0)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 4, &ball_tx, &ball_rb, nil, 0, nil, 0)
+  bvel = OsmiumVec3 { x: 18.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  osmium_h_phys3d_set_body_linear_velocity(w, 4, &bvel)
+
+  s = 0
+  while s < 20
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+
+  struck_tx = OsmiumTransform3D.zero()
+  _ = osmium_h_phys3d_get_body_transform(w, 3, &struck_tx)
+  t.assert(struck_tx.world_position.x > 0.25, "impacting sphere wakes and pushes sleeping box")
+
+  osmium_h_phys3d_destroy(w)
+end
+
+def test_swept_toi_ccd_thin_wall() -> Void
+  w = osmium_h_phys3d_create()
+  t.assert(w != nil, "phys3d_create succeeds")
+  zero_g = OsmiumVec3.zero()
+  osmium_h_phys3d_set_gravity(w, &zero_g)
+
+  # 0.10m-thin static wall centered at z = 0.0
+  wall_tx = p3d_make_tx(0.0, 0.0, 0.0)
+  wall_rb = p3d_make_box_rb(5.0.to_f32, 5.0.to_f32, 0.05.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 1, &wall_tx, &wall_rb, nil, 0, nil, 0)
+
+  # High-speed sphere (120 m/s -> 1.0m per substep, 10x wall thickness!) with CCD enabled
+  proj_tx = p3d_make_tx(0.0, 0.0, -2.0)
+  proj_rb = p3d_make_sphere_rb(0.20.to_f32, p3d_t_motion_dynamic, 1.0.to_f32, 1)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 2, &proj_tx, &proj_rb, nil, 0, nil, 0)
+  pvel = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 120.0.to_f32 }
+  osmium_h_phys3d_set_body_linear_velocity(w, 2, &pvel)
+
+  s: U32 = 0
+  while s < 10
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    cur_tx = OsmiumTransform3D.zero()
+    _ = osmium_h_phys3d_get_body_transform(w, 2, &cur_tx)
+    t.assert(cur_tx.world_position.z < 0.0, "CCD projectile never tunnels through 0.10m thin wall")
+    s += 1
+  end
+
+  osmium_h_phys3d_destroy(w)
+end
+
+def test_convex_hull_gjk_epa() -> Void
+  w = osmium_h_phys3d_create()
+  t.assert(w != nil, "phys3d_create succeeds")
+
+  # Floor
+  floor_tx = p3d_make_tx(0.0, -0.5, 0.0)
+  floor_rb = p3d_make_box_rb(20.0.to_f32, 0.5.to_f32, 20.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 1, &floor_tx, &floor_rb, nil, 0, nil, 0)
+
+  # Build a 6-vertex octahedron convex hull (radius 0.8m)
+  verts = StaticArray[OsmiumVertex3D, 6].zero()
+  verts[0].pos = OsmiumVec3 { x:  0.8.to_f32, y:  0.0.to_f32, z:  0.0.to_f32 }
+  verts[1].pos = OsmiumVec3 { x: -0.8.to_f32, y:  0.0.to_f32, z:  0.0.to_f32 }
+  verts[2].pos = OsmiumVec3 { x:  0.0.to_f32, y:  0.8.to_f32, z:  0.0.to_f32 }
+  verts[3].pos = OsmiumVec3 { x:  0.0.to_f32, y: -0.8.to_f32, z:  0.0.to_f32 }
+  verts[4].pos = OsmiumVec3 { x:  0.0.to_f32, y:  0.0.to_f32, z:  0.8.to_f32 }
+  verts[5].pos = OsmiumVec3 { x:  0.0.to_f32, y:  0.0.to_f32, z: -0.8.to_f32 }
+
+  hull_rb = p3d_make_box_rb(0.8.to_f32, 0.8.to_f32, 0.8.to_f32, p3d_t_motion_dynamic, 8.0.to_f32)
+  hull_rb.shape = p3d_t_shape_convex_hull
+
+  # Spawn two octahedra slightly overlapping horizontally above the floor
+  ha_tx = p3d_make_tx(-0.35, 1.5, 0.0)
+  hb_tx = p3d_make_tx( 0.35, 1.5, 0.0)
+  t.assert_eq_i64(osmium_h_phys3d_create_or_update_rigidbody(w, 10, &ha_tx, &hull_rb, &verts[0], 6, nil, 0).to_i64, 1, "hull A created")
+  t.assert_eq_i64(osmium_h_phys3d_create_or_update_rigidbody(w, 11, &hb_tx, &hull_rb, &verts[0], 6, nil, 0).to_i64, 1, "hull B created")
+
+  s: U32 = 0
+  while s < 90
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+
+  ta = OsmiumTransform3D.zero()
+  tb = OsmiumTransform3D.zero()
+  _ = osmium_h_phys3d_get_body_transform(w, 10, &ta)
+  _ = osmium_h_phys3d_get_body_transform(w, 11, &tb)
+
+  # Both hulls must stay above the floor and separate horizontally via GJK+EPA
+  t.assert(ta.world_position.y > 0.2 and ta.world_position.y < 1.5, "hull A supported by floor via GJK+EPA")
+  t.assert(tb.world_position.y > 0.2 and tb.world_position.y < 1.5, "hull B supported by floor via GJK+EPA")
+  sep_x = tb.world_position.x - ta.world_position.x
+  t.assert(sep_x > 0.85, "overlapping convex hulls separate via GJK+EPA")
+
+  osmium_h_phys3d_destroy(w)
+end
+
+def test_mesh_bvh_collision_and_raycast() -> Void
+  w = osmium_h_phys3d_create()
+  t.assert(w != nil, "phys3d_create succeeds")
+
+  # Build a 6x6 quad static mesh (49 verts, 72 triangles) at y = 0.0 spanning [-6, 6]
+  verts = StaticArray[OsmiumVertex3D, 49].zero()
+  indices = StaticArray[U32, 216].zero()
+  gz: U32 = 0
+  while gz < 7
+    gx: U32 = 0
+    while gx < 7
+      idx = (gz * 7 + gx).to_usize
+      verts[idx].pos = OsmiumVec3 {
+        x: (-6.0.to_f32 + gx.to_f32 * 2.0.to_f32),
+        y: 0.0.to_f32,
+        z: (-6.0.to_f32 + gz.to_f32 * 2.0.to_f32)
+      }
+      gx += 1
+    end
+    gz += 1
+  end
+
+  ii: Usize = 0
+  gz = 0
+  while gz < 6
+    gx: U32 = 0
+    while gx < 6
+      v00 = gz * 7 + gx
+      v10 = v00 + 1
+      v01 = v00 + 7
+      v11 = v01 + 1
+      indices[ii] = v00; indices[ii + 1] = v01; indices[ii + 2] = v10
+      indices[ii + 3] = v10; indices[ii + 4] = v01; indices[ii + 5] = v11
+      ii += 6
+      gx += 1
+    end
+    gz += 1
+  end
+
+  mesh_tx = p3d_make_tx(0.0, 0.0, 0.0)
+  mesh_rb = p3d_make_box_rb(6.0.to_f32, 0.5.to_f32, 6.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  mesh_rb.shape = p3d_t_shape_mesh
+  t.assert_eq_i64(osmium_h_phys3d_create_or_update_rigidbody(w, 1, &mesh_tx, &mesh_rb, &verts[0], 49, &indices[0], 216).to_i64, 1, "72-tri BVH mesh created")
+
+  # Raycast straight down from (1.25, 5.0, -2.5) -> must hit mesh at distance 5.0
+  ro = OsmiumVec3d { x: 1.25, y: 5.0, z: -2.5 }
+  rd = OsmiumVec3 { x: 0.0.to_f32, y: -1.0.to_f32, z: 0.0.to_f32 }
+  hit = OsmP3dRaycastHit3D.zero()
+  got_hit = osmium_h_phys3d_raycast(w, &ro, &rd, 20.0.to_f32, 0xFFFFFFFF, &hit)
+  t.assert_eq_i64(got_hit.to_i64, 1, "BVH mesh raycast hit")
+  t.assert_eq_i64(hit.entity.to_i64, 1, "BVH raycast hit entity 1")
+  dist_err = hit.distance - 5.0.to_f32
+  if dist_err < 0.0.to_f32 dist_err = -dist_err end
+  t.assert(dist_err < 0.02.to_f32, "BVH raycast distance accurate")
+  t.assert(hit.normal.y > 0.95.to_f32, "BVH raycast normal points up")
+
+  # Drop a sphere onto the BVH mesh and ensure it rests cleanly at y ~= radius (0.45)
+  sp_tx = p3d_make_tx(-1.5, 2.5, 1.5)
+  sp_rb = p3d_make_sphere_rb(0.45.to_f32, p3d_t_motion_dynamic, 3.0.to_f32, 0)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 2, &sp_tx, &sp_rb, nil, 0, nil, 0)
+
+  s: U32 = 0
+  while s < 120
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+
+  out_sp = OsmiumTransform3D.zero()
+  _ = osmium_h_phys3d_get_body_transform(w, 2, &out_sp)
+  t.assert(out_sp.world_position.y > 0.35 and out_sp.world_position.y < 0.60, "sphere rests cleanly on BVH mesh")
+
+  osmium_h_phys3d_destroy(w)
+end
+
+def test_sap_broadphase_200_bodies() -> Void
+  w = osmium_h_phys3d_create()
+  t.assert(w != nil, "phys3d_create succeeds")
+
+  floor_tx = p3d_make_tx(0.0, -0.5, 0.0)
+  floor_rb = p3d_make_box_rb(80.0.to_f32, 0.5.to_f32, 80.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 1, &floor_tx, &floor_rb, nil, 0, nil, 0)
+
+  # Spawn 200 dynamic boxes across a 20x10 grid to exercise 1D SAP sorting & sweeping
+  bi: U64 = 0
+  while bi < 200
+    gx = (bi % 20).to_f64 * 2.0 - 19.0
+    gz = (bi / 20).to_f64 * 2.0 - 9.0
+    btx = p3d_make_tx(gx, 1.0 + (bi % 3).to_f64 * 0.5, gz)
+    brb = p3d_make_box_rb(0.4.to_f32, 0.4.to_f32, 0.4.to_f32, p3d_t_motion_dynamic, 2.0.to_f32)
+    _ = osmium_h_phys3d_create_or_update_rigidbody(w, 100 + bi, &btx, &brb, nil, 0, nil, 0)
+    bi += 1
+  end
+
+  t.assert_eq_i64(osmium_h_phys3d_body_count(w).to_i64, 201, "201 bodies registered in SAP world")
+
+  s: U32 = 0
+  while s < 45
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+
+  bi = 0
+  while bi < 200
+    tx = OsmiumTransform3D.zero()
+    _ = osmium_h_phys3d_get_body_transform(w, 100 + bi, &tx)
+    t.assert(tx.world_position.y > 0.25 and tx.world_position.y < 3.0, "SAP dynamic body supported above ground")
+    bi += 1
+  end
+
+  osmium_h_phys3d_destroy(w)
+end
+
+def test_character_jump_under_overhead_deck() -> Void
+  w = osmium_h_phys3d_create()
+  t.assert(w != nil, "phys3d_create succeeds")
+
+  # Floor top at y = 0.0, overhead deck bottom at y = 3.0 (center 3.15, half_y 0.15)
+  floor_tx = p3d_make_tx(0.0, -0.5, 0.0)
+  floor_rb = p3d_make_box_rb(20.0.to_f32, 0.5.to_f32, 20.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 1, &floor_tx, &floor_rb, nil, 0, nil, 0)
+
+  deck_tx = p3d_make_tx(0.0, 3.15, 0.0)
+  deck_rb = p3d_make_box_rb(2.0.to_f32, 0.15.to_f32, 2.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 2, &deck_tx, &deck_rb, nil, 0, nil, 0)
+
+  # Jump near deck edge (x = 2.10, within capsule radius 0.24 of edge x = 2.0)
+  ctx = p3d_make_tx(2.10, 0.90, 0.0)
+  ch = OsmP3dCharacter3D {
+    radius: 0.24.to_f32,
+    height: 1.80.to_f32,
+    max_slope_deg: 48.0.to_f32,
+    step_up: 0.35.to_f32,
+    gravity_scale: 1.0.to_f32,
+    ground_normal: OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 },
+    velocity: OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 },
+    is_grounded: 1,
+    is_crouching: 0,
+    reserved: [0, 0]
+  }
+  t.assert_eq_i64(osmium_h_phys3d_create_or_update_character(w, 100, &ctx, &ch).to_i64, 1, "character created")
+
+  vel = OsmiumVec3 { x: 0.0.to_f32, y: 7.4.to_f32, z: 0.0.to_f32 }
+  max_y: F64 = 0.0
+  max_dx: F64 = 0.0
+  step: U32 = 0
+  while step < 90
+    if step == 1
+      vel.y = 0.0.to_f32
+    end
+    osmium_h_phys3d_update_character(w, 100, 1.0.to_f32 / 60.0.to_f32, &vel, &ctx, &ch)
+    if ctx.world_position.y > max_y max_y = ctx.world_position.y end
+    dx = ctx.world_position.x - 2.10
+    if dx < 0.0 dx = -dx end
+    if dx > max_dx max_dx = dx end
+    step += 1
+  end
+
+  t.assert(max_y <= 2.101, "head stops cleanly under overhead deck (y <= 2.10)")
+  t.assert(max_dx < 0.01, "jumping near deck edge causes zero sideways launch")
+  t.assert(ctx.world_position.y >= 0.89 and ctx.world_position.y <= 0.92, "character lands cleanly back on floor")
+
+  # Inside-box ground probe guard: start falling with probe_origin inside deck (y = 3.00 -> probe at 3.175 inside [3.0, 3.3])
+  ctx2 = p3d_make_tx(0.0, 3.00, 0.0)
+  ch2 = ch
+  ch2.is_grounded = 0
+  ch2.velocity = OsmiumVec3 { x: 0.0.to_f32, y: -1.0.to_f32, z: 0.0.to_f32 }
+  _ = osmium_h_phys3d_create_or_update_character(w, 101, &ctx2, &ch2)
+  fall_vel = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  osmium_h_phys3d_update_character(w, 101, 1.0.to_f32 / 60.0.to_f32, &fall_vel, &ctx2, &ch2)
+  t.assert(ctx2.world_position.y < 3.01, "inside-box ground probe never teleports character upward")
+
+  # Head-level surface snap guard: overlapping an upright obstacle top (y = 5.40) at y = 5.267 must not snap +1.03m up
+  npc_tx = p3d_make_tx(10.0, 4.50, 0.0)
+  npc_rb = p3d_make_box_rb(0.19.to_f32, 0.90.to_f32, 0.19.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 3, &npc_tx, &npc_rb, nil, 0, nil, 0)
+  ctx3 = p3d_make_tx(10.0, 5.267, 0.0)
+  ch3 = ch
+  ch3.is_grounded = 0
+  ch3.velocity = OsmiumVec3 { x: 0.0.to_f32, y: -0.05.to_f32, z: 0.0.to_f32 }
+  _ = osmium_h_phys3d_create_or_update_character(w, 102, &ctx3, &ch3)
+  osmium_h_phys3d_update_character(w, 102, 1.0.to_f32 / 60.0.to_f32, &fall_vel, &ctx3, &ch3)
+  t.assert(ctx3.world_position.y < 5.35, "ground probe never snaps +1m upward onto overlapping body top")
+
+  # Lateral walk into bottom 8 cm of deck with new_vy <= 0 must still push horizontally
+  ctx4 = p3d_make_tx(2.10, 2.15, 0.0) # head_y = 3.05 inside [3.0, 3.3], prev_head_y <= 3.08
+  ch4 = ch
+  ch4.is_grounded = 1
+  ch4.velocity = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  _ = osmium_h_phys3d_create_or_update_character(w, 103, &ctx4, &ch4)
+  walk_in = OsmiumVec3 { x: -2.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  osmium_h_phys3d_update_character(w, 103, 1.0.to_f32 / 60.0.to_f32, &walk_in, &ctx4, &ch4)
+  t.assert(ctx4.world_position.x >= 2.23, "lateral walk into lower 8cm of deck pushes character out horizontally")
+
+  # Low-ceiling clamp: jumping under a deck bottom at y = 1.50 must never push character underground
+  low_tx = p3d_make_tx(-10.0, 1.65, 0.0)
+  low_rb = p3d_make_box_rb(2.0.to_f32, 0.15.to_f32, 2.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 4, &low_tx, &low_rb, nil, 0, nil, 0)
+  ctx5 = p3d_make_tx(-10.0, 0.90, 0.0)
+  ch5 = ch
+  ch5.is_grounded = 1
+  ch5.velocity = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  _ = osmium_h_phys3d_create_or_update_character(w, 104, &ctx5, &ch5)
+  jump_v = OsmiumVec3 { x: 0.0.to_f32, y: 6.0.to_f32, z: 0.0.to_f32 }
+  osmium_h_phys3d_update_character(w, 104, 1.0.to_f32 / 60.0.to_f32, &jump_v, &ctx5, &ch5)
+  t.assert(ctx5.world_position.y >= 0.899, "low-ceiling clamp never pushes character below starting floor Y")
+
+  # Non-finite (+/-Inf) velocity and position guards
+  pos_inf = (1.0.to_f32 / 0.0.to_f32)
+  neg_inf = (-1.0.to_f32 / 0.0.to_f32)
+  pos_inf64 = (1.0 / 0.0)
+  ctx6 = p3d_make_tx(pos_inf64, 0.90, 0.0)
+  ch6 = ch
+  ch6.velocity = OsmiumVec3 { x: pos_inf, y: neg_inf, z: pos_inf }
+  _ = osmium_h_phys3d_create_or_update_character(w, 105, &ctx6, &ch6)
+  inf_vel = OsmiumVec3 { x: pos_inf, y: pos_inf, z: neg_inf }
+  osmium_h_phys3d_update_character(w, 105, 1.0.to_f32 / 60.0.to_f32, &inf_vel, &ctx6, &ch6)
+  t.assert(ctx6.world_position.x == 0.0 and ctx6.world_position.y == 0.0 and ctx6.world_position.z == 0.0, "non-finite position resets cleanly to finite origin")
+  t.assert(ch6.velocity.x == 0.0.to_f32 and ch6.velocity.y == 0.0.to_f32 and ch6.velocity.z == 0.0.to_f32, "non-finite velocity resets cleanly to zero")
+
+  ctx7 = p3d_make_tx(0.0, 0.90, 0.0)
+  ch7 = ch
+  _ = osmium_h_phys3d_create_or_update_character(w, 106, &ctx7, &ch7)
+  osmium_h_phys3d_update_character(w, 106, 1.0.to_f32 / 60.0.to_f32, &inf_vel, &ctx7, &ch7)
+  t.assert(ctx7.world_position.x == 0.0 and ctx7.world_position.z == 0.0 and ch7.velocity.y == 0.0.to_f32, "non-finite desired_vel sanitized cleanly")
+
+  osmium_h_phys3d_destroy(w)
+end
+
+def p3d_make_capsule_rb(radius: F32, height: F32, motion: U8, mass: F32) -> OsmP3dRigidBody3D
+  OsmP3dRigidBody3D {
+    shape: 2,
+    motion_type: motion,
+    is_trigger: 0,
+    use_ccd: 0,
+    lock_rot_x: 0,
+    lock_rot_y: 0,
+    lock_rot_z: 0,
+    surface_type: 0,
+    half_extents: OsmiumVec3 { x: radius, y: height * 0.5.to_f32, z: radius },
+    radius: radius,
+    height: height,
+    mass: mass,
+    friction: 0.75.to_f32,
+    restitution: 0.05.to_f32,
+    linear_damping: 0.04.to_f32,
+    angular_damping: 0.05.to_f32,
+    layer_mask: 0xFFFFFFFF
+  }
+end
+
+def test_three_box_stack_resting_and_sleep() -> Void
+  w = osmium_h_phys3d_create()
+  t.assert(w != nil, "phys3d_create succeeds")
+
+  floor_tx = p3d_make_tx(0.0, -0.5, 0.0)
+  floor_rb = p3d_make_box_rb(20.0.to_f32, 0.5.to_f32, 20.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 1, &floor_tx, &floor_rb, nil, 0, nil, 0)
+
+  i: U64 = 0
+  while i < 3
+    btx = p3d_make_tx(0.0, 0.5 + i.to_f64, 0.0)
+    brb = p3d_make_box_rb(0.5.to_f32, 0.5.to_f32, 0.5.to_f32, p3d_t_motion_dynamic, 10.0.to_f32)
+    _ = osmium_h_phys3d_create_or_update_rigidbody(w, 10 + i, &btx, &brb, nil, 0, nil, 0)
+    i += 1
+  end
+
+  # Settle for 1.5s (90 frames @ 60Hz)
+  s: U32 = 0
+  while s < 90
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+
+  saved_y = StaticArray[F64, 3].zero()
+  i = 0
+  while i < 3
+    tx = OsmiumTransform3D.zero()
+    lv = OsmiumVec3.zero()
+    av = OsmiumVec3.zero()
+    _ = osmium_h_phys3d_get_body_transform(w, 10 + i, &tx)
+    osmium_h_phys3d_get_body_linear_velocity(w, 10 + i, &lv)
+    osmium_h_phys3d_get_body_angular_velocity(w, 10 + i, &av)
+    expected_y = 0.5 + i.to_f64
+    dy = tx.world_position.y - expected_y
+    if dy < 0.0 dy = -dy end
+    t.assert(dy < 0.02, "3-box stack stays tightly aligned vertically")
+    t.assert(lv.x == 0.0.to_f32 and lv.y == 0.0.to_f32 and lv.z == 0.0.to_f32, "3-box stack enters sleep with zero linear velocity")
+    t.assert(av.x == 0.0.to_f32 and av.y == 0.0.to_f32 and av.z == 0.0.to_f32, "3-box stack enters sleep with zero angular velocity")
+    saved_y[i.to_usize] = tx.world_position.y
+    i += 1
+  end
+
+  # Verify zero jitter over the following second
+  s = 0
+  while s < 60
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+  i = 0
+  while i < 3
+    tx = OsmiumTransform3D.zero()
+    _ = osmium_h_phys3d_get_body_transform(w, 10 + i, &tx)
+    drift = tx.world_position.y - saved_y[i.to_usize]
+    if drift < 0.0 drift = -drift end
+    t.assert(drift < 0.00001, "sleeping 3-box stack exhibits zero drift")
+    i += 1
+  end
+
+  osmium_h_phys3d_destroy(w)
+end
+
+def test_bridged_box_across_two_supports() -> Void
+  w = osmium_h_phys3d_create()
+  t.assert(w != nil, "phys3d_create succeeds")
+
+  floor_tx = p3d_make_tx(0.0, -0.5, 0.0)
+  floor_rb = p3d_make_box_rb(20.0.to_f32, 0.5.to_f32, 20.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 1, &floor_tx, &floor_rb, nil, 0, nil, 0)
+
+  left_tx = p3d_make_tx(-0.9, 0.5, 0.0)
+  right_tx = p3d_make_tx(0.9, 0.5, 0.0)
+  plank_tx = p3d_make_tx(0.0, 1.25, 0.0)
+  sup_rb = p3d_make_box_rb(0.5.to_f32, 0.5.to_f32, 0.5.to_f32, p3d_t_motion_dynamic, 10.0.to_f32)
+  plank_rb = p3d_make_box_rb(1.3.to_f32, 0.25.to_f32, 0.45.to_f32, p3d_t_motion_dynamic, 8.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 10, &left_tx, &sup_rb, nil, 0, nil, 0)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 11, &right_tx, &sup_rb, nil, 0, nil, 0)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 12, &plank_tx, &plank_rb, nil, 0, nil, 0)
+
+  prev_y: F64 = 1.25
+  max_step_dy: F64 = 0.0
+  max_dx: F64 = 0.0
+  s: U32 = 0
+  while s < 180
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    tx = OsmiumTransform3D.zero()
+    _ = osmium_h_phys3d_get_body_transform(w, 12, &tx)
+    if s >= 60
+      dy = tx.world_position.y - prev_y
+      if dy < 0.0 dy = -dy end
+      if dy > max_step_dy max_step_dy = dy end
+    end
+    prev_y = tx.world_position.y
+    dx = tx.world_position.x
+    if dx < 0.0 dx = -dx end
+    if dx > max_dx max_dx = dx end
+    s += 1
+  end
+
+  lv = OsmiumVec3.zero()
+  av = OsmiumVec3.zero()
+  osmium_h_phys3d_get_body_linear_velocity(w, 12, &lv)
+  osmium_h_phys3d_get_body_angular_velocity(w, 12, &av)
+  t.assert(max_dx < 0.005, "bridged plank has zero horizontal pop or jitter")
+  t.assert(max_step_dy < 0.0005, "bridged plank has negligible vertical jitter")
+  t.assert(prev_y > 1.23 and prev_y < 1.27, "bridged plank stays supported across both boxes")
+  t.assert(lv.x == 0.0.to_f32 and lv.y == 0.0.to_f32 and lv.z == 0.0.to_f32, "bridged plank sleeps with zero linear velocity")
+  t.assert(av.x == 0.0.to_f32 and av.y == 0.0.to_f32 and av.z == 0.0.to_f32, "bridged plank sleeps with zero angular velocity")
+
+  osmium_h_phys3d_destroy(w)
+end
+
+def test_barrel_rolling_and_damping_to_rest() -> Void
+  w = osmium_h_phys3d_create()
+  t.assert(w != nil, "phys3d_create succeeds")
+
+  floor_tx = p3d_make_tx(0.0, -0.5, 0.0)
+  floor_rb = p3d_make_box_rb(30.0.to_f32, 0.5.to_f32, 30.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 1, &floor_tx, &floor_rb, nil, 0, nil, 0)
+
+  # 10-sided convex-hull barrel lying on its side
+  hv = StaticArray[OsmiumVertex3D, 20].zero()
+  k: U32 = 0
+  while k < 10
+    ang = (k.to_f32 * 6.2831853.to_f32) / 10.0.to_f32
+    ca = osm_cosf(ang) * 0.4.to_f32
+    sa = osm_sinf(ang) * 0.4.to_f32
+    hv[k.to_usize].pos = OsmiumVec3 { x: ca, y: -0.5.to_f32, z: sa }
+    hv[(k + 10).to_usize].pos = OsmiumVec3 { x: ca, y: 0.5.to_f32, z: sa }
+    k += 1
+  end
+  br_tx = p3d_make_tx(0.0, 0.42, -3.0)
+  br_tx.rotation = OsmiumQuat { x: 0.70710678.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 0.70710678.to_f32 }
+  br_rb = p3d_make_box_rb(0.4.to_f32, 0.5.to_f32, 0.4.to_f32, p3d_t_motion_dynamic, 15.0.to_f32)
+  br_rb.shape = p3d_t_shape_convex_hull
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 2, &br_tx, &br_rb, &hv[0], 20, nil, 0)
+  bv = OsmiumVec3 { x: 3.5.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  osmium_h_phys3d_set_body_linear_velocity(w, 2, &bv)
+
+  # Horizontal capsule barrel
+  cp_tx = p3d_make_tx(0.0, 0.35, 3.0)
+  cp_tx.rotation = OsmiumQuat { x: 0.70710678.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 0.70710678.to_f32 }
+  cp_rb = p3d_make_capsule_rb(0.35.to_f32, 1.5.to_f32, p3d_t_motion_dynamic, 12.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 3, &cp_tx, &cp_rb, nil, 0, nil, 0)
+  cv = OsmiumVec3 { x: 4.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  osmium_h_phys3d_set_body_linear_velocity(w, 3, &cv)
+
+  # Rolling sphere
+  sp_tx = p3d_make_tx(0.0, 0.4, 0.0)
+  sp_rb = p3d_make_sphere_rb(0.4.to_f32, p3d_t_motion_dynamic, 12.0.to_f32, 0)
+  sp_rb.friction = 0.7.to_f32
+  sp_rb.linear_damping = 0.04.to_f32
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 4, &sp_tx, &sp_rb, nil, 0, nil, 0)
+  osmium_h_phys3d_set_body_linear_velocity(w, 4, &cv)
+
+  s: U32 = 0
+  while s < 300
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+
+  out_br = OsmiumTransform3D.zero(); lv_br = OsmiumVec3.zero(); av_br = OsmiumVec3.zero()
+  _ = osmium_h_phys3d_get_body_transform(w, 2, &out_br)
+  osmium_h_phys3d_get_body_linear_velocity(w, 2, &lv_br)
+  osmium_h_phys3d_get_body_angular_velocity(w, 2, &av_br)
+  t.assert(out_br.world_position.x > 1.0 and out_br.world_position.y > 0.30, "convex hull barrel rolls forward on floor without sinking")
+  t.assert(lv_br.x == 0.0.to_f32 and av_br.z == 0.0.to_f32, "convex hull barrel damps smoothly to full rest")
+
+  out_cp = OsmiumTransform3D.zero(); lv_cp = OsmiumVec3.zero(); av_cp = OsmiumVec3.zero()
+  _ = osmium_h_phys3d_get_body_transform(w, 3, &out_cp)
+  osmium_h_phys3d_get_body_linear_velocity(w, 3, &lv_cp)
+  osmium_h_phys3d_get_body_angular_velocity(w, 3, &av_cp)
+  t.assert(out_cp.world_position.x > 1.5 and out_cp.world_position.y > 0.30, "capsule barrel rolls forward cleanly")
+  t.assert(lv_cp.x == 0.0.to_f32 and av_cp.z == 0.0.to_f32, "capsule barrel damps smoothly to full rest")
+
+  out_sp = OsmiumTransform3D.zero(); lv_sp = OsmiumVec3.zero(); av_sp = OsmiumVec3.zero()
+  _ = osmium_h_phys3d_get_body_transform(w, 4, &out_sp)
+  osmium_h_phys3d_get_body_linear_velocity(w, 4, &lv_sp)
+  osmium_h_phys3d_get_body_angular_velocity(w, 4, &av_sp)
+  t.assert(out_sp.world_position.x > 2.0 and out_sp.world_position.y > 0.35, "sphere rolls forward cleanly")
+  t.assert(lv_sp.x == 0.0.to_f32 and av_sp.z == 0.0.to_f32, "sphere damps smoothly to full rest")
+
+  osmium_h_phys3d_destroy(w)
+end
+
+def test_high_speed_box_ccd_thin_wall() -> Void
+  w = osmium_h_phys3d_create()
+  t.assert(w != nil, "phys3d_create succeeds")
+  zero_g = OsmiumVec3.zero()
+  osmium_h_phys3d_set_gravity(w, &zero_g)
+
+  # 0.06m-thin static wall centered at z = 0.0
+  wall_tx = p3d_make_tx(0.0, 0.0, 0.0)
+  wall_rb = p3d_make_box_rb(5.0.to_f32, 5.0.to_f32, 0.03.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 1, &wall_tx, &wall_rb, nil, 0, nil, 0)
+
+  # Flat box rotated 90 deg around Y so the 0.5m extent leads toward wall while min_ext is 0.1m
+  b_tx = p3d_make_tx(0.0, 0.0, -2.0)
+  b_tx.rotation = OsmiumQuat { x: 0.0.to_f32, y: 0.70710678.to_f32, z: 0.0.to_f32, w: 0.70710678.to_f32 }
+  b_rb = p3d_make_box_rb(0.5.to_f32, 0.5.to_f32, 0.1.to_f32, p3d_t_motion_dynamic, 2.0.to_f32)
+  b_rb.use_ccd = 1
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w, 2, &b_tx, &b_rb, nil, 0, nil, 0)
+  pv = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 120.0.to_f32 }
+  osmium_h_phys3d_set_body_linear_velocity(w, 2, &pv)
+
+  s: U32 = 0
+  while s < 10
+    osmium_h_phys3d_step(w, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    cur = OsmiumTransform3D.zero()
+    _ = osmium_h_phys3d_get_body_transform(w, 2, &cur)
+    t.assert(cur.world_position.z <= -0.50, "fast rotated CCD box stops flush outside 0.06m thin wall")
+    s += 1
+  end
+
+  # Deep overlap split-impulse check: overlapping boxes must not explode sideways
+  w2 = osmium_h_phys3d_create()
+  floor_tx = p3d_make_tx(0.0, -0.5, 0.0)
+  floor_rb = p3d_make_box_rb(20.0.to_f32, 0.5.to_f32, 20.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w2, 1, &floor_tx, &floor_rb, nil, 0, nil, 0)
+  oa = p3d_make_tx(-0.425, 0.5, 0.0)
+  ob = p3d_make_tx(0.425, 0.5, 0.0)
+  orb = p3d_make_box_rb(0.5.to_f32, 0.5.to_f32, 0.5.to_f32, p3d_t_motion_dynamic, 10.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w2, 10, &oa, &orb, nil, 0, nil, 0)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w2, 11, &ob, &orb, nil, 0, nil, 0)
+  max_sep_vx: F32 = 0.0.to_f32
+  s = 0
+  while s < 30
+    osmium_h_phys3d_step(w2, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    va = OsmiumVec3.zero()
+    osmium_h_phys3d_get_body_linear_velocity(w2, 10, &va)
+    if -va.x > max_sep_vx max_sep_vx = -va.x end
+    s += 1
+  end
+  ta = OsmiumTransform3D.zero(); tb = OsmiumTransform3D.zero()
+  _ = osmium_h_phys3d_get_body_transform(w2, 10, &ta)
+  _ = osmium_h_phys3d_get_body_transform(w2, 11, &tb)
+  t.assert(max_sep_vx < 0.1.to_f32, "deep overlap separation injects zero sideways velocity burst")
+  t.assert((tb.world_position.x - ta.world_position.x) > 0.98, "overlapping boxes separate cleanly via split impulse")
+
+  osmium_h_phys3d_destroy(w2)
+  osmium_h_phys3d_destroy(w)
+end
+
+def test_wake_sleeping_stack_on_impulse_and_removal() -> Void
+  floor_tx = p3d_make_tx(0.0, -0.5, 0.0)
+  floor_rb = p3d_make_box_rb(30.0.to_f32, 0.5.to_f32, 30.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+
+  # A. Remove bottom dynamic box of a sleeping 3-box stack -> both upper boxes must wake & fall
+  w1 = osmium_h_phys3d_create()
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w1, 1, &floor_tx, &floor_rb, nil, 0, nil, 0)
+  i: U64 = 0
+  while i < 3
+    tx = p3d_make_tx(0.0, 0.5 + i.to_f64, 0.0)
+    rb = p3d_make_box_rb(0.5.to_f32, 0.5.to_f32, 0.5.to_f32, p3d_t_motion_dynamic, 10.0.to_f32)
+    _ = osmium_h_phys3d_create_or_update_rigidbody(w1, 10 + i, &tx, &rb, nil, 0, nil, 0)
+    i += 1
+  end
+  s: U32 = 0
+  while s < 150
+    osmium_h_phys3d_step(w1, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+  v12 = OsmiumVec3.zero()
+  osmium_h_phys3d_get_body_linear_velocity(w1, 12, &v12)
+  t.assert(v12.y == 0.0.to_f32, "top box asleep before bottom removal")
+
+  osmium_h_phys3d_remove_rigidbody(w1, 10)
+  s = 0
+  while s < 90
+    osmium_h_phys3d_step(w1, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+  t11 = OsmiumTransform3D.zero(); t12 = OsmiumTransform3D.zero()
+  _ = osmium_h_phys3d_get_body_transform(w1, 11, &t11)
+  _ = osmium_h_phys3d_get_body_transform(w1, 12, &t12)
+  t.assert(t11.world_position.y > 0.45 and t11.world_position.y < 0.55, "middle box wakes and lands on floor")
+  t.assert(t12.world_position.y > 1.45 and t12.world_position.y < 1.55, "top box wakes transitively and lands on middle box")
+  osmium_h_phys3d_destroy(w1)
+
+  # B. Knock bottom box out with horizontal impulse -> entire stack wakes & drops cleanly
+  w2 = osmium_h_phys3d_create()
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w2, 1, &floor_tx, &floor_rb, nil, 0, nil, 0)
+  i = 0
+  while i < 3
+    tx = p3d_make_tx(0.0, 0.5 + i.to_f64, 0.0)
+    rb = p3d_make_box_rb(0.5.to_f32, 0.5.to_f32, 0.5.to_f32, p3d_t_motion_dynamic, 10.0.to_f32)
+    _ = osmium_h_phys3d_create_or_update_rigidbody(w2, 10 + i, &tx, &rb, nil, 0, nil, 0)
+    i += 1
+  end
+  s = 0
+  while s < 150
+    osmium_h_phys3d_step(w2, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+  imp = OsmiumVec3 { x: 150.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  osmium_h_phys3d_add_impulse(w2, 10, &imp)
+  s = 0
+  while s < 120
+    osmium_h_phys3d_step(w2, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+  k10 = OsmiumTransform3D.zero(); k11 = OsmiumTransform3D.zero(); k12 = OsmiumTransform3D.zero()
+  _ = osmium_h_phys3d_get_body_transform(w2, 10, &k10)
+  _ = osmium_h_phys3d_get_body_transform(w2, 11, &k11)
+  _ = osmium_h_phys3d_get_body_transform(w2, 12, &k12)
+  t.assert(k10.world_position.x > 5.0, "impulse knocks bottom box horizontally away")
+  t.assert(k11.world_position.y > 0.45 and k11.world_position.y < 0.55, "middle box wakes on base impulse and drops to floor")
+  t.assert(k12.world_position.y > 1.45 and k12.world_position.y < 1.55, "top box wakes transitively on base impulse and lands on middle box")
+  osmium_h_phys3d_destroy(w2)
+
+  # C. Capsule penetrating side of tall box pushes horizontally along X instead of teleporting up Y
+  w3 = osmium_h_phys3d_create()
+  zero_g = OsmiumVec3.zero()
+  osmium_h_phys3d_set_gravity(w3, &zero_g)
+  wall_tx = p3d_make_tx(0.0, 2.0, 0.0)
+  wall_rb = p3d_make_box_rb(0.5.to_f32, 2.0.to_f32, 2.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w3, 1, &wall_tx, &wall_rb, nil, 0, nil, 0)
+  cap_tx = p3d_make_tx(0.45, 2.0, 0.0)
+  cap_rb = p3d_make_capsule_rb(0.3.to_f32, 1.4.to_f32, p3d_t_motion_dynamic, 5.0.to_f32)
+  _ = osmium_h_phys3d_create_or_update_rigidbody(w3, 2, &cap_tx, &cap_rb, nil, 0, nil, 0)
+  s = 0
+  while s < 20
+    osmium_h_phys3d_step(w3, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+  out_cap = OsmiumTransform3D.zero()
+  _ = osmium_h_phys3d_get_body_transform(w3, 2, &out_cap)
+  t.assert(out_cap.world_position.x > 0.70 and out_cap.world_position.y < 2.2, "capsule inside tall box side pushes out horizontally")
+  osmium_h_phys3d_destroy(w3)
+end

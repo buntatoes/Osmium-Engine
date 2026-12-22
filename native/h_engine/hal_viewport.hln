@@ -1,0 +1,2761 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Cross-platform viewport, input, and gamepad HAL in @[nogc] H
+# (replaces native/c_hal/win32_viewport.c).
+
+import "math_3d"
+
+extern "C" def osm_vp_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_vp_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_vp_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_vp_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8] = "memset"
+
+const osm_gamepad_dpad_up: U32        = 0x0001
+const osm_gamepad_dpad_down: U32      = 0x0002
+const osm_gamepad_dpad_left: U32      = 0x0004
+const osm_gamepad_dpad_right: U32     = 0x0008
+const osm_gamepad_start: U32          = 0x0010
+const osm_gamepad_back: U32           = 0x0020
+const osm_gamepad_left_thumb: U32     = 0x0040
+const osm_gamepad_right_thumb: U32    = 0x0080
+const osm_gamepad_left_shoulder: U32  = 0x0100
+const osm_gamepad_right_shoulder: U32 = 0x0200
+const osm_gamepad_a: U32              = 0x1000
+const osm_gamepad_b: U32              = 0x2000
+const osm_gamepad_x: U32              = 0x4000
+const osm_gamepad_y: U32              = 0x8000
+
+const osm_gamepad_kind_none: U8            = 0
+const osm_gamepad_kind_xbox: U8            = 1
+const osm_gamepad_kind_ps5_dualsense: U8   = 2
+const osm_gamepad_kind_ps4_dualshock4: U8  = 3
+const osm_gamepad_kind_generic_hid: U8     = 4
+
+const osm_max_hid_pads: Usize = 4
+
+# Matches OsmiumViewportDesc (32 bytes on 64-bit)
+@[repr(C)]
+struct OsmiumViewportDesc
+  parent_hwnd: Ptr[Void]?
+  width: U32
+  height: U32
+  title_utf8: Ptr[U8]?
+  enable_validation: U8
+  headless: U8
+  graphics_backend: U8
+  reserved: StaticArray[U8, 5]
+end
+
+# Matches OsmiumInputState (272 bytes)
+@[repr(C)]
+struct OsmiumInputState
+  mouse_x: F32
+  mouse_y: F32
+  mouse_buttons: U8
+  keys_down: StaticArray[U8, 256]
+  reserved: StaticArray[U8, 7]
+end
+
+# Matches OsmiumGamepadState (32 bytes)
+@[repr(C)]
+struct OsmiumGamepadState
+  connected: U8
+  kind: U8
+  reserved: StaticArray[U8, 2]
+  buttons: U32
+  left_x: F32
+  left_y: F32
+  right_x: F32
+  right_y: F32
+  left_trigger: F32
+  right_trigger: F32
+end
+
+static_assert(sizeof[OsmiumInputState]() == 272, "OsmiumInputState must be 272 bytes")
+static_assert(sizeof[OsmiumGamepadState]() == 32, "OsmiumGamepadState must be 32 bytes")
+
+@[nogc]
+def osm_vp_abs_i32(v: I32) -> I32
+  if v < 0 return -v end
+  v
+end
+
+@[nogc]
+def osm_normalize_thumb(raw: I16, deadzone: I32) -> F32
+  v = raw.to_i32
+  av = v
+  if av < 0 av = -av end
+  if av <= deadzone
+    return 0.0.to_f32
+  end
+  if v < -32767 v = -32767 end
+  if v > 32767 v = 32767 end
+  sign: F32 = 1.0.to_f32
+  if v < 0 sign = -1.0.to_f32 end
+  mag = (av - deadzone).to_f32 / (32767 - deadzone).to_f32
+  if mag > 1.0.to_f32 mag = 1.0.to_f32 end
+  sign * mag
+end
+
+@[nogc]
+def osm_normalize_trigger(raw: U8) -> F32
+  iv = raw.to_i32
+  if iv <= 30
+    return 0.0.to_f32
+  end
+  v = (iv - 30).to_f32 / 225.0.to_f32
+  if v > 1.0.to_f32 return 1.0.to_f32 end
+  v
+end
+
+@[nogc]
+def osm_normalize_u8_axis(raw: U8, deadzone: F32, invert: I32) -> F32
+  norm = (raw.to_f32 - 128.0.to_f32) / 127.0.to_f32
+  if norm < -1.0.to_f32 norm = -1.0.to_f32 end
+  if norm > 1.0.to_f32 norm = 1.0.to_f32 end
+  if invert != 0 norm = -norm end
+  an = osm_fabsf(norm)
+  if an <= deadzone
+    return 0.0.to_f32
+  end
+  scaled = (an - deadzone) / (1.0.to_f32 - deadzone)
+  if scaled > 1.0.to_f32 scaled = 1.0.to_f32 end
+  if norm < 0.0.to_f32 return -scaled end
+  scaled
+end
+
+@[nogc]
+def osm_decode_hat_dpad(hat: U8) -> U32
+  nib = hat & 0x0F
+  if nib == 0 return osm_gamepad_dpad_up end
+  if nib == 1 return osm_gamepad_dpad_up | osm_gamepad_dpad_right end
+  if nib == 2 return osm_gamepad_dpad_right end
+  if nib == 3 return osm_gamepad_dpad_down | osm_gamepad_dpad_right end
+  if nib == 4 return osm_gamepad_dpad_down end
+  if nib == 5 return osm_gamepad_dpad_down | osm_gamepad_dpad_left end
+  if nib == 6 return osm_gamepad_dpad_left end
+  if nib == 7 return osm_gamepad_dpad_up | osm_gamepad_dpad_left end
+  0
+end
+
+@[nogc]
+def osm_decode_sony_face_and_shoulder(b0: U8, b1: U8) -> U32
+  btns = osm_decode_hat_dpad(b0)
+  if (b0 & 0x10) != 0 btns |= osm_gamepad_x end
+  if (b0 & 0x20) != 0 btns |= osm_gamepad_a end
+  if (b0 & 0x40) != 0 btns |= osm_gamepad_b end
+  if (b0 & 0x80) != 0 btns |= osm_gamepad_y end
+  if (b1 & 0x01) != 0 btns |= osm_gamepad_left_shoulder end
+  if (b1 & 0x02) != 0 btns |= osm_gamepad_right_shoulder end
+  if (b1 & 0x10) != 0 btns |= osm_gamepad_back end
+  if (b1 & 0x20) != 0 btns |= osm_gamepad_start end
+  if (b1 & 0x40) != 0 btns |= osm_gamepad_left_thumb end
+  if (b1 & 0x80) != 0 btns |= osm_gamepad_right_thumb end
+  btns
+end
+
+@[nogc]
+@[export("osmium_decode_sony_hid_report")]
+def osmium_decode_sony_hid_report(
+  vendor_id: U16,
+  product_id: U16,
+  report: Ptr[U8]?,
+  len: U32,
+  out_state: Ptr[OsmiumGamepadState]?
+) -> I32
+  if out_state == nil or report == nil or len < 10 or vendor_id != 0x054C
+    return 0
+  end
+  is_ps5 = (product_id == 0x0CE6) or (product_id == 0x0DF2)
+  is_ps4 = (product_id == 0x05C4) or (product_id == 0x09CC) or (product_id == 0x0BA0)
+  if !is_ps5 and !is_ps4
+    return 0
+  end
+  rpt: Ptr[U8] = report
+  st: Ptr[OsmiumGamepadState] = out_state
+  _ = osm_vp_memset(bitcast[Ptr[U8]](st), 0, sizeof[OsmiumGamepadState]())
+  st.connected = 1
+  if is_ps5
+    st.kind = osm_gamepad_kind_ps5_dualsense
+  else
+    st.kind = osm_gamepad_kind_ps4_dualshock4
+  end
+
+  dz: F32 = 0.14.to_f32
+  if is_ps5
+    if rpt[0] == 0x01 and len >= 64
+      # DualSense USB report (0x01)
+      btns = osm_decode_sony_face_and_shoulder(rpt[8], rpt[9])
+      if (rpt[10] & 0x02) != 0 btns |= osm_gamepad_back end
+      st.buttons = btns
+      st.left_x = osm_normalize_u8_axis(rpt[1], dz, 0)
+      st.left_y = osm_normalize_u8_axis(rpt[2], dz, 1)
+      st.right_x = osm_normalize_u8_axis(rpt[3], dz, 0)
+      st.right_y = osm_normalize_u8_axis(rpt[4], dz, 1)
+      st.left_trigger = osm_normalize_trigger(rpt[5])
+      st.right_trigger = osm_normalize_trigger(rpt[6])
+      return 1
+    end
+    if rpt[0] == 0x31 and len >= 14
+      # DualSense Bluetooth full report (0x31)
+      st.buttons = osm_decode_sony_face_and_shoulder(rpt[9], rpt[10])
+      st.left_x = osm_normalize_u8_axis(rpt[2], dz, 0)
+      st.left_y = osm_normalize_u8_axis(rpt[3], dz, 1)
+      st.right_x = osm_normalize_u8_axis(rpt[4], dz, 0)
+      st.right_y = osm_normalize_u8_axis(rpt[5], dz, 1)
+      st.left_trigger = osm_normalize_trigger(rpt[6])
+      st.right_trigger = osm_normalize_trigger(rpt[7])
+      return 1
+    end
+    if rpt[0] == 0x01 and len >= 10
+      # DualSense Bluetooth fallback simple HID report (0x01)
+      st.buttons = osm_decode_sony_face_and_shoulder(rpt[5], rpt[6])
+      st.left_x = osm_normalize_u8_axis(rpt[1], dz, 0)
+      st.left_y = osm_normalize_u8_axis(rpt[2], dz, 1)
+      st.right_x = osm_normalize_u8_axis(rpt[3], dz, 0)
+      st.right_y = osm_normalize_u8_axis(rpt[4], dz, 1)
+      st.left_trigger = osm_normalize_trigger(rpt[8])
+      st.right_trigger = osm_normalize_trigger(rpt[9])
+      return 1
+    end
+    return 0
+  end
+
+  # DualShock 4 USB (0x01) vs Bluetooth (0x11)
+  off: U32 = 0
+  if rpt[0] == 0x11 off = 2 end
+  if len < off + 10
+    return 0
+  end
+  o = off.to_usize
+  st.buttons = osm_decode_sony_face_and_shoulder(rpt[o + 5], rpt[o + 6])
+  st.left_x = osm_normalize_u8_axis(rpt[o + 1], dz, 0)
+  st.left_y = osm_normalize_u8_axis(rpt[o + 2], dz, 1)
+  st.right_x = osm_normalize_u8_axis(rpt[o + 3], dz, 0)
+  st.right_y = osm_normalize_u8_axis(rpt[o + 4], dz, 1)
+  st.left_trigger = osm_normalize_trigger(rpt[o + 8])
+  st.right_trigger = osm_normalize_trigger(rpt[o + 9])
+  1
+end
+
+@[repr(C)]
+struct OsmiumHidPadSlot
+  device: Ptr[Void]?
+  vendor_id: U16
+  product_id: U16
+  last_seen_ms: U64
+  state: OsmiumGamepadState
+end
+
+@[repr(C)]
+struct OsmiumPlatformWindow
+  hwnd: Ptr[Void]?
+  hinstance: Ptr[Void]?
+  width: U32
+  height: U32
+  should_close: I32
+  headless: I32
+  is_child: I32
+  cursor_locked: I32
+  has_prev_mouse: I32
+  prev_mouse_x: F32
+  prev_mouse_y: F32
+  mouse_dx: F32
+  mouse_dy: F32
+  mouse_wheel: F32
+  input: OsmiumInputState
+  hid_pads: StaticArray[OsmiumHidPadSlot, 4]
+  plat_ctx: Ptr[Void]?
+end
+
+# ---------------------------------------------------------------------------
+# Windows Win32 + RawInput + XInput + WinMM implementation
+# ---------------------------------------------------------------------------
+
+@[cfg(windows)]
+@[repr(C)]
+struct WinRect
+  left: I32
+  top: I32
+  right: I32
+  bottom: I32
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct WinPoint
+  x: I32
+  y: I32
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct WinMsg
+  hwnd: Ptr[Void]?
+  message: U32
+  pad0: U32
+  wparam: U64
+  lparam: I64
+  time: U32
+  pt: WinPoint
+  pad1: U32
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct WinWndClassExW
+  cb_size: U32
+  style: U32
+  lpfn_wnd_proc: Ptr[Void]?
+  cb_cls_extra: I32
+  cb_wnd_extra: I32
+  h_instance: Ptr[Void]?
+  h_icon: Ptr[Void]?
+  h_cursor: Ptr[Void]?
+  hbr_background: Ptr[Void]?
+  lpsz_menu_name: Ptr[U16]?
+  lpsz_class_name: Ptr[U16]?
+  h_icon_sm: Ptr[Void]?
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct WinCreateStructW
+  lp_create_params: Ptr[Void]?
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct WinRawInputDevice
+  us_usage_page: U16
+  us_usage: U16
+  dw_flags: U32
+  hwnd_target: Ptr[Void]?
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct WinRawInputHeader
+  dw_type: U32
+  dw_size: U32
+  h_device: Ptr[Void]?
+  w_param: U64
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct WinRidDeviceInfoHid
+  cb_size: U32
+  dw_type: U32
+  dw_vendor_id: U32
+  dw_product_id: U32
+  dw_version_number: U32
+  us_usage_page: U16
+  us_usage: U16
+  pad: StaticArray[U8, 8]
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct WinXInputGamepad
+  w_buttons: U16
+  b_left_trigger: U8
+  b_right_trigger: U8
+  s_thumb_lx: I16
+  s_thumb_ly: I16
+  s_thumb_rx: I16
+  s_thumb_ry: I16
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct WinXInputState
+  dw_packet_number: U32
+  gamepad: WinXInputGamepad
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct WinJoyInfoEx
+  dw_size: U32
+  dw_flags: U32
+  dw_xpos: U32
+  dw_ypos: U32
+  dw_zpos: U32
+  dw_rpos: U32
+  dw_upos: U32
+  dw_vpos: U32
+  dw_buttons: U32
+  dw_button_number: U32
+  dw_pov: U32
+  dw_reserved1: U32
+  dw_reserved2: U32
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct WinMonitorInfo
+  cb_size: U32
+  rc_monitor: WinRect
+  rc_work: WinRect
+  dw_flags: U32
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct OsmiumWin32State
+  cursor_hidden: I32
+  cursor_clipped: I32
+  is_fullscreen: I32
+  has_focus: I32
+  warp_pending: I32
+  warp_ignore_x: I32
+  warp_ignore_y: I32
+  lock_warmup: I32
+  need_warp: I32
+  saved_style: U32
+  saved_ex_style: U32
+  saved_rect: WinRect
+  arrow_cursor: Ptr[Void]?
+end
+
+@[cfg(windows)]
+static_assert(sizeof[WinWndClassExW]() == 80, "WinWndClassExW must be 80 bytes on Win64")
+@[cfg(windows)]
+static_assert(sizeof[WinMonitorInfo]() == 40, "WinMonitorInfo must be 40 bytes")
+@[cfg(windows)]
+static_assert(sizeof[WinRawInputHeader]() == 24, "WinRawInputHeader must be 24 bytes on Win64")
+@[cfg(windows)]
+static_assert(sizeof[WinRidDeviceInfoHid]() == 32, "WinRidDeviceInfoHid must be 32 bytes on Win64")
+@[cfg(windows)]
+static_assert(sizeof[WinXInputState]() == 16, "WinXInputState must be 16 bytes")
+@[cfg(windows)]
+static_assert(sizeof[WinJoyInfoEx]() == 52, "WinJoyInfoEx must be 52 bytes")
+
+@[cfg(windows)]
+type WinXInputGetStateFn = @[nogc] @[callconv("winapi")] Fn(U32, Ptr[WinXInputState]) -> U32
+@[cfg(windows)]
+type WinJoyGetPosExFn = @[nogc] @[callconv("winapi")] Fn(U32, Ptr[WinJoyInfoEx]) -> U32
+
+@[cfg(windows)]
+extern "C" def w32_get_module_handle_w(name: Ptr[U16]?) -> Ptr[Void]? = "GetModuleHandleW"
+@[cfg(windows)]
+extern "C" def w32_load_library_w(path: Ptr[U16]) -> Ptr[Void]? = "LoadLibraryW"
+@[cfg(windows)]
+extern "C" def w32_get_proc_address(mod: Ptr[Void], sym: Ptr[U8]) -> Ptr[Void]? = "GetProcAddress"
+@[cfg(windows)]
+extern "C" def w32_mb_to_wc(cp: U32, flags: U32, src: Ptr[U8], srclen: I32, dst: Ptr[U16]?, dstlen: I32) -> I32 = "MultiByteToWideChar"
+@[cfg(windows)]
+extern "C" def w32_get_tick_count64() -> U64 = "GetTickCount64"
+@[cfg(windows)]
+extern "C" def w32_register_class_ex_w(wc: Ptr[WinWndClassExW]) -> U16 = "RegisterClassExW"
+@[cfg(windows)]
+extern "C" def w32_load_cursor_w(inst: Ptr[Void]?, name: Ptr[U16]?) -> Ptr[Void]? = "LoadCursorW"
+@[cfg(windows)]
+extern "C" def w32_adjust_window_rect(r: Ptr[WinRect], style: U32, menu: I32) -> I32 = "AdjustWindowRect"
+@[cfg(windows)]
+extern "C" def w32_create_window_ex_w(
+  ex_style: U32, cls: Ptr[U16], title: Ptr[U16], style: U32,
+  x: I32, y: I32, w: I32, h: I32,
+  parent: Ptr[Void]?, menu: Ptr[Void]?, inst: Ptr[Void]?, param: Ptr[Void]?
+) -> Ptr[Void]? = "CreateWindowExW"
+@[cfg(windows)]
+extern "C" def w32_destroy_window(hwnd: Ptr[Void]) -> I32 = "DestroyWindow"
+@[cfg(windows)]
+extern "C" def w32_def_window_proc_w(hwnd: Ptr[Void]?, msg: U32, wp: U64, lp: I64) -> I64 = "DefWindowProcW"
+@[cfg(windows)]
+extern "C" def w32_get_window_long_ptr_w(hwnd: Ptr[Void]?, idx: I32) -> I64 = "GetWindowLongPtrW"
+@[cfg(windows)]
+extern "C" def w32_set_window_long_ptr_w(hwnd: Ptr[Void]?, idx: I32, val: I64) -> I64 = "SetWindowLongPtrW"
+@[cfg(windows)]
+extern "C" def w32_peek_message_w(msg: Ptr[WinMsg], hwnd: Ptr[Void]?, fmin: U32, fmax: U32, rem: U32) -> I32 = "PeekMessageW"
+@[cfg(windows)]
+extern "C" def w32_translate_message(msg: Ptr[WinMsg]) -> I32 = "TranslateMessage"
+@[cfg(windows)]
+extern "C" def w32_dispatch_message_w(msg: Ptr[WinMsg]) -> I64 = "DispatchMessageW"
+@[cfg(windows)]
+extern "C" def w32_set_window_pos(hwnd: Ptr[Void], after: Ptr[Void]?, x: I32, y: I32, cx: I32, cy: I32, flags: U32) -> I32 = "SetWindowPos"
+@[cfg(windows)]
+extern "C" def w32_set_focus(hwnd: Ptr[Void]?) -> Ptr[Void]? = "SetFocus"
+@[cfg(windows)]
+extern "C" def w32_get_focus() -> Ptr[Void]? = "GetFocus"
+@[cfg(windows)]
+extern "C" def w32_show_cursor(show: I32) -> I32 = "ShowCursor"
+@[cfg(windows)]
+extern "C" def w32_set_cursor(hcursor: Ptr[Void]?) -> Ptr[Void]? = "SetCursor"
+@[cfg(windows)]
+extern "C" def w32_get_client_rect(hwnd: Ptr[Void], r: Ptr[WinRect]) -> I32 = "GetClientRect"
+@[cfg(windows)]
+extern "C" def w32_get_window_rect(hwnd: Ptr[Void], r: Ptr[WinRect]) -> I32 = "GetWindowRect"
+@[cfg(windows)]
+extern "C" def w32_clip_cursor(r: Ptr[WinRect]?) -> I32 = "ClipCursor"
+@[cfg(windows)]
+extern "C" def w32_get_cursor_pos(pt: Ptr[WinPoint]) -> I32 = "GetCursorPos"
+@[cfg(windows)]
+extern "C" def w32_screen_to_client(hwnd: Ptr[Void], pt: Ptr[WinPoint]) -> I32 = "ScreenToClient"
+@[cfg(windows)]
+extern "C" def w32_get_system_metrics(idx: I32) -> I32 = "GetSystemMetrics"
+@[cfg(windows)]
+extern "C" def w32_monitor_from_window(hwnd: Ptr[Void], flags: U32) -> Ptr[Void]? = "MonitorFromWindow"
+@[cfg(windows)]
+extern "C" def w32_get_monitor_info_w(hmon: Ptr[Void], lpmi: Ptr[WinMonitorInfo]) -> I32 = "GetMonitorInfoW"
+@[cfg(windows)]
+extern "C" def w32_get_async_key_state(vk: I32) -> I16 = "GetAsyncKeyState"
+@[cfg(windows)]
+extern "C" def w32_client_to_screen(hwnd: Ptr[Void], pt: Ptr[WinPoint]) -> I32 = "ClientToScreen"
+@[cfg(windows)]
+extern "C" def w32_set_cursor_pos(x: I32, y: I32) -> I32 = "SetCursorPos"
+@[cfg(windows)]
+extern "C" def w32_register_raw_input_devices(devs: Ptr[WinRawInputDevice], num: U32, cb_size: U32) -> I32 = "RegisterRawInputDevices"
+@[cfg(windows)]
+extern "C" def w32_get_raw_input_data(hraw: Ptr[Void], cmd: U32, data: Ptr[U8]?, pcb_size: Ptr[U32], cb_hdr: U32) -> U32 = "GetRawInputData"
+@[cfg(windows)]
+extern "C" def w32_get_raw_input_device_info_w(hdev: Ptr[Void]?, cmd: U32, data: Ptr[U8]?, pcb_size: Ptr[U32]) -> U32 = "GetRawInputDeviceInfoW"
+
+@[cfg(windows)]
+g_xinput_tried: I32 = 0
+@[cfg(windows)]
+g_xinput_ptr: Ptr[Void]? = nil
+@[cfg(windows)]
+g_joy_tried: I32 = 0
+@[cfg(windows)]
+g_joy_ptr: Ptr[Void]? = nil
+
+@[cfg(windows)]
+@[nogc]
+def osm_load_xinput_ptr() -> Ptr[Void]?
+  if g_xinput_tried == 0
+    g_xinput_tried = 1
+    mod_opt = w32_load_library_w(utf16("xinput1_4.dll"))
+    if mod_opt == nil
+      mod_opt = w32_load_library_w(utf16("xinput9_1_0.dll"))
+    end
+    if mod_opt != nil
+      g_xinput_ptr = w32_get_proc_address(mod_opt, "XInputGetState".cstr)
+    end
+  end
+  g_xinput_ptr
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_load_joy_ptr() -> Ptr[Void]?
+  if g_joy_tried == 0
+    g_joy_tried = 1
+    mod_opt = w32_load_library_w(utf16("winmm.dll"))
+    if mod_opt != nil
+      g_joy_ptr = w32_get_proc_address(mod_opt, "joyGetPosEx".cstr)
+    end
+  end
+  g_joy_ptr
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_handle_raw_hid(win: Ptr[OsmiumPlatformWindow]?, hraw: Ptr[Void]?) -> Void
+  if win == nil or hraw == nil
+    return
+  end
+  w: Ptr[OsmiumPlatformWindow] = win
+  hr: Ptr[Void] = hraw
+  sz: U32 = 0
+  if w32_get_raw_input_data(hr, 0x10000003, nil, &sz, 24) != 0 or sz == 0 or sz > 4096
+    return
+  end
+  stack_buf = StaticArray[U8, 512].zero()
+  heap_buf: Ptr[U8]? = nil
+  buf: Ptr[U8] = &stack_buf[0]
+  if sz > 512
+    heap_buf = osm_vp_malloc(sz.to_usize)
+    if heap_buf == nil
+      return
+    end
+    buf = heap_buf
+  end
+  if w32_get_raw_input_data(hr, 0x10000003, buf, &sz, 24) == sz
+    hdr = bitcast[Ptr[WinRawInputHeader]](buf)
+    if hdr.dw_type == 2 and sz >= 32
+      dw_size_hid = (bitcast[Ptr[U32]](&buf[24])).*
+      dw_count = (bitcast[Ptr[U32]](&buf[28])).*
+      if dw_size_hid > 0 and dw_count > 0 and (32 + dw_size_hid) <= sz
+        dinfo = WinRidDeviceInfoHid.zero()
+        dinfo.cb_size = 32
+        dsize: U32 = 32
+        rc = w32_get_raw_input_device_info_w(hdr.h_device, 0x2000000B, bitcast[Ptr[U8]](&dinfo), &dsize)
+        if rc != 0xFFFFFFFF and dinfo.dw_type == 2
+          vid = (dinfo.dw_vendor_id & 0xFFFF).to_u16
+          pid = (dinfo.dw_product_id & 0xFFFF).to_u16
+          decoded = OsmiumGamepadState.zero()
+          if osmium_decode_sony_hid_report(vid, pid, &buf[32], dw_size_hid, &decoded) != 0
+            slot: Usize = osm_max_hid_pads
+            i: Usize = 0
+            while i < osm_max_hid_pads
+              if bitcast[Usize](w.hid_pads[i].device) == bitcast[Usize](hdr.h_device)
+                slot = i
+                break
+              end
+              if slot == osm_max_hid_pads and w.hid_pads[i].device == nil
+                slot = i
+              end
+              i += 1
+            end
+            if slot < osm_max_hid_pads
+              w.hid_pads[slot].device = hdr.h_device
+              w.hid_pads[slot].vendor_id = vid
+              w.hid_pads[slot].product_id = pid
+              w.hid_pads[slot].last_seen_ms = w32_get_tick_count64()
+              w.hid_pads[slot].state = decoded
+            end
+          end
+        end
+      end
+    end
+  end
+  if heap_buf != nil
+    osm_vp_free(heap_buf)
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_w32_sync_client_size(w: Ptr[OsmiumPlatformWindow], hwnd: Ptr[Void]) -> Void
+  rc = WinRect.zero()
+  if w32_get_client_rect(hwnd, &rc) != 0
+    cw = rc.right - rc.left
+    ch = rc.bottom - rc.top
+    if cw > 0 w.width = cw.to_u32 end
+    if ch > 0 w.height = ch.to_u32 end
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_w32_client_center(hwnd: Ptr[Void], out_cx: Ptr[I32], out_cy: Ptr[I32]) -> Bool
+  rc = WinRect.zero()
+  if w32_get_client_rect(hwnd, &rc) == 0
+    return false
+  end
+  cw = rc.right - rc.left
+  ch = rc.bottom - rc.top
+  if cw <= 4 or ch <= 4
+    return false
+  end
+  out_cx.* = cw / 2
+  out_cy.* = ch / 2
+  true
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_w32_set_cursor_hidden(ps: Ptr[OsmiumWin32State], hide: I32) -> Void
+  if hide != 0
+    if ps.cursor_hidden == 0
+      _ = w32_show_cursor(0)
+      ps.cursor_hidden = 1
+    end
+    _ = w32_set_cursor(nil)
+  else
+    if ps.cursor_hidden != 0
+      _ = w32_show_cursor(1)
+      ps.cursor_hidden = 0
+    end
+    if ps.arrow_cursor != nil
+      _ = w32_set_cursor(ps.arrow_cursor)
+    end
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_w32_clip_to_client(hwnd: Ptr[Void], ps: Ptr[OsmiumWin32State]) -> Void
+  rc = WinRect.zero()
+  if w32_get_client_rect(hwnd, &rc) == 0
+    return
+  end
+  if (rc.right - rc.left) <= 4 or (rc.bottom - rc.top) <= 4
+    return
+  end
+  tl = WinPoint { x: rc.left, y: rc.top }
+  br = WinPoint { x: rc.right, y: rc.bottom }
+  if w32_client_to_screen(hwnd, &tl) != 0 and w32_client_to_screen(hwnd, &br) != 0
+    clip_rc = WinRect { left: tl.x, top: tl.y, right: br.x, bottom: br.y }
+    if w32_clip_cursor(&clip_rc) != 0
+      ps.cursor_clipped = 1
+    end
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_w32_unclip_cursor(ps: Ptr[OsmiumWin32State]) -> Void
+  if ps.cursor_clipped != 0
+    _ = w32_clip_cursor(nil)
+    ps.cursor_clipped = 0
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_w32_warp_to_center(w: Ptr[OsmiumPlatformWindow], ps: Ptr[OsmiumWin32State], hwnd: Ptr[Void]) -> Void
+  cx: I32 = 0
+  cy: I32 = 0
+  if !osm_w32_client_center(hwnd, &cx, &cy)
+    return
+  end
+  sc = WinPoint { x: cx, y: cy }
+  if w32_client_to_screen(hwnd, &sc) != 0
+    _ = w32_set_cursor_pos(sc.x, sc.y)
+    ps.warp_pending = 1
+    ps.warp_ignore_x = cx
+    ps.warp_ignore_y = cy
+    ps.need_warp = 0
+    w.prev_mouse_x = cx.to_f32
+    w.prev_mouse_y = cy.to_f32
+    w.has_prev_mouse = 1
+    w.input.mouse_x = cx.to_f32
+    w.input.mouse_y = cy.to_f32
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_w32_sync_unlocked_pos(w: Ptr[OsmiumPlatformWindow], hwnd: Ptr[Void]) -> Void
+  pt = WinPoint { x: 0, y: 0 }
+  if w32_get_cursor_pos(&pt) != 0 and w32_screen_to_client(hwnd, &pt) != 0
+    w.input.mouse_x = pt.x.to_f32
+    w.input.mouse_y = pt.y.to_f32
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_w32_set_fullscreen(w: Ptr[OsmiumPlatformWindow], ps: Ptr[OsmiumWin32State], enable: I32) -> Void
+  hwnd_opt = w.hwnd
+  if hwnd_opt == nil or w.headless != 0 or w.is_child != 0
+    return
+  end
+  hwnd: Ptr[Void] = hwnd_opt
+  want: I32 = 0
+  if enable != 0 want = 1 end
+  if want == ps.is_fullscreen
+    return
+  end
+  if want != 0
+    ps.saved_style = w32_get_window_long_ptr_w(hwnd, -16).to_u32
+    ps.saved_ex_style = w32_get_window_long_ptr_w(hwnd, -20).to_u32
+    _ = w32_get_window_rect(hwnd, &ps.saved_rect)
+
+    mx: I32 = 0
+    my: I32 = 0
+    mw: I32 = w32_get_system_metrics(0)
+    mh: I32 = w32_get_system_metrics(1)
+    hmon_opt = w32_monitor_from_window(hwnd, 2) # MONITOR_DEFAULTTONEAREST
+    if hmon_opt != nil
+      mi = WinMonitorInfo.zero()
+      mi.cb_size = sizeof[WinMonitorInfo]().to_u32
+      if w32_get_monitor_info_w(hmon_opt, &mi) != 0
+        mx = mi.rc_monitor.left
+        my = mi.rc_monitor.top
+        mw = mi.rc_monitor.right - mi.rc_monitor.left
+        mh = mi.rc_monitor.bottom - mi.rc_monitor.top
+      end
+    end
+    if mw <= 0 mw = 1280 end
+    if mh <= 0 mh = 720 end
+
+    fs_style: U32 = (ps.saved_style & 0xFF30FFFF) | 0x90000000 # WS_POPUP | WS_VISIBLE
+    _ = w32_set_window_long_ptr_w(hwnd, -16, fs_style.to_i64)
+    # SWP_NOOWNERZORDER(0x200) | SWP_FRAMECHANGED(0x20) = 0x220
+    _ = w32_set_window_pos(hwnd, nil, mx, my, mw, mh, 0x0220)
+    ps.is_fullscreen = 1
+  else
+    restore_style = ps.saved_style
+    if restore_style == 0
+      restore_style = 0x10CF0000 # WS_OVERLAPPEDWINDOW | WS_VISIBLE
+    end
+    rw = ps.saved_rect.right - ps.saved_rect.left
+    rh = ps.saved_rect.bottom - ps.saved_rect.top
+    if rw <= 0 rw = 1280 end
+    if rh <= 0 rh = 720 end
+    _ = w32_set_window_long_ptr_w(hwnd, -16, restore_style.to_i64)
+    _ = w32_set_window_pos(hwnd, nil, ps.saved_rect.left, ps.saved_rect.top, rw, rh, 0x0220)
+    ps.is_fullscreen = 0
+  end
+
+  osm_w32_sync_client_size(w, hwnd)
+  w.has_prev_mouse = 0
+  ps.warp_pending = 0
+  ps.need_warp = 0
+  ps.lock_warmup = 2
+  if w.cursor_locked != 0 and ps.has_focus != 0
+    osm_w32_clip_to_client(hwnd, ps)
+    osm_w32_warp_to_center(w, ps, hwnd)
+  elsif w.cursor_locked == 0
+    osm_w32_unclip_cursor(ps)
+    osm_w32_sync_unlocked_pos(w, hwnd)
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+@[callconv("winapi")]
+def osm_wnd_proc(hwnd: Ptr[Void]?, msg: U32, wparam: U64, lparam: I64) -> I64
+  # GWLP_USERDATA = -21
+  win_ptr = bitcast[Ptr[OsmiumPlatformWindow]?](w32_get_window_long_ptr_w(hwnd, -21))
+  if msg == 0x0081
+    # WM_NCCREATE
+    cs = bitcast[Ptr[WinCreateStructW]](lparam)
+    _ = w32_set_window_long_ptr_w(hwnd, -21, bitcast[I64](cs.lp_create_params))
+    return w32_def_window_proc_w(hwnd, msg, wparam, lparam)
+  end
+  if msg == 0x0010
+    # WM_CLOSE
+    if win_ptr != nil
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      w.should_close = 1
+    end
+    return 0
+  end
+  if msg == 0x0005
+    # WM_SIZE
+    if win_ptr != nil
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      nw = (lparam & 0xFFFF).to_u32
+      nh = ((lparam >> 16) & 0xFFFF).to_u32
+      if nw > 0 w.width = nw end
+      if nh > 0 w.height = nh end
+      if hwnd != nil
+        hwnd_v: Ptr[Void] = hwnd
+        osm_w32_sync_client_size(w, hwnd_v)
+        w.has_prev_mouse = 0
+        if w.plat_ctx != nil
+          ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+          ps.warp_pending = 0
+          ps.need_warp = 0
+          ps.lock_warmup = 2
+          if w.cursor_locked != 0 and ps.has_focus != 0 and nw > 4 and nh > 4
+            osm_w32_clip_to_client(hwnd_v, ps)
+            osm_w32_warp_to_center(w, ps, hwnd_v)
+          end
+        end
+      end
+    end
+    return 0
+  end
+  if msg == 0x0003 or msg == 0x007E
+    # WM_MOVE / WM_DISPLAYCHANGE
+    if win_ptr != nil and hwnd != nil
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      if w.plat_ctx != nil
+        ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+        if w.cursor_locked != 0 and ps.has_focus != 0
+          osm_w32_clip_to_client(hwnd, ps)
+        end
+      end
+    end
+    return w32_def_window_proc_w(hwnd, msg, wparam, lparam)
+  end
+  if msg == 0x0020
+    # WM_SETCURSOR
+    if win_ptr != nil and (lparam & 0xFFFF) == 1
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      if w.plat_ctx != nil
+        ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+        if w.cursor_locked != 0 and ps.has_focus != 0
+          _ = w32_set_cursor(nil)
+          return 1
+        end
+        if ps.arrow_cursor != nil
+          _ = w32_set_cursor(ps.arrow_cursor)
+          return 1
+        end
+      end
+    end
+    return w32_def_window_proc_w(hwnd, msg, wparam, lparam)
+  end
+  if msg == 0x00FF
+    # WM_INPUT
+    osm_handle_raw_hid(win_ptr, bitcast[Ptr[Void]?](lparam))
+    return w32_def_window_proc_w(hwnd, msg, wparam, lparam)
+  end
+  if msg == 0x0100 or msg == 0x0104
+    # WM_KEYDOWN / WM_SYSKEYDOWN
+    if win_ptr != nil and wparam < 256
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      is_rep = (lparam & 0x40000000) != 0
+      alt_down = (lparam & 0x20000000) != 0
+      if !is_rep and w.is_child == 0 and w.plat_ctx != nil
+        ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+        if wparam == 0x7A
+          nxt: I32 = 1
+          if ps.is_fullscreen != 0 nxt = 0 end
+          osm_w32_set_fullscreen(w, ps, nxt)
+        elsif wparam == 0x0D and alt_down
+          nxt: I32 = 1
+          if ps.is_fullscreen != 0 nxt = 0 end
+          osm_w32_set_fullscreen(w, ps, nxt)
+          return 0
+        end
+      end
+      w.input.keys_down[wparam.to_usize] = 1
+    end
+    return 0
+  end
+  if msg == 0x0101 or msg == 0x0105
+    # WM_KEYUP / WM_SYSKEYUP
+    if win_ptr != nil and wparam < 256
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      w.input.keys_down[wparam.to_usize] = 0
+    end
+    return 0
+  end
+  if msg == 0x0200
+    # WM_MOUSEMOVE
+    if win_ptr != nil
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      mx_i = (lparam & 0xFFFF).to_i16.to_i32
+      my_i = ((lparam >> 16) & 0xFFFF).to_i16.to_i32
+      mx = mx_i.to_f32
+      my = my_i.to_f32
+      if w.cursor_locked != 0 and w.plat_ctx != nil
+        ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+        if ps.has_focus == 0
+          w.input.mouse_x = mx
+          w.input.mouse_y = my
+          return 0
+        end
+        if ps.warp_pending != 0 and mx_i == ps.warp_ignore_x and my_i == ps.warp_ignore_y
+          ps.warp_pending = 0
+          ps.lock_warmup = 0
+          w.prev_mouse_x = mx
+          w.prev_mouse_y = my
+          w.has_prev_mouse = 1
+        else
+          drop_spike = false
+          if w.has_prev_mouse != 0
+            dx = mx - w.prev_mouse_x
+            dy = my - w.prev_mouse_y
+            if ps.lock_warmup > 0 and (osm_fabsf(dx) > 96.0.to_f32 or osm_fabsf(dy) > 96.0.to_f32)
+              ps.lock_warmup -= 1
+              drop_spike = true
+            else
+              w.mouse_dx += dx
+              w.mouse_dy += dy
+              if ps.lock_warmup > 0 ps.lock_warmup -= 1 end
+            end
+          elsif hwnd != nil
+            cx: I32 = 0
+            cy: I32 = 0
+            if osm_w32_client_center(hwnd, &cx, &cy)
+              dx_i = mx_i - cx
+              dy_i = my_i - cy
+              if osm_vp_abs_i32(dx_i) <= 96 and osm_vp_abs_i32(dy_i) <= 96
+                w.mouse_dx += dx_i.to_f32
+                w.mouse_dy += dy_i.to_f32
+              else
+                drop_spike = true
+              end
+            end
+          end
+          if drop_spike
+            w.has_prev_mouse = 0
+          else
+            w.prev_mouse_x = mx
+            w.prev_mouse_y = my
+            w.has_prev_mouse = 1
+          end
+          ps.need_warp = 1
+        end
+      else
+        if w.has_prev_mouse != 0
+          w.mouse_dx += mx - w.prev_mouse_x
+          w.mouse_dy += my - w.prev_mouse_y
+        end
+        w.prev_mouse_x = mx
+        w.prev_mouse_y = my
+        w.has_prev_mouse = 1
+      end
+      w.input.mouse_x = mx
+      w.input.mouse_y = my
+    end
+    return 0
+  end
+  if msg == 0x020A
+    # WM_MOUSEWHEEL
+    if win_ptr != nil
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      delta = ((wparam >> 16) & 0xFFFF).to_i16.to_f32
+      w.mouse_wheel += delta / 120.0.to_f32
+    end
+    return 0
+  end
+  if msg == 0x0201
+    # WM_LBUTTONDOWN
+    if win_ptr != nil
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      if w.is_child != 0 _ = w32_set_focus(hwnd) end
+      w.input.mouse_buttons |= 0x01
+    end
+    return 0
+  end
+  if msg == 0x0202
+    # WM_LBUTTONUP
+    if win_ptr != nil
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      w.input.mouse_buttons &= 0xFE
+    end
+    return 0
+  end
+  if msg == 0x0204
+    # WM_RBUTTONDOWN
+    if win_ptr != nil
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      if w.is_child != 0 _ = w32_set_focus(hwnd) end
+      w.input.mouse_buttons |= 0x02
+    end
+    return 0
+  end
+  if msg == 0x0205
+    # WM_RBUTTONUP
+    if win_ptr != nil
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      w.input.mouse_buttons &= 0xFD
+    end
+    return 0
+  end
+  if msg == 0x0207
+    # WM_MBUTTONDOWN
+    if win_ptr != nil
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      if w.is_child != 0 _ = w32_set_focus(hwnd) end
+      w.input.mouse_buttons |= 0x04
+    end
+    return 0
+  end
+  if msg == 0x0208
+    # WM_MBUTTONUP
+    if win_ptr != nil
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      w.input.mouse_buttons &= 0xFB
+    end
+    return 0
+  end
+  if msg == 0x0007
+    # WM_SETFOCUS
+    if win_ptr != nil
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      if w.plat_ctx != nil
+        ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+        ps.has_focus = 1
+        if w.cursor_locked != 0 and hwnd != nil
+          hwnd_v: Ptr[Void] = hwnd
+          w.has_prev_mouse = 0
+          ps.lock_warmup = 2
+          osm_w32_set_cursor_hidden(ps, 1)
+          osm_w32_clip_to_client(hwnd_v, ps)
+          osm_w32_warp_to_center(w, ps, hwnd_v)
+        else
+          osm_w32_unclip_cursor(ps)
+          osm_w32_set_cursor_hidden(ps, 0)
+        end
+      end
+    end
+    return 0
+  end
+  if msg == 0x0008
+    # WM_KILLFOCUS
+    if win_ptr != nil
+      w: Ptr[OsmiumPlatformWindow] = win_ptr
+      _ = osm_vp_memset(&w.input.keys_down[0], 0, 256)
+      w.input.mouse_buttons = 0
+      w.has_prev_mouse = 0
+      if w.plat_ctx != nil
+        ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+        ps.has_focus = 0
+        ps.warp_pending = 0
+        ps.need_warp = 0
+        ps.lock_warmup = 0
+        osm_w32_unclip_cursor(ps)
+        osm_w32_set_cursor_hidden(ps, 0)
+      end
+    end
+    return 0
+  end
+  w32_def_window_proc_w(hwnd, msg, wparam, lparam)
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_window_create")]
+def osmium_window_create(desc: Ptr[OsmiumViewportDesc]?) -> Ptr[OsmiumPlatformWindow]?
+  raw_opt = osm_vp_calloc(1, sizeof[OsmiumPlatformWindow]())
+  if raw_opt == nil
+    return nil
+  end
+  win = bitcast[Ptr[OsmiumPlatformWindow]](raw_opt)
+  w: U32 = 1280
+  h: U32 = 720
+  is_headless: U8 = 0
+  start_fullscreen: U8 = 0
+  parent: Ptr[Void]? = nil
+  title_utf8: Ptr[U8]? = nil
+  if desc != nil
+    d: Ptr[OsmiumViewportDesc] = desc
+    if d.width > 0 w = d.width end
+    if d.height > 0 h = d.height end
+    is_headless = d.headless
+    start_fullscreen = d.reserved[0]
+    parent = d.parent_hwnd
+    title_utf8 = d.title_utf8
+  end
+  win.width = w
+  win.height = h
+  win.hinstance = w32_get_module_handle_w(nil)
+
+  if is_headless != 0
+    win.headless = 1
+    return win
+  end
+
+  ps_mem = osm_vp_calloc(1, sizeof[OsmiumWin32State]())
+  if ps_mem == nil
+    osm_vp_free(raw_opt)
+    return nil
+  end
+  ps = bitcast[Ptr[OsmiumWin32State]](ps_mem)
+  arrow_cur = w32_load_cursor_w(nil, bitcast[Ptr[U16]?](32512.to_usize))
+  ps.arrow_cursor = arrow_cur
+  ps.has_focus = 1
+  win.plat_ctx = bitcast[Ptr[Void]?](ps_mem)
+
+  cls_name: Ptr[U16] = utf16("OsmiumVulkanViewportWnd")
+  wc = WinWndClassExW.zero()
+  wc.cb_size = sizeof[WinWndClassExW]().to_u32
+  wc.style = 0x0023 # CS_OWNDC | CS_HREDRAW | CS_VREDRAW
+  wc.lpfn_wnd_proc = bitcast[Ptr[Void]?](&osm_wnd_proc)
+  wc.h_instance = win.hinstance
+  wc.h_cursor = arrow_cur
+  wc.lpsz_class_name = cls_name
+  _ = w32_register_class_ex_w(&wc)
+
+  style: U32 = 0x10CF0000 # WS_OVERLAPPEDWINDOW | WS_VISIBLE
+  if parent != nil
+    style = 0x56000000 # WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
+    win.is_child = 1
+  end
+
+  win_w = w.to_i32
+  win_h = h.to_i32
+  if parent == nil
+    r = WinRect { left: 0, top: 0, right: win_w, bottom: win_h }
+    _ = w32_adjust_window_rect(&r, style, 0)
+    win_w = r.right - r.left
+    win_h = r.bottom - r.top
+  end
+
+  title_buf = StaticArray[U16, 128].zero()
+  title_ptr: Ptr[U16] = utf16("Osmium Engine")
+  if title_utf8 != nil
+    tp: Ptr[U8] = title_utf8
+    if tp[0] != 0
+      _ = w32_mb_to_wc(65001, 0, tp, -1, &title_buf[0], 128)
+      title_ptr = &title_buf[0]
+    end
+  end
+
+  pos_x: I32 = -2147483648 # CW_USEDEFAULT
+  pos_y: I32 = -2147483648
+  if parent != nil
+    pos_x = 0
+    pos_y = 0
+  end
+
+  hwnd_opt = w32_create_window_ex_w(
+    0, cls_name, title_ptr, style,
+    pos_x, pos_y, win_w, win_h,
+    parent, nil, win.hinstance, bitcast[Ptr[Void]?](win)
+  )
+  if hwnd_opt == nil
+    osm_vp_free(ps_mem)
+    osm_vp_free(raw_opt)
+    return nil
+  end
+  hwnd_v: Ptr[Void] = hwnd_opt
+  win.hwnd = hwnd_opt
+  osm_w32_sync_client_size(win, hwnd_v)
+
+  if start_fullscreen != 0 and parent == nil
+    osm_w32_set_fullscreen(win, ps, 1)
+  end
+
+  rids: StaticArray[WinRawInputDevice, 2] = [
+    WinRawInputDevice { us_usage_page: 0x01, us_usage: 0x05, dw_flags: 0, hwnd_target: win.hwnd },
+    WinRawInputDevice { us_usage_page: 0x01, us_usage: 0x04, dw_flags: 0, hwnd_target: win.hwnd }
+  ]
+  _ = w32_register_raw_input_devices(&rids[0], 2, sizeof[WinRawInputDevice]().to_u32)
+  win
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_window_destroy")]
+def osmium_window_destroy(win: Ptr[OsmiumPlatformWindow]?) -> Void
+  if win == nil return end
+  w: Ptr[OsmiumPlatformWindow] = win
+  if w.plat_ctx != nil
+    ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+    osm_w32_unclip_cursor(ps)
+    osm_w32_set_cursor_hidden(ps, 0)
+  end
+  w.cursor_locked = 0
+  hwnd_opt = w.hwnd
+  if hwnd_opt != nil and w.headless == 0
+    _ = w32_destroy_window(hwnd_opt)
+    w.hwnd = nil
+  end
+  if w.plat_ctx != nil
+    osm_vp_free(bitcast[Ptr[U8]?](w.plat_ctx))
+    w.plat_ctx = nil
+  end
+  osm_vp_free(bitcast[Ptr[U8]?](w))
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_window_poll")]
+def osmium_window_poll(win: Ptr[OsmiumPlatformWindow]?, out_input: Ptr[OsmiumInputState]?) -> Void
+  if win == nil return end
+  w: Ptr[OsmiumPlatformWindow] = win
+  hwnd_opt = w.hwnd
+  if hwnd_opt != nil and w.headless == 0
+    hwnd_v: Ptr[Void] = hwnd_opt
+    msg = WinMsg.zero()
+    while w32_peek_message_w(&msg, hwnd_opt, 0, 0, 1) != 0
+      _ = w32_translate_message(&msg)
+      _ = w32_dispatch_message_w(&msg)
+    end
+    osm_w32_sync_client_size(w, hwnd_v)
+    foc = w32_get_focus()
+    focused = bitcast[Usize](foc) == bitcast[Usize](hwnd_opt)
+    if w.plat_ctx != nil
+      ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+      if focused
+        ps.has_focus = 1
+        tracked: StaticArray[I32, 29] = [
+          16, 17, 18,
+          87, 65, 83, 68,
+          81, 69, 82, 70, 67,
+          71, 72, 86, 84, 77, 80, 49, 50, 51, 52,
+          32, 27, 13,
+          37, 38, 39, 40
+        ]
+        alt_is_down = (w32_get_async_key_state(18) & -32768) != 0
+        i: Usize = 0
+        while i < 29
+          k = tracked[i]
+          if k == 13 and alt_is_down
+            i += 1
+            next
+          end
+          st = w32_get_async_key_state(k)
+          if (st & -32768) != 0
+            w.input.keys_down[k.to_usize] = 1
+          else
+            w.input.keys_down[k.to_usize] = 0
+          end
+          i += 1
+        end
+        if w.cursor_locked != 0
+          osm_w32_set_cursor_hidden(ps, 1)
+          osm_w32_clip_to_client(hwnd_v, ps)
+          if ps.need_warp != 0 or w.has_prev_mouse == 0
+            osm_w32_warp_to_center(w, ps, hwnd_v)
+          end
+        else
+          osm_w32_unclip_cursor(ps)
+          osm_w32_set_cursor_hidden(ps, 0)
+        end
+      else
+        ps.has_focus = 0
+        osm_w32_unclip_cursor(ps)
+        osm_w32_set_cursor_hidden(ps, 0)
+      end
+      if ps.lock_warmup > 0
+        ps.lock_warmup -= 1
+      end
+    end
+  end
+  if out_input != nil
+    out_input.* = w.input
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_window_set_cursor_locked")]
+def osmium_window_set_cursor_locked(win: Ptr[OsmiumPlatformWindow]?, locked: I32) -> Void
+  if win == nil return end
+  w: Ptr[OsmiumPlatformWindow] = win
+  if w.headless != 0 or w.is_child != 0 return end
+  nxt: I32 = 0
+  if locked != 0 nxt = 1 end
+  if w.cursor_locked == nxt
+    return
+  end
+  w.cursor_locked = nxt
+  w.mouse_dx = 0.0.to_f32
+  w.mouse_dy = 0.0.to_f32
+  w.has_prev_mouse = 0
+  hwnd_opt = w.hwnd
+  if w.plat_ctx != nil and hwnd_opt != nil
+    ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+    hwnd_v: Ptr[Void] = hwnd_opt
+    ps.warp_pending = 0
+    ps.need_warp = 0
+    if nxt != 0
+      ps.lock_warmup = 2
+      if bitcast[Usize](w32_get_focus()) == bitcast[Usize](hwnd_opt)
+        ps.has_focus = 1
+        osm_w32_set_cursor_hidden(ps, 1)
+        osm_w32_clip_to_client(hwnd_v, ps)
+        osm_w32_warp_to_center(w, ps, hwnd_v)
+      end
+    else
+      ps.lock_warmup = 0
+      osm_w32_unclip_cursor(ps)
+      osm_w32_set_cursor_hidden(ps, 0)
+      osm_w32_sync_unlocked_pos(w, hwnd_v)
+    end
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_window_set_fullscreen")]
+def osmium_window_set_fullscreen(win: Ptr[OsmiumPlatformWindow]?, fullscreen: I32) -> Void
+  if win == nil return end
+  w: Ptr[OsmiumPlatformWindow] = win
+  if w.headless != 0 or w.is_child != 0 or w.plat_ctx == nil return end
+  ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+  osm_w32_set_fullscreen(w, ps, fullscreen)
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_window_is_fullscreen")]
+def osmium_window_is_fullscreen(win: Ptr[OsmiumPlatformWindow]?) -> I32
+  if win == nil return 0 end
+  w: Ptr[OsmiumPlatformWindow] = win
+  if w.headless != 0 or w.plat_ctx == nil return 0 end
+  ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+  ps.is_fullscreen
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_window_gamepad")]
+def osmium_window_gamepad(win: Ptr[OsmiumPlatformWindow]?, pad_index: U32, out_state: Ptr[OsmiumGamepadState]?) -> I32
+  if out_state == nil return 0 end
+  st: Ptr[OsmiumGamepadState] = out_state
+  _ = osm_vp_memset(bitcast[Ptr[U8]](st), 0, sizeof[OsmiumGamepadState]())
+  if pad_index >= 4 return 0 end
+  if win != nil
+    w0: Ptr[OsmiumPlatformWindow] = win
+    if w0.headless != 0 return 0 end
+  end
+
+  seen: U32 = 0
+  xi_ptr = osm_load_xinput_ptr()
+  if xi_ptr != nil
+    get_state = bitcast[WinXInputGetStateFn](xi_ptr)
+    xi: U32 = 0
+    while xi < 4
+      xs = WinXInputState.zero()
+      if get_state(xi, &xs) == 0
+        if seen == pad_index
+          st.connected = 1
+          st.kind = osm_gamepad_kind_xbox
+          st.buttons = xs.gamepad.w_buttons.to_u32
+          st.left_x = osm_normalize_thumb(xs.gamepad.s_thumb_lx, 7849)
+          st.left_y = osm_normalize_thumb(xs.gamepad.s_thumb_ly, 7849)
+          st.right_x = osm_normalize_thumb(xs.gamepad.s_thumb_rx, 8689)
+          st.right_y = osm_normalize_thumb(xs.gamepad.s_thumb_ry, 8689)
+          st.left_trigger = osm_normalize_trigger(xs.gamepad.b_left_trigger)
+          st.right_trigger = osm_normalize_trigger(xs.gamepad.b_right_trigger)
+          return 1
+        end
+        seen += 1
+      end
+      xi += 1
+    end
+  end
+
+  if win != nil
+    w: Ptr[OsmiumPlatformWindow] = win
+    now_ms = w32_get_tick_count64()
+    i: Usize = 0
+    while i < osm_max_hid_pads
+      slot = w.hid_pads[i]
+      if slot.device != nil and slot.state.connected != 0 and (now_ms - slot.last_seen_ms) <= 10000
+        if seen == pad_index
+          st.* = slot.state
+          return 1
+        end
+        seen += 1
+      end
+      i += 1
+    end
+  end
+
+  joy_ptr = osm_load_joy_ptr()
+  if joy_ptr != nil and pad_index >= seen
+    joy_fn = bitcast[WinJoyGetPosExFn](joy_ptr)
+    ji = WinJoyInfoEx.zero()
+    ji.dw_size = sizeof[WinJoyInfoEx]().to_u32
+    ji.dw_flags = 0x000000FF
+    if joy_fn(pad_index - seen, &ji) == 0
+      st.connected = 1
+      st.kind = osm_gamepad_kind_generic_hid
+      btns: U32 = 0
+      if (ji.dw_buttons & 0x001) != 0 btns |= osm_gamepad_a end
+      if (ji.dw_buttons & 0x002) != 0 btns |= osm_gamepad_b end
+      if (ji.dw_buttons & 0x004) != 0 btns |= osm_gamepad_x end
+      if (ji.dw_buttons & 0x008) != 0 btns |= osm_gamepad_y end
+      if (ji.dw_buttons & 0x010) != 0 btns |= osm_gamepad_left_shoulder end
+      if (ji.dw_buttons & 0x020) != 0 btns |= osm_gamepad_right_shoulder end
+      if (ji.dw_buttons & 0x040) != 0 btns |= osm_gamepad_back end
+      if (ji.dw_buttons & 0x080) != 0 btns |= osm_gamepad_start end
+      if (ji.dw_buttons & 0x100) != 0 btns |= osm_gamepad_left_thumb end
+      if (ji.dw_buttons & 0x200) != 0 btns |= osm_gamepad_right_thumb end
+      if ji.dw_pov != 0xFFFF
+        if ji.dw_pov >= 31500 or ji.dw_pov <= 4500 btns |= osm_gamepad_dpad_up end
+        if ji.dw_pov >= 4500 and ji.dw_pov <= 13500 btns |= osm_gamepad_dpad_right end
+        if ji.dw_pov >= 13500 and ji.dw_pov <= 22500 btns |= osm_gamepad_dpad_down end
+        if ji.dw_pov >= 22500 and ji.dw_pov <= 31500 btns |= osm_gamepad_dpad_left end
+      end
+      dz: F32 = 0.14.to_f32
+      st.buttons = btns
+      st.left_x = osm_normalize_u8_axis(((ji.dw_xpos >> 8) & 0xFF).to_u8, dz, 0)
+      st.left_y = osm_normalize_u8_axis(((ji.dw_ypos >> 8) & 0xFF).to_u8, dz, 1)
+      st.right_x = osm_normalize_u8_axis(((ji.dw_zpos >> 8) & 0xFF).to_u8, dz, 0)
+      st.right_y = osm_normalize_u8_axis(((ji.dw_rpos >> 8) & 0xFF).to_u8, dz, 1)
+      return 1
+    end
+  end
+  0
+end
+
+@[cfg(windows)]
+@[nogc]
+@[export("osmium_window_resize")]
+def osmium_window_resize(win: Ptr[OsmiumPlatformWindow]?, width: U32, height: U32) -> Void
+  if win == nil or width == 0 or height == 0 return end
+  w: Ptr[OsmiumPlatformWindow] = win
+  w.width = width
+  w.height = height
+  hwnd_opt = w.hwnd
+  if hwnd_opt != nil and w.headless == 0
+    hwnd_v: Ptr[Void] = hwnd_opt
+    skip_swp = false
+    if w.plat_ctx != nil
+      ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+      if ps.is_fullscreen != 0
+        skip_swp = true
+      end
+    end
+    if !skip_swp
+      win_w = width.to_i32
+      win_h = height.to_i32
+      if w.is_child == 0
+        st = w32_get_window_long_ptr_w(hwnd_v, -16).to_u32
+        r = WinRect { left: 0, top: 0, right: win_w, bottom: win_h }
+        _ = w32_adjust_window_rect(&r, st, 0)
+        win_w = r.right - r.left
+        win_h = r.bottom - r.top
+      end
+      # SWP_NOMOVE (0x2) | SWP_NOZORDER (0x4) | SWP_NOACTIVATE (0x10) = 0x16
+      _ = w32_set_window_pos(hwnd_v, nil, 0, 0, win_w, win_h, 0x0016)
+      osm_w32_sync_client_size(w, hwnd_v)
+    end
+    w.has_prev_mouse = 0
+    if w.plat_ctx != nil
+      ps = bitcast[Ptr[OsmiumWin32State]](w.plat_ctx)
+      ps.warp_pending = 0
+      ps.need_warp = 0
+      ps.lock_warmup = 2
+      if w.cursor_locked != 0 and ps.has_focus != 0
+        osm_w32_clip_to_client(hwnd_v, ps)
+        osm_w32_warp_to_center(w, ps, hwnd_v)
+      end
+    end
+  end
+end
+
+# ---------------------------------------------------------------------------
+# POSIX / Linux / macOS / FreeBSD implementation
+# ---------------------------------------------------------------------------
+
+@[cfg(not(windows))]
+extern "C" def osm_posix_dlopen(filename: Ptr[U8]?, flags: I32) -> Ptr[Void]? = "dlopen"
+@[cfg(not(windows))]
+extern "C" def osm_posix_dlsym(handle: Ptr[Void], symbol: Ptr[U8]) -> Ptr[Void]? = "dlsym"
+@[cfg(not(windows))]
+extern "C" def osm_posix_dlclose(handle: Ptr[Void]) -> I32 = "dlclose"
+@[cfg(not(windows))]
+extern "C" def osm_posix_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+@[cfg(not(windows))]
+extern "C" def osm_posix_write(fd: I32, buf: Ptr[U8], count: Usize) -> I64 = "write"
+
+@[cfg(not(windows))]
+const osm_x11_rtld_lazy: I32 = 1
+@[cfg(not(windows))]
+const osm_x11_ev_key_press: I32 = 2
+@[cfg(not(windows))]
+const osm_x11_ev_key_release: I32 = 3
+@[cfg(not(windows))]
+const osm_x11_ev_button_press: I32 = 4
+@[cfg(not(windows))]
+const osm_x11_ev_button_release: I32 = 5
+@[cfg(not(windows))]
+const osm_x11_ev_motion_notify: I32 = 6
+@[cfg(not(windows))]
+const osm_x11_ev_enter_notify: I32 = 7
+@[cfg(not(windows))]
+const osm_x11_ev_leave_notify: I32 = 8
+@[cfg(not(windows))]
+const osm_x11_ev_focus_in: I32 = 9
+@[cfg(not(windows))]
+const osm_x11_ev_focus_out: I32 = 10
+@[cfg(not(windows))]
+const osm_x11_ev_map_notify: I32 = 19
+@[cfg(not(windows))]
+const osm_x11_ev_reparent_notify: I32 = 21
+@[cfg(not(windows))]
+const osm_x11_ev_configure_notify: I32 = 22
+@[cfg(not(windows))]
+const osm_x11_ev_property_notify: I32 = 28
+@[cfg(not(windows))]
+const osm_x11_ev_client_message: I32 = 33
+# KeyPress|KeyRelease|ButtonPress|ButtonRelease|EnterWindow|LeaveWindow|PointerMotion|FocusChange|StructureNotify|PropertyChange
+@[cfg(not(windows))]
+const osm_x11_event_mask: I64 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x20000 | 0x200000 | 0x400000
+@[cfg(not(windows))]
+const osm_x11_grab_mask: U32 = 0x4 | 0x8 | 0x40
+
+@[cfg(not(windows))]
+@[repr(C)]
+struct OsmX11Color
+  pixel: U64
+  red: U16
+  green: U16
+  blue: U16
+  flags: U8
+  pad: U8
+end
+
+@[cfg(not(windows))]
+static_assert(sizeof[OsmX11Color]() == 16, "OsmX11Color must be 16 bytes")
+
+@[cfg(not(windows))]
+@[repr(C)]
+struct OsmiumPosixX11State
+  dl_handle: Ptr[Void]?
+  display: Ptr[Void]?
+  root_id: U64
+  win_id: U64
+  wm_delete_atom: U64
+  net_wm_state_atom: U64
+  net_wm_state_fs_atom: U64
+  blank_cursor: U64
+  warp_req_serial: U64
+  warp_pending: I32
+  warp_ignore_x: I32
+  warp_ignore_y: I32
+  pointer_grabbed: I32
+  is_fullscreen: I32
+  has_focus: I32
+  mapped: I32
+  resize_dirty: I32
+  need_warp: I32
+  lock_warmup: I32
+  fs_alt_enter_down: U8
+  shift_l: U8
+  shift_r: U8
+  ctrl_l: U8
+  ctrl_r: U8
+  alt_l: U8
+  alt_r: U8
+  pad_mods: U8
+  fn_open_display: Ptr[Void]?
+  fn_close_display: Ptr[Void]?
+  fn_default_screen: Ptr[Void]?
+  fn_root_window: Ptr[Void]?
+  fn_create_simple_window: Ptr[Void]?
+  fn_destroy_window: Ptr[Void]?
+  fn_store_name: Ptr[Void]?
+  fn_intern_atom: Ptr[Void]?
+  fn_set_wm_protocols: Ptr[Void]?
+  fn_select_input: Ptr[Void]?
+  fn_map_window: Ptr[Void]?
+  fn_pending: Ptr[Void]?
+  fn_next_event: Ptr[Void]?
+  fn_peek_event: Ptr[Void]?
+  fn_lookup_string: Ptr[Void]?
+  fn_resize_window: Ptr[Void]?
+  fn_warp_pointer: Ptr[Void]?
+  fn_grab_pointer: Ptr[Void]?
+  fn_ungrab_pointer: Ptr[Void]?
+  fn_flush: Ptr[Void]?
+  fn_create_bitmap_from_data: Ptr[Void]?
+  fn_create_pixmap_cursor: Ptr[Void]?
+  fn_free_pixmap: Ptr[Void]?
+  fn_define_cursor: Ptr[Void]?
+  fn_undefine_cursor: Ptr[Void]?
+  fn_free_cursor: Ptr[Void]?
+  fn_change_property: Ptr[Void]?
+  fn_send_event: Ptr[Void]?
+  fn_get_window_property: Ptr[Void]?
+  fn_xfree: Ptr[Void]?
+  fn_get_geometry: Ptr[Void]?
+  fn_query_pointer: Ptr[Void]?
+  fn_sync: Ptr[Void]?
+  fn_check_typed_window_event: Ptr[Void]?
+  fn_next_request: Ptr[Void]?
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_posix_stderr_cstr(msg: Ptr[U8]) -> Void
+  n: Usize = 0
+  while msg[n] != 0
+    n += 1
+  end
+  if n > 0
+    _ = osm_posix_write(2, msg, n)
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_read_i32(buf: Ptr[U8], off: Usize) -> I32
+  p = bitcast[Ptr[I32]](&buf[off])
+  p.*
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_read_u32(buf: Ptr[U8], off: Usize) -> U32
+  p = bitcast[Ptr[U32]](&buf[off])
+  p.*
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_read_u64(buf: Ptr[U8], off: Usize) -> U64
+  p = bitcast[Ptr[U64]](&buf[off])
+  p.*
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_write_i32(buf: Ptr[U8], off: Usize, val: I32) -> Void
+  p = bitcast[Ptr[I32]](&buf[off])
+  p.* = val
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_write_u64(buf: Ptr[U8], off: Usize, val: U64) -> Void
+  p = bitcast[Ptr[U64]](&buf[off])
+  p.* = val
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_keysym_to_vk(ks: U64) -> U8
+  if ks >= 0x61 and ks <= 0x7A
+    return (ks - 32).to_u8
+  end
+  if ks >= 0x41 and ks <= 0x5A
+    return ks.to_u8
+  end
+  if ks >= 0x30 and ks <= 0x39
+    return ks.to_u8
+  end
+  if ks == 0x20 return 0x20 end
+  if ks == 0x3B return 0xBA end
+  if ks == 0x3D return 0xBB end
+  if ks == 0x2C return 0xBC end
+  if ks == 0x2D return 0xBD end
+  if ks == 0x2E return 0xBE end
+  if ks == 0x2F return 0xBF end
+  if ks == 0x60 return 0xC0 end
+  if ks == 0x5B return 0xDB end
+  if ks == 0x5C return 0xDC end
+  if ks == 0x5D return 0xDD end
+  if ks == 0x27 return 0xDE end
+  if ks == 0xFF08 return 0x08 end
+  if ks == 0xFF09 return 0x09 end
+  if ks == 0xFF0D or ks == 0xFF8D return 0x0D end
+  if ks == 0xFF1B return 0x1B end
+  if ks == 0xFF50 return 0x24 end
+  if ks == 0xFF51 return 0x25 end
+  if ks == 0xFF52 return 0x26 end
+  if ks == 0xFF53 return 0x27 end
+  if ks == 0xFF54 return 0x28 end
+  if ks == 0xFF55 return 0x21 end
+  if ks == 0xFF56 return 0x22 end
+  if ks == 0xFF57 return 0x23 end
+  if ks == 0xFF63 return 0x2D end
+  if ks == 0xFFFF return 0x2E end
+  if ks >= 0xFFBE and ks <= 0xFFC9
+    return (0x70 + (ks - 0xFFBE)).to_u8
+  end
+  if ks == 0xFFE1 return 0xA0 end
+  if ks == 0xFFE2 return 0xA1 end
+  if ks == 0xFFE3 return 0xA2 end
+  if ks == 0xFFE4 return 0xA3 end
+  if ks == 0xFFE7 or ks == 0xFFE9 return 0xA4 end
+  if ks == 0xFFE8 or ks == 0xFFEA return 0xA5 end
+  if ks == 0xFFEB return 0x5B end
+  if ks == 0xFFEC return 0x5C end
+  0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_ensure_blank_cursor(px: Ptr[OsmiumPosixX11State]) -> U64
+  if px.blank_cursor != 0
+    return px.blank_cursor
+  end
+  dpy_opt = px.display
+  cb_opt = px.fn_create_bitmap_from_data
+  cp_opt = px.fn_create_pixmap_cursor
+  if dpy_opt == nil or px.win_id == 0 or cb_opt == nil or cp_opt == nil
+    return 0
+  end
+  dpy: Ptr[Void] = dpy_opt
+  create_bmp = bitcast[@[nogc] Fn(Ptr[Void], U64, Ptr[U8], U32, U32) -> U64](cb_opt)
+  create_pcur = bitcast[@[nogc] Fn(Ptr[Void], U64, U64, Ptr[OsmX11Color], Ptr[OsmX11Color], U32, U32) -> U64](cp_opt)
+  zero_bit: U8 = 0
+  pix = create_bmp(dpy, px.win_id, &zero_bit, 1, 1)
+  if pix == 0
+    return 0
+  end
+  col = OsmX11Color.zero()
+  cur = create_pcur(dpy, pix, pix, &col, &col, 0, 0)
+  if px.fn_free_pixmap != nil
+    fp = bitcast[@[nogc] Fn(Ptr[Void], U64) -> I32](px.fn_free_pixmap)
+    _ = fp(dpy, pix)
+  end
+  px.blank_cursor = cur
+  cur
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_drain_motion(px: Ptr[OsmiumPosixX11State]) -> Void
+  dpy_opt = px.display
+  ct_opt = px.fn_check_typed_window_event
+  if dpy_opt == nil or px.win_id == 0 or ct_opt == nil
+    return
+  end
+  dpy: Ptr[Void] = dpy_opt
+  check_typed = bitcast[@[nogc] Fn(Ptr[Void], U64, I32, Ptr[U8]) -> I32](ct_opt)
+  tmp = StaticArray[U8, 192].zero()
+  while check_typed(dpy, px.win_id, osm_x11_ev_motion_notify, &tmp[0]) != 0
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_sync_geometry(w: Ptr[OsmiumPlatformWindow], px: Ptr[OsmiumPosixX11State]) -> Bool
+  dpy_opt = px.display
+  gg_opt = px.fn_get_geometry
+  if dpy_opt == nil or px.win_id == 0 or gg_opt == nil
+    return false
+  end
+  dpy: Ptr[Void] = dpy_opt
+  get_geom = bitcast[@[nogc] Fn(Ptr[Void], U64, Ptr[U64], Ptr[I32], Ptr[I32], Ptr[U32], Ptr[U32], Ptr[U32], Ptr[U32]) -> I32](gg_opt)
+  root_ret: U64 = 0
+  xr: I32 = 0
+  yr: I32 = 0
+  gw: U32 = 0
+  gh: U32 = 0
+  bw: U32 = 0
+  dep: U32 = 0
+  if get_geom(dpy, px.win_id, &root_ret, &xr, &yr, &gw, &gh, &bw, &dep) != 0 and gw > 0 and gh > 0
+    if gw != w.width or gh != w.height
+      w.width = gw
+      w.height = gh
+      return true
+    end
+  end
+  false
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_sync_unlocked_pos(w: Ptr[OsmiumPlatformWindow], px: Ptr[OsmiumPosixX11State]) -> Void
+  dpy_opt = px.display
+  qp_opt = px.fn_query_pointer
+  if dpy_opt == nil or px.win_id == 0 or qp_opt == nil
+    return
+  end
+  dpy: Ptr[Void] = dpy_opt
+  qp = bitcast[@[nogc] Fn(Ptr[Void], U64, Ptr[U64], Ptr[U64], Ptr[I32], Ptr[I32], Ptr[I32], Ptr[I32], Ptr[U32]) -> I32](qp_opt)
+  rr: U64 = 0
+  cr: U64 = 0
+  rx: I32 = 0
+  ry: I32 = 0
+  wx: I32 = 0
+  wy: I32 = 0
+  mask: U32 = 0
+  if qp(dpy, px.win_id, &rr, &cr, &rx, &ry, &wx, &wy, &mask) != 0
+    w.input.mouse_x = wx.to_f32
+    w.input.mouse_y = wy.to_f32
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_warp_to_center(w: Ptr[OsmiumPlatformWindow], px: Ptr[OsmiumPosixX11State], sync_and_drain: Bool) -> Void
+  dpy_opt = px.display
+  wp_opt = px.fn_warp_pointer
+  if dpy_opt == nil or px.win_id == 0 or wp_opt == nil or w.width <= 4 or w.height <= 4
+    return
+  end
+  dpy: Ptr[Void] = dpy_opt
+  cx = (w.width / 2).to_i32
+  cy = (w.height / 2).to_i32
+  if px.fn_next_request != nil
+    nr = bitcast[@[nogc] Fn(Ptr[Void]) -> U64](px.fn_next_request)
+    px.warp_req_serial = nr(dpy)
+  else
+    px.warp_req_serial = 0
+  end
+  wp = bitcast[@[nogc] Fn(Ptr[Void], U64, U64, I32, I32, U32, U32, I32, I32) -> I32](wp_opt)
+  _ = wp(dpy, 0, px.win_id, 0, 0, 0, 0, cx, cy)
+  if sync_and_drain
+    if px.fn_sync != nil
+      xsync = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I32](px.fn_sync)
+      _ = xsync(dpy, 0)
+    elsif px.fn_flush != nil
+      fl = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](px.fn_flush)
+      _ = fl(dpy)
+    end
+    osm_x11_drain_motion(px)
+    px.warp_pending = 0
+    px.need_warp = 0
+    w.prev_mouse_x = cx.to_f32
+    w.prev_mouse_y = cy.to_f32
+    w.has_prev_mouse = 1
+    w.input.mouse_x = cx.to_f32
+    w.input.mouse_y = cy.to_f32
+  else
+    px.warp_pending = 1
+    px.warp_ignore_x = cx
+    px.warp_ignore_y = cy
+    px.need_warp = 0
+    if px.fn_flush != nil
+      fl = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](px.fn_flush)
+      _ = fl(dpy)
+    end
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_engage_grab(w: Ptr[OsmiumPlatformWindow], px: Ptr[OsmiumPosixX11State]) -> Bool
+  dpy_opt = px.display
+  gp_opt = px.fn_grab_pointer
+  if dpy_opt == nil or px.win_id == 0 or gp_opt == nil
+    return false
+  end
+  dpy: Ptr[Void] = dpy_opt
+  bcur = osm_x11_ensure_blank_cursor(px)
+  if bcur != 0 and px.fn_define_cursor != nil
+    dc = bitcast[@[nogc] Fn(Ptr[Void], U64, U64) -> I32](px.fn_define_cursor)
+    _ = dc(dpy, px.win_id, bcur)
+  end
+  gp = bitcast[@[nogc] Fn(Ptr[Void], U64, I32, U32, I32, I32, U64, U64, U64) -> I32](gp_opt)
+  # GrabModeAsync=1, confine_to=px.win_id, cursor=bcur (1x1 transparent), CurrentTime=0; GrabSuccess==0
+  if gp(dpy, px.win_id, 1, osm_x11_grab_mask, 1, 1, px.win_id, bcur, 0) != 0
+    px.pointer_grabbed = 0
+    if px.fn_flush != nil
+      fl = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](px.fn_flush)
+      _ = fl(dpy)
+    end
+    return false
+  end
+  px.pointer_grabbed = 1
+  w.mouse_dx = 0.0.to_f32
+  w.mouse_dy = 0.0.to_f32
+  w.has_prev_mouse = 0
+  px.lock_warmup = 2
+  _ = osm_x11_sync_geometry(w, px)
+  osm_x11_drain_motion(px)
+  osm_x11_warp_to_center(w, px, true)
+  true
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_release_grab(w: Ptr[OsmiumPlatformWindow], px: Ptr[OsmiumPosixX11State]) -> Void
+  dpy_opt = px.display
+  if dpy_opt == nil
+    px.pointer_grabbed = 0
+    px.warp_pending = 0
+    px.need_warp = 0
+    px.lock_warmup = 0
+    w.has_prev_mouse = 0
+    return
+  end
+  dpy: Ptr[Void] = dpy_opt
+  if px.pointer_grabbed != 0 and px.fn_ungrab_pointer != nil
+    ug = bitcast[@[nogc] Fn(Ptr[Void], U64) -> I32](px.fn_ungrab_pointer)
+    _ = ug(dpy, 0)
+  end
+  px.pointer_grabbed = 0
+  px.warp_pending = 0
+  px.need_warp = 0
+  px.lock_warmup = 0
+  w.has_prev_mouse = 0
+  w.mouse_dx = 0.0.to_f32
+  w.mouse_dy = 0.0.to_f32
+  if px.win_id != 0 and px.fn_undefine_cursor != nil
+    uc = bitcast[@[nogc] Fn(Ptr[Void], U64) -> I32](px.fn_undefine_cursor)
+    _ = uc(dpy, px.win_id)
+  end
+  if px.fn_sync != nil
+    xsync = bitcast[@[nogc] Fn(Ptr[Void], I32) -> I32](px.fn_sync)
+    _ = xsync(dpy, 0)
+  end
+  osm_x11_drain_motion(px)
+  osm_x11_sync_unlocked_pos(w, px)
+  if px.fn_flush != nil
+    fl = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](px.fn_flush)
+    _ = fl(dpy)
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_query_wm_fullscreen(px: Ptr[OsmiumPosixX11State]) -> I32
+  dpy_opt = px.display
+  gwp_opt = px.fn_get_window_property
+  if dpy_opt == nil or px.win_id == 0 or px.net_wm_state_atom == 0 or px.net_wm_state_fs_atom == 0 or gwp_opt == nil
+    return px.is_fullscreen
+  end
+  dpy: Ptr[Void] = dpy_opt
+  gwp = bitcast[@[nogc] Fn(Ptr[Void], U64, U64, I64, I64, I32, U64, Ptr[U64], Ptr[I32], Ptr[U64], Ptr[U64], Ptr[Ptr[U8]?]) -> I32](gwp_opt)
+  act_type: U64 = 0
+  act_fmt: I32 = 0
+  nitems: U64 = 0
+  bytes_after: U64 = 0
+  data_opt: Ptr[U8]? = nil
+  rc = gwp(dpy, px.win_id, px.net_wm_state_atom, 0, 64, 0, 0, &act_type, &act_fmt, &nitems, &bytes_after, &data_opt)
+  if rc != 0
+    return px.is_fullscreen
+  end
+  found: I32 = 0
+  if data_opt != nil
+    dp: Ptr[U8] = data_opt
+    if act_fmt == 32 and nitems > 0
+      atoms = bitcast[Ptr[U64]](dp)
+      i: U64 = 0
+      while i < nitems
+        if atoms[i.to_usize] == px.net_wm_state_fs_atom
+          found = 1
+          break
+        end
+        i += 1
+      end
+    end
+    if px.fn_xfree != nil
+      xf = bitcast[@[nogc] Fn(Ptr[U8]) -> I32](px.fn_xfree)
+      _ = xf(dp)
+    end
+  end
+  found
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_set_fullscreen(w: Ptr[OsmiumPlatformWindow], px: Ptr[OsmiumPosixX11State], enable: I32) -> Void
+  dpy_opt = px.display
+  se_opt = px.fn_send_event
+  if dpy_opt == nil or px.win_id == 0 or px.root_id == 0 or px.net_wm_state_atom == 0 or px.net_wm_state_fs_atom == 0 or se_opt == nil
+    return
+  end
+  dpy: Ptr[Void] = dpy_opt
+  send_ev = bitcast[@[nogc] Fn(Ptr[Void], U64, I32, I64, Ptr[U8]) -> I32](se_opt)
+  tgt: I32 = 0
+  if enable != 0 tgt = 1 end
+  ev = StaticArray[U8, 192].zero()
+  # XClientMessageEvent on 64-bit Xlib: type=0, send_event=16, display=24, window=32, message_type=40, format=48, data.l=56
+  osm_x11_write_i32(&ev[0], 0, osm_x11_ev_client_message)
+  osm_x11_write_i32(&ev[0], 16, 1)
+  osm_x11_write_u64(&ev[0], 24, bitcast[U64](dpy))
+  osm_x11_write_u64(&ev[0], 32, px.win_id)
+  osm_x11_write_u64(&ev[0], 40, px.net_wm_state_atom)
+  osm_x11_write_i32(&ev[0], 48, 32)
+  osm_x11_write_u64(&ev[0], 56, tgt.to_u64)
+  osm_x11_write_u64(&ev[0], 64, px.net_wm_state_fs_atom)
+  osm_x11_write_u64(&ev[0], 72, 0)
+  osm_x11_write_u64(&ev[0], 80, 1)
+  _ = send_ev(dpy, px.root_id, 0, 0x180000, &ev[0])
+  px.is_fullscreen = tgt
+  w.has_prev_mouse = 0
+  px.warp_pending = 0
+  px.need_warp = 0
+  px.lock_warmup = 2
+  px.resize_dirty = 1
+  if px.fn_flush != nil
+    fl = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](px.fn_flush)
+    _ = fl(dpy)
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_toggle_fullscreen(w: Ptr[OsmiumPlatformWindow], px: Ptr[OsmiumPosixX11State]) -> Void
+  cur = osm_x11_query_wm_fullscreen(px)
+  nxt: I32 = 1
+  if cur != 0 nxt = 0 end
+  osm_x11_set_fullscreen(w, px, nxt)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_cleanup(px: Ptr[OsmiumPosixX11State]) -> Void
+  dpy_opt = px.display
+  if dpy_opt != nil
+    dpy: Ptr[Void] = dpy_opt
+    if px.pointer_grabbed != 0 and px.fn_ungrab_pointer != nil
+      ug = bitcast[@[nogc] Fn(Ptr[Void], U64) -> I32](px.fn_ungrab_pointer)
+      _ = ug(dpy, 0)
+      px.pointer_grabbed = 0
+    end
+    if px.win_id != 0 and px.fn_undefine_cursor != nil
+      uc = bitcast[@[nogc] Fn(Ptr[Void], U64) -> I32](px.fn_undefine_cursor)
+      _ = uc(dpy, px.win_id)
+    end
+    if px.blank_cursor != 0 and px.fn_free_cursor != nil
+      fc = bitcast[@[nogc] Fn(Ptr[Void], U64) -> I32](px.fn_free_cursor)
+      _ = fc(dpy, px.blank_cursor)
+      px.blank_cursor = 0
+    end
+    if px.win_id != 0 and px.fn_destroy_window != nil
+      dw = bitcast[@[nogc] Fn(Ptr[Void], U64) -> I32](px.fn_destroy_window)
+      _ = dw(dpy, px.win_id)
+      px.win_id = 0
+    end
+    if px.fn_close_display != nil
+      cd = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](px.fn_close_display)
+      _ = cd(dpy)
+    end
+    px.display = nil
+  end
+  dl_opt = px.dl_handle
+  if dl_opt != nil
+    _ = osm_posix_dlclose(dl_opt)
+    px.dl_handle = nil
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_init_window(win: Ptr[OsmiumPlatformWindow], title_opt: Ptr[U8]?, start_fullscreen: U8) -> Bool
+  disp_opt = osm_posix_getenv("DISPLAY")
+  if disp_opt == nil
+    osm_posix_stderr_cstr("[osmium/viewport] warning: DISPLAY is unset; falling back to headless mode. Hint: run under X11/XWayland, start Xvfb, or request headless=true.\n")
+    return false
+  end
+  disp_ptr: Ptr[U8] = disp_opt
+  if disp_ptr[0] == 0
+    osm_posix_stderr_cstr("[osmium/viewport] warning: DISPLAY is empty; falling back to headless mode. Hint: run under X11/XWayland, start Xvfb, or request headless=true.\n")
+    return false
+  end
+
+  dl_opt = osm_posix_dlopen("libX11.so.6", osm_x11_rtld_lazy)
+  if dl_opt == nil
+    dl_opt = osm_posix_dlopen("/usr/local/lib/libX11.so.6", osm_x11_rtld_lazy)
+  end
+  if dl_opt == nil
+    dl_opt = osm_posix_dlopen("libX11.so", osm_x11_rtld_lazy)
+  end
+  if dl_opt == nil
+    osm_posix_stderr_cstr("[osmium/viewport] warning: libX11.so.6 could not be loaded; falling back to headless mode. Hint: install libx11-6 / libX11 or request headless=true.\n")
+    return false
+  end
+  dl: Ptr[Void] = dl_opt
+
+  px_mem = osm_vp_calloc(1, sizeof[OsmiumPosixX11State]())
+  if px_mem == nil
+    _ = osm_posix_dlclose(dl)
+    return false
+  end
+  px = bitcast[Ptr[OsmiumPosixX11State]](px_mem)
+  px.dl_handle = dl
+  px.has_focus = 1
+
+  px.fn_open_display = osm_posix_dlsym(dl, "XOpenDisplay")
+  px.fn_close_display = osm_posix_dlsym(dl, "XCloseDisplay")
+  px.fn_default_screen = osm_posix_dlsym(dl, "XDefaultScreen")
+  px.fn_root_window = osm_posix_dlsym(dl, "XRootWindow")
+  px.fn_create_simple_window = osm_posix_dlsym(dl, "XCreateSimpleWindow")
+  px.fn_destroy_window = osm_posix_dlsym(dl, "XDestroyWindow")
+  px.fn_store_name = osm_posix_dlsym(dl, "XStoreName")
+  px.fn_intern_atom = osm_posix_dlsym(dl, "XInternAtom")
+  px.fn_set_wm_protocols = osm_posix_dlsym(dl, "XSetWMProtocols")
+  px.fn_select_input = osm_posix_dlsym(dl, "XSelectInput")
+  px.fn_map_window = osm_posix_dlsym(dl, "XMapWindow")
+  px.fn_pending = osm_posix_dlsym(dl, "XPending")
+  px.fn_next_event = osm_posix_dlsym(dl, "XNextEvent")
+  px.fn_peek_event = osm_posix_dlsym(dl, "XPeekEvent")
+  px.fn_lookup_string = osm_posix_dlsym(dl, "XLookupString")
+  px.fn_resize_window = osm_posix_dlsym(dl, "XResizeWindow")
+  px.fn_warp_pointer = osm_posix_dlsym(dl, "XWarpPointer")
+  px.fn_grab_pointer = osm_posix_dlsym(dl, "XGrabPointer")
+  px.fn_ungrab_pointer = osm_posix_dlsym(dl, "XUngrabPointer")
+  px.fn_flush = osm_posix_dlsym(dl, "XFlush")
+  px.fn_create_bitmap_from_data = osm_posix_dlsym(dl, "XCreateBitmapFromData")
+  px.fn_create_pixmap_cursor = osm_posix_dlsym(dl, "XCreatePixmapCursor")
+  px.fn_free_pixmap = osm_posix_dlsym(dl, "XFreePixmap")
+  px.fn_define_cursor = osm_posix_dlsym(dl, "XDefineCursor")
+  px.fn_undefine_cursor = osm_posix_dlsym(dl, "XUndefineCursor")
+  px.fn_free_cursor = osm_posix_dlsym(dl, "XFreeCursor")
+  px.fn_change_property = osm_posix_dlsym(dl, "XChangeProperty")
+  px.fn_send_event = osm_posix_dlsym(dl, "XSendEvent")
+  px.fn_get_window_property = osm_posix_dlsym(dl, "XGetWindowProperty")
+  px.fn_xfree = osm_posix_dlsym(dl, "XFree")
+  px.fn_get_geometry = osm_posix_dlsym(dl, "XGetGeometry")
+  px.fn_query_pointer = osm_posix_dlsym(dl, "XQueryPointer")
+  px.fn_sync = osm_posix_dlsym(dl, "XSync")
+  px.fn_check_typed_window_event = osm_posix_dlsym(dl, "XCheckTypedWindowEvent")
+  px.fn_next_request = osm_posix_dlsym(dl, "XNextRequest")
+
+  if px.fn_open_display == nil or px.fn_close_display == nil or px.fn_default_screen == nil or \
+     px.fn_root_window == nil or px.fn_create_simple_window == nil or px.fn_destroy_window == nil or \
+     px.fn_select_input == nil or px.fn_map_window == nil or px.fn_pending == nil or \
+     px.fn_next_event == nil or px.fn_flush == nil
+    osm_posix_stderr_cstr("[osmium/viewport] warning: libX11.so.6 missing required Xlib entry points; falling back to headless mode.\n")
+    osm_x11_cleanup(px)
+    osm_vp_free(bitcast[Ptr[U8]?](px))
+    return false
+  end
+
+  open_dpy = bitcast[@[nogc] Fn(Ptr[U8]?) -> Ptr[Void]?](px.fn_open_display)
+  dpy_opt = open_dpy(nil)
+  if dpy_opt == nil
+    osm_posix_stderr_cstr("[osmium/viewport] warning: XOpenDisplay failed for DISPLAY='")
+    osm_posix_stderr_cstr(disp_ptr)
+    osm_posix_stderr_cstr("'; falling back to headless mode.\n")
+    osm_x11_cleanup(px)
+    osm_vp_free(bitcast[Ptr[U8]?](px))
+    return false
+  end
+  dpy: Ptr[Void] = dpy_opt
+  px.display = dpy
+
+  def_scr = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](px.fn_default_screen)
+  root_win = bitcast[@[nogc] Fn(Ptr[Void], I32) -> U64](px.fn_root_window)
+  create_win = bitcast[@[nogc] Fn(Ptr[Void], U64, I32, I32, U32, U32, U32, U64, U64) -> U64](px.fn_create_simple_window)
+  sel_inp = bitcast[@[nogc] Fn(Ptr[Void], U64, I64) -> I32](px.fn_select_input)
+  map_win = bitcast[@[nogc] Fn(Ptr[Void], U64) -> I32](px.fn_map_window)
+  flush = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](px.fn_flush)
+
+  scr = def_scr(dpy)
+  root = root_win(dpy, scr)
+  px.root_id = root
+  parent_id: U64 = root
+  if win.hwnd != nil and win.is_child != 0
+    parent_id = bitcast[U64](win.hwnd)
+  end
+
+  wid = create_win(dpy, parent_id, 0, 0, win.width, win.height, 0, 0, 0x0B0F17)
+  if wid == 0
+    osm_posix_stderr_cstr("[osmium/viewport] warning: XCreateSimpleWindow returned Window 0; falling back to headless mode.\n")
+    osm_x11_cleanup(px)
+    osm_vp_free(bitcast[Ptr[U8]?](px))
+    return false
+  end
+  px.win_id = wid
+
+  if px.fn_store_name != nil
+    title_c: Ptr[U8] = "Osmium Engine"
+    if title_opt != nil
+      tp: Ptr[U8] = title_opt
+      if tp[0] != 0
+        title_c = tp
+      end
+    end
+    sn = bitcast[@[nogc] Fn(Ptr[Void], U64, Ptr[U8]) -> I32](px.fn_store_name)
+    _ = sn(dpy, wid, title_c)
+  end
+
+  if px.fn_intern_atom != nil
+    ia = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32) -> U64](px.fn_intern_atom)
+    atom = ia(dpy, "WM_DELETE_WINDOW", 0)
+    px.wm_delete_atom = atom
+    if px.fn_set_wm_protocols != nil
+      sp = bitcast[@[nogc] Fn(Ptr[Void], U64, Ptr[U64], I32) -> I32](px.fn_set_wm_protocols)
+      _ = sp(dpy, wid, &atom, 1)
+    end
+    px.net_wm_state_atom = ia(dpy, "_NET_WM_STATE", 0)
+    px.net_wm_state_fs_atom = ia(dpy, "_NET_WM_STATE_FULLSCREEN", 0)
+    if start_fullscreen != 0 and win.is_child == 0 and px.net_wm_state_atom != 0 and px.net_wm_state_fs_atom != 0 and px.fn_change_property != nil
+      cp = bitcast[@[nogc] Fn(Ptr[Void], U64, U64, U64, I32, I32, Ptr[U8], I32) -> I32](px.fn_change_property)
+      fs_atom: U64 = px.net_wm_state_fs_atom
+      _ = cp(dpy, wid, px.net_wm_state_atom, 4, 32, 0, bitcast[Ptr[U8]](&fs_atom), 1)
+      px.is_fullscreen = 1
+      px.resize_dirty = 1
+    end
+  end
+
+  _ = sel_inp(dpy, wid, osm_x11_event_mask)
+  _ = map_win(dpy, wid)
+  if start_fullscreen != 0 and win.is_child == 0
+    osm_x11_set_fullscreen(win, px, 1)
+  else
+    _ = flush(dpy)
+  end
+
+  win.hwnd = bitcast[Ptr[Void]?](wid)
+  win.hinstance = bitcast[Ptr[Void]?](dpy)
+  win.plat_ctx = bitcast[Ptr[Void]?](px)
+  win.headless = 0
+  true
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_x11_dispatch_event(w: Ptr[OsmiumPlatformWindow], px: Ptr[OsmiumPosixX11State], ev: Ptr[U8]) -> Void
+  etype = osm_x11_read_i32(ev, 0)
+  if etype == osm_x11_ev_motion_notify
+    mx_i = osm_x11_read_i32(ev, 64)
+    my_i = osm_x11_read_i32(ev, 68)
+    mx = mx_i.to_f32
+    my = my_i.to_f32
+    ev_serial = osm_x11_read_u64(ev, 8)
+    if w.cursor_locked != 0
+      if px.pointer_grabbed == 0 or px.resize_dirty != 0 or w.width <= 4 or w.height <= 4
+        w.input.mouse_x = mx
+        w.input.mouse_y = my
+        return
+      end
+      warp_matched = false
+      if px.warp_pending != 0
+        if px.warp_req_serial != 0
+          if ev_serial >= px.warp_req_serial
+            warp_matched = true
+          end
+        elsif mx_i == px.warp_ignore_x and my_i == px.warp_ignore_y
+          warp_matched = true
+        end
+      end
+      if warp_matched
+        px.warp_pending = 0
+        dx_i = mx_i - px.warp_ignore_x
+        dy_i = my_i - px.warp_ignore_y
+        if dx_i != 0 or dy_i != 0
+          if px.lock_warmup > 0 and (osm_vp_abs_i32(dx_i) > 96 or osm_vp_abs_i32(dy_i) > 96)
+            _ = 0
+          else
+            w.mouse_dx += dx_i.to_f32
+            w.mouse_dy += dy_i.to_f32
+            px.need_warp = 1
+          end
+        end
+        px.lock_warmup = 0
+        w.prev_mouse_x = mx
+        w.prev_mouse_y = my
+        w.has_prev_mouse = 1
+      else
+        drop_spike = false
+        if w.has_prev_mouse != 0
+          dx_f = mx - w.prev_mouse_x
+          dy_f = my - w.prev_mouse_y
+          if px.lock_warmup > 0 and (osm_fabsf(dx_f) > 96.0.to_f32 or osm_fabsf(dy_f) > 96.0.to_f32)
+            px.lock_warmup -= 1
+            drop_spike = true
+          else
+            w.mouse_dx += dx_f
+            w.mouse_dy += dy_f
+            if px.lock_warmup > 0 px.lock_warmup -= 1 end
+          end
+        else
+          cx = (w.width / 2).to_i32
+          cy = (w.height / 2).to_i32
+          dx_i = mx_i - cx
+          dy_i = my_i - cy
+          if osm_vp_abs_i32(dx_i) <= 96 and osm_vp_abs_i32(dy_i) <= 96
+            w.mouse_dx += dx_i.to_f32
+            w.mouse_dy += dy_i.to_f32
+          else
+            drop_spike = true
+          end
+        end
+        if drop_spike
+          w.has_prev_mouse = 0
+          px.need_warp = 1
+        else
+          w.prev_mouse_x = mx
+          w.prev_mouse_y = my
+          w.has_prev_mouse = 1
+          cx = (w.width / 2).to_i32
+          cy = (w.height / 2).to_i32
+          if mx_i != cx or my_i != cy
+            px.need_warp = 1
+          end
+        end
+      end
+      w.input.mouse_x = mx
+      w.input.mouse_y = my
+    else
+      if w.has_prev_mouse != 0
+        w.mouse_dx += mx - w.prev_mouse_x
+        w.mouse_dy += my - w.prev_mouse_y
+      end
+      w.prev_mouse_x = mx
+      w.prev_mouse_y = my
+      w.has_prev_mouse = 1
+      w.input.mouse_x = mx
+      w.input.mouse_y = my
+    end
+  elsif etype == osm_x11_ev_enter_notify
+    if w.cursor_locked == 0
+      mx = osm_x11_read_i32(ev, 64).to_f32
+      my = osm_x11_read_i32(ev, 68).to_f32
+      w.input.mouse_x = mx
+      w.input.mouse_y = my
+      w.prev_mouse_x = mx
+      w.prev_mouse_y = my
+      w.has_prev_mouse = 1
+    end
+  elsif etype == osm_x11_ev_leave_notify
+    if w.cursor_locked == 0
+      w.has_prev_mouse = 0
+    end
+  elsif etype == osm_x11_ev_button_press or etype == osm_x11_ev_button_release
+    down = etype == osm_x11_ev_button_press
+    mx = osm_x11_read_i32(ev, 64).to_f32
+    my = osm_x11_read_i32(ev, 68).to_f32
+    w.input.mouse_x = mx
+    w.input.mouse_y = my
+    btn = osm_x11_read_u32(ev, 84)
+    if btn == 1
+      if down w.input.mouse_buttons |= 0x01 else w.input.mouse_buttons &= 0xFE end
+    elsif btn == 3
+      if down w.input.mouse_buttons |= 0x02 else w.input.mouse_buttons &= 0xFD end
+    elsif btn == 2
+      if down w.input.mouse_buttons |= 0x04 else w.input.mouse_buttons &= 0xFB end
+    elsif down and btn == 4
+      w.mouse_wheel += 1.0.to_f32
+    elsif down and btn == 5
+      w.mouse_wheel -= 1.0.to_f32
+    end
+  elsif etype == osm_x11_ev_key_press or etype == osm_x11_ev_key_release
+    is_down: U8 = 0
+    if etype == osm_x11_ev_key_press is_down = 1 end
+    if px.fn_lookup_string != nil
+      ls = bitcast[@[nogc] Fn(Ptr[U8], Ptr[U8], I32, Ptr[U64]?, Ptr[U8]?) -> I32](px.fn_lookup_string)
+      kbuf = StaticArray[U8, 16].zero()
+      ksym: U64 = 0
+      _ = ls(ev, &kbuf[0], 16, &ksym, nil)
+      vk = osm_x11_keysym_to_vk(ksym)
+      if vk != 0
+        was_down = w.input.keys_down[vk.to_usize] != 0
+        ev_state = osm_x11_read_u32(ev, 80)
+        alt_held = (ev_state & 0x08) != 0 or px.alt_l != 0 or px.alt_r != 0
+        if w.is_child == 0
+          if vk == 0x7A and is_down != 0 and !was_down
+            osm_x11_toggle_fullscreen(w, px)
+          elsif vk == 0x0D and alt_held
+            if is_down != 0
+              if px.fs_alt_enter_down == 0 and !was_down
+                px.fs_alt_enter_down = 1
+                osm_x11_toggle_fullscreen(w, px)
+              end
+              return
+            else
+              px.fs_alt_enter_down = 0
+            end
+          elsif vk == 0x0D and is_down == 0
+            px.fs_alt_enter_down = 0
+          end
+        end
+        w.input.keys_down[vk.to_usize] = is_down
+        if vk == 0xA0 px.shift_l = is_down end
+        if vk == 0xA1 px.shift_r = is_down end
+        if vk == 0xA2 px.ctrl_l = is_down end
+        if vk == 0xA3 px.ctrl_r = is_down end
+        if vk == 0xA4 px.alt_l = is_down end
+        if vk == 0xA5 px.alt_r = is_down end
+        w.input.keys_down[0x10] = 0
+        if px.shift_l != 0 or px.shift_r != 0 w.input.keys_down[0x10] = 1 end
+        w.input.keys_down[0x11] = 0
+        if px.ctrl_l != 0 or px.ctrl_r != 0 w.input.keys_down[0x11] = 1 end
+        w.input.keys_down[0x12] = 0
+        if px.alt_l != 0 or px.alt_r != 0 w.input.keys_down[0x12] = 1 end
+      end
+    end
+  elsif etype == osm_x11_ev_focus_in
+    fdetail = osm_x11_read_i32(ev, 44)
+    if fdetail != 5 and fdetail != 7
+      px.has_focus = 1
+      if w.cursor_locked == 0 and px.win_id != 0 and px.fn_undefine_cursor != nil
+        dpy_opt = px.display
+        if dpy_opt != nil
+          dpy: Ptr[Void] = dpy_opt
+          uc = bitcast[@[nogc] Fn(Ptr[Void], U64) -> I32](px.fn_undefine_cursor)
+          _ = uc(dpy, px.win_id)
+        end
+      end
+    end
+  elsif etype == osm_x11_ev_focus_out
+    fdetail = osm_x11_read_i32(ev, 44)
+    if fdetail == 5 or fdetail == 2
+      return
+    end
+    px.has_focus = 0
+    _ = osm_vp_memset(&w.input.keys_down[0], 0, 256)
+    w.input.mouse_buttons = 0
+    px.fs_alt_enter_down = 0
+    px.shift_l = 0
+    px.shift_r = 0
+    px.ctrl_l = 0
+    px.ctrl_r = 0
+    px.alt_l = 0
+    px.alt_r = 0
+    osm_x11_release_grab(w, px)
+  elsif etype == osm_x11_ev_map_notify
+    mwin = osm_x11_read_u64(ev, 40)
+    if mwin == px.win_id
+      px.mapped = 1
+      px.resize_dirty = 1
+    end
+  elsif etype == osm_x11_ev_reparent_notify
+    rwin = osm_x11_read_u64(ev, 40)
+    if rwin == px.win_id
+      px.resize_dirty = 1
+    end
+  elsif etype == osm_x11_ev_configure_notify
+    cwin = osm_x11_read_u64(ev, 40)
+    if cwin == px.win_id
+      nw = osm_x11_read_i32(ev, 56)
+      nh = osm_x11_read_i32(ev, 60)
+      if nw > 0 and nh > 0
+        uw = nw.to_u32
+        uh = nh.to_u32
+        if uw != w.width or uh != w.height
+          w.width = uw
+          w.height = uh
+          px.warp_pending = 0
+          px.need_warp = 0
+          w.has_prev_mouse = 0
+          px.resize_dirty = 1
+        end
+      end
+    end
+  elsif etype == osm_x11_ev_property_notify
+    pwin = osm_x11_read_u64(ev, 32)
+    patom = osm_x11_read_u64(ev, 40)
+    if pwin == px.win_id and px.net_wm_state_atom != 0 and patom == px.net_wm_state_atom
+      cur_fs = osm_x11_query_wm_fullscreen(px)
+      if cur_fs != px.is_fullscreen
+        px.is_fullscreen = cur_fs
+        px.resize_dirty = 1
+      end
+    end
+  elsif etype == osm_x11_ev_client_message
+    atom = osm_x11_read_u64(ev, 56)
+    if px.wm_delete_atom != 0 and atom == px.wm_delete_atom
+      w.should_close = 1
+    end
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_window_create")]
+def osmium_window_create(desc: Ptr[OsmiumViewportDesc]?) -> Ptr[OsmiumPlatformWindow]?
+  raw_opt = osm_vp_calloc(1, sizeof[OsmiumPlatformWindow]())
+  if raw_opt == nil
+    return nil
+  end
+  win = bitcast[Ptr[OsmiumPlatformWindow]](raw_opt)
+  w: U32 = 1280
+  h: U32 = 720
+  req_headless: U8 = 0
+  start_fullscreen: U8 = 0
+  title_opt: Ptr[U8]? = nil
+  if desc != nil
+    d: Ptr[OsmiumViewportDesc] = desc
+    if d.width > 0 w = d.width end
+    if d.height > 0 h = d.height end
+    req_headless = d.headless
+    start_fullscreen = d.reserved[0]
+    title_opt = d.title_utf8
+    if d.parent_hwnd != nil
+      win.hwnd = d.parent_hwnd
+      win.is_child = 1
+    end
+  end
+  win.width = w
+  win.height = h
+  if req_headless != 0
+    win.headless = 1
+    return win
+  end
+  if !osm_x11_init_window(win, title_opt, start_fullscreen)
+    win.hwnd = nil
+    win.hinstance = nil
+    win.is_child = 0
+    win.headless = 1
+  end
+  win
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_window_destroy")]
+def osmium_window_destroy(win: Ptr[OsmiumPlatformWindow]?) -> Void
+  if win == nil return end
+  w: Ptr[OsmiumPlatformWindow] = win
+  if w.plat_ctx != nil
+    px = bitcast[Ptr[OsmiumPosixX11State]](w.plat_ctx)
+    osm_x11_release_grab(w, px)
+    osm_x11_cleanup(px)
+    osm_vp_free(bitcast[Ptr[U8]?](px))
+    w.plat_ctx = nil
+  end
+  w.cursor_locked = 0
+  w.hwnd = nil
+  w.hinstance = nil
+  osm_vp_free(bitcast[Ptr[U8]?](w))
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_window_poll")]
+def osmium_window_poll(win: Ptr[OsmiumPlatformWindow]?, out_input: Ptr[OsmiumInputState]?) -> Void
+  if win == nil return end
+  w: Ptr[OsmiumPlatformWindow] = win
+  if w.headless == 0 and w.plat_ctx != nil
+    px = bitcast[Ptr[OsmiumPosixX11State]](w.plat_ctx)
+    dpy_opt = px.display
+    if dpy_opt != nil and px.fn_pending != nil and px.fn_next_event != nil
+      dpy: Ptr[Void] = dpy_opt
+      pending = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](px.fn_pending)
+      next_ev = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8]) -> I32](px.fn_next_event)
+      ev = StaticArray[U8, 192].zero()
+      nev = StaticArray[U8, 192].zero()
+      while pending(dpy) > 0
+        _ = next_ev(dpy, &ev[0])
+        # Suppress synthetic X11 KeyRelease on auto-repeat when matching KeyPress follows immediately.
+        if osm_x11_read_i32(&ev[0], 0) == osm_x11_ev_key_release and pending(dpy) > 0 and px.fn_peek_event != nil
+          peek_ev = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8]) -> I32](px.fn_peek_event)
+          _ = peek_ev(dpy, &nev[0])
+          if osm_x11_read_i32(&nev[0], 0) == osm_x11_ev_key_press and \
+             osm_x11_read_u64(&ev[0], 56) == osm_x11_read_u64(&nev[0], 56) and \
+             osm_x11_read_u32(&ev[0], 84) == osm_x11_read_u32(&nev[0], 84)
+            osm_x11_dispatch_event(w, px, &nev[0])
+            _ = next_ev(dpy, &nev[0])
+          else
+            osm_x11_dispatch_event(w, px, &ev[0])
+          end
+        else
+          osm_x11_dispatch_event(w, px, &ev[0])
+        end
+      end
+
+      if px.resize_dirty != 0
+        px.resize_dirty = 0
+        _ = osm_x11_sync_geometry(w, px)
+        if w.cursor_locked != 0 and px.has_focus != 0
+          _ = osm_x11_engage_grab(w, px)
+        elsif w.cursor_locked == 0
+          w.has_prev_mouse = 0
+          osm_x11_sync_unlocked_pos(w, px)
+        end
+      elsif w.cursor_locked != 0 and px.has_focus != 0
+        if px.pointer_grabbed == 0
+          _ = osm_x11_engage_grab(w, px)
+        elsif px.need_warp != 0 and w.width > 4 and w.height > 4
+          osm_x11_warp_to_center(w, px, false)
+        end
+      end
+      if px.lock_warmup > 0
+        px.lock_warmup -= 1
+      end
+    end
+  end
+  if out_input != nil
+    out_input.* = w.input
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_window_set_cursor_locked")]
+def osmium_window_set_cursor_locked(win: Ptr[OsmiumPlatformWindow]?, locked: I32) -> Void
+  if win == nil return end
+  w: Ptr[OsmiumPlatformWindow] = win
+  if w.headless != 0 or w.is_child != 0 return end
+  nxt: I32 = 0
+  if locked != 0 nxt = 1 end
+  if nxt != 0
+    if w.cursor_locked != 0
+      if w.plat_ctx != nil
+        px = bitcast[Ptr[OsmiumPosixX11State]](w.plat_ctx)
+        if px.has_focus != 0 and px.pointer_grabbed == 0
+          _ = osm_x11_engage_grab(w, px)
+        end
+      end
+      return
+    end
+    w.cursor_locked = 1
+    w.mouse_dx = 0.0.to_f32
+    w.mouse_dy = 0.0.to_f32
+    w.has_prev_mouse = 0
+    if w.plat_ctx != nil
+      px = bitcast[Ptr[OsmiumPosixX11State]](w.plat_ctx)
+      if px.has_focus != 0
+        _ = osm_x11_engage_grab(w, px)
+      end
+    end
+  else
+    was_locked = w.cursor_locked != 0
+    w.cursor_locked = 0
+    w.has_prev_mouse = 0
+    if w.plat_ctx != nil
+      px = bitcast[Ptr[OsmiumPosixX11State]](w.plat_ctx)
+      if was_locked or px.pointer_grabbed != 0
+        osm_x11_release_grab(w, px)
+      end
+    end
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_window_set_fullscreen")]
+def osmium_window_set_fullscreen(win: Ptr[OsmiumPlatformWindow]?, fullscreen: I32) -> Void
+  if win == nil return end
+  w: Ptr[OsmiumPlatformWindow] = win
+  if w.headless != 0 or w.is_child != 0 or w.plat_ctx == nil return end
+  px = bitcast[Ptr[OsmiumPosixX11State]](w.plat_ctx)
+  osm_x11_set_fullscreen(w, px, fullscreen)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_window_is_fullscreen")]
+def osmium_window_is_fullscreen(win: Ptr[OsmiumPlatformWindow]?) -> I32
+  if win == nil return 0 end
+  w: Ptr[OsmiumPlatformWindow] = win
+  if w.headless != 0 or w.plat_ctx == nil return 0 end
+  px = bitcast[Ptr[OsmiumPosixX11State]](w.plat_ctx)
+  osm_x11_query_wm_fullscreen(px)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_window_gamepad")]
+def osmium_window_gamepad(win: Ptr[OsmiumPlatformWindow]?, pad_index: U32, out_state: Ptr[OsmiumGamepadState]?) -> I32
+  if out_state == nil return 0 end
+  st: Ptr[OsmiumGamepadState] = out_state
+  _ = osm_vp_memset(bitcast[Ptr[U8]](st), 0, sizeof[OsmiumGamepadState]())
+  if win == nil or pad_index >= 4 return 0 end
+  w: Ptr[OsmiumPlatformWindow] = win
+  if w.headless != 0 return 0 end
+  0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+@[export("osmium_window_resize")]
+def osmium_window_resize(win: Ptr[OsmiumPlatformWindow]?, width: U32, height: U32) -> Void
+  if win == nil or width == 0 or height == 0 return end
+  w: Ptr[OsmiumPlatformWindow] = win
+  w.width = width
+  w.height = height
+  if w.headless == 0 and w.plat_ctx != nil
+    px = bitcast[Ptr[OsmiumPosixX11State]](w.plat_ctx)
+    px.warp_pending = 0
+    px.need_warp = 0
+    w.has_prev_mouse = 0
+    dpy_opt = px.display
+    if dpy_opt != nil and px.win_id != 0 and px.fn_resize_window != nil and px.is_fullscreen == 0
+      dpy: Ptr[Void] = dpy_opt
+      rw = bitcast[@[nogc] Fn(Ptr[Void], U64, U32, U32) -> I32](px.fn_resize_window)
+      _ = rw(dpy, px.win_id, width, height)
+      if px.fn_flush != nil
+        fl = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](px.fn_flush)
+        _ = fl(dpy)
+      end
+    end
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Shared platform-neutral accessors
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_window_mouse_delta_wheel")]
+def osmium_window_mouse_delta_wheel(
+  win: Ptr[OsmiumPlatformWindow]?,
+  out_dx: Ptr[F32]?,
+  out_dy: Ptr[F32]?,
+  out_wheel: Ptr[F32]?
+) -> Void
+  if win == nil
+    if out_dx != nil out_dx.* = 0.0.to_f32 end
+    if out_dy != nil out_dy.* = 0.0.to_f32 end
+    if out_wheel != nil out_wheel.* = 0.0.to_f32 end
+    return
+  end
+  w: Ptr[OsmiumPlatformWindow] = win
+  if out_dx != nil out_dx.* = w.mouse_dx end
+  if out_dy != nil out_dy.* = w.mouse_dy end
+  if out_wheel != nil out_wheel.* = w.mouse_wheel end
+  w.mouse_dx = 0.0.to_f32
+  w.mouse_dy = 0.0.to_f32
+  w.mouse_wheel = 0.0.to_f32
+end
+
+@[nogc]
+@[export("osmium_window_native_handle")]
+def osmium_window_native_handle(win: Ptr[OsmiumPlatformWindow]?) -> Ptr[Void]?
+  if win == nil return nil end
+  w: Ptr[OsmiumPlatformWindow] = win
+  w.hwnd
+end
+
+@[nogc]
+@[export("osmium_window_native_instance")]
+def osmium_window_native_instance(win: Ptr[OsmiumPlatformWindow]?) -> Ptr[Void]?
+  if win == nil return nil end
+  w: Ptr[OsmiumPlatformWindow] = win
+  w.hinstance
+end
+
+@[nogc]
+@[export("osmium_window_size")]
+def osmium_window_size(win: Ptr[OsmiumPlatformWindow]?, out_w: Ptr[U32]?, out_h: Ptr[U32]?) -> Void
+  if win == nil return end
+  w: Ptr[OsmiumPlatformWindow] = win
+  if out_w != nil out_w.* = w.width end
+  if out_h != nil out_h.* = w.height end
+end
+
+@[nogc]
+@[export("osmium_window_should_close")]
+def osmium_window_should_close(win: Ptr[OsmiumPlatformWindow]?) -> I32
+  if win == nil return 1 end
+  w: Ptr[OsmiumPlatformWindow] = win
+  w.should_close
+end

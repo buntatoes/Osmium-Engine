@@ -1,0 +1,289 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Headless Agent Runner executable in pure @[nogc] H
+# (replaces native/agent_runner_main.cpp).
+
+@[repr(C)]
+struct OsmiumViewportDesc
+  parent_hwnd: Ptr[Void]?
+  width: U32
+  height: U32
+  title_utf8: Ptr[U8]?
+  enable_validation: U8
+  headless: U8
+  graphics_backend: U8
+  reserved: StaticArray[U8, 5]
+end
+
+static_assert(sizeof[OsmiumViewportDesc]() == 32, "OsmiumViewportDesc must be 32 bytes")
+
+extern "C" def ar_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def ar_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def ar_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def ar_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def ar_strcmp(a: Ptr[U8], b: Ptr[U8]) -> I32 = "strcmp"
+extern "C" def ar_strlen(s: Ptr[U8]) -> Usize = "strlen"
+extern "C" def ar_atoi(s: Ptr[U8]) -> I32 = "atoi"
+extern "C" def ar_strtod(s: Ptr[U8], endp: Ptr[Ptr[U8]?]) -> F64 = "strtod"
+extern "C" def ar_puts(s: Ptr[U8]) -> I32 = "puts"
+extern "C" def ar_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]? = "fopen"
+extern "C" def ar_fclose(fp: Ptr[Void]) -> I32 = "fclose"
+extern "C" def ar_fseek(fp: Ptr[Void], off: I64, whence: I32) -> I32 = "fseek"
+extern "C" def ar_ftell(fp: Ptr[Void]) -> I64 = "ftell"
+extern "C" def ar_fread(buf: Ptr[U8], sz: Usize, n: Usize, fp: Ptr[Void]) -> Usize = "fread"
+extern "C" def ar_fwrite(buf: Ptr[U8], sz: Usize, n: Usize, fp: Ptr[Void]) -> Usize = "fwrite"
+
+@[cfg(windows)]
+extern "C" def ar_w32_mkdir_a(path: Ptr[U8]) -> I32 = "CreateDirectoryA"
+@[cfg(not(windows))]
+extern "C" def ar_posix_mkdir(path: Ptr[U8], mode: U32) -> I32 = "mkdir"
+
+extern "C" def osmium_engine_create(desc: Ptr[OsmiumViewportDesc]) -> Ptr[Void]? = "osmium_engine_create"
+extern "C" def osmium_engine_destroy(engine: Ptr[Void]) -> Void = "osmium_engine_destroy"
+extern "C" def osmium_engine_api(engine: Ptr[Void]) -> Ptr[Ptr[Void]?]? = "osmium_engine_api"
+extern "C" def osmium_engine_load_scene_file(engine: Ptr[Void], path: Ptr[U8]) -> I32 = "osmium_engine_load_scene_file"
+extern "C" def osmium_engine_step(engine: Ptr[Void], dt: F32) -> I32 = "osmium_engine_step"
+
+# OsmiumEngineApi ABI v10 function pointer slot indices (offsetof / 8)
+const osm_api_slot_capture_png: Usize = 206  # offset 1648
+const osm_api_slot_export_json: Usize = 207  # offset 1656
+const osm_api_slot_exec_agent: Usize  = 208  # offset 1664
+
+type ArCapturePngFn = @[nogc] Fn(Ptr[Void], Ptr[U8]) -> I32
+type ArExportJsonFn = @[nogc] Fn(Ptr[Void], Ptr[U8]?, U32) -> U32
+type ArExecAgentFn  = @[nogc] Fn(Ptr[Void], Ptr[U8], Ptr[U8], U32) -> U32
+
+@[nogc]
+def ar_read_text_file(path: Ptr[U8]) -> Ptr[U8]?
+  fp_opt = ar_fopen(path, "rb".cstr)
+  if fp_opt == nil return nil end
+  fp: Ptr[Void] = fp_opt
+  if ar_fseek(fp, 0, 2) != 0
+    _ = ar_fclose(fp)
+    return nil
+  end
+  sz = ar_ftell(fp)
+  if sz < 0
+    _ = ar_fclose(fp)
+    return nil
+  end
+  _ = ar_fseek(fp, 0, 0)
+  buf_opt = ar_malloc(sz.to_usize + 1)
+  if buf_opt == nil
+    _ = ar_fclose(fp)
+    return nil
+  end
+  buf: Ptr[U8] = buf_opt
+  if sz > 0
+    _ = ar_fread(buf, 1, sz.to_usize, fp)
+  end
+  buf[sz.to_usize] = 0
+  _ = ar_fclose(fp)
+  buf_opt
+end
+
+@[cfg(windows)]
+@[nogc]
+def ar_mkdir_one(path: Ptr[U8]) -> Void
+  _ = ar_w32_mkdir_a(path)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def ar_mkdir_one(path: Ptr[U8]) -> Void
+  _ = ar_posix_mkdir(path, 0x1ED) # 0755
+end
+
+@[nogc]
+def ar_ensure_parent_dirs(path: Ptr[U8]) -> Void
+  len = ar_strlen(path)
+  if len == 0 or len >= 1024 return end
+  tmp = StaticArray[U8, 1024].zero()
+  _ = ar_memcpy(&tmp[0], path, len + 1)
+  i: Usize = 1
+  while i < len
+    ch = tmp[i]
+    if ch == 47 or ch == 92
+      tmp[i] = 0
+      ar_mkdir_one(&tmp[0])
+      tmp[i] = ch
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def ar_write_text_file(path: Ptr[U8], text: Ptr[U8]) -> Bool
+  ar_ensure_parent_dirs(path)
+  fp_opt = ar_fopen(path, "wb".cstr)
+  if fp_opt == nil return false end
+  fp: Ptr[Void] = fp_opt
+  len = ar_strlen(text)
+  wrote: Usize = 0
+  if len > 0
+    wrote = ar_fwrite(text, 1, len, fp)
+  end
+  _ = ar_fclose(fp)
+  wrote == len
+end
+
+@[nogc]
+@[export("main")]
+def agent_runner_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
+  scene_path: Ptr[U8]? = nil
+  cmd_file: Ptr[U8]? = nil
+  inline_json: Ptr[U8]? = nil
+  out_png: Ptr[U8]? = nil
+  out_json: Ptr[U8]? = nil
+  width: U32 = 1280
+  height: U32 = 720
+  steps: I32 = 1
+  fixed_dt: F32 = (1.0 / 60.0).to_f32
+
+  i: I32 = 1
+  while i < argc
+    arg = argv[i.to_usize]
+    if ar_strcmp(arg, "--help".cstr) == 0 or ar_strcmp(arg, "-h".cstr) == 0
+      _ = ar_puts("Usage: osmium_agent_runner [--scene <path>] [--cmd <file.json>] [--exec <json>] [--out-png <out.png>] [--out-json <out.json>] [--width W] [--height H] [--steps N] [--fixed-dt SEC] [--help]".cstr)
+      return 0
+    elsif ar_strcmp(arg, "--scene".cstr) == 0 and i + 1 < argc
+      i += 1; scene_path = argv[i.to_usize]
+    elsif ar_strcmp(arg, "--cmd".cstr) == 0 and i + 1 < argc
+      i += 1; cmd_file = argv[i.to_usize]
+    elsif ar_strcmp(arg, "--exec".cstr) == 0 and i + 1 < argc
+      i += 1; inline_json = argv[i.to_usize]
+    elsif ar_strcmp(arg, "--out-png".cstr) == 0 and i + 1 < argc
+      i += 1; out_png = argv[i.to_usize]
+    elsif ar_strcmp(arg, "--out-json".cstr) == 0 and i + 1 < argc
+      i += 1; out_json = argv[i.to_usize]
+    elsif ar_strcmp(arg, "--width".cstr) == 0 and i + 1 < argc
+      i += 1
+      v = ar_atoi(argv[i.to_usize])
+      if v < 64 v = 64 end
+      width = v.to_u32
+    elsif ar_strcmp(arg, "--height".cstr) == 0 and i + 1 < argc
+      i += 1
+      v = ar_atoi(argv[i.to_usize])
+      if v < 64 v = 64 end
+      height = v.to_u32
+    elsif ar_strcmp(arg, "--steps".cstr) == 0 and i + 1 < argc
+      i += 1
+      v = ar_atoi(argv[i.to_usize])
+      if v < 0 v = 0 end
+      steps = v
+    elsif ar_strcmp(arg, "--fixed-dt".cstr) == 0 and i + 1 < argc
+      i += 1
+      endp: Ptr[U8]? = nil
+      dtv = ar_strtod(argv[i.to_usize], &endp)
+      if dtv >= 0.0001 and dtv <= 0.25
+        fixed_dt = dtv.to_f32
+      end
+    end
+    i += 1
+  end
+
+  vp = OsmiumViewportDesc.zero()
+  vp.width = width
+  vp.height = height
+  vp.title_utf8 = "Osmium Agent Headless Runner".cstr
+  vp.headless = 1
+  vp.graphics_backend = 1 # OSMIUM_GFX_VULKAN
+
+  eng_opt = osmium_engine_create(&vp)
+  if eng_opt == nil
+    _ = ar_puts("{\"ok\":false,\"error\":\"osmium_engine_create failed\"}".cstr)
+    return 1
+  end
+  engine: Ptr[Void] = eng_opt
+  api_opt = osmium_engine_api(engine)
+
+  if scene_path != nil
+    sp: Ptr[U8] = scene_path
+    if sp[0] != 0
+      if osmium_engine_load_scene_file(engine, sp) == 0
+        _ = ar_puts("{\"ok\":false,\"error\":\"failed loading scene\"}".cstr)
+        osmium_engine_destroy(engine)
+        return 1
+      end
+    end
+  end
+
+  file_payload: Ptr[U8]? = nil
+  payload: Ptr[U8]? = inline_json
+  if cmd_file != nil
+    cf: Ptr[U8] = cmd_file
+    if cf[0] != 0
+      file_payload = ar_read_text_file(cf)
+      payload = file_payload
+    end
+  end
+
+  rbuf_opt = ar_calloc(65536, 1)
+  exec_resp: Ptr[U8] = "{\"ok\":true,\"executed\":0}".cstr
+  if payload != nil and api_opt != nil and rbuf_opt != nil
+    pp: Ptr[U8] = payload
+    api: Ptr[Ptr[Void]?] = api_opt
+    rbuf: Ptr[U8] = rbuf_opt
+    exec_fn_opt = api[osm_api_slot_exec_agent]
+    if pp[0] != 0 and exec_fn_opt != nil
+      exec_fn = bitcast[ArExecAgentFn](exec_fn_opt)
+      _ = exec_fn(engine, pp, rbuf, 65536)
+      exec_resp = rbuf
+    end
+  end
+  if file_payload != nil ar_free(file_payload) end
+
+  s: I32 = 0
+  while s < steps
+    _ = osmium_engine_step(engine, fixed_dt)
+    s += 1
+  end
+
+  png_ok = true
+  if out_png != nil and api_opt != nil
+    op: Ptr[U8] = out_png
+    api: Ptr[Ptr[Void]?] = api_opt
+    cap_opt = api[osm_api_slot_capture_png]
+    if op[0] != 0 and cap_opt != nil
+      cap_fn = bitcast[ArCapturePngFn](cap_opt)
+      png_ok = (cap_fn(engine, op) != 0)
+    end
+  end
+
+  if api_opt != nil
+    api: Ptr[Ptr[Void]?] = api_opt
+    exp_opt = api[osm_api_slot_export_json]
+    if exp_opt != nil
+      exp_fn = bitcast[ArExportJsonFn](exp_opt)
+      needed = exp_fn(engine, nil, 0)
+      jbuf_opt = ar_calloc(needed.to_usize + 16, 1)
+      if jbuf_opt != nil
+        jbuf: Ptr[U8] = jbuf_opt
+        _ = exp_fn(engine, jbuf, needed + 16)
+        if out_json != nil
+          oj: Ptr[U8] = out_json
+          if oj[0] != 0
+            _ = ar_write_text_file(oj, jbuf)
+          else
+            _ = ar_puts(jbuf)
+          end
+        else
+          _ = ar_puts(jbuf)
+        end
+        ar_free(jbuf_opt)
+      end
+    end
+  end
+
+  if out_json != nil
+    oj: Ptr[U8] = out_json
+    if oj[0] != 0
+      _ = ar_puts(exec_resp)
+    end
+  end
+
+  if rbuf_opt != nil ar_free(rbuf_opt) end
+  osmium_engine_destroy(engine)
+  if png_ok return 0 end
+  2
+end

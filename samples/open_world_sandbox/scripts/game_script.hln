@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - 3D Open-World Sandbox Pure-H Gameplay Script
+
+import "osmium_sdk" as osm
+
+extern "C" def s3d_sinf(x: F32) -> F32 = "sinf"
+extern "C" def s3d_cosf(x: F32) -> F32 = "cosf"
+extern "C" def s3d_sqrt(x: F64) -> F64 = "sqrt"
+
+struct Sandbox3DState
+  player_id: U64
+  car_id: U64
+  npc_id: U64
+  in_vehicle: I32
+  toggle_cd: F32
+  push_cd: F32
+end
+
+g_s3d: Sandbox3DState = Sandbox3DState.zero()
+
+@[nogc]
+def s3d_dist(a: osm.OsmiumVec3d, b: osm.OsmiumVec3d) -> F64
+  dx = a.x - b.x
+  dy = a.y - b.y
+  dz = a.z - b.z
+  s3d_sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+@[export("osmium_script_init")]
+@[nogc]
+def osmium_script_init(eng: Ptr[Void], api: Ptr[osm.OsmiumEngineApi]) -> I32
+  g_s3d = Sandbox3DState.zero()
+  g_s3d.player_id = osm.sdk_find_entity(eng, api, "Player".cstr)
+  g_s3d.car_id = osm.sdk_find_entity(eng, api, "SportsCar".cstr)
+  g_s3d.npc_id = osm.sdk_find_entity(eng, api, "CrashTestNpc".cstr)
+
+  if !osm.sdk_load_world(eng, api, "scenes/world.oworld".cstr)
+    _ = osm.sdk_load_world(eng, api, "samples/open_world_sandbox/scenes/world.oworld".cstr)
+  end
+
+  osm.sdk_log(eng, api, 0, "ThirdPersonPlayer (3D Open World Pure-H) started".cstr)
+  1
+end
+
+@[export("osmium_script_update")]
+@[nogc]
+def osmium_script_update(eng: Ptr[Void], api: Ptr[osm.OsmiumEngineApi], dt: F32) -> Void
+  if g_s3d.toggle_cd > 0.0.to_f32 g_s3d.toggle_cd -= dt end
+  if g_s3d.push_cd > 0.0.to_f32 g_s3d.push_cd -= dt end
+
+  if g_s3d.player_id == 0 g_s3d.player_id = osm.sdk_find_entity(eng, api, "Player".cstr) end
+  if g_s3d.car_id == 0 g_s3d.car_id = osm.sdk_find_entity(eng, api, "SportsCar".cstr) end
+  if g_s3d.npc_id == 0 g_s3d.npc_id = osm.sdk_find_entity(eng, api, "CrashTestNpc".cstr) end
+
+  cam = osm.OsmiumCamera3D.zero()
+  osm.sdk_get_camera3d(eng, api, &cam)
+
+  ptx = osm.OsmiumTransform3D.zero()
+  has_player = g_s3d.player_id != 0 and osm.sdk_get_transform3d(eng, api, g_s3d.player_id, &ptx)
+
+  # Enter / exit vehicle with [F]
+  if osm.sdk_is_key_down(eng, api, osm.key_f()) and g_s3d.toggle_cd <= 0.0.to_f32 and g_s3d.car_id != 0 and has_player
+    ctx = osm.OsmiumTransform3D.zero()
+    if osm.sdk_get_transform3d(eng, api, g_s3d.car_id, &ctx)
+      if g_s3d.in_vehicle != 0
+        g_s3d.in_vehicle = 0
+        g_s3d.toggle_cd = 0.35.to_f32
+        _ = osm.sdk_set_vehicle_input3d(eng, api, g_s3d.car_id, 0.0.to_f32, 1.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+        ptx.world_position = osm.OsmiumVec3d { x: ctx.world_position.x - 2.2, y: ctx.world_position.y + 1.2, z: ctx.world_position.z }
+        _ = osm.sdk_set_transform3d(eng, api, g_s3d.player_id, &ptx)
+        cam.mode = osm.cam3d_third_person()
+        cam.orbit_target = ptx.world_position
+        osm.sdk_set_camera3d(eng, api, &cam)
+        osm.sdk_log(eng, api, 0, "Exited SportsCar -> On Foot".cstr)
+      elsif s3d_dist(ptx.world_position, ctx.world_position) <= 5.5
+        g_s3d.in_vehicle = 1
+        g_s3d.toggle_cd = 0.35.to_f32
+        cam.mode = osm.cam3d_vehicle_chase()
+        cam.orbit_target = ctx.world_position
+        osm.sdk_set_camera3d(eng, api, &cam)
+        osm.sdk_log(eng, api, 0, "Entered SportsCar -> Driving".cstr)
+      end
+    end
+  end
+
+  if g_s3d.in_vehicle != 0 and g_s3d.car_id != 0
+    throttle: F32 = 0.0.to_f32
+    brake: F32 = 0.0.to_f32
+    steer: F32 = 0.0.to_f32
+    handbrake: F32 = 0.0.to_f32
+    if osm.sdk_is_key_down(eng, api, osm.key_w()) or osm.sdk_is_key_down(eng, api, osm.key_up()) throttle = 1.0.to_f32 end
+    if osm.sdk_is_key_down(eng, api, osm.key_s()) or osm.sdk_is_key_down(eng, api, osm.key_down()) brake = 1.0.to_f32 end
+    if osm.sdk_is_key_down(eng, api, osm.key_a()) or osm.sdk_is_key_down(eng, api, osm.key_left()) steer -= 1.0.to_f32 end
+    if osm.sdk_is_key_down(eng, api, osm.key_d()) or osm.sdk_is_key_down(eng, api, osm.key_right()) steer += 1.0.to_f32 end
+    if osm.sdk_is_key_down(eng, api, osm.key_space()) handbrake = 1.0.to_f32 end
+    _ = osm.sdk_set_vehicle_input3d(eng, api, g_s3d.car_id, throttle, brake, steer, handbrake)
+  elsif has_player
+    fwd_in: F32 = 0.0.to_f32
+    right_in: F32 = 0.0.to_f32
+    if osm.sdk_is_key_down(eng, api, osm.key_w()) or osm.sdk_is_key_down(eng, api, osm.key_up()) fwd_in += 1.0.to_f32 end
+    if osm.sdk_is_key_down(eng, api, osm.key_s()) or osm.sdk_is_key_down(eng, api, osm.key_down()) fwd_in -= 1.0.to_f32 end
+    if osm.sdk_is_key_down(eng, api, osm.key_d()) or osm.sdk_is_key_down(eng, api, osm.key_right()) right_in += 1.0.to_f32 end
+    if osm.sdk_is_key_down(eng, api, osm.key_a()) or osm.sdk_is_key_down(eng, api, osm.key_left()) right_in -= 1.0.to_f32 end
+
+    spd: F32 = 5.8.to_f32
+    if osm.sdk_is_key_down(eng, api, osm.key_shift()) spd = 9.5.to_f32 end
+    sy = s3d_sinf(cam.yaw_rad)
+    cy = s3d_cosf(cam.yaw_rad)
+    vx = (sy * fwd_in + cy * right_in) * spd
+    vz = (-cy * fwd_in + sy * right_in) * spd
+    jump_flag: I32 = 0
+    if osm.sdk_is_key_down(eng, api, osm.key_space()) jump_flag = 1 end
+    _ = osm.sdk_move_character3d(eng, api, g_s3d.player_id, osm.OsmiumVec3 { x: vx, y: 0.0.to_f32, z: vz }, jump_flag, dt)
+
+    # Shove CrashTestNpc ragdoll with [E]
+    if osm.sdk_is_key_down(eng, api, osm.key_e()) and g_s3d.push_cd <= 0.0.to_f32 and g_s3d.npc_id != 0
+      ntx = osm.OsmiumTransform3D.zero()
+      if osm.sdk_get_transform3d(eng, api, g_s3d.npc_id, &ntx) and s3d_dist(ptx.world_position, ntx.world_position) <= 4.5
+        g_s3d.push_cd = 0.6.to_f32
+        _ = osm.sdk_apply_ragdoll_impulse3d(eng, api, g_s3d.npc_id, ntx.world_position, osm.OsmiumVec3 { x: sy * 320.0.to_f32, y: 120.0.to_f32, z: -cy * 320.0.to_f32 })
+      end
+    end
+  end
+
+  # Clean minimal 3D HUD overlay
+  osm.sdk_ui_rect(eng, api, 16.0.to_f32, 16.0.to_f32, 310.0.to_f32, 54.0.to_f32, osm.OsmiumColorRgba8 { r: 14, g: 18, b: 28, a: 200 })
+  osm.sdk_ui_rect(eng, api, 16.0.to_f32, 16.0.to_f32, 310.0.to_f32, 3.0.to_f32, osm.OsmiumColorRgba8 { r: 92, g: 214, b: 255, a: 240 })
+  if g_s3d.in_vehicle != 0
+    osm.sdk_ui_text(eng, api, 26.0.to_f32, 28.0.to_f32, 1.8.to_f32, osm.OsmiumColorRgba8 { r: 235, g: 242, b: 255, a: 255 }, "OSMIUM 3D [DRIVING - F EXIT]".cstr)
+  else
+    osm.sdk_ui_text(eng, api, 26.0.to_f32, 28.0.to_f32, 1.8.to_f32, osm.OsmiumColorRgba8 { r: 235, g: 242, b: 255, a: 255 }, "OSMIUM 3D PURE-H [WASD / F CAR]".cstr)
+  end
+end
+
+@[export("osmium_script_on_collision3d")]
+@[nogc]
+def osmium_script_on_collision3d(eng: Ptr[Void], api: Ptr[osm.OsmiumEngineApi], evt: Ptr[osm.OsmiumCollisionEvent3D]) -> Void
+  _ = eng
+  _ = api
+  _ = evt
+end
+
+@[export("osmium_script_shutdown")]
+@[nogc]
+def osmium_script_shutdown(eng: Ptr[Void], api: Ptr[osm.OsmiumEngineApi]) -> Void
+  _ = eng
+  _ = api
+end

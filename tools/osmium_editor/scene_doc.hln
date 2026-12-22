@@ -1,0 +1,2455 @@
+# Lossless .osmium.json 2D/3D scene document model, serializer, and project browser discovery.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/result"
+import "std/str" as str
+import "hlgraphics/color"
+
+def f32_to_json_f64(v: F32) -> F64
+  bits = bitcast[U32](v)
+  if ((bits >> 23) & 0xFF) == 0xFF
+    return 0.0
+  end
+  d = v.to_f64
+  if d > 9000000000000.0 or d < -9000000000000.0
+    return d
+  end
+  if d >= 0.0
+    return ((d * 100000.0 + 0.5).to_i64).to_f64 / 100000.0
+  end
+  0.0 - (((0.0 - d) * 100000.0 + 0.5).to_i64).to_f64 / 100000.0
+end
+
+def j_f32(v: F32) -> json.JsonValue
+  json.j_num(f32_to_json_f64(v))
+end
+
+def j_vec3(x: F32, y: F32, z: F32) -> json.JsonValue
+  arr = Array[json.JsonValue].new()
+  arr.push(j_f32(x))
+  arr.push(j_f32(y))
+  arr.push(j_f32(z))
+  json.j_arr(arr)
+end
+
+def j_color_rgba(c: Color) -> json.JsonValue
+  arr = Array[json.JsonValue].new()
+  arr.push(json.j_int(c.r.to_i64))
+  arr.push(json.j_int(c.g.to_i64))
+  arr.push(json.j_int(c.b.to_i64))
+  arr.push(json.j_int(c.a.to_i64))
+  json.j_arr(arr)
+end
+
+def clone_json_value(v: json.JsonValue) -> json.JsonValue
+  match v
+  when .jnull
+    json.j_null()
+  when .jbool(b)
+    json.j_bool(b)
+  when .jnum(n)
+    json.j_num(n)
+  when .jstr(s)
+    json.j_str(s)
+  when .jarr(xs)
+    out = Array[json.JsonValue].new()
+    i: Usize = 0
+    while i < xs.len
+      out.push(clone_json_value(xs[i]))
+      i += 1
+    end
+    json.j_arr(out)
+  when .jobj(fs_in)
+    json.j_obj(clone_json_fields(fs_in))
+  end
+end
+
+def clone_json_fields(fs_in: Array[json.JsonField]) -> Array[json.JsonField]
+  out = Array[json.JsonField].new()
+  i: Usize = 0
+  while i < fs_in.len
+    out.push(json.JsonField.new(fs_in[i].key, clone_json_value(fs_in[i].val)))
+    i += 1
+  end
+  out
+end
+
+priv def clamp_u8_i64(n: I64) -> U8
+  if n < 0
+    return 0
+  elsif n > 255
+    return 255
+  end
+  n.to_u8
+end
+
+def parse_json_f32(obj: json.JsonValue, key: String, def_v: F32) -> F32
+  v = json.obj_get(obj, key)
+  if v == nil
+    return def_v
+  end
+  n = json.as_f64(v)
+  if n == nil
+    return def_v
+  end
+  n.to_f32
+end
+
+def parse_json_i32(obj: json.JsonValue, key: String, def_v: I32) -> I32
+  n = json.obj_get_i64(obj, key)
+  if n == nil
+    return def_v
+  end
+  n.to_i32
+end
+
+def parse_json_bool(obj: json.JsonValue, key: String, def_v: Bool) -> Bool
+  b = json.obj_get_bool(obj, key)
+  b ?? def_v
+end
+
+def parse_json_str(obj: json.JsonValue, key: String, def_v: String) -> String
+  s = json.obj_get_str(obj, key)
+  s ?? def_v
+end
+
+def parse_json_color(obj: json.JsonValue, key: String, def_c: Color) -> Color
+  v = json.obj_get(obj, key)
+  if v == nil
+    return def_c
+  end
+  arr = json.as_arr(v)
+  if arr == nil or arr.len < 3
+    return def_c
+  end
+  r0 = json.as_i64(arr[0]) ?? def_c.r.to_i64
+  g0 = json.as_i64(arr[1]) ?? def_c.g.to_i64
+  b0 = json.as_i64(arr[2]) ?? def_c.b.to_i64
+  a0: I64 = 255
+  if arr.len >= 4
+    a0 = json.as_i64(arr[3]) ?? 255
+  end
+  Color.new(clamp_u8_i64(r0), clamp_u8_i64(g0), clamp_u8_i64(b0), clamp_u8_i64(a0))
+end
+
+def parse_json_vec3(obj: json.JsonValue, key: String, dx: F32, dy: F32, dz: F32) -> Array[F32]
+  out = Array[F32].new()
+  out.push(dx)
+  out.push(dy)
+  out.push(dz)
+  v = json.obj_get(obj, key)
+  if v == nil
+    return out
+  end
+  arr = json.as_arr(v)
+  if arr == nil or arr.len < 3
+    return out
+  end
+  x0 = json.as_f64(arr[0])
+  y0 = json.as_f64(arr[1])
+  z0 = json.as_f64(arr[2])
+  if x0 != nil
+    out[0] = x0.to_f32
+  end
+  if y0 != nil
+    out[1] = y0.to_f32
+  end
+  if z0 != nil
+    out[2] = z0.to_f32
+  end
+  out
+end
+
+priv def key_in_list(k: String, known: Array[String]) -> Bool
+  i: Usize = 0
+  while i < known.len
+    if known[i] == k
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+priv def collect_extra_fields(obj: json.JsonValue, known: Array[String]) -> Array[json.JsonField]
+  out = Array[json.JsonField].new()
+  fs_opt = json.as_obj(obj)
+  if fs_opt == nil
+    return out
+  end
+  i: Usize = 0
+  while i < fs_opt.len
+    f = fs_opt[i]
+    if !key_in_list(f.key, known)
+      out.push(json.JsonField.new(f.key, clone_json_value(f.val)))
+    end
+    i += 1
+  end
+  out
+end
+
+priv def append_extra_fields(dst: Array[json.JsonField], extras: Array[json.JsonField]) -> Void
+  i: Usize = 0
+  while i < extras.len
+    dst.push(json.JsonField.new(extras[i].key, clone_json_value(extras[i].val)))
+    i += 1
+  end
+end
+
+# Human-readable 2-space indented JSON formatter (keeps short scalar arrays compact on one line).
+priv def is_inline_scalar_array(xs: Array[json.JsonValue]) -> Bool
+  if xs.len == 0
+    return true
+  end
+  if xs.len > 16
+    return false
+  end
+  i: Usize = 0
+  while i < xs.len
+    match xs[i]
+    when .jnum(_)
+      # numeric scalar ok
+    when .jbool(_)
+      # bool scalar ok
+    when .jnull
+      # null ok
+    else
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+priv def push_indent(buf: Array[U8], depth: I32) -> Void
+  spaces = depth * 2
+  i: I32 = 0
+  while i < spaces
+    buf.push(32)
+    i += 1
+  end
+end
+
+priv def pretty_json_into(v: json.JsonValue, buf: Array[U8], depth: I32) -> Void
+  if depth > 128
+    json.push_str_bytes(buf, "null")
+    return
+  end
+  match v
+  when .jnull
+    json.push_str_bytes(buf, "null")
+  when .jbool(b)
+    if b
+      json.push_str_bytes(buf, "true")
+    else
+      json.push_str_bytes(buf, "false")
+    end
+  when .jnum(n)
+    if ((bitcast[U64](n) >> 52) & 0x7FF) == 0x7FF
+      json.push_str_bytes(buf, "null")
+      return
+    end
+    if n > -9007199254740992.0 and n < 9007199254740992.0
+      ni = n.to_i64
+      if ni.to_f64 == n
+        json.push_str_bytes(buf, "#{ni}")
+        return
+      end
+    end
+    json.push_str_bytes(buf, "#{n}")
+  when .jstr(s)
+    json.push_str_bytes(buf, json.escape_json_str(s))
+  when .jarr(xs)
+    if xs.len == 0
+      json.push_str_bytes(buf, "[]")
+      return
+    end
+    if is_inline_scalar_array(xs)
+      buf.push(91)
+      i: Usize = 0
+      while i < xs.len
+        if i > 0
+          buf.push(44)
+          buf.push(32)
+        end
+        pretty_json_into(xs[i], buf, depth + 1)
+        i += 1
+      end
+      buf.push(93)
+      return
+    end
+    buf.push(91)
+    buf.push(10)
+    i: Usize = 0
+    while i < xs.len
+      if i > 0
+        buf.push(44)
+        buf.push(10)
+      end
+      push_indent(buf, depth + 1)
+      pretty_json_into(xs[i], buf, depth + 1)
+      i += 1
+    end
+    buf.push(10)
+    push_indent(buf, depth)
+    buf.push(93)
+  when .jobj(fs_list)
+    if fs_list.len == 0
+      json.push_str_bytes(buf, "{}")
+      return
+    end
+    buf.push(123)
+    buf.push(10)
+    i: Usize = 0
+    while i < fs_list.len
+      if i > 0
+        buf.push(44)
+        buf.push(10)
+      end
+      push_indent(buf, depth + 1)
+      json.push_str_bytes(buf, json.escape_json_str(fs_list[i].key))
+      buf.push(58)
+      buf.push(32)
+      pretty_json_into(fs_list[i].val, buf, depth + 1)
+      i += 1
+    end
+    buf.push(10)
+    push_indent(buf, depth)
+    buf.push(125)
+  end
+end
+
+def format_json_pretty(v: json.JsonValue) -> String
+  buf = Array[U8].new()
+  pretty_json_into(v, buf, 0)
+  buf.push(10)
+  buf.as_slice.to_string
+end
+
+class SceneEntity
+  name: String
+  parent: String
+  had_parent: Bool
+  parent_null: Bool
+
+  # 2D Transform
+  has_transform2d: Bool
+  tx: F32
+  ty: F32
+  sx: F32
+  sy: F32
+  rot: F32
+  z_bias: F32
+  tx2d_extra: Array[json.JsonField]
+
+  # 3D Transform
+  has_transform3d: Bool
+  tx3d_inline_top: Bool
+  tx3d_pos_key: String
+  tx3d_rot_key: String
+  pos3d_x: F32
+  pos3d_y: F32
+  pos3d_z: F32
+  rot3d_x: F32
+  rot3d_y: F32
+  rot3d_z: F32
+  had_rot3d: Bool
+  scale3d_x: F32
+  scale3d_y: F32
+  scale3d_z: F32
+  had_scale3d: Bool
+  tx3d_extra: Array[json.JsonField]
+
+  # 2D Sprite
+  has_sprite: Bool
+  spr_w: F32
+  spr_h: F32
+  spr_color: Color
+  spr_sort_order: I32
+  spr_atlas: String
+  spr_region: String
+  had_spr_region: Bool
+  spr_region_null: Bool
+  sprite_extra: Array[json.JsonField]
+
+  # 2D Rigidbody
+  has_rb: Bool
+  rb_half_w: F32
+  rb_half_h: F32
+  rb_restitution: F32
+  rb_gravity_scale: F32
+  rb_static: Bool
+  rb_trigger: Bool
+  rb_extra: Array[json.JsonField]
+
+  # 2D Point Light
+  has_light: Bool
+  light_color: Color
+  light_intensity: F32
+  light_radius: F32
+  light_extra: Array[json.JsonField]
+
+  # 3D Mesh
+  has_mesh3d: Bool
+  mesh_key: String
+  mesh_primitive: String
+  had_mesh_primitive: Bool
+  mesh_asset: String
+  mesh_asset_key: String
+  mesh_color: Color
+  mesh_color_key: String
+  mesh_metallic: F32
+  had_mesh_metallic: Bool
+  mesh_roughness: F32
+  had_mesh_roughness: Bool
+  mesh3d_extra: Array[json.JsonField]
+
+  # 3D Collider / Rigidbody3D
+  has_rb3d: Bool
+  rb3d_key: String
+  rb3d_shape: String
+  rb3d_motion: String
+  had_rb3d_motion: Bool
+  rb3d_hx: F32
+  rb3d_hy: F32
+  rb3d_hz: F32
+  had_rb3d_he: Bool
+  rb3d_radius: F32
+  had_rb3d_radius: Bool
+  rb3d_height: F32
+  had_rb3d_height: Bool
+  rb3d_mass: F32
+  had_rb3d_mass: Bool
+  rb3d_trigger: Bool
+  had_rb3d_trigger: Bool
+  rb3d_extra: Array[json.JsonField]
+
+  # Scripts
+  script: String
+  had_script: Bool
+  script_null: Bool
+  native_script: String
+  had_native_script: Bool
+  native_script_null: Bool
+
+  # Active Ragdoll 3D
+  ragdoll_enabled: Bool
+  ragdoll_mass: F32
+  had_ragdoll: Bool
+  had_ragdoll_enabled_key: Bool
+  ragdoll_mass_key: String
+  ragdoll_extra: Array[json.JsonField]
+
+  # Audio Source (.hlav, .wav, .flac, .qoa, .aiff, .ogg, .mp3)
+  audio_clip: String
+  audio_loop: Bool
+  audio_volume: F32
+  had_audio: Bool
+  audio_extra: Array[json.JsonField]
+
+  # Multiplayer Network Replication
+  net_sync: Bool
+  had_net_sync: Bool
+  net_channel: I32
+  had_net_channel: Bool
+
+  # Save Persistence & Gameplay Vitals
+  save_persistent: Bool
+  had_save_persistent: Bool
+  health: F32
+  had_health: Bool
+  team: I32
+  had_team: Bool
+
+  # Lossless extra entity fields (terrain3d, water3d, vehicle3d, particles, tilemap, etc.)
+  extra_fields: Array[json.JsonField]
+
+  # Non-destructive viewport preview hints derived from extra_fields
+  hint_has_tilemap: Bool
+  hint_tm_cols: I32
+  hint_tm_rows: I32
+  hint_tm_tile_size: F32
+  hint_tm_sort_order: I32
+  hint_tm_tiles: Array[I32]
+
+  hint_has_terrain: Bool
+  hint_ter_chunk_x: I32
+  hint_ter_chunk_z: I32
+  hint_ter_span: F32
+
+  hint_has_water: Bool
+  hint_water_hx: F32
+  hint_water_hz: F32
+
+  hint_has_char: Bool
+  hint_char_r: F32
+  hint_char_h: F32
+
+  hint_has_veh: Bool
+  hint_veh_hx: F32
+  hint_veh_hy: F32
+  hint_veh_hz: F32
+
+  hint_has_light3d: Bool
+  hint_lt3d_ox: F32
+  hint_lt3d_oy: F32
+  hint_lt3d_oz: F32
+  hint_lt3d_color: Color
+  hint_lt3d_radius: F32
+  hint_lt3d_intensity: F32
+
+  def initialize(name: String)
+    @name = name
+    @parent = ""
+    @had_parent = false
+    @parent_null = false
+
+    @has_transform2d = false
+    @tx = 0.0.to_f32
+    @ty = 0.0.to_f32
+    @sx = 1.0.to_f32
+    @sy = 1.0.to_f32
+    @rot = 0.0.to_f32
+    @z_bias = 0.0.to_f32
+    @tx2d_extra = Array[json.JsonField].new()
+
+    @has_transform3d = false
+    @tx3d_inline_top = false
+    @tx3d_pos_key = "pos"
+    @tx3d_rot_key = "rot_deg"
+    @pos3d_x = 0.0.to_f32
+    @pos3d_y = 0.0.to_f32
+    @pos3d_z = 0.0.to_f32
+    @rot3d_x = 0.0.to_f32
+    @rot3d_y = 0.0.to_f32
+    @rot3d_z = 0.0.to_f32
+    @had_rot3d = false
+    @scale3d_x = 1.0.to_f32
+    @scale3d_y = 1.0.to_f32
+    @scale3d_z = 1.0.to_f32
+    @had_scale3d = false
+    @tx3d_extra = Array[json.JsonField].new()
+
+    @has_sprite = false
+    @spr_w = 1.0.to_f32
+    @spr_h = 1.0.to_f32
+    @spr_color = rgba(255, 255, 255, 255)
+    @spr_sort_order = 0
+    @spr_atlas = ""
+    @spr_region = ""
+    @had_spr_region = false
+    @spr_region_null = false
+    @sprite_extra = Array[json.JsonField].new()
+
+    @has_rb = false
+    @rb_half_w = 0.5.to_f32
+    @rb_half_h = 0.5.to_f32
+    @rb_restitution = 0.2.to_f32
+    @rb_gravity_scale = 1.0.to_f32
+    @rb_static = false
+    @rb_trigger = false
+    @rb_extra = Array[json.JsonField].new()
+
+    @has_light = false
+    @light_color = rgba(255, 220, 165, 255)
+    @light_intensity = 1.5.to_f32
+    @light_radius = 4.5.to_f32
+    @light_extra = Array[json.JsonField].new()
+
+    @has_mesh3d = false
+    @mesh_key = "mesh3d"
+    @mesh_primitive = "box"
+    @had_mesh_primitive = true
+    @mesh_asset = ""
+    @mesh_asset_key = "mesh"
+    @mesh_color = rgba(210, 215, 225, 255)
+    @mesh_color_key = "base_color"
+    @mesh_metallic = 0.1.to_f32
+    @had_mesh_metallic = true
+    @mesh_roughness = 0.65.to_f32
+    @had_mesh_roughness = true
+    @mesh3d_extra = Array[json.JsonField].new()
+
+    @has_rb3d = false
+    @rb3d_key = "rigidbody3d"
+    @rb3d_shape = "box"
+    @rb3d_motion = "dynamic"
+    @had_rb3d_motion = true
+    @rb3d_hx = 0.5.to_f32
+    @rb3d_hy = 0.5.to_f32
+    @rb3d_hz = 0.5.to_f32
+    @had_rb3d_he = true
+    @rb3d_radius = 0.5.to_f32
+    @had_rb3d_radius = false
+    @rb3d_height = 1.0.to_f32
+    @had_rb3d_height = false
+    @rb3d_mass = 25.0.to_f32
+    @had_rb3d_mass = false
+    @rb3d_trigger = false
+    @had_rb3d_trigger = false
+    @rb3d_extra = Array[json.JsonField].new()
+
+    @script = ""
+    @had_script = false
+    @script_null = false
+    @native_script = ""
+    @had_native_script = false
+    @native_script_null = false
+
+    @ragdoll_enabled = false
+    @ragdoll_mass = 75.0.to_f32
+    @had_ragdoll = false
+    @had_ragdoll_enabled_key = false
+    @ragdoll_mass_key = "total_mass"
+    @ragdoll_extra = Array[json.JsonField].new()
+
+    @audio_clip = ""
+    @audio_loop = false
+    @audio_volume = 1.0.to_f32
+    @had_audio = false
+    @audio_extra = Array[json.JsonField].new()
+
+    @net_sync = false
+    @had_net_sync = false
+    @net_channel = 0
+    @had_net_channel = false
+
+    @save_persistent = false
+    @had_save_persistent = false
+    @health = 100.0.to_f32
+    @had_health = false
+    @team = 0
+    @had_team = false
+
+    @extra_fields = Array[json.JsonField].new()
+
+    @hint_has_tilemap = false
+    @hint_tm_cols = 0
+    @hint_tm_rows = 0
+    @hint_tm_tile_size = 1.0.to_f32
+    @hint_tm_sort_order = -5
+    @hint_tm_tiles = Array[I32].new()
+
+    @hint_has_terrain = false
+    @hint_ter_chunk_x = 0
+    @hint_ter_chunk_z = 0
+    @hint_ter_span = 256.0.to_f32
+
+    @hint_has_water = false
+    @hint_water_hx = 24.0.to_f32
+    @hint_water_hz = 24.0.to_f32
+
+    @hint_has_char = false
+    @hint_char_r = 0.38.to_f32
+    @hint_char_h = 1.8.to_f32
+
+    @hint_has_veh = false
+    @hint_veh_hx = 0.95.to_f32
+    @hint_veh_hy = 0.35.to_f32
+    @hint_veh_hz = 2.2.to_f32
+
+    @hint_has_light3d = false
+    @hint_lt3d_ox = 0.0.to_f32
+    @hint_lt3d_oy = 3.0.to_f32
+    @hint_lt3d_oz = 0.0.to_f32
+    @hint_lt3d_color = rgba(255, 212, 145, 255)
+    @hint_lt3d_radius = 16.0.to_f32
+    @hint_lt3d_intensity = 8.0.to_f32
+  end
+end
+
+def clone_entity(src: SceneEntity) -> SceneEntity
+  dst = SceneEntity.new(src.name)
+  dst.parent = src.parent
+  dst.had_parent = src.had_parent
+  dst.parent_null = src.parent_null
+
+  dst.has_transform2d = src.has_transform2d
+  dst.tx = src.tx
+  dst.ty = src.ty
+  dst.sx = src.sx
+  dst.sy = src.sy
+  dst.rot = src.rot
+  dst.z_bias = src.z_bias
+  dst.tx2d_extra = clone_json_fields(src.tx2d_extra)
+
+  dst.has_transform3d = src.has_transform3d
+  dst.tx3d_inline_top = src.tx3d_inline_top
+  dst.tx3d_pos_key = src.tx3d_pos_key
+  dst.tx3d_rot_key = src.tx3d_rot_key
+  dst.pos3d_x = src.pos3d_x
+  dst.pos3d_y = src.pos3d_y
+  dst.pos3d_z = src.pos3d_z
+  dst.rot3d_x = src.rot3d_x
+  dst.rot3d_y = src.rot3d_y
+  dst.rot3d_z = src.rot3d_z
+  dst.had_rot3d = src.had_rot3d
+  dst.scale3d_x = src.scale3d_x
+  dst.scale3d_y = src.scale3d_y
+  dst.scale3d_z = src.scale3d_z
+  dst.had_scale3d = src.had_scale3d
+  dst.tx3d_extra = clone_json_fields(src.tx3d_extra)
+
+  dst.has_sprite = src.has_sprite
+  dst.spr_w = src.spr_w
+  dst.spr_h = src.spr_h
+  dst.spr_color = src.spr_color
+  dst.spr_sort_order = src.spr_sort_order
+  dst.spr_atlas = src.spr_atlas
+  dst.spr_region = src.spr_region
+  dst.had_spr_region = src.had_spr_region
+  dst.spr_region_null = src.spr_region_null
+  dst.sprite_extra = clone_json_fields(src.sprite_extra)
+
+  dst.has_rb = src.has_rb
+  dst.rb_half_w = src.rb_half_w
+  dst.rb_half_h = src.rb_half_h
+  dst.rb_restitution = src.rb_restitution
+  dst.rb_gravity_scale = src.rb_gravity_scale
+  dst.rb_static = src.rb_static
+  dst.rb_trigger = src.rb_trigger
+  dst.rb_extra = clone_json_fields(src.rb_extra)
+
+  dst.has_light = src.has_light
+  dst.light_color = src.light_color
+  dst.light_intensity = src.light_intensity
+  dst.light_radius = src.light_radius
+  dst.light_extra = clone_json_fields(src.light_extra)
+
+  dst.has_mesh3d = src.has_mesh3d
+  dst.mesh_key = src.mesh_key
+  dst.mesh_primitive = src.mesh_primitive
+  dst.had_mesh_primitive = src.had_mesh_primitive
+  dst.mesh_asset = src.mesh_asset
+  dst.mesh_asset_key = src.mesh_asset_key
+  dst.mesh_color = src.mesh_color
+  dst.mesh_color_key = src.mesh_color_key
+  dst.mesh_metallic = src.mesh_metallic
+  dst.had_mesh_metallic = src.had_mesh_metallic
+  dst.mesh_roughness = src.mesh_roughness
+  dst.had_mesh_roughness = src.had_mesh_roughness
+  dst.mesh3d_extra = clone_json_fields(src.mesh3d_extra)
+
+  dst.has_rb3d = src.has_rb3d
+  dst.rb3d_key = src.rb3d_key
+  dst.rb3d_shape = src.rb3d_shape
+  dst.rb3d_motion = src.rb3d_motion
+  dst.had_rb3d_motion = src.had_rb3d_motion
+  dst.rb3d_hx = src.rb3d_hx
+  dst.rb3d_hy = src.rb3d_hy
+  dst.rb3d_hz = src.rb3d_hz
+  dst.had_rb3d_he = src.had_rb3d_he
+  dst.rb3d_radius = src.rb3d_radius
+  dst.had_rb3d_radius = src.had_rb3d_radius
+  dst.rb3d_height = src.rb3d_height
+  dst.had_rb3d_height = src.had_rb3d_height
+  dst.rb3d_mass = src.rb3d_mass
+  dst.had_rb3d_mass = src.had_rb3d_mass
+  dst.rb3d_trigger = src.rb3d_trigger
+  dst.had_rb3d_trigger = src.had_rb3d_trigger
+  dst.rb3d_extra = clone_json_fields(src.rb3d_extra)
+
+  dst.script = src.script
+  dst.had_script = src.had_script
+  dst.script_null = src.script_null
+  dst.native_script = src.native_script
+  dst.had_native_script = src.had_native_script
+  dst.native_script_null = src.native_script_null
+
+  dst.ragdoll_enabled = src.ragdoll_enabled
+  dst.ragdoll_mass = src.ragdoll_mass
+  dst.had_ragdoll = src.had_ragdoll
+  dst.had_ragdoll_enabled_key = src.had_ragdoll_enabled_key
+  dst.ragdoll_mass_key = src.ragdoll_mass_key
+  dst.ragdoll_extra = clone_json_fields(src.ragdoll_extra)
+
+  dst.audio_clip = src.audio_clip
+  dst.audio_loop = src.audio_loop
+  dst.audio_volume = src.audio_volume
+  dst.had_audio = src.had_audio
+  dst.audio_extra = clone_json_fields(src.audio_extra)
+
+  dst.net_sync = src.net_sync
+  dst.had_net_sync = src.had_net_sync
+  dst.net_channel = src.net_channel
+  dst.had_net_channel = src.had_net_channel
+
+  dst.save_persistent = src.save_persistent
+  dst.had_save_persistent = src.had_save_persistent
+  dst.health = src.health
+  dst.had_health = src.had_health
+  dst.team = src.team
+  dst.had_team = src.had_team
+
+  dst.extra_fields = clone_json_fields(src.extra_fields)
+
+  dst.hint_has_tilemap = src.hint_has_tilemap
+  dst.hint_tm_cols = src.hint_tm_cols
+  dst.hint_tm_rows = src.hint_tm_rows
+  dst.hint_tm_tile_size = src.hint_tm_tile_size
+  dst.hint_tm_sort_order = src.hint_tm_sort_order
+  ti: Usize = 0
+  while ti < src.hint_tm_tiles.len
+    dst.hint_tm_tiles.push(src.hint_tm_tiles[ti])
+    ti += 1
+  end
+
+  dst.hint_has_terrain = src.hint_has_terrain
+  dst.hint_ter_chunk_x = src.hint_ter_chunk_x
+  dst.hint_ter_chunk_z = src.hint_ter_chunk_z
+  dst.hint_ter_span = src.hint_ter_span
+
+  dst.hint_has_water = src.hint_has_water
+  dst.hint_water_hx = src.hint_water_hx
+  dst.hint_water_hz = src.hint_water_hz
+
+  dst.hint_has_char = src.hint_has_char
+  dst.hint_char_r = src.hint_char_r
+  dst.hint_char_h = src.hint_char_h
+
+  dst.hint_has_veh = src.hint_has_veh
+  dst.hint_veh_hx = src.hint_veh_hx
+  dst.hint_veh_hy = src.hint_veh_hy
+  dst.hint_veh_hz = src.hint_veh_hz
+
+  dst.hint_has_light3d = src.hint_has_light3d
+  dst.hint_lt3d_ox = src.hint_lt3d_ox
+  dst.hint_lt3d_oy = src.hint_lt3d_oy
+  dst.hint_lt3d_oz = src.hint_lt3d_oz
+  dst.hint_lt3d_color = src.hint_lt3d_color
+  dst.hint_lt3d_radius = src.hint_lt3d_radius
+  dst.hint_lt3d_intensity = src.hint_lt3d_intensity
+  dst
+end
+
+class SceneDoc
+  name: String
+  mode: String
+  file_path: String
+  dirty: Bool
+
+  has_clear_color: Bool
+  clear_color: Color
+
+  # 2D Camera
+  has_camera2d: Bool
+  cam_x: F32
+  cam_y: F32
+  cam_zoom: F32
+  cam_rotation: F32
+  camera2d_extra: Array[json.JsonField]
+
+  # 2D Lighting
+  has_lighting2d: Bool
+  light_enabled: Bool
+  has_ambient_color: Bool
+  ambient_color: Color
+  ambient_intensity: F32
+  bloom_enabled: Bool
+  bloom_key: String
+  bloom_intensity: F32
+  bloom_threshold: F32
+  lighting2d_extra: Array[json.JsonField]
+
+  # 3D Camera
+  has_camera3d: Bool
+  cam3d_pos_x: F32
+  cam3d_pos_y: F32
+  cam3d_pos_z: F32
+  cam3d_pos_key: String
+  cam3d_target_x: F32
+  cam3d_target_y: F32
+  cam3d_target_z: F32
+  cam3d_target_key: String
+  cam3d_fov: F32
+  cam3d_fov_key: String
+  cam3d_has_sky_env: Bool
+  cam3d_extra: Array[json.JsonField]
+
+  # 3D Sun / Environment
+  has_sun_obj: Bool
+  has_env_obj: Bool
+  env_sun_dx: F32
+  env_sun_dy: F32
+  env_sun_dz: F32
+  env_sun_intensity: F32
+  env_fog_density: F32
+  env_sky_top: Color
+  env_sky_horizon: Color
+  sun_extra: Array[json.JsonField]
+  env_extra: Array[json.JsonField]
+
+  # Entities & lossless root extra fields
+  entities: Array[SceneEntity]
+  extra_fields: Array[json.JsonField]
+
+  # Discovered project browser items
+  project_root: String
+  project_name: String
+  project_scenes: Array[String]
+  project_prefabs: Array[String]
+  project_assets: Array[String]
+
+  def initialize(name: String, mode: String)
+    @name = name
+    @mode = mode
+    @file_path = ""
+    @dirty = false
+
+    @has_clear_color = (mode == "2d")
+    @clear_color = rgba(18, 22, 31, 255)
+
+    @has_camera2d = (mode == "2d")
+    @cam_x = 0.0.to_f32
+    @cam_y = 0.0.to_f32
+    @cam_zoom = 1.0.to_f32
+    @cam_rotation = 0.0.to_f32
+    @camera2d_extra = Array[json.JsonField].new()
+
+    @has_lighting2d = (mode == "2d")
+    @light_enabled = true
+    @has_ambient_color = true
+    @ambient_color = rgba(148, 162, 192, 255)
+    @ambient_intensity = 0.65.to_f32
+    @bloom_enabled = true
+    @bloom_key = "bloom"
+    @bloom_intensity = 0.50.to_f32
+    @bloom_threshold = 0.72.to_f32
+    @lighting2d_extra = Array[json.JsonField].new()
+
+    @has_camera3d = (mode == "3d")
+    @cam3d_pos_x = 0.0.to_f32
+    @cam3d_pos_y = 5.0.to_f32
+    @cam3d_pos_z = 14.0.to_f32
+    @cam3d_pos_key = "position"
+    @cam3d_target_x = 0.0.to_f32
+    @cam3d_target_y = 1.2.to_f32
+    @cam3d_target_z = 0.0.to_f32
+    @cam3d_target_key = "orbit_target"
+    @cam3d_fov = 60.0.to_f32
+    @cam3d_fov_key = "fov_y_deg"
+    @cam3d_has_sky_env = (mode == "3d")
+    @cam3d_extra = Array[json.JsonField].new()
+
+    @has_sun_obj = (mode == "3d")
+    @has_env_obj = false
+    @env_sun_dx = -0.45.to_f32
+    @env_sun_dy = -0.82.to_f32
+    @env_sun_dz = -0.35.to_f32
+    @env_sun_intensity = 3.2.to_f32
+    @env_fog_density = 0.001.to_f32
+    @env_sky_top = rgba(54, 126, 214, 255)
+    @env_sky_horizon = rgba(188, 218, 246, 255)
+    @sun_extra = Array[json.JsonField].new()
+    @env_extra = Array[json.JsonField].new()
+
+    @entities = Array[SceneEntity].new()
+    @extra_fields = Array[json.JsonField].new()
+
+    @project_root = "."
+    @project_name = "Workspace"
+    @project_scenes = Array[String].new()
+    @project_prefabs = Array[String].new()
+    @project_assets = Array[String].new()
+  end
+
+  def is_3d() -> Bool
+    @mode == "3d"
+  end
+end
+
+def new_scene_2d() -> SceneDoc
+  doc = SceneDoc.new("Untitled2D", "2d")
+  ground = SceneEntity.new("Ground")
+  ground.has_transform2d = true
+  ground.tx = 0.0.to_f32
+  ground.ty = -3.0.to_f32
+  ground.has_sprite = true
+  ground.spr_w = 12.0.to_f32
+  ground.spr_h = 0.8.to_f32
+  ground.spr_color = rgba(120, 175, 130, 255)
+  ground.spr_sort_order = 0
+  ground.has_rb = true
+  ground.rb_half_w = 6.0.to_f32
+  ground.rb_half_h = 0.4.to_f32
+  ground.rb_static = true
+  doc.entities.push(ground)
+
+  hero = SceneEntity.new("Player")
+  hero.has_transform2d = true
+  hero.tx = 0.0.to_f32
+  hero.ty = 1.0.to_f32
+  hero.has_sprite = true
+  hero.spr_w = 0.9.to_f32
+  hero.spr_h = 1.4.to_f32
+  hero.spr_color = rgba(95, 185, 255, 255)
+  hero.spr_sort_order = 10
+  hero.has_rb = true
+  hero.rb_half_w = 0.45.to_f32
+  hero.rb_half_h = 0.7.to_f32
+  hero.rb_static = false
+  hero.has_light = true
+  hero.light_color = rgba(255, 224, 170, 255)
+  hero.light_intensity = 1.4.to_f32
+  hero.light_radius = 4.8.to_f32
+  doc.entities.push(hero)
+
+  discover_project_context(doc, "")
+  doc
+end
+
+def new_scene_3d() -> SceneDoc
+  doc = SceneDoc.new("Untitled3D", "3d")
+  floor_e = SceneEntity.new("FloorPlane")
+  floor_e.has_transform3d = true
+  floor_e.pos3d_y = -0.25.to_f32
+  floor_e.scale3d_x = 16.0.to_f32
+  floor_e.scale3d_y = 0.5.to_f32
+  floor_e.scale3d_z = 16.0.to_f32
+  floor_e.had_scale3d = true
+  floor_e.has_mesh3d = true
+  floor_e.mesh_primitive = "box"
+  floor_e.mesh_color = rgba(96, 112, 132, 255)
+  floor_e.has_rb3d = true
+  floor_e.rb3d_shape = "box"
+  floor_e.rb3d_motion = "static"
+  floor_e.rb3d_hx = 8.0.to_f32
+  floor_e.rb3d_hy = 0.25.to_f32
+  floor_e.rb3d_hz = 8.0.to_f32
+  doc.entities.push(floor_e)
+
+  crate = SceneEntity.new("CrateProp")
+  crate.has_transform3d = true
+  crate.pos3d_y = 1.2.to_f32
+  crate.has_mesh3d = true
+  crate.mesh_primitive = "box"
+  crate.mesh_color = rgba(208, 152, 92, 255)
+  crate.has_rb3d = true
+  crate.rb3d_shape = "box"
+  crate.rb3d_motion = "dynamic"
+  crate.rb3d_hx = 0.5.to_f32
+  crate.rb3d_hy = 0.5.to_f32
+  crate.rb3d_hz = 0.5.to_f32
+  doc.entities.push(crate)
+
+  discover_project_context(doc, "")
+  doc
+end
+
+priv def populate_entity_hints(ent: SceneEntity, obj: json.JsonValue) -> Void
+  tm_opt = json.obj_get(obj, "tilemap")
+  if tm_opt != nil and json.as_obj(tm_opt) != nil
+    ent.hint_has_tilemap = true
+    ent.hint_tm_cols = parse_json_i32(tm_opt, "cols", 0)
+    ent.hint_tm_rows = parse_json_i32(tm_opt, "rows", 0)
+    ent.hint_tm_tile_size = parse_json_f32(tm_opt, "tile_size", 1.0.to_f32)
+    if !(ent.hint_tm_tile_size > 0.001.to_f32)
+      ent.hint_tm_tile_size = 1.0.to_f32
+    end
+    ent.hint_tm_sort_order = parse_json_i32(tm_opt, "sort_order", -5)
+    tarr = json.as_arr(json.obj_get(tm_opt, "tiles") ?? json.j_null())
+    if tarr != nil
+      i: Usize = 0
+      while i < tarr.len
+        ent.hint_tm_tiles.push((json.as_i64(tarr[i]) ?? 0).to_i32)
+        i += 1
+      end
+    end
+  end
+
+  ter_opt = json.obj_get(obj, "terrain3d")
+  if ter_opt != nil and json.as_obj(ter_opt) != nil
+    ent.hint_has_terrain = true
+    ent.hint_ter_chunk_x = parse_json_i32(ter_opt, "chunk_x", 0)
+    ent.hint_ter_chunk_z = parse_json_i32(ter_opt, "chunk_z", 0)
+    gs = parse_json_i32(ter_opt, "grid_size", 65)
+    cm = parse_json_f32(ter_opt, "cell_meters", 4.0.to_f32)
+    span = (gs - 1).to_f32 * cm
+    if span < 16.0.to_f32
+      span = 64.0.to_f32
+    end
+    ent.hint_ter_span = span
+  end
+
+  wat_opt = json.obj_get(obj, "water3d")
+  if wat_opt != nil and json.as_obj(wat_opt) != nil
+    ent.hint_has_water = true
+    he = parse_json_vec3(wat_opt, "half_extents", 24.0.to_f32, 2.0.to_f32, 24.0.to_f32)
+    ent.hint_water_hx = he[0]
+    ent.hint_water_hz = he[2]
+  end
+
+  ch_opt = json.obj_get(obj, "character3d")
+  if ch_opt != nil and json.as_obj(ch_opt) != nil
+    ent.hint_has_char = true
+    ent.hint_char_r = parse_json_f32(ch_opt, "radius", 0.38.to_f32)
+    ent.hint_char_h = parse_json_f32(ch_opt, "height", 1.8.to_f32)
+  end
+
+  vh_opt = json.obj_get(obj, "vehicle3d")
+  if vh_opt != nil and json.as_obj(vh_opt) != nil
+    ent.hint_has_veh = true
+    che = parse_json_vec3(vh_opt, "chassis_half_extents", 0.95.to_f32, 0.35.to_f32, 2.2.to_f32)
+    ent.hint_veh_hx = che[0]
+    ent.hint_veh_hy = che[1]
+    ent.hint_veh_hz = che[2]
+  end
+
+  lt3_opt = json.obj_get(obj, "point_light3d")
+  if lt3_opt != nil and json.as_obj(lt3_opt) != nil
+    ent.hint_has_light3d = true
+    loff = parse_json_vec3(lt3_opt, "offset", 0.0.to_f32, 3.0.to_f32, 0.0.to_f32)
+    ent.hint_lt3d_ox = loff[0]
+    ent.hint_lt3d_oy = loff[1]
+    ent.hint_lt3d_oz = loff[2]
+    ent.hint_lt3d_color = parse_json_color(lt3_opt, "color", rgba(255, 212, 145, 255))
+    ent.hint_lt3d_radius = parse_json_f32(lt3_opt, "radius", 16.0.to_f32)
+    ent.hint_lt3d_intensity = parse_json_f32(lt3_opt, "intensity", 8.0.to_f32)
+  end
+end
+
+def parse_entity_json(obj: json.JsonValue, is_3d_mode: Bool, fallback_idx: Usize) -> Result[SceneEntity, String]
+  if json.as_obj(obj) == nil
+    return Result[SceneEntity, String].err("entity[#{fallback_idx}] must be a JSON object")
+  end
+  ename = parse_json_str(obj, "name", "Entity_#{fallback_idx}")
+  ent = SceneEntity.new(ename)
+
+  known = Array[String].new()
+  known.push("name")
+
+  pv_opt = json.obj_get(obj, "parent")
+  if pv_opt != nil
+    ent.had_parent = true
+    match pv_opt
+    when .jnull
+      ent.parent_null = true
+      ent.parent = ""
+    else
+      ent.parent_null = false
+      ent.parent = json.as_str(pv_opt) ?? ""
+    end
+    known.push("parent")
+  end
+
+  tx2_opt = json.obj_get(obj, "transform")
+  if tx2_opt != nil and json.as_obj(tx2_opt) != nil
+    ent.has_transform2d = true
+    ent.tx = parse_json_f32(tx2_opt, "x", 0.0.to_f32)
+    ent.ty = parse_json_f32(tx2_opt, "y", 0.0.to_f32)
+    ent.sx = parse_json_f32(tx2_opt, "sx", 1.0.to_f32)
+    ent.sy = parse_json_f32(tx2_opt, "sy", 1.0.to_f32)
+    ent.rot = parse_json_f32(tx2_opt, "rot", 0.0.to_f32)
+    ent.z_bias = parse_json_f32(tx2_opt, "z_bias", 0.0.to_f32)
+    tx2_known: Array[String] = ["x", "y", "sx", "sy", "rot", "z_bias"]
+    ent.tx2d_extra = collect_extra_fields(tx2_opt, tx2_known)
+    known.push("transform")
+  end
+
+  tx3_opt = json.obj_get(obj, "transform3d")
+  if tx3_opt != nil and json.as_obj(tx3_opt) != nil
+    ent.has_transform3d = true
+    ent.tx3d_inline_top = false
+    if json.obj_get(tx3_opt, "position") != nil and json.obj_get(tx3_opt, "pos") == nil
+      ent.tx3d_pos_key = "position"
+    else
+      ent.tx3d_pos_key = "pos"
+    end
+    pv = parse_json_vec3(tx3_opt, ent.tx3d_pos_key, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+    ent.pos3d_x = pv[0]
+    ent.pos3d_y = pv[1]
+    ent.pos3d_z = pv[2]
+
+    if json.obj_get(tx3_opt, "rot_deg") != nil
+      ent.tx3d_rot_key = "rot_deg"
+      ent.had_rot3d = true
+      rv = parse_json_vec3(tx3_opt, "rot_deg", 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+      ent.rot3d_x = rv[0]
+      ent.rot3d_y = rv[1]
+      ent.rot3d_z = rv[2]
+    elsif json.obj_get(tx3_opt, "rot") != nil
+      ent.tx3d_rot_key = "rot"
+      ent.had_rot3d = true
+      rv = parse_json_vec3(tx3_opt, "rot", 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+      ent.rot3d_x = rv[0]
+      ent.rot3d_y = rv[1]
+      ent.rot3d_z = rv[2]
+    end
+
+    if json.obj_get(tx3_opt, "scale") != nil
+      ent.had_scale3d = true
+      sv = parse_json_vec3(tx3_opt, "scale", 1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+      ent.scale3d_x = sv[0]
+      ent.scale3d_y = sv[1]
+      ent.scale3d_z = sv[2]
+    end
+
+    tx3_known: Array[String] = ["pos", "position", "rot_deg", "rot", "scale"]
+    ent.tx3d_extra = collect_extra_fields(tx3_opt, tx3_known)
+    known.push("transform3d")
+  elsif json.obj_get(obj, "pos") != nil
+    ent.has_transform3d = true
+    ent.tx3d_inline_top = true
+    pv = parse_json_vec3(obj, "pos", 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+    ent.pos3d_x = pv[0]
+    ent.pos3d_y = pv[1]
+    ent.pos3d_z = pv[2]
+    known.push("pos")
+    if json.obj_get(obj, "rot") != nil
+      ent.had_rot3d = true
+      ent.tx3d_rot_key = "rot"
+      rv = parse_json_vec3(obj, "rot", 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+      ent.rot3d_x = rv[0]
+      ent.rot3d_y = rv[1]
+      ent.rot3d_z = rv[2]
+      known.push("rot")
+    end
+    if json.obj_get(obj, "scale") != nil
+      ent.had_scale3d = true
+      sv = parse_json_vec3(obj, "scale", 1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+      ent.scale3d_x = sv[0]
+      ent.scale3d_y = sv[1]
+      ent.scale3d_z = sv[2]
+      known.push("scale")
+    end
+  elsif is_3d_mode
+    ent.has_transform3d = true
+  else
+    if !ent.has_transform2d
+      ent.has_transform2d = true
+    end
+  end
+
+  sp_opt = json.obj_get(obj, "sprite")
+  if sp_opt != nil and json.as_obj(sp_opt) != nil
+    ent.has_sprite = true
+    ent.spr_w = parse_json_f32(sp_opt, "width", 1.0.to_f32)
+    ent.spr_h = parse_json_f32(sp_opt, "height", 1.0.to_f32)
+    ent.spr_color = parse_json_color(sp_opt, "color", rgba(255, 255, 255, 255))
+    ent.spr_sort_order = parse_json_i32(sp_opt, "sort_order", 0)
+    ent.spr_atlas = parse_json_str(sp_opt, "atlas", "")
+    reg_v = json.obj_get(sp_opt, "region")
+    if reg_v != nil
+      ent.had_spr_region = true
+      match reg_v
+      when .jnull
+        ent.spr_region_null = true
+        ent.spr_region = ""
+      else
+        ent.spr_region_null = false
+        ent.spr_region = json.as_str(reg_v) ?? ""
+      end
+    end
+    sp_known: Array[String] = ["width", "height", "color", "sort_order", "atlas", "region"]
+    ent.sprite_extra = collect_extra_fields(sp_opt, sp_known)
+    known.push("sprite")
+  end
+
+  rb_opt = json.obj_get(obj, "rigidbody")
+  if rb_opt != nil and json.as_obj(rb_opt) != nil
+    ent.has_rb = true
+    ent.rb_half_w = parse_json_f32(rb_opt, "half_w", 0.5.to_f32)
+    ent.rb_half_h = parse_json_f32(rb_opt, "half_h", 0.5.to_f32)
+    ent.rb_restitution = parse_json_f32(rb_opt, "restitution", 0.2.to_f32)
+    ent.rb_gravity_scale = parse_json_f32(rb_opt, "gravity_scale", 1.0.to_f32)
+    ent.rb_static = parse_json_bool(rb_opt, "static", false)
+    ent.rb_trigger = parse_json_bool(rb_opt, "trigger", false)
+    rb_known: Array[String] = ["half_w", "half_h", "restitution", "gravity_scale", "static", "trigger"]
+    ent.rb_extra = collect_extra_fields(rb_opt, rb_known)
+    known.push("rigidbody")
+  end
+
+  lt_opt = json.obj_get(obj, "point_light")
+  if lt_opt != nil and json.as_obj(lt_opt) != nil
+    ent.has_light = true
+    ent.light_color = parse_json_color(lt_opt, "color", rgba(255, 220, 165, 255))
+    ent.light_intensity = parse_json_f32(lt_opt, "intensity", 1.5.to_f32)
+    ent.light_radius = parse_json_f32(lt_opt, "radius", 4.5.to_f32)
+    lt_known: Array[String] = ["color", "intensity", "radius"]
+    ent.light_extra = collect_extra_fields(lt_opt, lt_known)
+    known.push("point_light")
+  end
+
+  m3_key = ""
+  m3_opt = json.obj_get(obj, "mesh3d")
+  if m3_opt != nil and json.as_obj(m3_opt) != nil
+    m3_key = "mesh3d"
+  else
+    m_alt = json.obj_get(obj, "mesh")
+    if m_alt != nil and json.as_obj(m_alt) != nil
+      m3_opt = m_alt
+      m3_key = "mesh"
+    end
+  end
+  if m3_key.len > 0 and m3_opt != nil
+    ent.has_mesh3d = true
+    ent.mesh_key = m3_key
+    ent.had_mesh_primitive = (json.obj_get(m3_opt, "primitive") != nil)
+    if ent.had_mesh_primitive
+      ent.mesh_primitive = parse_json_str(m3_opt, "primitive", "box")
+    else
+      ent.mesh_primitive = ""
+    end
+    if json.obj_get(m3_opt, "asset") != nil and json.obj_get(m3_opt, "mesh") == nil
+      ent.mesh_asset_key = "asset"
+      ent.mesh_asset = parse_json_str(m3_opt, "asset", "")
+    else
+      ent.mesh_asset_key = "mesh"
+      ent.mesh_asset = parse_json_str(m3_opt, "mesh", "")
+    end
+    if json.obj_get(m3_opt, "color") != nil and json.obj_get(m3_opt, "base_color") == nil
+      ent.mesh_color_key = "color"
+      ent.mesh_color = parse_json_color(m3_opt, "color", rgba(210, 215, 225, 255))
+    else
+      ent.mesh_color_key = "base_color"
+      ent.mesh_color = parse_json_color(m3_opt, "base_color", rgba(210, 215, 225, 255))
+    end
+    ent.had_mesh_metallic = (json.obj_get(m3_opt, "metallic") != nil)
+    ent.mesh_metallic = parse_json_f32(m3_opt, "metallic", 0.08.to_f32)
+    ent.had_mesh_roughness = (json.obj_get(m3_opt, "roughness") != nil)
+    ent.mesh_roughness = parse_json_f32(m3_opt, "roughness", 0.65.to_f32)
+    m3_known: Array[String] = ["primitive", "mesh", "asset", "base_color", "color", "metallic", "roughness"]
+    ent.mesh3d_extra = collect_extra_fields(m3_opt, m3_known)
+    known.push(m3_key)
+  end
+
+  rb3_key = ""
+  rb3_opt = json.obj_get(obj, "rigidbody3d")
+  if rb3_opt != nil and json.as_obj(rb3_opt) != nil
+    rb3_key = "rigidbody3d"
+  else
+    c_alt = json.obj_get(obj, "collider")
+    if c_alt != nil and json.as_obj(c_alt) != nil
+      rb3_opt = c_alt
+      rb3_key = "collider"
+    end
+  end
+  if rb3_key.len > 0 and rb3_opt != nil
+    ent.has_rb3d = true
+    ent.rb3d_key = rb3_key
+    ent.rb3d_shape = parse_json_str(rb3_opt, "shape", "box")
+    ent.had_rb3d_motion = (json.obj_get(rb3_opt, "motion") != nil)
+    ent.rb3d_motion = parse_json_str(rb3_opt, "motion", "dynamic")
+    ent.had_rb3d_he = (json.obj_get(rb3_opt, "half_extents") != nil)
+    he3 = parse_json_vec3(rb3_opt, "half_extents", 0.5.to_f32, 0.5.to_f32, 0.5.to_f32)
+    ent.rb3d_hx = he3[0]
+    ent.rb3d_hy = he3[1]
+    ent.rb3d_hz = he3[2]
+    ent.had_rb3d_radius = (json.obj_get(rb3_opt, "radius") != nil)
+    ent.rb3d_radius = parse_json_f32(rb3_opt, "radius", 0.5.to_f32)
+    ent.had_rb3d_height = (json.obj_get(rb3_opt, "height") != nil)
+    ent.rb3d_height = parse_json_f32(rb3_opt, "height", 1.0.to_f32)
+    ent.had_rb3d_mass = (json.obj_get(rb3_opt, "mass") != nil)
+    ent.rb3d_mass = parse_json_f32(rb3_opt, "mass", 25.0.to_f32)
+    ent.had_rb3d_trigger = (json.obj_get(rb3_opt, "trigger") != nil)
+    ent.rb3d_trigger = parse_json_bool(rb3_opt, "trigger", false)
+    rb3_known: Array[String] = ["shape", "motion", "half_extents", "radius", "height", "mass", "trigger"]
+    ent.rb3d_extra = collect_extra_fields(rb3_opt, rb3_known)
+    known.push(rb3_key)
+  end
+
+  sc_opt = json.obj_get(obj, "script")
+  if sc_opt != nil
+    ent.had_script = true
+    match sc_opt
+    when .jnull
+      ent.script_null = true
+      ent.script = ""
+    else
+      ent.script_null = false
+      ent.script = json.as_str(sc_opt) ?? ""
+    end
+    known.push("script")
+  end
+  ns_opt = json.obj_get(obj, "native_script")
+  if ns_opt != nil
+    ent.had_native_script = true
+    match ns_opt
+    when .jnull
+      ent.native_script_null = true
+      ent.native_script = ""
+    else
+      ent.native_script_null = false
+      ent.native_script = json.as_str(ns_opt) ?? ""
+    end
+    known.push("native_script")
+  end
+
+  rg_opt = json.obj_get(obj, "ragdoll3d")
+  if rg_opt != nil and json.as_obj(rg_opt) != nil
+    ent.had_ragdoll = true
+    ent.had_ragdoll_enabled_key = (json.obj_get(rg_opt, "enabled") != nil)
+    ent.ragdoll_enabled = parse_json_bool(rg_opt, "enabled", true)
+    if json.obj_get(rg_opt, "mass") != nil and json.obj_get(rg_opt, "total_mass") == nil
+      ent.ragdoll_mass_key = "mass"
+      ent.ragdoll_mass = parse_json_f32(rg_opt, "mass", 75.0.to_f32)
+    else
+      ent.ragdoll_mass_key = "total_mass"
+      ent.ragdoll_mass = parse_json_f32(rg_opt, "total_mass", 75.0.to_f32)
+    end
+    rg_known: Array[String] = ["enabled", "total_mass", "mass"]
+    ent.ragdoll_extra = collect_extra_fields(rg_opt, rg_known)
+    known.push("ragdoll3d")
+  else
+    if json.obj_get(obj, "ragdoll_enabled") != nil
+      ent.had_ragdoll = true
+      ent.had_ragdoll_enabled_key = true
+      ent.ragdoll_enabled = parse_json_bool(obj, "ragdoll_enabled", false)
+      known.push("ragdoll_enabled")
+    end
+    if json.obj_get(obj, "ragdoll_mass") != nil
+      ent.had_ragdoll = true
+      ent.ragdoll_mass = parse_json_f32(obj, "ragdoll_mass", 75.0.to_f32)
+      known.push("ragdoll_mass")
+    end
+  end
+
+  au_opt = json.obj_get(obj, "audio")
+  if au_opt != nil and json.as_obj(au_opt) != nil
+    ent.had_audio = true
+    ent.audio_clip = parse_json_str(au_opt, "clip", "")
+    ent.audio_volume = parse_json_f32(au_opt, "volume", 1.0.to_f32)
+    ent.audio_loop = parse_json_bool(au_opt, "loop", false)
+    au_known: Array[String] = ["clip", "volume", "loop"]
+    ent.audio_extra = collect_extra_fields(au_opt, au_known)
+    known.push("audio")
+  end
+
+  if json.obj_get(obj, "net_sync") != nil
+    ent.had_net_sync = true
+    ent.net_sync = parse_json_bool(obj, "net_sync", false)
+    known.push("net_sync")
+  end
+  if json.obj_get(obj, "net_channel") != nil
+    ent.had_net_channel = true
+    ent.net_channel = parse_json_i32(obj, "net_channel", 0)
+    known.push("net_channel")
+  end
+  if json.obj_get(obj, "save_persistent") != nil
+    ent.had_save_persistent = true
+    ent.save_persistent = parse_json_bool(obj, "save_persistent", false)
+    known.push("save_persistent")
+  end
+  if json.obj_get(obj, "health") != nil
+    ent.had_health = true
+    ent.health = parse_json_f32(obj, "health", 100.0.to_f32)
+    known.push("health")
+  end
+  if json.obj_get(obj, "team") != nil
+    ent.had_team = true
+    ent.team = parse_json_i32(obj, "team", 0)
+    known.push("team")
+  end
+
+  ent.extra_fields = collect_extra_fields(obj, known)
+  populate_entity_hints(ent, obj)
+  Result[SceneEntity, String].ok(ent)
+end
+
+def entity_to_json_value(ent: SceneEntity, is_3d_mode: Bool) -> json.JsonValue
+  ef = Array[json.JsonField].new()
+  ef.push(json.JsonField.new("name", json.j_str(ent.name)))
+
+  if ent.parent.len > 0
+    ef.push(json.JsonField.new("parent", json.j_str(ent.parent)))
+  elsif ent.had_parent and ent.parent_null
+    ef.push(json.JsonField.new("parent", json.j_null()))
+  elsif ent.had_parent
+    ef.push(json.JsonField.new("parent", json.j_str("")))
+  end
+
+  if ent.has_transform2d and (!is_3d_mode or !ent.has_transform3d)
+    tf = Array[json.JsonField].new()
+    tf.push(json.JsonField.new("x", j_f32(ent.tx)))
+    tf.push(json.JsonField.new("y", j_f32(ent.ty)))
+    tf.push(json.JsonField.new("sx", j_f32(ent.sx)))
+    tf.push(json.JsonField.new("sy", j_f32(ent.sy)))
+    tf.push(json.JsonField.new("rot", j_f32(ent.rot)))
+    tf.push(json.JsonField.new("z_bias", j_f32(ent.z_bias)))
+    append_extra_fields(tf, ent.tx2d_extra)
+    ef.push(json.JsonField.new("transform", json.j_obj(tf)))
+  end
+
+  if ent.has_transform3d
+    has_non_zero_rot = ent.had_rot3d or \
+      ent.rot3d_x != 0.0.to_f32 or ent.rot3d_y != 0.0.to_f32 or ent.rot3d_z != 0.0.to_f32
+    has_non_unit_scale = ent.had_scale3d or \
+      ent.scale3d_x != 1.0.to_f32 or ent.scale3d_y != 1.0.to_f32 or ent.scale3d_z != 1.0.to_f32
+    if ent.tx3d_inline_top
+      ef.push(json.JsonField.new("pos", j_vec3(ent.pos3d_x, ent.pos3d_y, ent.pos3d_z)))
+      if has_non_zero_rot
+        ef.push(json.JsonField.new(ent.tx3d_rot_key, j_vec3(ent.rot3d_x, ent.rot3d_y, ent.rot3d_z)))
+      end
+      if has_non_unit_scale
+        ef.push(json.JsonField.new("scale", j_vec3(ent.scale3d_x, ent.scale3d_y, ent.scale3d_z)))
+      end
+    else
+      t3f = Array[json.JsonField].new()
+      t3f.push(json.JsonField.new(ent.tx3d_pos_key, j_vec3(ent.pos3d_x, ent.pos3d_y, ent.pos3d_z)))
+      if has_non_zero_rot
+        t3f.push(json.JsonField.new(ent.tx3d_rot_key, j_vec3(ent.rot3d_x, ent.rot3d_y, ent.rot3d_z)))
+      end
+      if has_non_unit_scale
+        t3f.push(json.JsonField.new("scale", j_vec3(ent.scale3d_x, ent.scale3d_y, ent.scale3d_z)))
+      end
+      append_extra_fields(t3f, ent.tx3d_extra)
+      ef.push(json.JsonField.new("transform3d", json.j_obj(t3f)))
+    end
+  end
+
+  if ent.has_sprite
+    sf = Array[json.JsonField].new()
+    sf.push(json.JsonField.new("width", j_f32(ent.spr_w)))
+    sf.push(json.JsonField.new("height", j_f32(ent.spr_h)))
+    sf.push(json.JsonField.new("color", j_color_rgba(ent.spr_color)))
+    sf.push(json.JsonField.new("sort_order", json.j_int(ent.spr_sort_order.to_i64)))
+    if ent.spr_atlas.len > 0
+      sf.push(json.JsonField.new("atlas", json.j_str(ent.spr_atlas)))
+    end
+    if ent.spr_region.len > 0
+      sf.push(json.JsonField.new("region", json.j_str(ent.spr_region)))
+    elsif ent.had_spr_region and ent.spr_region_null
+      sf.push(json.JsonField.new("region", json.j_null()))
+    end
+    append_extra_fields(sf, ent.sprite_extra)
+    ef.push(json.JsonField.new("sprite", json.j_obj(sf)))
+  end
+
+  if ent.has_rb
+    rf = Array[json.JsonField].new()
+    rf.push(json.JsonField.new("half_w", j_f32(ent.rb_half_w)))
+    rf.push(json.JsonField.new("half_h", j_f32(ent.rb_half_h)))
+    rf.push(json.JsonField.new("restitution", j_f32(ent.rb_restitution)))
+    rf.push(json.JsonField.new("gravity_scale", j_f32(ent.rb_gravity_scale)))
+    rf.push(json.JsonField.new("static", json.j_bool(ent.rb_static)))
+    rf.push(json.JsonField.new("trigger", json.j_bool(ent.rb_trigger)))
+    append_extra_fields(rf, ent.rb_extra)
+    ef.push(json.JsonField.new("rigidbody", json.j_obj(rf)))
+  end
+
+  if ent.has_light
+    lf = Array[json.JsonField].new()
+    lf.push(json.JsonField.new("color", j_color_rgba(ent.light_color)))
+    lf.push(json.JsonField.new("intensity", j_f32(ent.light_intensity)))
+    lf.push(json.JsonField.new("radius", j_f32(ent.light_radius)))
+    append_extra_fields(lf, ent.light_extra)
+    ef.push(json.JsonField.new("point_light", json.j_obj(lf)))
+  end
+
+  if ent.has_mesh3d
+    mf = Array[json.JsonField].new()
+    if ent.had_mesh_primitive or ent.mesh_primitive.len > 0
+      mf.push(json.JsonField.new("primitive", json.j_str(ent.mesh_primitive)))
+    end
+    if ent.mesh_asset.len > 0
+      mf.push(json.JsonField.new(ent.mesh_asset_key, json.j_str(ent.mesh_asset)))
+    end
+    mf.push(json.JsonField.new(ent.mesh_color_key, j_color_rgba(ent.mesh_color)))
+    if ent.had_mesh_metallic
+      mf.push(json.JsonField.new("metallic", j_f32(ent.mesh_metallic)))
+    end
+    if ent.had_mesh_roughness
+      mf.push(json.JsonField.new("roughness", j_f32(ent.mesh_roughness)))
+    end
+    append_extra_fields(mf, ent.mesh3d_extra)
+    ef.push(json.JsonField.new(ent.mesh_key, json.j_obj(mf)))
+  end
+
+  if ent.has_rb3d
+    r3f = Array[json.JsonField].new()
+    r3f.push(json.JsonField.new("shape", json.j_str(ent.rb3d_shape)))
+    if ent.had_rb3d_motion
+      r3f.push(json.JsonField.new("motion", json.j_str(ent.rb3d_motion)))
+    end
+    if ent.had_rb3d_he or ent.rb3d_shape == "box"
+      r3f.push(json.JsonField.new("half_extents", j_vec3(ent.rb3d_hx, ent.rb3d_hy, ent.rb3d_hz)))
+    end
+    if ent.had_rb3d_radius or ent.rb3d_shape == "sphere" or ent.rb3d_shape == "capsule"
+      r3f.push(json.JsonField.new("radius", j_f32(ent.rb3d_radius)))
+    end
+    if ent.had_rb3d_height or ent.rb3d_shape == "capsule"
+      r3f.push(json.JsonField.new("height", j_f32(ent.rb3d_height)))
+    end
+    if ent.had_rb3d_mass or ent.rb3d_motion == "dynamic"
+      r3f.push(json.JsonField.new("mass", j_f32(ent.rb3d_mass)))
+    end
+    if ent.had_rb3d_trigger or ent.rb3d_trigger
+      r3f.push(json.JsonField.new("trigger", json.j_bool(ent.rb3d_trigger)))
+    end
+    append_extra_fields(r3f, ent.rb3d_extra)
+    ef.push(json.JsonField.new(ent.rb3d_key, json.j_obj(r3f)))
+  end
+
+  if ent.ragdoll_enabled or ent.had_ragdoll
+    rgf = Array[json.JsonField].new()
+    if ent.had_ragdoll_enabled_key or !ent.ragdoll_enabled
+      rgf.push(json.JsonField.new("enabled", json.j_bool(ent.ragdoll_enabled)))
+    end
+    mkey = ent.ragdoll_mass_key
+    if mkey.len == 0
+      mkey = "total_mass"
+    end
+    rgf.push(json.JsonField.new(mkey, j_f32(ent.ragdoll_mass)))
+    append_extra_fields(rgf, ent.ragdoll_extra)
+    ef.push(json.JsonField.new("ragdoll3d", json.j_obj(rgf)))
+  end
+
+  if ent.audio_clip.len > 0 or ent.had_audio or ent.audio_loop
+    auf = Array[json.JsonField].new()
+    auf.push(json.JsonField.new("clip", json.j_str(ent.audio_clip)))
+    auf.push(json.JsonField.new("volume", j_f32(ent.audio_volume)))
+    auf.push(json.JsonField.new("loop", json.j_bool(ent.audio_loop)))
+    append_extra_fields(auf, ent.audio_extra)
+    ef.push(json.JsonField.new("audio", json.j_obj(auf)))
+  end
+
+  if ent.net_sync or ent.had_net_sync
+    ef.push(json.JsonField.new("net_sync", json.j_bool(ent.net_sync)))
+  end
+  if ent.net_sync or ent.net_channel != 0 or ent.had_net_channel
+    ef.push(json.JsonField.new("net_channel", json.j_int(ent.net_channel.to_i64)))
+  end
+  if ent.save_persistent or ent.had_save_persistent
+    ef.push(json.JsonField.new("save_persistent", json.j_bool(ent.save_persistent)))
+  end
+  if ent.had_health or ent.health != 100.0.to_f32
+    ef.push(json.JsonField.new("health", j_f32(ent.health)))
+  end
+  if ent.had_team or ent.team != 0
+    ef.push(json.JsonField.new("team", json.j_int(ent.team.to_i64)))
+  end
+
+  append_extra_fields(ef, ent.extra_fields)
+
+  if ent.script.len > 0
+    ef.push(json.JsonField.new("script", json.j_str(ent.script)))
+  elsif ent.had_script and ent.script_null
+    ef.push(json.JsonField.new("script", json.j_null()))
+  elsif ent.had_script
+    ef.push(json.JsonField.new("script", json.j_str("")))
+  end
+  if ent.native_script.len > 0
+    ef.push(json.JsonField.new("native_script", json.j_str(ent.native_script)))
+  elsif ent.had_native_script and ent.native_script_null
+    ef.push(json.JsonField.new("native_script", json.j_null()))
+  elsif ent.had_native_script
+    ef.push(json.JsonField.new("native_script", json.j_str("")))
+  end
+
+  json.j_obj(ef)
+end
+
+priv def scan_dir_matching_suffix(dir_path: String, rel_prefix: String, suffix: String, out: Array[String]) -> Void
+  if !fs.is_dir(dir_path)
+    return
+  end
+  res = fs.list_dir(dir_path)
+  match res
+  when .ok(entries)
+    i: Usize = 0
+    while i < entries.len
+      e = entries[i]
+      child_full = path.join(dir_path, e.name)
+      child_rel = e.name
+      if rel_prefix.len > 0
+        child_rel = path.join(rel_prefix, e.name)
+      end
+      if e.kind == fs.DirEntryKind.dir
+        scan_dir_matching_suffix(child_full, child_rel, suffix, out)
+      elsif suffix.len == 0 or str.ends_with(e.name, suffix)
+        out.push(child_full)
+      end
+      i += 1
+    end
+  when .err(_)
+    # ignore unreadable directory
+  end
+end
+
+def is_audio_asset_path(p: String) -> Bool
+  lc = str.to_lower(p)
+  str.ends_with(lc, ".hlav") or str.ends_with(lc, ".wav") or str.ends_with(lc, ".flac") or str.ends_with(lc, ".qoa") or \
+    str.ends_with(lc, ".aiff") or str.ends_with(lc, ".ogg") or str.ends_with(lc, ".mp3")
+end
+
+def is_mesh_asset_path(p: String) -> Bool
+  lc = str.to_lower(p)
+  str.ends_with(lc, ".omesh") or str.ends_with(lc, ".glb") or str.ends_with(lc, ".gltf")
+end
+
+def is_script_asset_path(p: String) -> Bool
+  lc = str.to_lower(p)
+  str.ends_with(lc, ".cs") or str.ends_with(lc, ".hln")
+end
+
+def classify_asset_kind(p: String) -> String
+  lc = str.to_lower(p)
+  if str.ends_with(lc, ".osmium.json")
+    return "Scenes"
+  elsif str.ends_with(lc, ".prefab.json")
+    return "Prefabs"
+  elsif is_mesh_asset_path(lc)
+    return "Meshes"
+  elsif is_audio_asset_path(lc)
+    return "Audio"
+  elsif is_script_asset_path(lc)
+    return "Scripts"
+  elsif str.ends_with(lc, ".oatlas") or str.ends_with(lc, ".png")
+    return "Textures"
+  end
+  "Other"
+end
+
+def make_project_rel_path(project_root: String, full_path: String) -> String
+  if project_root.len == 0 or project_root == "."
+    return full_path
+  end
+  pfx = project_root
+  if !str.ends_with(pfx, "/")
+    pfx = pfx + "/"
+  end
+  if str.starts_with(full_path, pfx) and full_path.len > pfx.len
+    return full_path.slice(pfx.len, full_path.len).to_string
+  end
+  full_path
+end
+
+priv def scan_project_assets_limited(dir_path: String, out: Array[String], max_items: Usize) -> Void
+  if !fs.is_dir(dir_path) or out.len >= max_items
+    return
+  end
+  res = fs.list_dir(dir_path)
+  match res
+  when .ok(entries)
+    i: Usize = 0
+    while i < entries.len and out.len < max_items
+      e = entries[i]
+      if e.name != ".git" and e.name != "build" and e.name != "bin" and e.name != "obj"
+        child = path.join(dir_path, e.name)
+        if e.kind == fs.DirEntryKind.dir
+          scan_project_assets_limited(child, out, max_items)
+        else
+          lc = str.to_lower(e.name)
+          if str.ends_with(lc, ".oatlas") or str.ends_with(lc, ".png") or \
+             is_mesh_asset_path(lc) or is_audio_asset_path(lc) or is_script_asset_path(lc)
+            out.push(child)
+          end
+        end
+      end
+      i += 1
+    end
+  when .err(_)
+    # ignore
+  end
+end
+
+def discover_project_context(doc: SceneDoc, hint_path: String) -> Void
+  doc.project_scenes = Array[String].new()
+  doc.project_prefabs = Array[String].new()
+  doc.project_assets = Array[String].new()
+
+  root = "."
+  if hint_path.len > 0
+    if fs.is_dir(hint_path)
+      root = hint_path
+    else
+      scene_dir = path.dirname(hint_path)
+      if path.basename(scene_dir) == "scenes"
+        root = path.dirname(scene_dir)
+      else
+        root = scene_dir
+      end
+    end
+  elsif fs.is_dir("samples/sandbox_2d")
+    root = "samples/sandbox_2d"
+  elsif fs.is_dir("../../samples/sandbox_2d")
+    root = "../../samples/sandbox_2d"
+  end
+
+  doc.project_root = root
+  doc.project_name = path.basename(root)
+  proj_json_path = path.join(root, "osmium.project.json")
+  if fs.is_file(proj_json_path)
+    p_txt = fs.read_file(proj_json_path)
+    if p_txt != nil
+      match json.parse(p_txt)
+      when .ok(pv)
+        pname = json.obj_get_str(pv, "name")
+        if pname != nil and pname.len > 0
+          doc.project_name = pname
+        end
+      when .err(_)
+        # keep folder basename
+      end
+    end
+  end
+
+  scenes_dir = path.join(root, "scenes")
+  if fs.is_dir(scenes_dir)
+    scan_dir_matching_suffix(scenes_dir, "", ".osmium.json", doc.project_scenes)
+  else
+    scan_dir_matching_suffix(root, "", ".osmium.json", doc.project_scenes)
+  end
+
+  prefabs_dir = path.join(root, "prefabs")
+  if fs.is_dir(prefabs_dir)
+    scan_dir_matching_suffix(prefabs_dir, "", ".prefab.json", doc.project_prefabs)
+  end
+
+  assets_dir = path.join(root, "assets")
+  if fs.is_dir(assets_dir)
+    scan_project_assets_limited(assets_dir, doc.project_assets, 128)
+  end
+  scripts_dir = path.join(root, "scripts")
+  if fs.is_dir(scripts_dir)
+    scan_project_assets_limited(scripts_dir, doc.project_assets, 128)
+  end
+  src_dir = path.join(root, "src")
+  if fs.is_dir(src_dir)
+    scan_project_assets_limited(src_dir, doc.project_assets, 128)
+  end
+end
+
+def parse_scene_json_str(src: String, source_path: String) -> Result[SceneDoc, String]
+  root = json.parse(src)?
+  if json.as_obj(root) == nil
+    return Result[SceneDoc, String].err("#{source_path}: scene root must be a JSON object")
+  end
+
+  raw_mode = str.to_lower(str.trim(parse_json_str(root, "mode", "")))
+  if raw_mode != "2d" and raw_mode != "3d"
+    if json.obj_get(root, "camera3d") != nil or json.obj_get(root, "sun") != nil or json.obj_get(root, "environment") != nil
+      raw_mode = "3d"
+    else
+      raw_mode = "2d"
+    end
+  end
+  sname = parse_json_str(root, "name", "UntitledScene")
+  doc = SceneDoc.new(sname, raw_mode)
+  doc.file_path = source_path
+  doc.dirty = false
+
+  # Reset optional block flags before populating from input JSON
+  doc.has_clear_color = false
+  doc.has_camera2d = false
+  doc.has_lighting2d = false
+  doc.has_camera3d = false
+  doc.cam3d_has_sky_env = false
+  doc.has_sun_obj = false
+  doc.has_env_obj = false
+
+  known = Array[String].new()
+  known.push("mode")
+  known.push("name")
+  known.push("entities")
+
+  if json.obj_get(root, "clear_color") != nil
+    doc.has_clear_color = true
+    doc.clear_color = parse_json_color(root, "clear_color", rgba(18, 22, 31, 255))
+    known.push("clear_color")
+  end
+
+  cam2_opt = json.obj_get(root, "camera")
+  if cam2_opt != nil and json.as_obj(cam2_opt) != nil
+    doc.has_camera2d = true
+    doc.cam_x = parse_json_f32(cam2_opt, "x", 0.0.to_f32)
+    doc.cam_y = parse_json_f32(cam2_opt, "y", 0.0.to_f32)
+    doc.cam_zoom = parse_json_f32(cam2_opt, "zoom", 1.0.to_f32)
+    if !(doc.cam_zoom > 0.01.to_f32)
+      doc.cam_zoom = 1.0.to_f32
+    end
+    doc.cam_rotation = parse_json_f32(cam2_opt, "rotation", 0.0.to_f32)
+    c2_known: Array[String] = ["x", "y", "zoom", "rotation"]
+    doc.camera2d_extra = collect_extra_fields(cam2_opt, c2_known)
+    known.push("camera")
+  end
+
+  lt2_opt = json.obj_get(root, "lighting")
+  if lt2_opt != nil and json.as_obj(lt2_opt) != nil
+    doc.has_lighting2d = true
+    doc.light_enabled = parse_json_bool(lt2_opt, "enabled", true)
+    if json.obj_get(lt2_opt, "ambient") != nil
+      doc.has_ambient_color = true
+      doc.ambient_color = parse_json_color(lt2_opt, "ambient", rgba(148, 162, 192, 255))
+    else
+      doc.has_ambient_color = false
+    end
+    doc.ambient_intensity = parse_json_f32(lt2_opt, "ambient_intensity", 0.65.to_f32)
+    if json.obj_get(lt2_opt, "bloom_enabled") != nil and json.obj_get(lt2_opt, "bloom") == nil
+      doc.bloom_key = "bloom_enabled"
+      doc.bloom_enabled = parse_json_bool(lt2_opt, "bloom_enabled", false)
+    else
+      doc.bloom_key = "bloom"
+      doc.bloom_enabled = parse_json_bool(lt2_opt, "bloom", false)
+    end
+    doc.bloom_threshold = parse_json_f32(lt2_opt, "bloom_threshold", 0.72.to_f32)
+    doc.bloom_intensity = parse_json_f32(lt2_opt, "bloom_intensity", 0.50.to_f32)
+    lt2_known: Array[String] = ["enabled", "ambient", "ambient_intensity", "bloom", "bloom_enabled", "bloom_threshold", "bloom_intensity"]
+    doc.lighting2d_extra = collect_extra_fields(lt2_opt, lt2_known)
+    known.push("lighting")
+  end
+
+  cam3_opt = json.obj_get(root, "camera3d")
+  if cam3_opt != nil and json.as_obj(cam3_opt) != nil
+    doc.has_camera3d = true
+    if json.obj_get(cam3_opt, "pos") != nil and json.obj_get(cam3_opt, "position") == nil
+      doc.cam3d_pos_key = "pos"
+    else
+      doc.cam3d_pos_key = "position"
+    end
+    cp = parse_json_vec3(cam3_opt, doc.cam3d_pos_key, 0.0.to_f32, 5.0.to_f32, 14.0.to_f32)
+    doc.cam3d_pos_x = cp[0]
+    doc.cam3d_pos_y = cp[1]
+    doc.cam3d_pos_z = cp[2]
+
+    if json.obj_get(cam3_opt, "target") != nil and json.obj_get(cam3_opt, "orbit_target") == nil
+      doc.cam3d_target_key = "target"
+    else
+      doc.cam3d_target_key = "orbit_target"
+    end
+    ct = parse_json_vec3(cam3_opt, doc.cam3d_target_key, 0.0.to_f32, 1.2.to_f32, 0.0.to_f32)
+    doc.cam3d_target_x = ct[0]
+    doc.cam3d_target_y = ct[1]
+    doc.cam3d_target_z = ct[2]
+
+    if json.obj_get(cam3_opt, "fov") != nil and json.obj_get(cam3_opt, "fov_y_deg") == nil
+      doc.cam3d_fov_key = "fov"
+    else
+      doc.cam3d_fov_key = "fov_y_deg"
+    end
+    doc.cam3d_fov = parse_json_f32(cam3_opt, doc.cam3d_fov_key, 60.0.to_f32)
+    if !(doc.cam3d_fov >= 10.0.to_f32 and doc.cam3d_fov <= 160.0.to_f32)
+      doc.cam3d_fov = 60.0.to_f32
+    end
+
+    if json.obj_get(cam3_opt, "fog_density") != nil or \
+       json.obj_get(cam3_opt, "sky_zenith") != nil or \
+       json.obj_get(cam3_opt, "sky_horizon") != nil
+      doc.cam3d_has_sky_env = true
+      doc.env_fog_density = parse_json_f32(cam3_opt, "fog_density", 0.001.to_f32)
+      doc.env_sky_top = parse_json_color(cam3_opt, "sky_zenith", rgba(54, 126, 214, 255))
+      doc.env_sky_horizon = parse_json_color(cam3_opt, "sky_horizon", rgba(188, 218, 246, 255))
+    end
+
+    c3_known: Array[String] = ["position", "pos", "orbit_target", "target", "fov_y_deg", "fov", "fog_density", "sky_zenith", "sky_horizon"]
+    doc.cam3d_extra = collect_extra_fields(cam3_opt, c3_known)
+    known.push("camera3d")
+  end
+
+  sun_opt = json.obj_get(root, "sun")
+  if sun_opt != nil and json.as_obj(sun_opt) != nil
+    doc.has_sun_obj = true
+    sd = parse_json_vec3(sun_opt, "direction", -0.45.to_f32, -0.82.to_f32, -0.35.to_f32)
+    doc.env_sun_dx = sd[0]
+    doc.env_sun_dy = sd[1]
+    doc.env_sun_dz = sd[2]
+    doc.env_sun_intensity = parse_json_f32(sun_opt, "intensity", 3.2.to_f32)
+    sun_known: Array[String] = ["direction", "intensity"]
+    doc.sun_extra = collect_extra_fields(sun_opt, sun_known)
+    known.push("sun")
+  end
+
+  env_opt = json.obj_get(root, "environment")
+  if env_opt != nil and json.as_obj(env_opt) != nil
+    doc.has_env_obj = true
+    if json.obj_get(env_opt, "sun_dir") != nil
+      sd = parse_json_vec3(env_opt, "sun_dir", doc.env_sun_dx, doc.env_sun_dy, doc.env_sun_dz)
+      doc.env_sun_dx = sd[0]
+      doc.env_sun_dy = sd[1]
+      doc.env_sun_dz = sd[2]
+    end
+    if json.obj_get(env_opt, "sun_intensity") != nil
+      doc.env_sun_intensity = parse_json_f32(env_opt, "sun_intensity", doc.env_sun_intensity)
+    end
+    if json.obj_get(env_opt, "fog_density") != nil
+      doc.env_fog_density = parse_json_f32(env_opt, "fog_density", doc.env_fog_density)
+    end
+    if json.obj_get(env_opt, "sky_top") != nil
+      doc.env_sky_top = parse_json_color(env_opt, "sky_top", doc.env_sky_top)
+    end
+    if json.obj_get(env_opt, "sky_horizon") != nil
+      doc.env_sky_horizon = parse_json_color(env_opt, "sky_horizon", doc.env_sky_horizon)
+    end
+    env_known: Array[String] = ["sun_dir", "sun_intensity", "fog_density", "sky_top", "sky_horizon"]
+    doc.env_extra = collect_extra_fields(env_opt, env_known)
+    known.push("environment")
+  end
+
+  ents_v = json.obj_get(root, "entities")
+  if ents_v != nil
+    ents_arr = json.as_arr(ents_v)
+    if ents_arr == nil
+      return Result[SceneDoc, String].err("#{source_path}: 'entities' must be a JSON array")
+    end
+    i: Usize = 0
+    while i < ents_arr.len
+      ent = parse_entity_json(ents_arr[i], doc.is_3d(), i)?
+      doc.entities.push(ent)
+      i += 1
+    end
+  end
+
+  doc.extra_fields = collect_extra_fields(root, known)
+  discover_project_context(doc, source_path)
+  Result[SceneDoc, String].ok(doc)
+end
+
+def load_scene_json(scene_path: String) -> Result[SceneDoc, String]
+  txt = fs.read_file(scene_path)
+  if txt == nil
+    return Result[SceneDoc, String].err("cannot read scene file '#{scene_path}'")
+  end
+  parse_scene_json_str(txt, scene_path)
+end
+
+def scene_to_json_value(doc: SceneDoc) -> json.JsonValue
+  rf = Array[json.JsonField].new()
+  rf.push(json.JsonField.new("mode", json.j_str(doc.mode)))
+  rf.push(json.JsonField.new("name", json.j_str(doc.name)))
+
+  if doc.has_clear_color
+    rf.push(json.JsonField.new("clear_color", j_color_rgba(doc.clear_color)))
+  end
+
+  if doc.has_camera2d and !doc.is_3d()
+    cf = Array[json.JsonField].new()
+    cf.push(json.JsonField.new("x", j_f32(doc.cam_x)))
+    cf.push(json.JsonField.new("y", j_f32(doc.cam_y)))
+    cf.push(json.JsonField.new("zoom", j_f32(doc.cam_zoom)))
+    cf.push(json.JsonField.new("rotation", j_f32(doc.cam_rotation)))
+    append_extra_fields(cf, doc.camera2d_extra)
+    rf.push(json.JsonField.new("camera", json.j_obj(cf)))
+  end
+
+  if doc.has_lighting2d and !doc.is_3d()
+    lf = Array[json.JsonField].new()
+    lf.push(json.JsonField.new("enabled", json.j_bool(doc.light_enabled)))
+    if doc.has_ambient_color
+      lf.push(json.JsonField.new("ambient", j_color_rgba(doc.ambient_color)))
+    end
+    lf.push(json.JsonField.new("ambient_intensity", j_f32(doc.ambient_intensity)))
+    lf.push(json.JsonField.new(doc.bloom_key, json.j_bool(doc.bloom_enabled)))
+    lf.push(json.JsonField.new("bloom_threshold", j_f32(doc.bloom_threshold)))
+    lf.push(json.JsonField.new("bloom_intensity", j_f32(doc.bloom_intensity)))
+    append_extra_fields(lf, doc.lighting2d_extra)
+    rf.push(json.JsonField.new("lighting", json.j_obj(lf)))
+  end
+
+  if doc.has_camera3d and doc.is_3d()
+    c3f = Array[json.JsonField].new()
+    c3f.push(json.JsonField.new(doc.cam3d_pos_key, j_vec3(doc.cam3d_pos_x, doc.cam3d_pos_y, doc.cam3d_pos_z)))
+    c3f.push(json.JsonField.new(doc.cam3d_target_key, j_vec3(doc.cam3d_target_x, doc.cam3d_target_y, doc.cam3d_target_z)))
+    c3f.push(json.JsonField.new(doc.cam3d_fov_key, j_f32(doc.cam3d_fov)))
+    append_extra_fields(c3f, doc.cam3d_extra)
+    if doc.cam3d_has_sky_env and !doc.has_env_obj
+      c3f.push(json.JsonField.new("fog_density", j_f32(doc.env_fog_density)))
+      c3f.push(json.JsonField.new("sky_zenith", j_color_rgba(doc.env_sky_top)))
+      c3f.push(json.JsonField.new("sky_horizon", j_color_rgba(doc.env_sky_horizon)))
+    end
+    rf.push(json.JsonField.new("camera3d", json.j_obj(c3f)))
+  end
+
+  if doc.has_sun_obj and doc.is_3d()
+    sf = Array[json.JsonField].new()
+    sf.push(json.JsonField.new("direction", j_vec3(doc.env_sun_dx, doc.env_sun_dy, doc.env_sun_dz)))
+    sf.push(json.JsonField.new("intensity", j_f32(doc.env_sun_intensity)))
+    append_extra_fields(sf, doc.sun_extra)
+    rf.push(json.JsonField.new("sun", json.j_obj(sf)))
+  end
+
+  if doc.has_env_obj and doc.is_3d()
+    evf = Array[json.JsonField].new()
+    evf.push(json.JsonField.new("sun_dir", j_vec3(doc.env_sun_dx, doc.env_sun_dy, doc.env_sun_dz)))
+    evf.push(json.JsonField.new("sun_intensity", j_f32(doc.env_sun_intensity)))
+    evf.push(json.JsonField.new("fog_density", j_f32(doc.env_fog_density)))
+    evf.push(json.JsonField.new("sky_top", j_color_rgba(doc.env_sky_top)))
+    evf.push(json.JsonField.new("sky_horizon", j_color_rgba(doc.env_sky_horizon)))
+    append_extra_fields(evf, doc.env_extra)
+    rf.push(json.JsonField.new("environment", json.j_obj(evf)))
+  end
+
+  # Emit non-trailing root extra fields (such as camera_follow, atlases, audios) before entities,
+  # and trailing root extra fields (such as constraints) after entities.
+  ei: Usize = 0
+  while ei < doc.extra_fields.len
+    f = doc.extra_fields[ei]
+    if f.key != "constraints"
+      rf.push(json.JsonField.new(f.key, clone_json_value(f.val)))
+    end
+    ei += 1
+  end
+
+  ent_arr = Array[json.JsonValue].new()
+  k: Usize = 0
+  while k < doc.entities.len
+    ent_arr.push(entity_to_json_value(doc.entities[k], doc.is_3d()))
+    k += 1
+  end
+  rf.push(json.JsonField.new("entities", json.j_arr(ent_arr)))
+
+  ei = 0
+  while ei < doc.extra_fields.len
+    f = doc.extra_fields[ei]
+    if f.key == "constraints"
+      rf.push(json.JsonField.new(f.key, clone_json_value(f.val)))
+    end
+    ei += 1
+  end
+
+  json.j_obj(rf)
+end
+
+def serialize_scene_json(doc: SceneDoc) -> String
+  format_json_pretty(scene_to_json_value(doc))
+end
+
+def save_scene_json(doc: SceneDoc, out_path: String) -> Result[Bool, String]
+  if out_path.len == 0
+    return Result[Bool, String].err("save path is empty")
+  end
+  parent_dir = path.dirname(out_path)
+  if parent_dir.len > 0 and parent_dir != "." and !fs.is_dir(parent_dir)
+    if !fs.mkdir_all(parent_dir)
+      return Result[Bool, String].err("failed creating directory '#{parent_dir}'")
+    end
+  end
+  text = serialize_scene_json(doc)
+  if !fs.write_file(out_path, text)
+    return Result[Bool, String].err("failed writing '#{out_path}'")
+  end
+  doc.file_path = out_path
+  doc.dirty = false
+  discover_project_context(doc, out_path)
+  Result[Bool, String].ok(true)
+end
+
+def entity_name_exists(doc: SceneDoc, candidate: String) -> Bool
+  i: Usize = 0
+  while i < doc.entities.len
+    if doc.entities[i].name == candidate
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def make_unique_entity_name(doc: SceneDoc, base_name: String) -> String
+  if !entity_name_exists(doc, base_name)
+    return base_name
+  end
+  n: I32 = 1
+  while n < 10000
+    cand = "#{base_name}_#{n}"
+    if !entity_name_exists(doc, cand)
+      return cand
+    end
+    n += 1
+  end
+  "#{base_name}_9999"
+end
+
+def add_entity_preset(doc: SceneDoc, kind: String) -> I32
+  k = str.to_lower(str.trim(kind))
+  if k == "platform" or k == "platform2d" or k == "static_platform"
+    ent = SceneEntity.new(make_unique_entity_name(doc, "Platform"))
+    ent.has_transform2d = true
+    ent.tx = 0.0.to_f32
+    ent.ty = -0.5.to_f32
+    ent.has_sprite = true
+    ent.spr_w = 3.2.to_f32
+    ent.spr_h = 0.5.to_f32
+    ent.spr_color = rgba(195, 232, 205, 255)
+    ent.spr_sort_order = 1
+    ent.has_rb = true
+    ent.rb_half_w = 1.6.to_f32
+    ent.rb_half_h = 0.25.to_f32
+    ent.rb_static = true
+    doc.entities.push(ent)
+    doc.dirty = true
+    return (doc.entities.len - 1).to_i32
+  elsif k == "light" or k == "light2d" or k == "point_light"
+    ent = SceneEntity.new(make_unique_entity_name(doc, "PointLight2D"))
+    ent.has_transform2d = true
+    ent.tx = 0.0.to_f32
+    ent.ty = 1.0.to_f32
+    ent.has_light = true
+    ent.light_color = rgba(255, 195, 105, 255)
+    ent.light_intensity = 1.8.to_f32
+    ent.light_radius = 4.5.to_f32
+    doc.entities.push(ent)
+    doc.dirty = true
+    return (doc.entities.len - 1).to_i32
+  elsif k == "prop3d" or k == "box3d" or k == "3d"
+    ent = SceneEntity.new(make_unique_entity_name(doc, "Prop3D"))
+    ent.has_transform3d = true
+    ent.pos3d_x = 0.0.to_f32
+    ent.pos3d_y = 1.0.to_f32
+    ent.pos3d_z = 0.0.to_f32
+    ent.has_mesh3d = true
+    ent.mesh_primitive = "box"
+    ent.mesh_color = rgba(110, 175, 240, 255)
+    ent.mesh_metallic = 0.2.to_f32
+    ent.mesh_roughness = 0.5.to_f32
+    ent.has_rb3d = true
+    ent.rb3d_shape = "box"
+    ent.rb3d_motion = "dynamic"
+    ent.rb3d_hx = 0.5.to_f32
+    ent.rb3d_hy = 0.5.to_f32
+    ent.rb3d_hz = 0.5.to_f32
+    ent.rb3d_mass = 30.0.to_f32
+    doc.entities.push(ent)
+    doc.dirty = true
+    return (doc.entities.len - 1).to_i32
+  elsif k == "fps_player"
+    ent = SceneEntity.new(make_unique_entity_name(doc, "FPSPlayer"))
+    ent.has_transform3d = true
+    ent.pos3d_x = 0.0.to_f32
+    ent.pos3d_y = 1.0.to_f32
+    ent.pos3d_z = 0.0.to_f32
+    ent.scale3d_x = 0.8.to_f32
+    ent.scale3d_y = 1.8.to_f32
+    ent.scale3d_z = 0.8.to_f32
+    ent.had_scale3d = true
+    ent.has_mesh3d = true
+    ent.mesh_primitive = "capsule"
+    ent.mesh_color = rgba(72, 160, 245, 255)
+    ent.mesh_metallic = 0.08.to_f32
+    ent.mesh_roughness = 0.55.to_f32
+    ent.has_rb3d = true
+    ent.rb3d_shape = "capsule"
+    ent.rb3d_motion = "kinematic"
+    ent.had_rb3d_he = false
+    ent.rb3d_radius = 0.38.to_f32
+    ent.had_rb3d_radius = true
+    ent.rb3d_height = 1.8.to_f32
+    ent.had_rb3d_height = true
+    ent.hint_has_char = true
+    ent.hint_char_r = 0.38.to_f32
+    ent.hint_char_h = 1.8.to_f32
+    ent.health = 100.0.to_f32
+    ent.had_health = true
+    ent.team = 1
+    ent.had_team = true
+    ent.net_sync = true
+    ent.had_net_sync = true
+    ent.net_channel = 1
+    ent.had_net_channel = true
+    ent.save_persistent = true
+    ent.had_save_persistent = true
+    ent.script = "Game.FirstPersonController"
+    ent.had_script = true
+    doc.entities.push(ent)
+    doc.dirty = true
+    return (doc.entities.len - 1).to_i32
+  elsif k == "ragdoll_npc"
+    ent = SceneEntity.new(make_unique_entity_name(doc, "RagdollFighter"))
+    ent.has_transform3d = true
+    ent.pos3d_x = 2.0.to_f32
+    ent.pos3d_y = 1.0.to_f32
+    ent.pos3d_z = 0.0.to_f32
+    ent.scale3d_x = 0.76.to_f32
+    ent.scale3d_y = 1.76.to_f32
+    ent.scale3d_z = 0.76.to_f32
+    ent.had_scale3d = true
+    ent.has_mesh3d = true
+    ent.mesh_primitive = "capsule"
+    ent.mesh_color = rgba(238, 152, 68, 255)
+    ent.mesh_metallic = 0.05.to_f32
+    ent.mesh_roughness = 0.6.to_f32
+    ent.has_rb3d = true
+    ent.rb3d_shape = "capsule"
+    ent.rb3d_motion = "dynamic"
+    ent.had_rb3d_he = false
+    ent.rb3d_radius = 0.36.to_f32
+    ent.had_rb3d_radius = true
+    ent.rb3d_height = 1.76.to_f32
+    ent.had_rb3d_height = true
+    ent.rb3d_mass = 78.0.to_f32
+    ent.had_rb3d_mass = true
+    ent.ragdoll_enabled = true
+    ent.had_ragdoll = true
+    ent.ragdoll_mass = 78.0.to_f32
+    ent.health = 100.0.to_f32
+    ent.had_health = true
+    ent.team = 2
+    ent.had_team = true
+    ent.net_sync = true
+    ent.had_net_sync = true
+    ent.net_channel = 2
+    ent.had_net_channel = true
+    ent.save_persistent = true
+    ent.had_save_persistent = true
+    doc.entities.push(ent)
+    doc.dirty = true
+    return (doc.entities.len - 1).to_i32
+  elsif k == "breakable_prop"
+    ent = SceneEntity.new(make_unique_entity_name(doc, "BreakableProp"))
+    ent.has_transform3d = true
+    ent.pos3d_x = 0.0.to_f32
+    ent.pos3d_y = 0.75.to_f32
+    ent.pos3d_z = -2.0.to_f32
+    ent.has_mesh3d = true
+    ent.mesh_primitive = "box"
+    ent.mesh_color = rgba(196, 138, 84, 255)
+    ent.mesh_metallic = 0.08.to_f32
+    ent.mesh_roughness = 0.74.to_f32
+    ent.has_rb3d = true
+    ent.rb3d_shape = "box"
+    ent.rb3d_motion = "dynamic"
+    ent.rb3d_hx = 0.5.to_f32
+    ent.rb3d_hy = 0.5.to_f32
+    ent.rb3d_hz = 0.5.to_f32
+    ent.had_rb3d_he = true
+    ent.rb3d_mass = 35.0.to_f32
+    ent.had_rb3d_mass = true
+    ent.health = 50.0.to_f32
+    ent.had_health = true
+    ent.team = 0
+    ent.had_team = true
+    ent.save_persistent = true
+    ent.had_save_persistent = true
+    doc.entities.push(ent)
+    doc.dirty = true
+    return (doc.entities.len - 1).to_i32
+  elsif k == "audio_emitter"
+    ent = SceneEntity.new(make_unique_entity_name(doc, "AudioEmitter"))
+    ent.has_transform3d = true
+    ent.pos3d_x = 0.0.to_f32
+    ent.pos3d_y = 1.5.to_f32
+    ent.pos3d_z = 0.0.to_f32
+    ent.scale3d_x = 0.4.to_f32
+    ent.scale3d_y = 0.4.to_f32
+    ent.scale3d_z = 0.4.to_f32
+    ent.had_scale3d = true
+    ent.has_mesh3d = true
+    ent.mesh_primitive = "sphere"
+    ent.mesh_color = rgba(76, 212, 182, 255)
+    ent.mesh_metallic = 0.2.to_f32
+    ent.mesh_roughness = 0.4.to_f32
+    ent.audio_clip = "assets/audio/ambient.ogg"
+    ent.audio_loop = true
+    ent.audio_volume = 0.8.to_f32
+    ent.had_audio = true
+    doc.entities.push(ent)
+    doc.dirty = true
+    return (doc.entities.len - 1).to_i32
+  end
+
+  # Default: Sprite2D (or 3D prop if doc is in 3d mode and kind == "auto")
+  if k == "auto" and doc.is_3d()
+    return add_entity_preset(doc, "prop3d")
+  end
+  ent = SceneEntity.new(make_unique_entity_name(doc, "Sprite2D"))
+  ent.has_transform2d = true
+  ent.tx = 0.0.to_f32
+  ent.ty = 0.5.to_f32
+  ent.has_sprite = true
+  ent.spr_w = 1.0.to_f32
+  ent.spr_h = 1.0.to_f32
+  ent.spr_color = rgba(120, 200, 255, 255)
+  ent.spr_sort_order = 5
+  doc.entities.push(ent)
+  doc.dirty = true
+  (doc.entities.len - 1).to_i32
+end
+
+def save_entity_as_prefab(ent: SceneEntity, is_3d_mode: Bool, out_path: String) -> Result[Bool, String]
+  if out_path.len == 0
+    return Result[Bool, String].err("prefab output path is empty")
+  end
+  parent_dir = path.dirname(out_path)
+  if parent_dir.len > 0 and parent_dir != "." and !fs.is_dir(parent_dir)
+    if !fs.mkdir_all(parent_dir)
+      return Result[Bool, String].err("failed creating directory '#{parent_dir}'")
+    end
+  end
+  text = format_json_pretty(entity_to_json_value(ent, is_3d_mode))
+  if !fs.write_file(out_path, text)
+    return Result[Bool, String].err("failed writing prefab '#{out_path}'")
+  end
+  Result[Bool, String].ok(true)
+end
+
+def parse_prefab_file(prefab_path: String, is_3d_mode: Bool, fallback_idx: Usize) -> Result[SceneEntity, String]
+  txt = fs.read_file(prefab_path)
+  if txt == nil
+    return Result[SceneEntity, String].err("cannot read prefab '#{prefab_path}'")
+  end
+  pv = json.parse(txt)?
+  parse_entity_json(pv, is_3d_mode, fallback_idx)
+end
+
+def instantiate_prefab(doc: SceneDoc, prefab_path: String) -> Result[I32, String]
+  ent = parse_prefab_file(prefab_path, doc.is_3d(), doc.entities.len)?
+  ent.name = make_unique_entity_name(doc, ent.name)
+  doc.entities.push(ent)
+  doc.dirty = true
+  Result[I32, String].ok((doc.entities.len - 1).to_i32)
+end
+
+def duplicate_entity(doc: SceneDoc, idx: I32) -> I32
+  if idx < 0 or idx >= doc.entities.len.to_i32
+    return -1
+  end
+  src = doc.entities[idx.to_usize]
+  copy_e = clone_entity(src)
+  copy_e.name = make_unique_entity_name(doc, "#{src.name}_Copy")
+  if copy_e.has_transform3d and doc.is_3d()
+    copy_e.pos3d_x = copy_e.pos3d_x + 1.2.to_f32
+    copy_e.pos3d_z = copy_e.pos3d_z + 0.8.to_f32
+  else
+    copy_e.tx = copy_e.tx + 0.6.to_f32
+    copy_e.ty = copy_e.ty + 0.4.to_f32
+  end
+  doc.entities.push(copy_e)
+  doc.dirty = true
+  (doc.entities.len - 1).to_i32
+end
+
+def delete_entity(doc: SceneDoc, idx: I32) -> Bool
+  if idx < 0 or idx >= doc.entities.len.to_i32
+    return false
+  end
+  target = idx.to_usize
+  deleted = doc.entities[target]
+  deleted_name = deleted.name
+  next_list = Array[SceneEntity].new()
+  i: Usize = 0
+  while i < doc.entities.len
+    if i != target
+      e = doc.entities[i]
+      if deleted_name.len > 0 and e.parent == deleted_name
+        if doc.is_3d() and deleted.has_transform3d and e.has_transform3d
+          e.pos3d_x = e.pos3d_x + deleted.pos3d_x
+          e.pos3d_y = e.pos3d_y + deleted.pos3d_y
+          e.pos3d_z = e.pos3d_z + deleted.pos3d_z
+        end
+        e.parent = ""
+        e.had_parent = false
+        e.parent_null = false
+      end
+      next_list.push(e)
+    end
+    i += 1
+  end
+  doc.entities = next_list
+  doc.dirty = true
+  true
+end
+
+def find_entity_index_by_name(doc: SceneDoc, target_name: String) -> I32
+  if target_name.len == 0
+    return -1
+  end
+  i: Usize = 0
+  while i < doc.entities.len
+    if doc.entities[i].name == target_name
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end

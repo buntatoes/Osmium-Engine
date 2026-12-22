@@ -1,0 +1,3685 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Pure-H @[nogc] audio format detection and multi-codec decoders:
+#   - WAV (PCM 8/16/24/32-bit, IEEE float32, IMA-ADPCM mono & stereo, WAVE_FORMAT_EXTENSIBLE)
+#   - FLAC (RFC 9639 native decoder: STREAMINFO, CONSTANT/VERBATIM/FIXED/LPC, Rice/Rice2, stereo decorrelation)
+#   - QOA (Quite OK Audio: LMS predictor, 20-sample slices, dequantization, 1..8 channels)
+#   - AIFF / AIFC (big-endian FORM/COMM/SSND 8/16/24/32-bit PCM, 80-bit IEEE extended rate, sowt/twos/NONE)
+#   - HLAV (v1 container + Modes 0 LMS, 1 MDCT, 2 Lossless; IEEE CRC32 integrity; HSKT packet-level streaming & seek)
+#   - OGG Vorbis & MP3 (runtime-optional dynamic loading via dlopen/LoadLibraryA with zero hard link deps)
+
+extern "C" def osm_ac_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_ac_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_ac_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def osm_ac_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_ac_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def osm_ac_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8] = "memset"
+
+@[cfg(not(windows))]
+extern "C" def osm_ac_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]? = "fopen"
+@[cfg(not(windows))]
+extern "C" def osm_ac_fclose(fp: Ptr[Void]) -> I32 = "fclose"
+@[cfg(not(windows))]
+extern "C" def osm_ac_fseek(fp: Ptr[Void], off: I64, whence: I32) -> I32 = "fseek"
+@[cfg(not(windows))]
+extern "C" def osm_ac_ftell(fp: Ptr[Void]) -> I64 = "ftell"
+@[cfg(not(windows))]
+extern "C" def osm_ac_fread(buf: Ptr[U8], sz: Usize, nmemb: Usize, fp: Ptr[Void]) -> Usize = "fread"
+@[cfg(not(windows))]
+extern "C" def osm_ac_dlopen(path: Ptr[U8]?, flags: I32) -> Ptr[Void]? = "dlopen"
+@[cfg(not(windows))]
+extern "C" def osm_ac_dlsym(handle: Ptr[Void], sym: Ptr[U8]) -> Ptr[Void]? = "dlsym"
+@[cfg(not(windows))]
+extern "C" def osm_ac_dlclose(handle: Ptr[Void]) -> I32 = "dlclose"
+
+@[cfg(windows)]
+extern "C" def osm_ac_load_library_a(path: Ptr[U8]) -> Ptr[Void]? = "LoadLibraryA"
+@[cfg(windows)]
+extern "C" def osm_ac_free_library(mod: Ptr[Void]) -> I32 = "FreeLibrary"
+@[cfg(windows)]
+extern "C" def osm_ac_get_proc_address(mod: Ptr[Void], sym: Ptr[U8]) -> Ptr[Void]? = "GetProcAddress"
+@[cfg(windows)]
+extern "C" def osm_ac_mb_to_wc(cp: U32, flags: U32, src: Ptr[U8], srclen: I32, dst: Ptr[U16]?, dstlen: I32) -> I32 = "MultiByteToWideChar"
+@[cfg(windows)]
+extern "C" def osm_ac_create_file_w(path: Ptr[U16], access: U32, share: U32, sa: Ptr[Void]?, disp: U32, attrs: U32, tmpl: Ptr[Void]?) -> Ptr[Void]? = "CreateFileW"
+@[cfg(windows)]
+extern "C" def osm_ac_get_file_size_ex(h: Ptr[Void], out_sz: Ptr[I64]) -> I32 = "GetFileSizeEx"
+@[cfg(windows)]
+extern "C" def osm_ac_read_file(h: Ptr[Void], buf: Ptr[U8], to_read: U32, got: Ptr[U32], ovl: Ptr[Void]?) -> I32 = "ReadFile"
+@[cfg(windows)]
+extern "C" def osm_ac_close_handle(h: Ptr[Void]) -> I32 = "CloseHandle"
+
+@[cfg(windows)]
+type OsmAcCLong = I32
+@[cfg(not(windows))]
+type OsmAcCLong = I64
+
+# Format identifiers
+const osmium_audio_fmt_unknown: I32 = 0
+const osmium_audio_fmt_wav: I32     = 1
+const osmium_audio_fmt_flac: I32    = 2
+const osmium_audio_fmt_qoa: I32     = 3
+const osmium_audio_fmt_aiff: I32    = 4
+const osmium_audio_fmt_ogg: I32     = 5
+const osmium_audio_fmt_mp3: I32     = 6
+const osmium_audio_fmt_hlav: I32    = 7
+
+const osm_ac_max_channels: U16   = 8
+const osm_ac_max_rate: U32       = 384000
+const osm_ac_max_frames: U32     = 0x0FFFFFFF
+const osm_ac_max_file_bytes: I64 = 268435456
+
+# ---------------------------------------------------------------------------
+# Binary & Conversion Helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_ac_tag_eq(p: Ptr[U8], a: U8, b: U8, c: U8, d: U8) -> Bool
+  p[0] == a and p[1] == b and p[2] == c and p[3] == d
+end
+
+@[nogc]
+def osm_ac_u16_le(p: Ptr[U8]) -> U16
+  p[0].to_u16 | (p[1].to_u16 << 8)
+end
+
+@[nogc]
+def osm_ac_u32_le(p: Ptr[U8]) -> U32
+  p[0].to_u32 | (p[1].to_u32 << 8) | (p[2].to_u32 << 16) | (p[3].to_u32 << 24)
+end
+
+@[nogc]
+def osm_ac_u64_le(p: Ptr[U8]) -> U64
+  lo = osm_ac_u32_le(p).to_u64
+  hi = osm_ac_u32_le(&p[4]).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+def osm_ac_i16_le(p: Ptr[U8]) -> I16
+  bitcast[I16](osm_ac_u16_le(p))
+end
+
+@[nogc]
+def osm_ac_i32_le(p: Ptr[U8]) -> I32
+  bitcast[I32](osm_ac_u32_le(p))
+end
+
+@[nogc]
+def osm_ac_u16_be(p: Ptr[U8]) -> U16
+  (p[0].to_u16 << 8) | p[1].to_u16
+end
+
+@[nogc]
+def osm_ac_u32_be(p: Ptr[U8]) -> U32
+  (p[0].to_u32 << 24) | (p[1].to_u32 << 16) | (p[2].to_u32 << 8) | p[3].to_u32
+end
+
+@[nogc]
+def osm_ac_u64_be(p: Ptr[U8]) -> U64
+  hi = (p[0].to_u64 << 56) | (p[1].to_u64 << 48) | (p[2].to_u64 << 40) | (p[3].to_u64 << 32)
+  lo = (p[4].to_u64 << 24) | (p[5].to_u64 << 16) | (p[6].to_u64 << 8) | p[7].to_u64
+  hi | lo
+end
+
+@[nogc]
+def osm_ac_i16_be(p: Ptr[U8]) -> I16
+  bitcast[I16](osm_ac_u16_be(p))
+end
+
+@[nogc]
+def osm_ac_i32_be(p: Ptr[U8]) -> I32
+  bitcast[I32](osm_ac_u32_be(p))
+end
+
+@[nogc]
+def osm_ac_clamp_i32(v: I32, lo: I32, hi: I32) -> I32
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def osm_ac_clamp_s16(v: I32) -> I32
+  if v < -32768 return -32768 end
+  if v > 32767 return 32767 end
+  v
+end
+
+@[nogc]
+def osm_ac_f32_to_i16(v: F32) -> I16
+  if !(v == v) return 0 end
+  c = v
+  if c > 1.0.to_f32 c = 1.0.to_f32 end
+  if c < -1.0.to_f32 c = -1.0.to_f32 end
+  scaled = c * 32767.0.to_f32
+  if scaled >= 0.0.to_f32
+    (scaled + 0.5.to_f32).to_i32.to_i16
+  else
+    (scaled - 0.5.to_f32).to_i32.to_i16
+  end
+end
+
+# Growable I16 PCM buffer (manual malloc/realloc/free)
+struct OsmAcPcmBuf
+  data: Ptr[I16]?
+  len: Usize
+  cap: Usize
+end
+
+@[nogc]
+def osm_ac_pcm_reserve(buf: Ptr[OsmAcPcmBuf], need: Usize) -> Bool
+  if need <= buf.cap return true end
+  ncap = buf.cap
+  if ncap < 1024 ncap = 1024 end
+  while ncap < need
+    if ncap > 0x20000000 return false end
+    ncap = ncap * 2
+  end
+  if ncap > 0x3FFFFFFF return false end
+  raw = osm_ac_realloc(bitcast[Ptr[U8]?](buf.data), ncap * 2)
+  if raw == nil return false end
+  buf.data = bitcast[Ptr[I16]](raw)
+  buf.cap = ncap
+  true
+end
+
+@[nogc]
+def osm_ac_pcm_free(buf: Ptr[OsmAcPcmBuf]) -> Void
+  if buf.data != nil
+    osm_ac_free(bitcast[Ptr[U8]?](buf.data))
+    buf.data = nil
+  end
+  buf.len = 0
+  buf.cap = 0
+end
+
+# Cross-platform file reader
+@[cfg(windows)]
+@[nogc]
+def osm_ac_read_file_bytes(path_utf8: Ptr[U8]?, out_size: Ptr[Usize]) -> Ptr[U8]?
+  out_size.* = 0
+  if path_utf8 == nil return nil end
+  p: Ptr[U8] = path_utf8
+  if p[0] == 0 return nil end
+  wlen = osm_ac_mb_to_wc(65001, 0, p, -1, nil, 0)
+  if wlen <= 0 return nil end
+  wraw = osm_ac_malloc(wlen.to_usize * 2)
+  if wraw == nil return nil end
+  wpath = bitcast[Ptr[U16]](wraw)
+  _ = osm_ac_mb_to_wc(65001, 0, p, -1, wpath, wlen)
+  hf_opt = osm_ac_create_file_w(wpath, 0x80000000, 1, nil, 3, 0x80, nil)
+  osm_ac_free(wraw)
+  if hf_opt == nil or bitcast[Isize](hf_opt) == -1
+    return nil
+  end
+  hf: Ptr[Void] = hf_opt
+  fsz: I64 = 0
+  if osm_ac_get_file_size_ex(hf, &fsz) == 0 or fsz <= 0 or fsz > osm_ac_max_file_bytes
+    _ = osm_ac_close_handle(hf)
+    return nil
+  end
+  file_size = fsz.to_usize
+  buf_opt = osm_ac_malloc(file_size)
+  if buf_opt == nil
+    _ = osm_ac_close_handle(hf)
+    return nil
+  end
+  buf: Ptr[U8] = buf_opt
+  total_read: Usize = 0
+  while total_read < file_size
+    rem = file_size - total_read
+    to_read: U32 = rem.to_u32
+    if rem > 0x40000000 to_read = 0x40000000 end
+    got: U32 = 0
+    if osm_ac_read_file(hf, &buf[total_read], to_read, &got, nil) == 0 or got == 0
+      osm_ac_free(buf_opt)
+      _ = osm_ac_close_handle(hf)
+      return nil
+    end
+    total_read += got.to_usize
+  end
+  _ = osm_ac_close_handle(hf)
+  out_size.* = file_size
+  buf_opt
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_ac_read_file_bytes(path_utf8: Ptr[U8]?, out_size: Ptr[Usize]) -> Ptr[U8]?
+  out_size.* = 0
+  if path_utf8 == nil return nil end
+  p: Ptr[U8] = path_utf8
+  if p[0] == 0 return nil end
+  fp_opt = osm_ac_fopen(p, "rb".cstr)
+  if fp_opt == nil return nil end
+  fp: Ptr[Void] = fp_opt
+  if osm_ac_fseek(fp, 0, 2) != 0
+    _ = osm_ac_fclose(fp)
+    return nil
+  end
+  len = osm_ac_ftell(fp)
+  if len <= 0 or len > osm_ac_max_file_bytes
+    _ = osm_ac_fclose(fp)
+    return nil
+  end
+  if osm_ac_fseek(fp, 0, 0) != 0
+    _ = osm_ac_fclose(fp)
+    return nil
+  end
+  file_size = len.to_usize
+  buf_opt = osm_ac_malloc(file_size)
+  if buf_opt == nil
+    _ = osm_ac_fclose(fp)
+    return nil
+  end
+  buf: Ptr[U8] = buf_opt
+  if osm_ac_fread(buf, 1, file_size, fp) != file_size
+    osm_ac_free(buf_opt)
+    _ = osm_ac_fclose(fp)
+    return nil
+  end
+  _ = osm_ac_fclose(fp)
+  out_size.* = file_size
+  buf_opt
+end
+
+# ---------------------------------------------------------------------------
+# Format Auto-Detection
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_audio_detect_format")]
+def osmium_audio_detect_format(data: Ptr[U8]?, size: Usize) -> I32
+  if data == nil or size < 3
+    return osmium_audio_fmt_unknown
+  end
+  d: Ptr[U8] = data
+
+  # WAV: "RIFF" .... "WAVE"
+  if size >= 12 and osm_ac_tag_eq(d, 82, 73, 70, 70) and osm_ac_tag_eq(&d[8], 87, 65, 86, 69)
+    return osmium_audio_fmt_wav
+  end
+
+  # FLAC: "fLaC"
+  if size >= 4 and osm_ac_tag_eq(d, 102, 76, 97, 67)
+    return osmium_audio_fmt_flac
+  end
+
+  # QOA: "qoaf"
+  if size >= 4 and osm_ac_tag_eq(d, 113, 111, 97, 102)
+    return osmium_audio_fmt_qoa
+  end
+
+  # HLAV: "HLAV"
+  if size >= 4 and osm_ac_tag_eq(d, 72, 76, 65, 86)
+    return osmium_audio_fmt_hlav
+  end
+
+  # AIFF / AIFC: "FORM" .... ("AIFF" | "AIFC")
+  if size >= 12 and osm_ac_tag_eq(d, 70, 79, 82, 77)
+    if osm_ac_tag_eq(&d[8], 65, 73, 70, 70) or osm_ac_tag_eq(&d[8], 65, 73, 70, 67)
+      return osmium_audio_fmt_aiff
+    end
+  end
+
+  # OGG: "OggS"
+  if size >= 4 and osm_ac_tag_eq(d, 79, 103, 103, 83)
+    return osmium_audio_fmt_ogg
+  end
+
+  # MP3: ID3v2 tag header "ID3"
+  if d[0] == 73 and d[1] == 68 and d[2] == 51
+    return osmium_audio_fmt_mp3
+  end
+
+  # MP3: raw MPEG audio frame sync header (11-bit sync, valid version/layer/bitrate/rate)
+  if size >= 4 and d[0] == 0xFF and (d[1] & 0xE0) == 0xE0
+    ver = (d[1] >> 3) & 0x03
+    layer = (d[1] >> 1) & 0x03
+    br_idx = (d[2] >> 4) & 0x0F
+    sr_idx = (d[2] >> 2) & 0x03
+    if ver != 1 and layer != 0 and br_idx != 0x0F and sr_idx != 0x03
+      return osmium_audio_fmt_mp3
+    end
+  end
+
+  osmium_audio_fmt_unknown
+end
+
+# ---------------------------------------------------------------------------
+# WAV Decoder (PCM 8/16/24/32, IEEE Float32, IMA-ADPCM 0x0011 mono/stereo)
+# ---------------------------------------------------------------------------
+
+const osm_ac_ima_index_tab: StaticArray[I32, 16] = [
+  -1, -1, -1, -1, 2, 4, 6, 8,
+  -1, -1, -1, -1, 2, 4, 6, 8
+]
+
+const osm_ac_ima_step_tab: StaticArray[I32, 89] = [
+  7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+  19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+  50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+  130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+  337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+  876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+  2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+  5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+  15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+]
+
+@[nogc]
+def osm_ac_ima_step(nibble: U8, pred: Ptr[I32], idx: Ptr[I32]) -> I16
+  step = osm_ac_ima_step_tab[idx.*.to_usize]
+  diff = step >> 3
+  if (nibble & 1) != 0 diff += step >> 2 end
+  if (nibble & 2) != 0 diff += step >> 1 end
+  if (nibble & 4) != 0 diff += step end
+  p = pred.*
+  if (nibble & 8) != 0
+    p -= diff
+  else
+    p += diff
+  end
+  p = osm_ac_clamp_s16(p)
+  pred.* = p
+  ni = idx.* + osm_ac_ima_index_tab[(nibble & 0x0F).to_usize]
+  idx.* = osm_ac_clamp_i32(ni, 0, 88)
+  p.to_i16
+end
+
+@[nogc]
+def osm_ac_decode_wav_ima_adpcm(
+  pcm_ptr: Ptr[U8],
+  pcm_bytes: Usize,
+  channels: U16,
+  block_align: U16,
+  fact_samples: U32,
+  out_samples: Ptr[Ptr[I16]?],
+  out_frame_count: Ptr[U32]
+) -> I32
+  if channels != 1 and channels != 2
+    return 0
+  end
+  ch = channels.to_usize
+  ba = block_align.to_usize
+  header_bytes = ch * 4
+  if ba < header_bytes
+    return 0
+  end
+  if ch == 2 and ((ba - header_bytes) % 8) != 0
+    return 0
+  end
+  if pcm_bytes < header_bytes
+    return 0
+  end
+
+  full_blocks = pcm_bytes / ba
+  rem_bytes = pcm_bytes % ba
+  total_blocks = full_blocks
+  if rem_bytes >= header_bytes
+    total_blocks += 1
+  end
+  if total_blocks == 0 return 0 end
+
+  # Samples per full block: 1 (header predictor) + 2 nibbles per payload byte per channel
+  samples_per_block = 1 + ((ba - header_bytes) * 2) / ch
+  max_frames_u64 = total_blocks.to_u64 * samples_per_block.to_u64
+  if max_frames_u64 == 0 or max_frames_u64 > osm_ac_max_frames.to_u64
+    return 0
+  end
+
+  out_buf = OsmAcPcmBuf { data: nil, len: 0, cap: 0 }
+  if !osm_ac_pcm_reserve(&out_buf, max_frames_u64.to_usize * ch)
+    return 0
+  end
+  dst_opt = out_buf.data
+  if dst_opt == nil
+    return 0
+  end
+  dst: Ptr[I16] = dst_opt
+
+  decoded_frames: Usize = 0
+  pos: Usize = 0
+  while pos + header_bytes <= pcm_bytes
+    blk_len = pcm_bytes - pos
+    if blk_len > ba blk_len = ba end
+    blk = &pcm_ptr[pos]
+
+    if ch == 1
+      pred: I32 = osm_ac_i16_le(blk).to_i32
+      step_idx: I32 = osm_ac_clamp_i32(blk[2].to_i32, 0, 88)
+      dst[decoded_frames] = pred.to_i16
+      decoded_frames += 1
+
+      bi: Usize = 4
+      while bi < blk_len
+        b = blk[bi]
+        dst[decoded_frames] = osm_ac_ima_step(b & 0x0F, &pred, &step_idx)
+        decoded_frames += 1
+        dst[decoded_frames] = osm_ac_ima_step((b >> 4) & 0x0F, &pred, &step_idx)
+        decoded_frames += 1
+        bi += 1
+      end
+    else
+      pred_l: I32 = osm_ac_i16_le(blk).to_i32
+      idx_l: I32 = osm_ac_clamp_i32(blk[2].to_i32, 0, 88)
+      pred_r: I32 = osm_ac_i16_le(&blk[4]).to_i32
+      idx_r: I32 = osm_ac_clamp_i32(blk[6].to_i32, 0, 88)
+      dst[decoded_frames * 2] = pred_l.to_i16
+      dst[decoded_frames * 2 + 1] = pred_r.to_i16
+      decoded_frames += 1
+
+      bi: Usize = 8
+      while bi + 8 <= blk_len
+        # 4 bytes (8 nibbles) for Left, then 4 bytes (8 nibbles) for Right
+        l_chunk = StaticArray[I16, 8].zero()
+        r_chunk = StaticArray[I16, 8].zero()
+        k: Usize = 0
+        while k < 4
+          bl = blk[bi + k]
+          l_chunk[k * 2] = osm_ac_ima_step(bl & 0x0F, &pred_l, &idx_l)
+          l_chunk[k * 2 + 1] = osm_ac_ima_step((bl >> 4) & 0x0F, &pred_l, &idx_l)
+          br = blk[bi + 4 + k]
+          r_chunk[k * 2] = osm_ac_ima_step(br & 0x0F, &pred_r, &idx_r)
+          r_chunk[k * 2 + 1] = osm_ac_ima_step((br >> 4) & 0x0F, &pred_r, &idx_r)
+          k += 1
+        end
+        s: Usize = 0
+        while s < 8
+          dst[decoded_frames * 2] = l_chunk[s]
+          dst[decoded_frames * 2 + 1] = r_chunk[s]
+          decoded_frames += 1
+          s += 1
+        end
+        bi += 8
+      end
+    end
+
+    pos += ba
+  end
+
+  if fact_samples > 0 and fact_samples.to_usize < decoded_frames
+    decoded_frames = fact_samples.to_usize
+  end
+  if decoded_frames == 0 or decoded_frames > osm_ac_max_frames.to_usize
+    osm_ac_pcm_free(&out_buf)
+    return 0
+  end
+
+  out_samples.* = out_buf.data
+  out_frame_count.* = decoded_frames.to_u32
+  1
+end
+
+@[nogc]
+def osm_ac_decode_wav(
+  data: Ptr[U8],
+  size: Usize,
+  out_samples: Ptr[Ptr[I16]?],
+  out_sample_rate: Ptr[U32],
+  out_channels: Ptr[U16],
+  out_frame_count: Ptr[U32]
+) -> I32
+  if size < 12 or !osm_ac_tag_eq(data, 82, 73, 70, 70) or !osm_ac_tag_eq(&data[8], 87, 65, 86, 69)
+    return 0
+  end
+
+  ext_guid_tail: StaticArray[U8, 12] = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]
+  has_fmt = false
+  fmt_tag: U16 = 0
+  channels: U16 = 0
+  sample_rate: U32 = 0
+  block_align: U16 = 0
+  bits_per_sample: U16 = 0
+  fact_samples: U32 = 0
+  pcm_ptr: Ptr[U8]? = nil
+  pcm_bytes: Usize = 0
+
+  offset: Usize = 12
+  while offset + 8 <= size
+    cid = &data[offset]
+    chunk_size = osm_ac_u32_le(&data[offset + 4])
+    payload_off = offset + 8
+    avail = size - payload_off
+    csz = chunk_size.to_usize
+
+    if osm_ac_tag_eq(cid, 102, 109, 116, 32) # "fmt "
+      if chunk_size < 16 or csz > avail
+        return 0
+      end
+      fmt = &data[payload_off]
+      fmt_tag = osm_ac_u16_le(fmt)
+      channels = osm_ac_u16_le(&fmt[2])
+      sample_rate = osm_ac_u32_le(&fmt[4])
+      block_align = osm_ac_u16_le(&fmt[12])
+      bits_per_sample = osm_ac_u16_le(&fmt[14])
+
+      if fmt_tag == 0xFFFE and chunk_size >= 40
+        sub_type = osm_ac_u32_le(&fmt[24])
+        if sub_type == 1 or sub_type == 3
+          tail_ok = true
+          ti: Usize = 0
+          while ti < 12
+            if fmt[28 + ti] != ext_guid_tail[ti]
+              tail_ok = false
+              break
+            end
+            ti += 1
+          end
+          if tail_ok
+            fmt_tag = sub_type.to_u16
+          end
+        end
+      end
+
+      if channels == 0 or channels > osm_ac_max_channels or sample_rate == 0 or sample_rate > osm_ac_max_rate
+        return 0
+      end
+      has_fmt = true
+    elsif osm_ac_tag_eq(cid, 102, 97, 99, 116) # "fact"
+      if chunk_size >= 4 and csz <= avail
+        fact_samples = osm_ac_u32_le(&data[payload_off])
+      end
+    elsif osm_ac_tag_eq(cid, 100, 97, 116, 97) # "data"
+      pcm_ptr = &data[payload_off]
+      if csz <= avail
+        pcm_bytes = csz
+      else
+        pcm_bytes = avail
+      end
+    end
+
+    pad = csz & 1
+    if csz > avail break end
+    rem_after = avail - csz
+    if pad > rem_after break end
+    offset = payload_off + csz + pad
+  end
+
+  if !has_fmt or pcm_ptr == nil or pcm_bytes == 0
+    return 0
+  end
+  pp: Ptr[U8] = pcm_ptr
+
+  if fmt_tag == 0x0011
+    # IMA-ADPCM
+    if bits_per_sample != 4 and bits_per_sample != 0
+      return 0
+    end
+    rc = osm_ac_decode_wav_ima_adpcm(pp, pcm_bytes, channels, block_align, fact_samples, out_samples, out_frame_count)
+    if rc == 0 return 0 end
+    out_sample_rate.* = sample_rate
+    out_channels.* = channels
+    return 1
+  end
+
+  if fmt_tag == 1
+    if bits_per_sample != 8 and bits_per_sample != 16 and bits_per_sample != 24 and bits_per_sample != 32
+      return 0
+    end
+  elsif fmt_tag == 3
+    if bits_per_sample != 32
+      return 0
+    end
+  else
+    return 0
+  end
+
+  bytes_per_sample = (bits_per_sample / 8).to_usize
+  bpf = channels.to_usize * bytes_per_sample
+  if bpf == 0 return 0 end
+  fc_sz = pcm_bytes / bpf
+  if fc_sz == 0 or fc_sz > osm_ac_max_frames.to_usize
+    return 0
+  end
+  total_samples = fc_sz * channels.to_usize
+  raw_opt = osm_ac_malloc(total_samples * 2)
+  if raw_opt == nil return 0 end
+  pcm16 = bitcast[Ptr[I16]](raw_opt)
+
+  if fmt_tag == 1 and bits_per_sample == 8
+    i: Usize = 0
+    while i < total_samples
+      centered = pp[i].to_i32 - 128
+      pcm16[i] = (centered * 256).to_i16
+      i += 1
+    end
+  elsif fmt_tag == 1 and bits_per_sample == 16
+    i: Usize = 0
+    while i < total_samples
+      pcm16[i] = osm_ac_i16_le(&pp[i * 2])
+      i += 1
+    end
+  elsif fmt_tag == 1 and bits_per_sample == 24
+    i: Usize = 0
+    while i < total_samples
+      off = i * 3
+      # Top 16 bits of 24-bit signed little-endian sample
+      hi16 = pp[off + 1].to_u16 | (pp[off + 2].to_u16 << 8)
+      pcm16[i] = bitcast[I16](hi16)
+      i += 1
+    end
+  elsif fmt_tag == 1 and bits_per_sample == 32
+    i: Usize = 0
+    while i < total_samples
+      s32 = osm_ac_i32_le(&pp[i * 4])
+      pcm16[i] = (s32 >> 16).to_i16
+      i += 1
+    end
+  else
+    # fmt_tag == 3, 32-bit IEEE float
+    i: Usize = 0
+    while i < total_samples
+      u = osm_ac_u32_le(&pp[i * 4])
+      f = bitcast[F32](u)
+      pcm16[i] = osm_ac_f32_to_i16(f)
+      i += 1
+    end
+  end
+
+  out_samples.* = pcm16
+  out_sample_rate.* = sample_rate
+  out_channels.* = channels
+  out_frame_count.* = fc_sz.to_u32
+  1
+end
+
+# ---------------------------------------------------------------------------
+# FLAC Decoder (Pure-H @[nogc] RFC 9639)
+# ---------------------------------------------------------------------------
+
+const osm_ac_flac_max_block: Usize = 65535
+
+@[nogc]
+def osm_ac_flac_crc8(data: Ptr[U8], start: Usize, len: Usize) -> U8
+  crc: U8 = 0
+  i: Usize = 0
+  while i < len
+    crc = crc ^ data[start + i]
+    b: U32 = 0
+    while b < 8
+      if (crc & 0x80) != 0
+        crc = ((crc << 1) ^ 0x07).to_u8
+      else
+        crc = (crc << 1).to_u8
+      end
+      b += 1
+    end
+    i += 1
+  end
+  crc
+end
+
+@[nogc]
+def osm_ac_flac_crc16(data: Ptr[U8], start: Usize, len: Usize) -> U16
+  crc: U16 = 0
+  i: Usize = 0
+  while i < len
+    crc = crc ^ (data[start + i].to_u16 << 8)
+    b: U32 = 0
+    while b < 8
+      if (crc & 0x8000) != 0
+        crc = ((crc << 1) ^ 0x8005).to_u16
+      else
+        crc = (crc << 1).to_u16
+      end
+      b += 1
+    end
+    i += 1
+  end
+  crc
+end
+
+@[nogc]
+def osm_ac_flac_sext(val: U64, bits: U32) -> I64
+  if bits == 0 return 0 end
+  if bits >= 64 return bitcast[I64](val) end
+  shift = (64 - bits).to_u64
+  bitcast[I64](val << shift) >> shift
+end
+
+@[nogc]
+def osm_ac_flac_to_i16(val: I64, bps: U32) -> I16
+  s: I64 = val
+  if bps < 16
+    s = val << (16 - bps).to_u64
+  elsif bps > 16
+    s = val >> (bps - 16).to_u64
+  end
+  if s > 32767 return 32767 end
+  if s < -32768 return -32768 end
+  s.to_i16
+end
+
+struct OsmAcFlacBR
+  data: Ptr[U8]
+  size: Usize
+  byte_pos: Usize
+  bit_pos: U32
+end
+
+@[nogc]
+def osm_ac_fbr_bits_rem(br: Ptr[OsmAcFlacBR]) -> U64
+  if br.byte_pos >= br.size return 0 end
+  (br.size - br.byte_pos).to_u64 * 8 - br.bit_pos.to_u64
+end
+
+@[nogc]
+def osm_ac_fbr_read_u64(br: Ptr[OsmAcFlacBR], n: U32, out_val: Ptr[U64]) -> Bool
+  if n == 0
+    out_val.* = 0
+    return true
+  end
+  if n > 64 or osm_ac_fbr_bits_rem(br) < n.to_u64
+    return false
+  end
+  acc: U64 = 0
+  rem = n
+  while rem > 0
+    avail = 8 - br.bit_pos
+    take = rem
+    if avail < take take = avail end
+    cur = br.data[br.byte_pos].to_u64
+    shift = (avail - take).to_u64
+    mask: U64 = (1.to_u64 << take.to_u64) - 1
+    bits = (cur >> shift) & mask
+    acc = (acc << take.to_u64) | bits
+    br.bit_pos += take
+    if br.bit_pos == 8
+      br.bit_pos = 0
+      br.byte_pos += 1
+    end
+    rem -= take
+  end
+  out_val.* = acc
+  true
+end
+
+@[nogc]
+def osm_ac_fbr_read_u32(br: Ptr[OsmAcFlacBR], n: U32, out_val: Ptr[U32]) -> Bool
+  v: U64 = 0
+  if !osm_ac_fbr_read_u64(br, n, &v) return false end
+  out_val.* = v.to_u32
+  true
+end
+
+@[nogc]
+def osm_ac_fbr_read_i64(br: Ptr[OsmAcFlacBR], n: U32, out_val: Ptr[I64]) -> Bool
+  if n == 0 or n > 64 return false end
+  u: U64 = 0
+  if !osm_ac_fbr_read_u64(br, n, &u) return false end
+  out_val.* = osm_ac_flac_sext(u, n)
+  true
+end
+
+@[nogc]
+def osm_ac_fbr_read_unary(br: Ptr[OsmAcFlacBR], out_val: Ptr[U32]) -> Bool
+  count: U32 = 0
+  while true
+    if br.byte_pos >= br.size return false end
+    cur = br.data[br.byte_pos]
+    bit = (cur >> (7 - br.bit_pos).to_u8) & 1
+    br.bit_pos += 1
+    if br.bit_pos == 8
+      br.bit_pos = 0
+      br.byte_pos += 1
+    end
+    if bit != 0
+      out_val.* = count
+      return true
+    end
+    count += 1
+    if count > 0x1000000 return false end
+  end
+  false
+end
+
+@[nogc]
+def osm_ac_fbr_align(br: Ptr[OsmAcFlacBR]) -> Bool
+  if br.bit_pos != 0
+    rem = 8 - br.bit_pos
+    pad: U32 = 0
+    if !osm_ac_fbr_read_u32(br, rem, &pad) return false end
+    if pad != 0 return false end
+  end
+  true
+end
+
+@[nogc]
+def osm_ac_fbr_read_utf8(br: Ptr[OsmAcFlacBR], out_val: Ptr[U64]) -> Bool
+  b0: U32 = 0
+  if !osm_ac_fbr_read_u32(br, 8, &b0) return false end
+  if (b0 & 0x80) == 0
+    out_val.* = b0.to_u64
+    return true
+  end
+  val: U64 = 0
+  extra: U32 = 0
+  if (b0 & 0xE0) == 0xC0
+    val = (b0 & 0x1F).to_u64
+    extra = 1
+  elsif (b0 & 0xF0) == 0xE0
+    val = (b0 & 0x0F).to_u64
+    extra = 2
+  elsif (b0 & 0xF8) == 0xF0
+    val = (b0 & 0x07).to_u64
+    extra = 3
+  elsif (b0 & 0xFC) == 0xF8
+    val = (b0 & 0x03).to_u64
+    extra = 4
+  elsif (b0 & 0xFE) == 0xFC
+    val = (b0 & 0x01).to_u64
+    extra = 5
+  elsif b0 == 0xFE
+    val = 0
+    extra = 6
+  else
+    return false
+  end
+  i: U32 = 0
+  while i < extra
+    c: U32 = 0
+    if !osm_ac_fbr_read_u32(br, 8, &c) return false end
+    if (c & 0xC0) != 0x80 return false end
+    val = (val << 6) | (c & 0x3F).to_u64
+    i += 1
+  end
+  out_val.* = val
+  true
+end
+
+@[nogc]
+def osm_ac_flac_decode_residuals(br: Ptr[OsmAcFlacBR], block_size: Usize, pred_order: Usize, out: Ptr[I64]) -> Bool
+  coding_method: U32 = 0
+  if !osm_ac_fbr_read_u32(br, 2, &coding_method) return false end
+  param_bits: U32 = 0
+  escape_code: U32 = 0
+  if coding_method == 0
+    param_bits = 4
+    escape_code = 15
+  elsif coding_method == 1
+    param_bits = 5
+    escape_code = 31
+  else
+    return false
+  end
+
+  porder: U32 = 0
+  if !osm_ac_fbr_read_u32(br, 4, &porder) return false end
+  partitions: Usize = (1.to_u64 << porder.to_u64).to_usize
+  if partitions == 0 or (block_size % partitions) != 0 return false end
+  part_base = block_size / partitions
+  if part_base < pred_order return false end
+
+  sample_idx = pred_order
+  p: Usize = 0
+  while p < partitions
+    n_samps = part_base
+    if p == 0 n_samps = part_base - pred_order end
+    rice_param: U32 = 0
+    if !osm_ac_fbr_read_u32(br, param_bits, &rice_param) return false end
+    if rice_param == escape_code
+      raw_bits: U32 = 0
+      if !osm_ac_fbr_read_u32(br, 5, &raw_bits) return false end
+      if raw_bits > 33 return false end
+      k: Usize = 0
+      while k < n_samps
+        if raw_bits == 0
+          out[sample_idx] = 0
+        else
+          rv: I64 = 0
+          if !osm_ac_fbr_read_i64(br, raw_bits, &rv) return false end
+          out[sample_idx] = rv
+        end
+        sample_idx += 1
+        k += 1
+      end
+    else
+      k: Usize = 0
+      while k < n_samps
+        q: U32 = 0
+        if !osm_ac_fbr_read_unary(br, &q) return false end
+        r: U32 = 0
+        if rice_param > 0
+          if !osm_ac_fbr_read_u32(br, rice_param, &r) return false end
+        end
+        u = (q.to_u64 << rice_param.to_u64) | r.to_u64
+        if (u & 1) != 0
+          out[sample_idx] = -((u >> 1).to_i64 + 1)
+        else
+          out[sample_idx] = (u >> 1).to_i64
+        end
+        sample_idx += 1
+        k += 1
+      end
+    end
+    p += 1
+  end
+  true
+end
+
+@[nogc]
+def osm_ac_flac_decode_subframe(br: Ptr[OsmAcFlacBR], block_size: Usize, bps: U32, out: Ptr[I64]) -> Bool
+  pad: U32 = 0
+  sub_type: U32 = 0
+  wasted_flag: U32 = 0
+  if !osm_ac_fbr_read_u32(br, 1, &pad) or pad != 0 return false end
+  if !osm_ac_fbr_read_u32(br, 6, &sub_type) return false end
+  if !osm_ac_fbr_read_u32(br, 1, &wasted_flag) return false end
+
+  wasted_bits: U32 = 0
+  if wasted_flag != 0
+    k: U32 = 0
+    if !osm_ac_fbr_read_unary(br, &k) return false end
+    wasted_bits = k + 1
+    if wasted_bits >= bps return false end
+  end
+  eff_bps = bps - wasted_bits
+
+  if sub_type == 0
+    # CONSTANT
+    val: I64 = 0
+    if !osm_ac_fbr_read_i64(br, eff_bps, &val) return false end
+    i: Usize = 0
+    while i < block_size
+      out[i] = val
+      i += 1
+    end
+  elsif sub_type == 1
+    # VERBATIM
+    i: Usize = 0
+    while i < block_size
+      val: I64 = 0
+      if !osm_ac_fbr_read_i64(br, eff_bps, &val) return false end
+      out[i] = val
+      i += 1
+    end
+  elsif sub_type >= 8 and sub_type <= 12
+    # FIXED (orders 0..4)
+    order = (sub_type - 8).to_usize
+    if order > block_size return false end
+    wi: Usize = 0
+    while wi < order
+      wval: I64 = 0
+      if !osm_ac_fbr_read_i64(br, eff_bps, &wval) return false end
+      out[wi] = wval
+      wi += 1
+    end
+    if !osm_ac_flac_decode_residuals(br, block_size, order, out) return false end
+    i = order
+    if order == 1
+      while i < block_size
+        out[i] = out[i] + out[i - 1]
+        i += 1
+      end
+    elsif order == 2
+      while i < block_size
+        out[i] = out[i] + 2 * out[i - 1] - out[i - 2]
+        i += 1
+      end
+    elsif order == 3
+      while i < block_size
+        out[i] = out[i] + 3 * out[i - 1] - 3 * out[i - 2] + out[i - 3]
+        i += 1
+      end
+    elsif order == 4
+      while i < block_size
+        out[i] = out[i] + 4 * out[i - 1] - 6 * out[i - 2] + 4 * out[i - 3] - out[i - 4]
+        i += 1
+      end
+    end
+  elsif sub_type >= 32 and sub_type <= 63
+    # LPC (orders 1..32)
+    order = (sub_type - 31).to_usize
+    if order > block_size return false end
+    wi: Usize = 0
+    while wi < order
+      wval: I64 = 0
+      if !osm_ac_fbr_read_i64(br, eff_bps, &wval) return false end
+      out[wi] = wval
+      wi += 1
+    end
+    qlp_prec_raw: U32 = 0
+    if !osm_ac_fbr_read_u32(br, 4, &qlp_prec_raw) or qlp_prec_raw == 15 return false end
+    coeff_bits = qlp_prec_raw + 1
+    qlp_shift: I64 = 0
+    if !osm_ac_fbr_read_i64(br, 5, &qlp_shift) or qlp_shift < 0 return false end
+    coeffs = StaticArray[I64, 32].zero()
+    ci: Usize = 0
+    while ci < order
+      cv: I64 = 0
+      if !osm_ac_fbr_read_i64(br, coeff_bits, &cv) return false end
+      coeffs[ci] = cv
+      ci += 1
+    end
+    if !osm_ac_flac_decode_residuals(br, block_size, order, out) return false end
+    shift_u = qlp_shift.to_u64
+    i = order
+    while i < block_size
+      sum: I64 = 0
+      j: Usize = 0
+      while j < order
+        sum += coeffs[j] * out[i - 1 - j]
+        j += 1
+      end
+      out[i] = out[i] + (sum >> shift_u)
+      i += 1
+    end
+  else
+    return false
+  end
+
+  if wasted_bits > 0
+    sh = wasted_bits.to_u64
+    i: Usize = 0
+    while i < block_size
+      out[i] = out[i] << sh
+      i += 1
+    end
+  end
+  true
+end
+
+@[nogc]
+def osm_ac_decode_flac(
+  data: Ptr[U8],
+  size: Usize,
+  out_samples: Ptr[Ptr[I16]?],
+  out_sample_rate: Ptr[U32],
+  out_channels: Ptr[U16],
+  out_frame_count: Ptr[U32]
+) -> I32
+  if size < 42 or !osm_ac_tag_eq(data, 102, 76, 97, 67)
+    return 0
+  end
+
+  pos: Usize = 4
+  has_streaminfo = false
+  si_sample_rate: U32 = 0
+  si_channels: U16 = 0
+  si_bps: U16 = 0
+  si_total_samples: U64 = 0
+
+  is_last = false
+  while !is_last
+    if size - pos < 4 return 0 end
+    hdr0 = data[pos]
+    is_last = (hdr0 & 0x80) != 0
+    btype = hdr0 & 0x7F
+    blen = (data[pos + 1].to_usize << 16) | (data[pos + 2].to_usize << 8) | data[pos + 3].to_usize
+    pos += 4
+    if btype == 127 or size - pos < blen return 0 end
+
+    if !has_streaminfo
+      if btype != 0 or blen != 34 return 0 end
+      packed = osm_ac_u64_be(&data[pos + 10])
+      si_sample_rate = ((packed >> 44) & 0xFFFFF).to_u32
+      si_channels = (((packed >> 41) & 0x7) + 1).to_u16
+      si_bps = (((packed >> 36) & 0x1F) + 1).to_u16
+      si_total_samples = packed & 0xFFFFFFFFF.to_u64
+      if si_sample_rate == 0 or si_sample_rate > osm_ac_max_rate
+        return 0
+      end
+      if si_channels == 0 or si_channels > osm_ac_max_channels
+        return 0
+      end
+      if si_bps < 4 or si_bps > 32
+        return 0
+      end
+      has_streaminfo = true
+    end
+    pos += blen
+  end
+
+  if !has_streaminfo return 0 end
+
+  out_buf = OsmAcPcmBuf { data: nil, len: 0, cap: 0 }
+  if si_total_samples > 0 and si_total_samples <= osm_ac_max_frames.to_u64
+    if !osm_ac_pcm_reserve(&out_buf, si_total_samples.to_usize * si_channels.to_usize)
+      return 0
+    end
+  end
+
+  ch_scratch: Ptr[I64]? = nil
+  ch_scratch_cap: Usize = 0
+  br = OsmAcFlacBR { data: data, size: size, byte_pos: pos, bit_pos: 0 }
+  decoded_frames: U64 = 0
+  ok = true
+
+  while br.byte_pos < br.size
+    frame_start = br.byte_pos
+    sync_code: U32 = 0
+    res0: U32 = 0
+    blocking_strategy: U32 = 0
+    bs_code: U32 = 0
+    sr_code: U32 = 0
+    ch_assign: U32 = 0
+    ss_code: U32 = 0
+    res1: U32 = 0
+    if !osm_ac_fbr_read_u32(&br, 14, &sync_code) or sync_code != 0x3FFE ok = false; break end
+    if !osm_ac_fbr_read_u32(&br, 1, &res0) or res0 != 0 ok = false; break end
+    if !osm_ac_fbr_read_u32(&br, 1, &blocking_strategy) ok = false; break end
+    if !osm_ac_fbr_read_u32(&br, 4, &bs_code) ok = false; break end
+    if !osm_ac_fbr_read_u32(&br, 4, &sr_code) ok = false; break end
+    if !osm_ac_fbr_read_u32(&br, 4, &ch_assign) ok = false; break end
+    if !osm_ac_fbr_read_u32(&br, 3, &ss_code) ok = false; break end
+    if !osm_ac_fbr_read_u32(&br, 1, &res1) or res1 != 0 ok = false; break end
+
+    coded_num: U64 = 0
+    if !osm_ac_fbr_read_utf8(&br, &coded_num) ok = false; break end
+
+    block_size: Usize = 0
+    if bs_code == 0
+      ok = false
+      break
+    elsif bs_code == 1
+      block_size = 192
+    elsif bs_code >= 2 and bs_code <= 5
+      block_size = (576 << (bs_code - 2)).to_usize
+    elsif bs_code == 6
+      ext_bs: U32 = 0
+      if !osm_ac_fbr_read_u32(&br, 8, &ext_bs) ok = false; break end
+      block_size = (ext_bs + 1).to_usize
+    elsif bs_code == 7
+      ext_bs16: U32 = 0
+      if !osm_ac_fbr_read_u32(&br, 16, &ext_bs16) ok = false; break end
+      block_size = (ext_bs16 + 1).to_usize
+    else
+      block_size = (256 << (bs_code - 8)).to_usize
+    end
+    if block_size == 0 or block_size > osm_ac_flac_max_block ok = false; break end
+
+    frame_sr: U32 = si_sample_rate
+    if sr_code == 0
+      frame_sr = si_sample_rate
+    elsif sr_code == 1
+      frame_sr = 88200
+    elsif sr_code == 2
+      frame_sr = 176400
+    elsif sr_code == 3
+      frame_sr = 192000
+    elsif sr_code == 4
+      frame_sr = 8000
+    elsif sr_code == 5
+      frame_sr = 16000
+    elsif sr_code == 6
+      frame_sr = 22050
+    elsif sr_code == 7
+      frame_sr = 24000
+    elsif sr_code == 8
+      frame_sr = 32000
+    elsif sr_code == 9
+      frame_sr = 44100
+    elsif sr_code == 10
+      frame_sr = 48000
+    elsif sr_code == 11
+      frame_sr = 96000
+    elsif sr_code == 12
+      sr8: U32 = 0
+      if !osm_ac_fbr_read_u32(&br, 8, &sr8) ok = false; break end
+      frame_sr = sr8 * 1000
+    elsif sr_code == 13
+      sr16: U32 = 0
+      if !osm_ac_fbr_read_u32(&br, 16, &sr16) ok = false; break end
+      frame_sr = sr16
+    elsif sr_code == 14
+      sr16x10: U32 = 0
+      if !osm_ac_fbr_read_u32(&br, 16, &sr16x10) ok = false; break end
+      frame_sr = sr16x10 * 10
+    else
+      ok = false
+      break
+    end
+    if frame_sr == 0 ok = false; break end
+
+    frame_ch: U16 = 0
+    if ch_assign <= 7
+      frame_ch = (ch_assign + 1).to_u16
+    elsif ch_assign <= 10
+      frame_ch = 2
+    else
+      ok = false
+      break
+    end
+    if frame_ch != si_channels ok = false; break end
+
+    frame_bps: U32 = si_bps.to_u32
+    if ss_code == 0
+      frame_bps = si_bps.to_u32
+    elsif ss_code == 1
+      frame_bps = 8
+    elsif ss_code == 2
+      frame_bps = 12
+    elsif ss_code == 3
+      ok = false
+      break
+    elsif ss_code == 4
+      frame_bps = 16
+    elsif ss_code == 5
+      frame_bps = 20
+    elsif ss_code == 6
+      frame_bps = 24
+    else
+      frame_bps = 32
+    end
+
+    hdr_end = br.byte_pos
+    expected_crc8 = osm_ac_flac_crc8(data, frame_start, hdr_end - frame_start)
+    actual_crc8_u32: U32 = 0
+    if !osm_ac_fbr_read_u32(&br, 8, &actual_crc8_u32) ok = false; break end
+    if actual_crc8_u32.to_u8 != expected_crc8 ok = false; break end
+
+    need_scratch = block_size * frame_ch.to_usize
+    if need_scratch > ch_scratch_cap
+      ns = osm_ac_realloc(bitcast[Ptr[U8]?](ch_scratch), need_scratch * 8)
+      if ns == nil ok = false; break end
+      ch_scratch = bitcast[Ptr[I64]](ns)
+      ch_scratch_cap = need_scratch
+    end
+    sc_opt = ch_scratch
+    if sc_opt == nil ok = false; break end
+    sc: Ptr[I64] = sc_opt
+
+    c: Usize = 0
+    ch_cnt = frame_ch.to_usize
+    while c < ch_cnt
+      sub_bps = frame_bps
+      if ch_assign == 8 and c == 1 sub_bps = frame_bps + 1 end
+      if ch_assign == 9 and c == 0 sub_bps = frame_bps + 1 end
+      if ch_assign == 10 and c == 1 sub_bps = frame_bps + 1 end
+      if !osm_ac_flac_decode_subframe(&br, block_size, sub_bps, &sc[c * block_size])
+        ok = false
+        break
+      end
+      c += 1
+    end
+    if !ok break end
+
+    # Stereo channel decorrelation
+    if ch_assign == 8
+      # left-side: right = left - side
+      left_p = &sc[0]
+      side_p = &sc[block_size]
+      i: Usize = 0
+      while i < block_size
+        side_p[i] = left_p[i] - side_p[i]
+        i += 1
+      end
+    elsif ch_assign == 9
+      # right-side: left = side + right
+      side_p = &sc[0]
+      right_p = &sc[block_size]
+      i: Usize = 0
+      while i < block_size
+        side_p[i] = side_p[i] + right_p[i]
+        i += 1
+      end
+    elsif ch_assign == 10
+      # mid-side
+      mid_p = &sc[0]
+      side_p = &sc[block_size]
+      i: Usize = 0
+      while i < block_size
+        side = side_p[i]
+        mid = (mid_p[i] << 1) | (side & 1)
+        mid_p[i] = (mid + side) >> 1
+        side_p[i] = (mid - side) >> 1
+        i += 1
+      end
+    end
+
+    if !osm_ac_fbr_align(&br) ok = false; break end
+    footer_start = br.byte_pos
+    expected_crc16 = osm_ac_flac_crc16(data, frame_start, footer_start - frame_start)
+    actual_crc16_u32: U32 = 0
+    if !osm_ac_fbr_read_u32(&br, 16, &actual_crc16_u32) ok = false; break end
+    if actual_crc16_u32.to_u16 != expected_crc16 ok = false; break end
+
+    if decoded_frames + block_size.to_u64 > osm_ac_max_frames.to_u64
+      ok = false
+      break
+    end
+    need_out = out_buf.len + block_size * ch_cnt
+    if !osm_ac_pcm_reserve(&out_buf, need_out)
+      ok = false
+      break
+    end
+    dst_opt = out_buf.data
+    if dst_opt == nil ok = false; break end
+    dst: Ptr[I16] = dst_opt
+
+    base_out = out_buf.len
+    fi: Usize = 0
+    while fi < block_size
+      c = 0
+      while c < ch_cnt
+        dst[base_out + fi * ch_cnt + c] = osm_ac_flac_to_i16(sc[c * block_size + fi], frame_bps)
+        c += 1
+      end
+      fi += 1
+    end
+    out_buf.len = need_out
+    decoded_frames += block_size.to_u64
+
+    if si_total_samples > 0 and decoded_frames >= si_total_samples
+      break
+    end
+  end
+
+  if ch_scratch != nil
+    osm_ac_free(bitcast[Ptr[U8]?](ch_scratch))
+  end
+
+  if !ok or decoded_frames == 0
+    osm_ac_pcm_free(&out_buf)
+    return 0
+  end
+  if si_total_samples > 0 and decoded_frames != si_total_samples
+    osm_ac_pcm_free(&out_buf)
+    return 0
+  end
+
+  out_samples.* = out_buf.data
+  out_sample_rate.* = si_sample_rate
+  out_channels.* = si_channels
+  out_frame_count.* = decoded_frames.to_u32
+  1
+end
+
+# ---------------------------------------------------------------------------
+# QOA Decoder (Pure-H @[nogc])
+# ---------------------------------------------------------------------------
+
+const osm_ac_qoa_slice_len: Usize = 20
+const osm_ac_qoa_frame_len: Usize = 5120
+
+const osm_ac_qoa_dequant_tab: StaticArray[I32, 128] = [
+  1,    -1,    3,    -3,    5,    -5,     7,     -7,
+  5,    -5,   18,   -18,   32,   -32,    49,    -49,
+  16,  -16,   53,   -53,   95,   -95,   147,   -147,
+  34,  -34,  113,  -113,  203,  -203,   315,   -315,
+  63,  -63,  210,  -210,  378,  -378,   588,   -588,
+  104, -104, 345,  -345,  621,  -621,   966,   -966,
+  158, -158, 528,  -528,  950,  -950,  1477,  -1477,
+  228, -228, 760,  -760, 1368, -1368,  2128,  -2128,
+  316, -316, 1053, -1053, 1895, -1895, 2947,  -2947,
+  422, -422, 1405, -1405, 2529, -2529, 3934,  -3934,
+  548, -548, 1828, -1828, 3290, -3290, 5117,  -5117,
+  696, -696, 2320, -2320, 4176, -4176, 6496,  -6496,
+  868, -868, 2893, -2893, 5207, -5207, 8099,  -8099,
+  1064, -1064, 3548, -3548, 6386, -6386, 9933, -9933,
+  1286, -1286, 4288, -4288, 7718, -7718, 12005, -12005,
+  1536, -1536, 5120, -5120, 9216, -9216, 14336, -14336
+]
+
+struct OsmAcQoaLms
+  history: StaticArray[I32, 4]
+  weights: StaticArray[I32, 4]
+
+  @[nogc]
+  def predict() -> I32
+    pred: I64 = 0
+    pred += @weights[0].to_i64 * @history[0].to_i64
+    pred += @weights[1].to_i64 * @history[1].to_i64
+    pred += @weights[2].to_i64 * @history[2].to_i64
+    pred += @weights[3].to_i64 * @history[3].to_i64
+    (pred >> 13).to_i32
+  end
+
+  @[nogc]
+  mut def update(samp: I32, residual: I32) -> Void
+    delta = residual >> 4
+    i: Usize = 0
+    while i < 4
+      if @history[i] < 0
+        @weights[i] = @weights[i] - delta
+      else
+        @weights[i] = @weights[i] + delta
+      end
+      i += 1
+    end
+    @history[0] = @history[1]
+    @history[1] = @history[2]
+    @history[2] = @history[3]
+    @history[3] = samp
+  end
+end
+
+@[nogc]
+def osm_ac_decode_qoa(
+  data: Ptr[U8],
+  size: Usize,
+  out_samples: Ptr[Ptr[I16]?],
+  out_sample_rate: Ptr[U32],
+  out_channels: Ptr[U16],
+  out_frame_count: Ptr[U32]
+) -> I32
+  if size < 16 or !osm_ac_tag_eq(data, 113, 111, 97, 102)
+    return 0
+  end
+  header_samples = osm_ac_u32_be(&data[4]).to_usize
+  first_hdr = osm_ac_u64_be(&data[8])
+  channels = ((first_hdr >> 56) & 0xFF).to_u16
+  sample_rate = ((first_hdr >> 32) & 0xFFFFFF).to_u32
+  if channels == 0 or channels > osm_ac_max_channels
+    return 0
+  end
+  if sample_rate == 0 or sample_rate > osm_ac_max_rate
+    return 0
+  end
+
+  ch = channels.to_usize
+  out_buf = OsmAcPcmBuf { data: nil, len: 0, cap: 0 }
+  if header_samples > 0 and header_samples <= osm_ac_max_frames.to_usize
+    if !osm_ac_pcm_reserve(&out_buf, header_samples * ch)
+      return 0
+    end
+  end
+
+  lms_arr = StaticArray[OsmAcQoaLms, 8].zero()
+  pos: Usize = 8
+  decoded_frames: Usize = 0
+  ok = true
+
+  while pos < size
+    if size - pos < 8 ok = false; break end
+    fhdr = osm_ac_u64_be(&data[pos])
+    pos += 8
+
+    f_ch = ((fhdr >> 56) & 0xFF).to_u16
+    f_sr = ((fhdr >> 32) & 0xFFFFFF).to_u32
+    fsamples = ((fhdr >> 16) & 0xFFFF).to_usize
+    fsize = (fhdr & 0xFFFF).to_usize
+
+    if f_ch != channels or f_sr != sample_rate or fsamples == 0 or fsamples > osm_ac_qoa_frame_len
+      ok = false
+      break
+    end
+    slices = (fsamples + osm_ac_qoa_slice_len - 1) / osm_ac_qoa_slice_len
+    expected_fsize = 8 + ch * 16 + slices * ch * 8
+    if fsize != expected_fsize
+      ok = false
+      break
+    end
+    payload_bytes = expected_fsize - 8
+    if size - pos < payload_bytes
+      ok = false
+      break
+    end
+
+    c: Usize = 0
+    while c < ch
+      h_word = osm_ac_u64_be(&data[pos])
+      w_word = osm_ac_u64_be(&data[pos + 8])
+      pos += 16
+      k: Usize = 0
+      while k < 4
+        shift = ((3 - k) * 16).to_u64
+        lms_arr[c].history[k] = ((h_word >> shift) & 0xFFFF).to_u16.to_i16.to_i32
+        lms_arr[c].weights[k] = ((w_word >> shift) & 0xFFFF).to_u16.to_i16.to_i32
+        k += 1
+      end
+      c += 1
+    end
+
+    if decoded_frames + fsamples > osm_ac_max_frames.to_usize
+      ok = false
+      break
+    end
+    frame_base = out_buf.len
+    need_out = frame_base + fsamples * ch
+    if !osm_ac_pcm_reserve(&out_buf, need_out)
+      ok = false
+      break
+    end
+    dst_opt = out_buf.data
+    if dst_opt == nil ok = false; break end
+    dst: Ptr[I16] = dst_opt
+
+    slice_start: Usize = 0
+    while slice_start < fsamples
+      slice_len = fsamples - slice_start
+      if slice_len > osm_ac_qoa_slice_len slice_len = osm_ac_qoa_slice_len end
+
+      c = 0
+      while c < ch
+        word = osm_ac_u64_be(&data[pos])
+        pos += 8
+        sf = ((word >> 60) & 0xF).to_usize
+
+        si: Usize = 0
+        while si < slice_len
+          q_shift = (57 - si * 3).to_u64
+          quantized = ((word >> q_shift) & 0x7).to_usize
+          predicted = lms_arr[c].predict()
+          dequantized = osm_ac_qoa_dequant_tab[sf * 8 + quantized]
+          reconstructed = osm_ac_clamp_s16(predicted + dequantized)
+          lms_arr[c].update(reconstructed, dequantized)
+          dst[frame_base + (slice_start + si) * ch + c] = reconstructed.to_i16
+          si += 1
+        end
+        c += 1
+      end
+      slice_start += slice_len
+    end
+
+    out_buf.len = need_out
+    decoded_frames += fsamples
+    if header_samples > 0 and decoded_frames >= header_samples
+      break
+    end
+  end
+
+  if !ok or decoded_frames == 0
+    osm_ac_pcm_free(&out_buf)
+    return 0
+  end
+  if header_samples > 0 and decoded_frames != header_samples
+    osm_ac_pcm_free(&out_buf)
+    return 0
+  end
+
+  out_samples.* = out_buf.data
+  out_sample_rate.* = sample_rate
+  out_channels.* = channels
+  out_frame_count.* = decoded_frames.to_u32
+  1
+end
+
+# ---------------------------------------------------------------------------
+# AIFF / AIFC Decoder (Pure-H @[nogc], 80-bit IEEE Extended Sample Rate)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_ac_parse_ieee_ext80_u32(p: Ptr[U8]) -> U32
+  se = osm_ac_u16_be(p)
+  if (se & 0x8000) != 0 return 0 end
+  exp = (se & 0x7FFF).to_i32
+  mant = osm_ac_u64_be(&p[2])
+  if exp == 0 or exp == 0x7FFF or mant == 0 return 0 end
+  unbiased = exp - 16383
+  if unbiased < 0 or unbiased > 24 return 0 end
+  rshift = (63 - unbiased).to_u64
+  val: U64 = mant
+  if rshift > 0
+    round_bit = 1.to_u64 << (rshift - 1)
+    if val <= (0xFFFFFFFFFFFFFFFF.to_u64 - round_bit)
+      val = (val + round_bit) >> rshift
+    else
+      val = val >> rshift
+    end
+  end
+  if val > osm_ac_max_rate.to_u64 return 0 end
+  val.to_u32
+end
+
+@[nogc]
+def osm_ac_decode_aiff(
+  data: Ptr[U8],
+  size: Usize,
+  out_samples: Ptr[Ptr[I16]?],
+  out_sample_rate: Ptr[U32],
+  out_channels: Ptr[U16],
+  out_frame_count: Ptr[U32]
+) -> I32
+  if size < 12 or !osm_ac_tag_eq(data, 70, 79, 82, 77)
+    return 0
+  end
+  is_aiff = osm_ac_tag_eq(&data[8], 65, 73, 70, 70)
+  is_aifc = osm_ac_tag_eq(&data[8], 65, 73, 70, 67)
+  if !is_aiff and !is_aifc return 0 end
+
+  has_comm = false
+  channels: U16 = 0
+  comm_frames: U32 = 0
+  sample_size: U16 = 0
+  sample_rate: U32 = 0
+  little_endian = false
+  ssnd_ptr: Ptr[U8]? = nil
+  ssnd_bytes: Usize = 0
+
+  offset: Usize = 12
+  while offset + 8 <= size
+    cid = &data[offset]
+    chunk_size = osm_ac_u32_be(&data[offset + 4])
+    payload_off = offset + 8
+    avail = size - payload_off
+    csz = chunk_size.to_usize
+
+    if osm_ac_tag_eq(cid, 67, 79, 77, 77) # "COMM"
+      if chunk_size < 18 or csz > avail return 0 end
+      cm = &data[payload_off]
+      channels = osm_ac_u16_be(cm)
+      comm_frames = osm_ac_u32_be(&cm[2])
+      sample_size = osm_ac_u16_be(&cm[6])
+      sample_rate = osm_ac_parse_ieee_ext80_u32(&cm[8])
+      if channels == 0 or channels > osm_ac_max_channels or sample_rate == 0
+        return 0
+      end
+      if sample_size != 8 and sample_size != 16 and sample_size != 24 and sample_size != 32
+        return 0
+      end
+      if is_aifc and chunk_size >= 22
+        comp = &cm[18]
+        if osm_ac_tag_eq(comp, 78, 79, 78, 69) or osm_ac_tag_eq(comp, 116, 119, 111, 115) # "NONE" or "twos"
+          little_endian = false
+        elsif osm_ac_tag_eq(comp, 115, 111, 119, 116) # "sowt"
+          little_endian = true
+        else
+          return 0
+        end
+      end
+      has_comm = true
+    elsif osm_ac_tag_eq(cid, 83, 83, 78, 68) # "SSND"
+      if chunk_size < 8 or avail < 8 return 0 end
+      ssnd_off = osm_ac_u32_be(&data[payload_off]).to_usize
+      usable = csz
+      if usable > avail usable = avail end
+      if 8 + ssnd_off > usable return 0 end
+      ssnd_ptr = &data[payload_off + 8 + ssnd_off]
+      ssnd_bytes = usable - (8 + ssnd_off)
+    end
+
+    pad = csz & 1
+    if csz > avail break end
+    rem_after = avail - csz
+    if pad > rem_after break end
+    offset = payload_off + csz + pad
+  end
+
+  if !has_comm or ssnd_ptr == nil or ssnd_bytes == 0
+    return 0
+  end
+  sp: Ptr[U8] = ssnd_ptr
+
+  bytes_per_sample = (sample_size / 8).to_usize
+  bpf = channels.to_usize * bytes_per_sample
+  if bpf == 0 return 0 end
+  avail_frames = ssnd_bytes / bpf
+  fc_sz = avail_frames
+  if comm_frames > 0 and comm_frames.to_usize < fc_sz
+    fc_sz = comm_frames.to_usize
+  end
+  if fc_sz == 0 or fc_sz > osm_ac_max_frames.to_usize
+    return 0
+  end
+
+  total_samples = fc_sz * channels.to_usize
+  raw_opt = osm_ac_malloc(total_samples * 2)
+  if raw_opt == nil return 0 end
+  pcm16 = bitcast[Ptr[I16]](raw_opt)
+
+  if sample_size == 8
+    # AIFF 8-bit PCM is signed
+    i: Usize = 0
+    while i < total_samples
+      s8 = bitcast[I8](sp[i])
+      pcm16[i] = (s8.to_i32 * 256).to_i16
+      i += 1
+    end
+  elsif sample_size == 16
+    i: Usize = 0
+    if little_endian
+      while i < total_samples
+        pcm16[i] = osm_ac_i16_le(&sp[i * 2])
+        i += 1
+      end
+    else
+      while i < total_samples
+        pcm16[i] = osm_ac_i16_be(&sp[i * 2])
+        i += 1
+      end
+    end
+  elsif sample_size == 24
+    i: Usize = 0
+    if little_endian
+      while i < total_samples
+        off = i * 3
+        hi16 = sp[off + 1].to_u16 | (sp[off + 2].to_u16 << 8)
+        pcm16[i] = bitcast[I16](hi16)
+        i += 1
+      end
+    else
+      while i < total_samples
+        off = i * 3
+        hi16 = (sp[off].to_u16 << 8) | sp[off + 1].to_u16
+        pcm16[i] = bitcast[I16](hi16)
+        i += 1
+      end
+    end
+  else
+    # 32-bit signed PCM
+    i: Usize = 0
+    if little_endian
+      while i < total_samples
+        pcm16[i] = (osm_ac_i32_le(&sp[i * 4]) >> 16).to_i16
+        i += 1
+      end
+    else
+      while i < total_samples
+        pcm16[i] = (osm_ac_i32_be(&sp[i * 4]) >> 16).to_i16
+        i += 1
+      end
+    end
+  end
+
+  out_samples.* = pcm16
+  out_sample_rate.* = sample_rate
+  out_channels.* = channels
+  out_frame_count.* = fc_sz.to_u32
+  1
+end
+
+# ---------------------------------------------------------------------------
+# Runtime-Optional Dynamic Loader Helpers (POSIX dlopen / Windows LoadLibraryA)
+# ---------------------------------------------------------------------------
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_ac_dyn_open(name: Ptr[U8]) -> Ptr[Void]?
+  osm_ac_dlopen(name, 1)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_ac_dyn_sym(handle: Ptr[Void], sym: Ptr[U8]) -> Ptr[Void]?
+  osm_ac_dlsym(handle, sym)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_ac_dyn_close(handle: Ptr[Void]) -> Void
+  _ = osm_ac_dlclose(handle)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_ac_dyn_open(name: Ptr[U8]) -> Ptr[Void]?
+  osm_ac_load_library_a(name)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_ac_dyn_sym(handle: Ptr[Void], sym: Ptr[U8]) -> Ptr[Void]?
+  osm_ac_get_proc_address(handle, sym)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_ac_dyn_close(handle: Ptr[Void]) -> Void
+  _ = osm_ac_free_library(handle)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_ac_open_vorbisfile() -> Ptr[Void]?
+  h = osm_ac_dyn_open("libvorbisfile.so.3".cstr)
+  if h != nil return h end
+  osm_ac_dyn_open("libvorbisfile.so".cstr)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_ac_open_vorbisfile() -> Ptr[Void]?
+  h = osm_ac_dyn_open("vorbisfile.dll".cstr)
+  if h != nil return h end
+  osm_ac_dyn_open("libvorbisfile-3.dll".cstr)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_ac_open_mpg123() -> Ptr[Void]?
+  h = osm_ac_dyn_open("libmpg123.so.0".cstr)
+  if h != nil return h end
+  osm_ac_dyn_open("libmpg123.so".cstr)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_ac_open_mpg123() -> Ptr[Void]?
+  h = osm_ac_dyn_open("mpg123.dll".cstr)
+  if h != nil return h end
+  osm_ac_dyn_open("libmpg123-0.dll".cstr)
+end
+
+# ---------------------------------------------------------------------------
+# OGG Vorbis Decoder (Optional Dynamic libvorbisfile)
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct OsmAcMemStream
+  data: Ptr[U8]
+  size: Usize
+  pos: Usize
+end
+
+@[repr(C)]
+struct OsmAcOvCallbacks
+  read_fn: Ptr[Void]
+  seek_fn: Ptr[Void]
+  close_fn: Ptr[Void]
+  tell_fn: Ptr[Void]
+end
+
+@[repr(C)]
+struct OsmAcVorbisInfo
+  version: I32
+  channels: I32
+  rate: OsmAcCLong
+end
+
+@[nogc]
+def osm_ac_ov_read_cb(ptr: Ptr[Void]?, sz: Usize, nmemb: Usize, ds: Ptr[Void]?) -> Usize
+  if ptr == nil or ds == nil or sz == 0 or nmemb == 0 return 0 end
+  ms = bitcast[Ptr[OsmAcMemStream]](ds)
+  if ms.pos >= ms.size return 0 end
+  avail = ms.size - ms.pos
+  req = sz * nmemb
+  to_copy = req
+  if to_copy > avail to_copy = avail end
+  items = to_copy / sz
+  bytes = items * sz
+  if bytes > 0
+    _ = osm_ac_memcpy(bitcast[Ptr[U8]](ptr), &ms.data[ms.pos], bytes)
+    ms.pos += bytes
+  end
+  items
+end
+
+@[nogc]
+def osm_ac_ov_seek_cb(ds: Ptr[Void]?, offset: I64, whence: I32) -> I32
+  if ds == nil return -1 end
+  ms = bitcast[Ptr[OsmAcMemStream]](ds)
+  base: I64 = 0
+  if whence == 0
+    base = 0
+  elsif whence == 1
+    base = ms.pos.to_i64
+  elsif whence == 2
+    base = ms.size.to_i64
+  else
+    return -1
+  end
+  target = base + offset
+  if target < 0 or target > ms.size.to_i64 return -1 end
+  ms.pos = target.to_usize
+  0
+end
+
+@[nogc]
+def osm_ac_ov_close_cb(ds: Ptr[Void]?) -> I32
+  _ = ds
+  0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_ac_ov_tell_cb(ds: Ptr[Void]?) -> I64
+  if ds == nil return -1 end
+  ms = bitcast[Ptr[OsmAcMemStream]](ds)
+  ms.pos.to_i64
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_ac_ov_tell_cb_w(ds: Ptr[Void]?) -> I32
+  if ds == nil return -1 end
+  ms = bitcast[Ptr[OsmAcMemStream]](ds)
+  ms.pos.to_i32
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_ac_ov_tell_ptr() -> Ptr[Void]
+  bitcast[Ptr[Void]](&osm_ac_ov_tell_cb)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_ac_ov_tell_ptr() -> Ptr[Void]
+  bitcast[Ptr[Void]](&osm_ac_ov_tell_cb_w)
+end
+
+@[nogc]
+def osm_ac_decode_ogg(
+  data: Ptr[U8],
+  size: Usize,
+  out_samples: Ptr[Ptr[I16]?],
+  out_sample_rate: Ptr[U32],
+  out_channels: Ptr[U16],
+  out_frame_count: Ptr[U32]
+) -> I32
+  if size < 4 or !osm_ac_tag_eq(data, 79, 103, 103, 83)
+    return 0
+  end
+  lib_opt = osm_ac_open_vorbisfile()
+  if lib_opt == nil
+    return 0
+  end
+  lib: Ptr[Void] = lib_opt
+  p_open = osm_ac_dyn_sym(lib, "ov_open_callbacks".cstr)
+  p_info = osm_ac_dyn_sym(lib, "ov_info".cstr)
+  p_read = osm_ac_dyn_sym(lib, "ov_read".cstr)
+  p_clear = osm_ac_dyn_sym(lib, "ov_clear".cstr)
+  if p_open == nil or p_info == nil or p_read == nil or p_clear == nil
+    osm_ac_dyn_close(lib)
+    return 0
+  end
+
+  f_open = bitcast[@[nogc] Fn(Ptr[Void], Ptr[Void], Ptr[U8]?, OsmAcCLong, OsmAcOvCallbacks) -> I32](p_open)
+  f_info = bitcast[@[nogc] Fn(Ptr[Void], I32) -> Ptr[OsmAcVorbisInfo]?](p_info)
+  f_read = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], I32, I32, I32, I32, Ptr[I32]) -> OsmAcCLong](p_read)
+  f_clear = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](p_clear)
+
+  vf_raw = osm_ac_calloc(1, 2048)
+  if vf_raw == nil
+    osm_ac_dyn_close(lib)
+    return 0
+  end
+  vf = bitcast[Ptr[Void]](vf_raw)
+
+  ms = OsmAcMemStream { data: data, size: size, pos: 0 }
+  cbs = OsmAcOvCallbacks {
+    read_fn: bitcast[Ptr[Void]](&osm_ac_ov_read_cb),
+    seek_fn: bitcast[Ptr[Void]](&osm_ac_ov_seek_cb),
+    close_fn: bitcast[Ptr[Void]](&osm_ac_ov_close_cb),
+    tell_fn: osm_ac_ov_tell_ptr()
+  }
+
+  if f_open(bitcast[Ptr[Void]](&ms), vf, nil, 0, cbs) != 0
+    osm_ac_free(vf_raw)
+    osm_ac_dyn_close(lib)
+    return 0
+  end
+
+  vi_opt = f_info(vf, -1)
+  if vi_opt == nil
+    _ = f_clear(vf)
+    osm_ac_free(vf_raw)
+    osm_ac_dyn_close(lib)
+    return 0
+  end
+  vi: Ptr[OsmAcVorbisInfo] = vi_opt
+  ch_i32 = vi.channels
+  sr_i64 = vi.rate.to_i64
+  if ch_i32 <= 0 or ch_i32 > osm_ac_max_channels.to_i32 or sr_i64 <= 0 or sr_i64 > osm_ac_max_rate.to_i64
+    _ = f_clear(vf)
+    osm_ac_free(vf_raw)
+    osm_ac_dyn_close(lib)
+    return 0
+  end
+  channels = ch_i32.to_u16
+  sample_rate = sr_i64.to_u32
+
+  out_buf = OsmAcPcmBuf { data: nil, len: 0, cap: 0 }
+  scratch = StaticArray[U8, 4096].zero()
+  bitstream: I32 = 0
+  ok = true
+
+  while true
+    got = f_read(vf, &scratch[0], 4096, 0, 2, 1, &bitstream).to_i64
+    if got == 0
+      break
+    elsif got < 0
+      # Hole (-3 = OV_HOLE) can be skipped; other errors fail
+      if got != -3
+        ok = false
+        break
+      end
+    else
+      n_i16 = (got / 2).to_usize
+      if n_i16 > 0
+        need = out_buf.len + n_i16
+        if need / channels.to_usize > osm_ac_max_frames.to_usize
+          ok = false
+          break
+        end
+        if !osm_ac_pcm_reserve(&out_buf, need)
+          ok = false
+          break
+        end
+        dst_opt = out_buf.data
+        if dst_opt == nil ok = false; break end
+        dst: Ptr[I16] = dst_opt
+        _ = osm_ac_memcpy(bitcast[Ptr[U8]](&dst[out_buf.len]), &scratch[0], n_i16 * 2)
+        out_buf.len = need
+      end
+    end
+  end
+
+  _ = f_clear(vf)
+  osm_ac_free(vf_raw)
+  osm_ac_dyn_close(lib)
+
+  frames = out_buf.len / channels.to_usize
+  if !ok or frames == 0
+    osm_ac_pcm_free(&out_buf)
+    return 0
+  end
+
+  out_samples.* = out_buf.data
+  out_sample_rate.* = sample_rate
+  out_channels.* = channels
+  out_frame_count.* = frames.to_u32
+  1
+end
+
+# ---------------------------------------------------------------------------
+# MP3 Decoder (Optional Dynamic libmpg123)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_ac_decode_mp3(
+  data: Ptr[U8],
+  size: Usize,
+  out_samples: Ptr[Ptr[I16]?],
+  out_sample_rate: Ptr[U32],
+  out_channels: Ptr[U16],
+  out_frame_count: Ptr[U32]
+) -> I32
+  if size < 4 return 0 end
+  lib_opt = osm_ac_open_mpg123()
+  if lib_opt == nil
+    return 0
+  end
+  lib: Ptr[Void] = lib_opt
+  p_init = osm_ac_dyn_sym(lib, "mpg123_init".cstr)
+  p_new = osm_ac_dyn_sym(lib, "mpg123_new".cstr)
+  p_open_feed = osm_ac_dyn_sym(lib, "mpg123_open_feed".cstr)
+  p_feed = osm_ac_dyn_sym(lib, "mpg123_feed".cstr)
+  p_read = osm_ac_dyn_sym(lib, "mpg123_read".cstr)
+  p_getfmt = osm_ac_dyn_sym(lib, "mpg123_getformat".cstr)
+  p_fmtnone = osm_ac_dyn_sym(lib, "mpg123_format_none".cstr)
+  p_fmt = osm_ac_dyn_sym(lib, "mpg123_format".cstr)
+  p_close = osm_ac_dyn_sym(lib, "mpg123_close".cstr)
+  p_del = osm_ac_dyn_sym(lib, "mpg123_delete".cstr)
+  if p_init == nil or p_new == nil or p_open_feed == nil or p_feed == nil or p_read == nil or p_getfmt == nil or p_close == nil or p_del == nil
+    osm_ac_dyn_close(lib)
+    return 0
+  end
+
+  f_init = bitcast[@[nogc] Fn() -> I32](p_init)
+  f_new = bitcast[@[nogc] Fn(Ptr[U8]?, Ptr[I32]?) -> Ptr[Void]?](p_new)
+  f_open_feed = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](p_open_feed)
+  f_feed = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Usize) -> I32](p_feed)
+  f_read = bitcast[@[nogc] Fn(Ptr[Void], Ptr[U8], Usize, Ptr[Usize]) -> I32](p_read)
+  f_getfmt = bitcast[@[nogc] Fn(Ptr[Void], Ptr[OsmAcCLong], Ptr[I32], Ptr[I32]) -> I32](p_getfmt)
+  f_close = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](p_close)
+  f_del = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](p_del)
+
+  if f_init() != 0
+    osm_ac_dyn_close(lib)
+    return 0
+  end
+
+  err_code: I32 = 0
+  mh_opt = f_new(nil, &err_code)
+  if mh_opt == nil
+    osm_ac_dyn_close(lib)
+    return 0
+  end
+  mh: Ptr[Void] = mh_opt
+
+  if f_open_feed(mh) != 0
+    f_del(mh)
+    osm_ac_dyn_close(lib)
+    return 0
+  end
+
+  if f_feed(mh, data, size) != 0
+    _ = f_close(mh)
+    f_del(mh)
+    osm_ac_dyn_close(lib)
+    return 0
+  end
+
+  out_buf = OsmAcPcmBuf { data: nil, len: 0, cap: 0 }
+  scratch = StaticArray[U8, 4096].zero()
+  got_format = false
+  sample_rate: U32 = 0
+  channels: U16 = 0
+  ok = true
+
+  # MPG123_OK = 0, MPG123_NEED_MORE = -10, MPG123_NEW_FORMAT = -11, MPG123_DONE = -12
+  # MPG123_ENC_SIGNED_16 = 0xD0
+  while true
+    done: Usize = 0
+    rc = f_read(mh, &scratch[0], 4096, &done)
+    if rc == -11
+      rate_l: OsmAcCLong = 0
+      ch_i: I32 = 0
+      enc_i: I32 = 0
+      if f_getfmt(mh, &rate_l, &ch_i, &enc_i) != 0
+        ok = false
+        break
+      end
+      if ch_i <= 0 or ch_i > osm_ac_max_channels.to_i32 or rate_l.to_i64 <= 0 or rate_l.to_i64 > osm_ac_max_rate.to_i64
+        ok = false
+        break
+      end
+      if enc_i != 0xD0
+        if p_fmtnone != nil and p_fmt != nil
+          f_fmtnone = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](p_fmtnone)
+          f_fmt = bitcast[@[nogc] Fn(Ptr[Void], OsmAcCLong, I32, I32) -> I32](p_fmt)
+          _ = f_fmtnone(mh)
+          if f_fmt(mh, rate_l, ch_i, 0xD0) != 0
+            ok = false
+            break
+          end
+        else
+          ok = false
+          break
+        end
+      end
+      sample_rate = rate_l.to_i64.to_u32
+      channels = ch_i.to_u16
+      got_format = true
+    end
+
+    if done > 0
+      if !got_format
+        rate_l: OsmAcCLong = 0
+        ch_i: I32 = 0
+        enc_i: I32 = 0
+        if f_getfmt(mh, &rate_l, &ch_i, &enc_i) == 0 and ch_i > 0 and rate_l.to_i64 > 0
+          sample_rate = rate_l.to_i64.to_u32
+          channels = ch_i.to_u16
+          got_format = true
+        end
+      end
+      if !got_format or channels == 0
+        ok = false
+        break
+      end
+      n_i16 = done / 2
+      if n_i16 > 0
+        need = out_buf.len + n_i16
+        if need / channels.to_usize > osm_ac_max_frames.to_usize
+          ok = false
+          break
+        end
+        if !osm_ac_pcm_reserve(&out_buf, need)
+          ok = false
+          break
+        end
+        dst_opt = out_buf.data
+        if dst_opt == nil ok = false; break end
+        dst: Ptr[I16] = dst_opt
+        _ = osm_ac_memcpy(bitcast[Ptr[U8]](&dst[out_buf.len]), &scratch[0], n_i16 * 2)
+        out_buf.len = need
+      end
+    end
+
+    if rc == -10 or rc == -12
+      break
+    elsif rc != 0 and rc != -11
+      ok = false
+      break
+    end
+  end
+
+  _ = f_close(mh)
+  f_del(mh)
+  osm_ac_dyn_close(lib)
+
+  if !ok or !got_format or channels == 0
+    osm_ac_pcm_free(&out_buf)
+    return 0
+  end
+  frames = out_buf.len / channels.to_usize
+  if frames == 0
+    osm_ac_pcm_free(&out_buf)
+    return 0
+  end
+
+  out_samples.* = out_buf.data
+  out_sample_rate.* = sample_rate
+  out_channels.* = channels
+  out_frame_count.* = frames.to_u32
+  1
+end
+
+# ---------------------------------------------------------------------------
+# HLAV v1 Decoder & Packet Streaming (Modes 0 LMS, 1 MDCT, 2 Lossless)
+# ---------------------------------------------------------------------------
+
+const osm_hlav_magic_u32: U32      = 0x56414C48 # "HLAV" LE
+const osm_hlav_seek_magic_u32: U32 = 0x544B5348 # "HSKT" LE
+const osm_hlav_version_1: U16      = 1
+const osm_hlav_header_bytes: Usize = 64
+const osm_hlav_pkt_hdr_bytes: Usize = 12
+
+const osm_hlav_codec_lms: U16      = 0
+const osm_hlav_codec_mdct: U16     = 1
+const osm_hlav_codec_lossless: U16 = 2
+
+const osm_hlav_flag_loop: U16        = 1
+const osm_hlav_flag_passthrough: U16 = 8
+
+const osm_hlav_lms_max_frames: U32 = 4096
+const osm_hlav_lms_slice_len: U32  = 20
+const osm_hlav_mdct_hop: U32       = 256
+const osm_hlav_mdct_bands: Usize   = 24
+const osm_hlav_rice_escape_q: U32  = 24
+
+const osm_hlav_pi: F64         = 3.14159265358979323846
+const osm_hlav_inv_sqrt2: F64  = 0.70710678118654752440
+const osm_hlav_two_over_pi: F64 = 0.636619772367581343075535053490057448
+const osm_hlav_pio2_hi: F64    = 1.57079632673412561417
+const osm_hlav_pio2_mid: F64   = 0.0000000000607710050650619224932
+const osm_hlav_pio2_lo: F64    = 0.00000000000000000000202226624879595063154
+const osm_hlav_ln2: F64        = 0.693147180559945309417232121458176568
+
+const osm_hlav_lms_sf_table: StaticArray[I32, 64] = [
+  1, 2, 3, 5, 7, 10, 14, 19,
+  25, 32, 40, 50, 62, 76, 92, 110,
+  131, 154, 180, 209, 241, 276, 315, 358,
+  405, 456, 511, 571, 636, 706, 782, 864,
+  952, 1047, 1149, 1258, 1375, 1500, 1634, 1777,
+  1929, 2091, 2264, 2448, 2644, 2852, 3073, 3307,
+  3555, 3818, 4096, 4390, 4700, 5027, 5372, 5736,
+  6119, 6522, 6946, 7392, 7860, 8352, 8868, 9410
+]
+
+const osm_hlav_lms_deq2: StaticArray[I32, 4] = [-14, -4, 4, 14]
+const osm_hlav_lms_deq3: StaticArray[I32, 8] = [-26, -16, -9, -3, 3, 9, 16, 26]
+const osm_hlav_lms_deq4: StaticArray[I32, 16] = [
+  -42, -33, -26, -20, -15, -11, -7, -2,
+    2,   7,  11,  15,  20,  26, 33, 42
+]
+
+const osm_hlav_mdct_band_edges: StaticArray[U16, 25] = [
+  0, 2, 4, 6, 8, 10, 13, 16,
+  20, 24, 29, 35, 42, 50, 60, 72,
+  86, 102, 120, 140, 164, 190, 220, 242, 256
+]
+
+@[nogc]
+def osm_hlav_sin_poly(r: F64) -> F64
+  r2 = r * r
+  p: F64 = -1.0 / 1307674368000.0
+  p = 1.0 / 6227020800.0 + r2 * p
+  p = -1.0 / 39916800.0 + r2 * p
+  p = 1.0 / 362880.0 + r2 * p
+  p = -1.0 / 5040.0 + r2 * p
+  p = 1.0 / 120.0 + r2 * p
+  p = -1.0 / 6.0 + r2 * p
+  r * (1.0 + r2 * p)
+end
+
+@[nogc]
+def osm_hlav_cos_poly(r: F64) -> F64
+  r2 = r * r
+  p: F64 = 1.0 / 20922789888000.0
+  p = -1.0 / 87178291200.0 + r2 * p
+  p = 1.0 / 479001600.0 + r2 * p
+  p = -1.0 / 3628800.0 + r2 * p
+  p = 1.0 / 40320.0 + r2 * p
+  p = -1.0 / 720.0 + r2 * p
+  p = 1.0 / 24.0 + r2 * p
+  p = -0.5 + r2 * p
+  1.0 + r2 * p
+end
+
+@[nogc]
+def osm_hlav_sin(x: F64) -> F64
+  if (bitcast[U64](x) & 0x7FF0000000000000.to_u64) == 0x7FF0000000000000.to_u64
+    return bitcast[F64](0x7FF8000000000000.to_u64)
+  end
+  kf = x * osm_hlav_two_over_pi
+  k: I64 = 0
+  if kf >= 0.0
+    k = (kf + 0.5).to_i64
+  else
+    k = (kf - 0.5).to_i64
+  end
+  kd = k.to_f64
+  r = ((x - kd * osm_hlav_pio2_hi) - kd * osm_hlav_pio2_mid) - kd * osm_hlav_pio2_lo
+  q = k.to_u64 & 3
+  if q == 0
+    return osm_hlav_sin_poly(r)
+  elsif q == 1
+    return osm_hlav_cos_poly(r)
+  elsif q == 2
+    return -osm_hlav_sin_poly(r)
+  end
+  -osm_hlav_cos_poly(r)
+end
+
+@[nogc]
+def osm_hlav_cos(x: F64) -> F64
+  if (bitcast[U64](x) & 0x7FF0000000000000.to_u64) == 0x7FF0000000000000.to_u64
+    return bitcast[F64](0x7FF8000000000000.to_u64)
+  end
+  kf = x * osm_hlav_two_over_pi
+  k: I64 = 0
+  if kf >= 0.0
+    k = (kf + 0.5).to_i64
+  else
+    k = (kf - 0.5).to_i64
+  end
+  kd = k.to_f64
+  r = ((x - kd * osm_hlav_pio2_hi) - kd * osm_hlav_pio2_mid) - kd * osm_hlav_pio2_lo
+  q = k.to_u64 & 3
+  if q == 0
+    return osm_hlav_cos_poly(r)
+  elsif q == 1
+    return -osm_hlav_sin_poly(r)
+  elsif q == 2
+    return -osm_hlav_cos_poly(r)
+  end
+  osm_hlav_sin_poly(r)
+end
+
+@[nogc]
+def osm_hlav_pow2(x: F64) -> F64
+  if (bitcast[U64](x) & 0x7FF0000000000000.to_u64) == 0x7FF0000000000000.to_u64
+    if x > 0.0 return x end
+    if x < 0.0 return 0.0 end
+    return x
+  end
+  if x >= 1024.0 return bitcast[F64](0x7FF0000000000000.to_u64) end
+  if x <= -1075.0 return 0.0 end
+  n: I64 = 0
+  if x >= 0.0
+    n = (x + 0.5).to_i64
+  else
+    n = (x - 0.5).to_i64
+  end
+  f = x - n.to_f64
+  z = f * osm_hlav_ln2
+  p: F64 = 1.0 / 479001600.0
+  p = 1.0 / 39916800.0 + z * p
+  p = 1.0 / 3628800.0 + z * p
+  p = 1.0 / 362880.0 + z * p
+  p = 1.0 / 40320.0 + z * p
+  p = 1.0 / 5040.0 + z * p
+  p = 1.0 / 720.0 + z * p
+  p = 1.0 / 120.0 + z * p
+  p = 1.0 / 24.0 + z * p
+  p = 1.0 / 6.0 + z * p
+  p = 0.5 + z * p
+  p = 1.0 + z * p
+  ez = 1.0 + z * p
+  if n >= -1022
+    scale = bitcast[F64](((n + 1023).to_u64) << 52)
+    return ez * scale
+  end
+  s1 = bitcast[F64]((1.to_u64) << 52)
+  s2 = bitcast[F64](((n + 1022 + 1023).to_u64) << 52)
+  (ez * s1) * s2
+end
+
+@[nogc]
+def osm_hlav_crc32_ieee(data: Ptr[U8], len: Usize) -> U32
+  crc: U32 = 0xFFFFFFFF
+  i: Usize = 0
+  while i < len
+    crc = crc ^ data[i].to_u32
+    b: I32 = 0
+    while b < 8
+      if (crc & 1) != 0
+        crc = (crc >> 1) ^ 0xEDB88320
+      else
+        crc = crc >> 1
+      end
+      b += 1
+    end
+    i += 1
+  end
+  crc ^ 0xFFFFFFFF
+end
+
+@[nogc]
+def osm_hlav_clamp_f64_i16(v: F64) -> I16
+  if !(v >= -32768.0) return (-32768).to_i16 end
+  if v >= 32767.0 return 32767.to_i16 end
+  if v >= 0.0
+    return (v + 0.5).to_i32.to_i16
+  end
+  (v - 0.5).to_i32.to_i16
+end
+
+struct OsmAcHlavHeader
+  version: U16
+  codec_mode: U16
+  channels: U16
+  flags: U16
+  sample_rate: U32
+  total_frames: U64
+  loop_start: U64
+  loop_end: U64
+  seek_table_offset: U64
+  packet_count: U32
+  payload_crc32: U32
+end
+
+struct OsmAcHlavBR
+  data: Ptr[U8]
+  len: Usize
+  pos: Usize
+  accum: U64
+  nbits: U32
+  ok: Bool
+end
+
+@[nogc]
+def osm_hlav_br_init(data: Ptr[U8], len: Usize) -> OsmAcHlavBR
+  OsmAcHlavBR { data: data, len: len, pos: 0, accum: 0, nbits: 0, ok: true }
+end
+
+@[nogc]
+def osm_hlav_br_get_bits(br: Ptr[OsmAcHlavBR], count: U32) -> U32
+  if !br.ok or count == 0 return 0 end
+  while br.nbits < count and br.pos < br.len
+    br.accum = br.accum | (br.data[br.pos].to_u64 << br.nbits.to_u64)
+    br.pos += 1
+    br.nbits += 8
+  end
+  if br.nbits < count
+    br.ok = false
+    return 0
+  end
+  mask: U64 = 0
+  if count >= 32
+    mask = 0xFFFFFFFF.to_u64
+  else
+    mask = (1.to_u64 << count.to_u64) - 1
+  end
+  out = (br.accum & mask).to_u32
+  br.accum = br.accum >> count.to_u64
+  br.nbits -= count
+  out
+end
+
+@[nogc]
+def osm_hlav_br_get_rice_i32(br: Ptr[OsmAcHlavBR], k: U32) -> I32
+  if !br.ok or k > 14
+    br.ok = false
+    return 0
+  end
+  q: U32 = 0
+  while true
+    bit = osm_hlav_br_get_bits(br, 1)
+    if !br.ok return 0 end
+    if bit == 0 break end
+    q += 1
+    if q > 26
+      br.ok = false
+      return 0
+    end
+  end
+  u: U32 = 0
+  if q < osm_hlav_rice_escape_q
+    rem = osm_hlav_br_get_bits(br, k)
+    if !br.ok return 0 end
+    u = (q << k) | rem
+  elsif q == osm_hlav_rice_escape_q
+    u = osm_hlav_br_get_bits(br, 18)
+    if !br.ok return 0 end
+  elsif q == osm_hlav_rice_escape_q + 1
+    u = osm_hlav_br_get_bits(br, 32)
+    if !br.ok return 0 end
+  else
+    br.ok = false
+    return 0
+  end
+  if (u & 1) == 0
+    return (u >> 1).to_i32
+  end
+  -(((u + 1) >> 1).to_i32)
+end
+
+@[nogc]
+def osm_hlav_parse_and_verify(data: Ptr[U8], size: Usize, out_hdr: Ptr[OsmAcHlavHeader], out_pend: Ptr[Usize]) -> Bool
+  if size < osm_hlav_header_bytes return false end
+  if osm_ac_u32_le(data) != osm_hlav_magic_u32 return false end
+  ver = osm_ac_u16_le(&data[4])
+  if ver != osm_hlav_version_1 return false end
+  mode = osm_ac_u16_le(&data[6])
+  # Strictly allow Modes 0 (LMS), 1 (MDCT), 2 (Lossless); reject Mode 3 (Hybrid) and passthrough modes
+  if mode > osm_hlav_codec_lossless return false end
+  ch = osm_ac_u16_le(&data[8])
+  fl = osm_ac_u16_le(&data[10])
+  if (fl & osm_hlav_flag_passthrough) != 0 return false end
+  sr = osm_ac_u32_le(&data[12])
+  if ch == 0 or ch > osm_ac_max_channels return false end
+  if sr < 8000 or sr > 192000 return false end
+
+  total_frames = osm_ac_u64_le(&data[16])
+  if total_frames == 0 or total_frames > osm_ac_max_frames.to_u64 return false end
+  loop_start = osm_ac_u64_le(&data[24])
+  loop_end = osm_ac_u64_le(&data[32])
+  seek_off = osm_ac_u64_le(&data[40])
+  pkt_count = osm_ac_u32_le(&data[48])
+  payload_crc = osm_ac_u32_le(&data[60])
+
+  if pkt_count == 0 return false end
+  pend = size
+  if seek_off > 0
+    if seek_off < osm_hlav_header_bytes.to_u64 or seek_off > size.to_u64
+      return false
+    end
+    pend = seek_off.to_usize
+  end
+  if pend < osm_hlav_header_bytes or pend > size return false end
+
+  calc_crc = osm_hlav_crc32_ieee(&data[osm_hlav_header_bytes], pend - osm_hlav_header_bytes)
+  if calc_crc != payload_crc return false end
+
+  out_hdr.version = ver
+  out_hdr.codec_mode = mode
+  out_hdr.channels = ch
+  out_hdr.flags = fl
+  out_hdr.sample_rate = sr
+  out_hdr.total_frames = total_frames
+  out_hdr.loop_start = loop_start
+  out_hdr.loop_end = loop_end
+  out_hdr.seek_table_offset = seek_off
+  out_hdr.packet_count = pkt_count
+  out_hdr.payload_crc32 = payload_crc
+  out_pend.* = pend
+  true
+end
+
+# Mode 0: HLAV-LMS channel decoder
+struct OsmAcHlavLmsState
+  h: StaticArray[I32, 4]
+  w: StaticArray[I32, 4]
+end
+
+@[nogc]
+def osm_hlav_lms_predict(st: Ptr[OsmAcHlavLmsState]) -> I32
+  acc: I64 = st.h[0].to_i64 * st.w[0].to_i64
+  acc += st.h[1].to_i64 * st.w[1].to_i64
+  acc += st.h[2].to_i64 * st.w[2].to_i64
+  acc += st.h[3].to_i64 * st.w[3].to_i64
+  (acc >> 13).to_i32
+end
+
+@[nogc]
+def osm_hlav_lms_update(st: Ptr[OsmAcHlavLmsState], sample: I32, residual: I32) -> Void
+  delta = residual >> 4
+  i: Usize = 0
+  while i < 4
+    if st.h[i] < 0
+      st.w[i] -= delta
+    else
+      st.w[i] += delta
+    end
+    if st.w[i] < -32768 st.w[i] = -32768 end
+    if st.w[i] > 32767 st.w[i] = 32767 end
+    i += 1
+  end
+  st.h[0] = st.h[1]
+  st.h[1] = st.h[2]
+  st.h[2] = st.h[3]
+  st.h[3] = sample
+end
+
+@[nogc]
+def osm_hlav_lms_dequant(bmode: U32, sf_idx: U32, code: U32) -> I32
+  sf = osm_hlav_lms_sf_table[sf_idx.to_usize]
+  q: I32 = 0
+  if bmode == 0
+    q = osm_hlav_lms_deq2[(code & 3).to_usize]
+  elsif bmode == 1
+    q = osm_hlav_lms_deq3[(code & 7).to_usize]
+  elsif bmode == 2
+    q = osm_hlav_lms_deq4[(code & 15).to_usize]
+  else
+    return 0
+  end
+  v = (sf.to_i64 * q.to_i64 + 4) >> 3
+  if q < 0
+    v = (sf.to_i64 * q.to_i64 - 4) >> 3
+  end
+  v.to_i32
+end
+
+@[nogc]
+def osm_hlav_lms_decode_channel(
+  data: Ptr[U8],
+  len: Usize,
+  pos_io: Ptr[Usize],
+  out_samples: Ptr[I32],
+  count: U32
+) -> Bool
+  pos = pos_io.*
+  if pos + 16 > len return false end
+  st = OsmAcHlavLmsState.zero()
+  k: Usize = 0
+  while k < 4
+    st.h[k] = osm_ac_i16_le(&data[pos + k * 2]).to_i32
+    st.w[k] = osm_ac_i16_le(&data[pos + 8 + k * 2]).to_i32
+    k += 1
+  end
+  pos += 16
+
+  br = osm_hlav_br_init(&data[pos], len - pos)
+  off: U32 = 0
+  while off < count
+    slen = count - off
+    if slen > osm_hlav_lms_slice_len slen = osm_hlav_lms_slice_len end
+    desc = osm_hlav_br_get_bits(&br, 8)
+    if !br.ok return false end
+    bmode = desc & 3
+    sf_idx = (desc >> 2) & 63
+    if bmode == 3
+      si: U32 = 0
+      while si < slen
+        pred = osm_hlav_lms_predict(&st)
+        rec = osm_ac_clamp_s16(pred)
+        out_samples[(off + si).to_usize] = rec
+        osm_hlav_lms_update(&st, rec, 0)
+        si += 1
+      end
+    else
+      nbits = bmode + 2
+      si: U32 = 0
+      while si < slen
+        code = osm_hlav_br_get_bits(&br, nbits)
+        if !br.ok return false end
+        pred = osm_hlav_lms_predict(&st)
+        dq = osm_hlav_lms_dequant(bmode, sf_idx, code)
+        rec = osm_ac_clamp_s16(pred + dq)
+        out_samples[(off + si).to_usize] = rec
+        osm_hlav_lms_update(&st, rec, dq)
+        si += 1
+      end
+    end
+    off += slen
+  end
+
+  bytes_used = br.pos - (br.nbits / 8).to_usize
+  pos_io.* = pos + bytes_used
+  true
+end
+
+# Mode 2: HLAV-LOSSLESS channel decoder (fixed LPC orders 0..4 + Golomb-Rice)
+@[nogc]
+def osm_hlav_lpc_predict(order: U32, samples: Ptr[I32], idx: Usize) -> I32
+  if order == 0
+    return 0
+  elsif order == 1
+    return samples[idx - 1]
+  elsif order == 2
+    return 2 * samples[idx - 1] - samples[idx - 2]
+  elsif order == 3
+    return 3 * samples[idx - 1] - 3 * samples[idx - 2] + samples[idx - 3]
+  end
+  4 * samples[idx - 1] - 6 * samples[idx - 2] + 4 * samples[idx - 3] - samples[idx - 4]
+end
+
+@[nogc]
+def osm_hlav_lossless_decode_channel(
+  data: Ptr[U8],
+  len: Usize,
+  pos_io: Ptr[Usize],
+  out_samples: Ptr[I32],
+  count: U32
+) -> Bool
+  pos = pos_io.*
+  if pos >= len return false end
+  hdr_byte = data[pos].to_u32
+  pos += 1
+  order = hdr_byte & 7
+  rk = (hdr_byte >> 3) & 15
+  if order > 4 or order > count or rk > 14 return false end
+  if pos + order.to_usize * 4 > len return false end
+
+  w: Usize = 0
+  while w < order.to_usize
+    out_samples[w] = osm_ac_i32_le(&data[pos + w * 4])
+    w += 1
+  end
+  pos += order.to_usize * 4
+
+  br = osm_hlav_br_init(&data[pos], len - pos)
+  i = order.to_usize
+  while i < count.to_usize
+    r = osm_hlav_br_get_rice_i32(&br, rk)
+    if !br.ok return false end
+    out_samples[i] = osm_hlav_lpc_predict(order, out_samples, i) + r
+    i += 1
+  end
+  bytes_used = br.pos - (br.nbits / 8).to_usize
+  pos_io.* = pos + bytes_used
+  true
+end
+
+# Mode 1: HLAV-MDCT tables + scratch (heap-allocated to keep stack frames small)
+struct OsmAcHlavMdctTables
+  win: StaticArray[F64, 512]
+  pre_re: StaticArray[F64, 128]
+  pre_im: StaticArray[F64, 128]
+  post_re: StaticArray[F64, 128]
+  post_im: StaticArray[F64, 128]
+  scale_table: StaticArray[F64, 64]
+  fft_re: StaticArray[F64, 128]
+  fft_im: StaticArray[F64, 128]
+  dct_buf: StaticArray[F64, 256]
+end
+
+@[nogc]
+def osm_hlav_mdct_tables_alloc() -> Ptr[OsmAcHlavMdctTables]?
+  raw = osm_ac_calloc(1, sizeof[OsmAcHlavMdctTables]())
+  if raw == nil return nil end
+  t = bitcast[Ptr[OsmAcHlavMdctTables]](raw)
+  n: Usize = 0
+  while n < 512
+    t.win[n] = osm_hlav_sin(osm_hlav_pi * (n.to_f64 + 0.5) / 512.0)
+    n += 1
+  end
+  m: Usize = 0
+  while m < 128
+    ang1 = -osm_hlav_pi * m.to_f64 / 256.0
+    t.pre_re[m] = osm_hlav_cos(ang1)
+    t.pre_im[m] = osm_hlav_sin(ang1)
+    ang2 = -osm_hlav_pi * (m.to_f64 + 0.25) / 256.0
+    t.post_re[m] = osm_hlav_cos(ang2)
+    t.post_im[m] = osm_hlav_sin(ang2)
+    m += 1
+  end
+  t.scale_table[0] = 0.0
+  s: Usize = 1
+  while s < 64
+    t.scale_table[s] = osm_hlav_pow2((s.to_f64 - 1.0) / 3.5)
+    s += 1
+  end
+  t
+end
+
+@[nogc]
+def osm_hlav_fft128(re: Ptr[F64], im: Ptr[F64]) -> Void
+  j: Usize = 0
+  i: Usize = 1
+  while i < 128
+    bit: Usize = 64
+    while (j & bit) != 0
+      j = j ^ bit
+      bit = bit >> 1
+    end
+    j = j ^ bit
+    if i < j
+      tr = re[i]
+      ti = im[i]
+      re[i] = re[j]
+      im[i] = im[j]
+      re[j] = tr
+      im[j] = ti
+    end
+    i += 1
+  end
+
+  length: Usize = 2
+  while length <= 128
+    half = length >> 1
+    ang = -2.0 * osm_hlav_pi / length.to_f64
+    wlen_re = osm_hlav_cos(ang)
+    wlen_im = osm_hlav_sin(ang)
+    base: Usize = 0
+    while base < 128
+      wr: F64 = 1.0
+      wi: F64 = 0.0
+      k: Usize = 0
+      while k < half
+        u_re = re[base + k]
+        u_im = im[base + k]
+        vr_src = re[base + k + half]
+        vi_src = im[base + k + half]
+        v_re = vr_src * wr - vi_src * wi
+        v_im = vr_src * wi + vi_src * wr
+        re[base + k] = u_re + v_re
+        im[base + k] = u_im + v_im
+        re[base + k + half] = u_re - v_re
+        im[base + k + half] = u_im - v_im
+        nwr = wr * wlen_re - wi * wlen_im
+        wi = wr * wlen_im + wi * wlen_re
+        wr = nwr
+        k += 1
+      end
+      base += length
+    end
+    length = length << 1
+  end
+end
+
+@[nogc]
+def osm_hlav_mdct_inverse_512(tab: Ptr[OsmAcHlavMdctTables], spec256: Ptr[F64], out512: Ptr[F64]) -> Void
+  n: Usize = 0
+  while n < 128
+    a = spec256[2 * n]
+    b = spec256[255 - 2 * n]
+    tr = tab.pre_re[n]
+    ti = tab.pre_im[n]
+    tab.fft_re[n] = a * tr - b * ti
+    tab.fft_im[n] = a * ti + b * tr
+    n += 1
+  end
+  osm_hlav_fft128(&tab.fft_re[0], &tab.fft_im[0])
+  k: Usize = 0
+  while k < 128
+    tr = tab.post_re[k]
+    ti = tab.post_im[k]
+    vr = tab.fft_re[k] * tr - tab.fft_im[k] * ti
+    vi = tab.fft_re[k] * ti + tab.fft_im[k] * tr
+    tab.dct_buf[2 * k] = vr
+    tab.dct_buf[255 - 2 * k] = -vi
+    k += 1
+  end
+  n = 0
+  while n < 128
+    out512[n] = tab.dct_buf[128 + n] * tab.win[n]
+    out512[128 + n] = -tab.dct_buf[255 - n] * tab.win[128 + n]
+    out512[256 + n] = -tab.dct_buf[127 - n] * tab.win[256 + n]
+    out512[384 + n] = -tab.dct_buf[n] * tab.win[384 + n]
+    n += 1
+  end
+end
+
+@[nogc]
+def osm_hlav_mdct_decode_channel_spec(
+  tab: Ptr[OsmAcHlavMdctTables],
+  br: Ptr[OsmAcHlavBR],
+  out_spec: Ptr[F64]
+) -> Bool
+  band_sidx = StaticArray[U32, 24].zero()
+  b: Usize = 0
+  while b < osm_hlav_mdct_bands
+    band_sidx[b] = osm_hlav_br_get_bits(br, 6)
+    if !br.ok return false end
+    b += 1
+  end
+  b = 0
+  while b < osm_hlav_mdct_bands
+    b0 = osm_hlav_mdct_band_edges[b].to_usize
+    b1 = osm_hlav_mdct_band_edges[b + 1].to_usize
+    si = band_sidx[b]
+    if si == 0
+      i = b0
+      while i < b1
+        out_spec[i] = 0.0
+        i += 1
+      end
+    else
+      rk = osm_hlav_br_get_bits(br, 4)
+      if !br.ok or rk > 14 return false end
+      step = tab.scale_table[si.to_usize]
+      i = b0
+      while i < b1
+        qi = osm_hlav_br_get_rice_i32(br, rk)
+        if !br.ok return false end
+        out_spec[i] = qi.to_f64 * step
+        i += 1
+      end
+    end
+    b += 1
+  end
+  true
+end
+
+# Full-clip HLAV Decoder (Modes 0, 1, 2)
+@[nogc]
+def osm_ac_decode_hlav(
+  data: Ptr[U8],
+  size: Usize,
+  out_samples: Ptr[Ptr[I16]?],
+  out_sample_rate: Ptr[U32],
+  out_channels: Ptr[U16],
+  out_frame_count: Ptr[U32]
+) -> I32
+  hdr = OsmAcHlavHeader.zero()
+  pend: Usize = 0
+  if !osm_hlav_parse_and_verify(data, size, &hdr, &pend)
+    return 0
+  end
+
+  ch = hdr.channels.to_usize
+  tot_samples = hdr.total_frames.to_usize * ch
+  out_raw = osm_ac_calloc(tot_samples, 2)
+  if out_raw == nil return 0 end
+  out_i16 = bitcast[Ptr[I16]](out_raw)
+
+  pos = osm_hlav_header_bytes
+  written_frames: U64 = 0
+
+  if hdr.codec_mode == osm_hlav_codec_lms or hdr.codec_mode == osm_hlav_codec_lossless
+    ch_buf_raw = osm_ac_malloc(osm_hlav_lms_max_frames.to_usize * 4 * ch)
+    if ch_buf_raw == nil
+      osm_ac_free(out_raw)
+      return 0
+    end
+    ch_buf = bitcast[Ptr[I32]](ch_buf_raw)
+
+    p: U32 = 0
+    while p < hdr.packet_count
+      if pos + osm_hlav_pkt_hdr_bytes > pend
+        osm_ac_free(ch_buf_raw)
+        osm_ac_free(out_raw)
+        return 0
+      end
+      nfr = osm_ac_u32_le(&data[pos])
+      plen = osm_ac_u32_le(&data[pos + 4]).to_usize
+      pflags = osm_ac_u16_le(&data[pos + 8])
+      pres = osm_ac_u16_le(&data[pos + 10])
+      pos += osm_hlav_pkt_hdr_bytes
+      if pres != 0 or pos + plen > pend or nfr > osm_hlav_lms_max_frames
+        osm_ac_free(ch_buf_raw)
+        osm_ac_free(out_raw)
+        return 0
+      end
+
+      sub_pos: Usize = 0
+      pkt_ptr = &data[pos]
+      c: Usize = 0
+      while c < ch
+        ok = false
+        if hdr.codec_mode == osm_hlav_codec_lms
+          ok = osm_hlav_lms_decode_channel(pkt_ptr, plen, &sub_pos, &ch_buf[c * nfr.to_usize], nfr)
+        else
+          ok = osm_hlav_lossless_decode_channel(pkt_ptr, plen, &sub_pos, &ch_buf[c * nfr.to_usize], nfr)
+        end
+        if !ok
+          osm_ac_free(ch_buf_raw)
+          osm_ac_free(out_raw)
+          return 0
+        end
+        c += 1
+      end
+
+      is_ms = ch == 2 and (pflags & 1) != 0
+      f: U32 = 0
+      while f < nfr and written_frames < hdr.total_frames
+        dst_base = written_frames.to_usize * ch
+        if is_ms
+          mid = ch_buf[f.to_usize]
+          side = ch_buf[nfr.to_usize + f.to_usize]
+          if hdr.codec_mode == osm_hlav_codec_lossless
+            l = mid + ((side + 1) >> 1)
+            r = l - side
+            out_i16[dst_base] = osm_ac_clamp_s16(l).to_i16
+            out_i16[dst_base + 1] = osm_ac_clamp_s16(r).to_i16
+          else
+            out_i16[dst_base] = osm_ac_clamp_s16(mid + side).to_i16
+            out_i16[dst_base + 1] = osm_ac_clamp_s16(mid - side).to_i16
+          end
+        else
+          c = 0
+          while c < ch
+            out_i16[dst_base + c] = osm_ac_clamp_s16(ch_buf[c * nfr.to_usize + f.to_usize]).to_i16
+            c += 1
+          end
+        end
+        written_frames += 1
+        f += 1
+      end
+
+      pos += plen
+      p += 1
+    end
+    osm_ac_free(ch_buf_raw)
+  else
+    # Mode 1: HLAV-MDCT
+    tab_opt = osm_hlav_mdct_tables_alloc()
+    ov_raw = osm_ac_calloc(ch * 256, 8)
+    spec_raw = osm_ac_calloc(ch * 256, 8)
+    y512_raw = osm_ac_calloc(512, 8)
+    if tab_opt == nil or ov_raw == nil or spec_raw == nil or y512_raw == nil
+      osm_ac_free(bitcast[Ptr[U8]?](tab_opt))
+      osm_ac_free(ov_raw)
+      osm_ac_free(spec_raw)
+      osm_ac_free(y512_raw)
+      osm_ac_free(out_raw)
+      return 0
+    end
+    tab: Ptr[OsmAcHlavMdctTables] = tab_opt
+    ov_f = bitcast[Ptr[F64]](ov_raw)
+    spec_f = bitcast[Ptr[F64]](spec_raw)
+    y512 = bitcast[Ptr[F64]](y512_raw)
+
+    p: U32 = 0
+    while p < hdr.packet_count
+      if pos + osm_hlav_pkt_hdr_bytes > pend
+        osm_ac_free(bitcast[Ptr[U8]?](tab_opt))
+        osm_ac_free(ov_raw)
+        osm_ac_free(spec_raw)
+        osm_ac_free(y512_raw)
+        osm_ac_free(out_raw)
+        return 0
+      end
+      nfr = osm_ac_u32_le(&data[pos])
+      plen = osm_ac_u32_le(&data[pos + 4]).to_usize
+      pflags = osm_ac_u16_le(&data[pos + 8])
+      pres = osm_ac_u16_le(&data[pos + 10])
+      pos += osm_hlav_pkt_hdr_bytes
+      if pres != 0 or pos + plen > pend or nfr > osm_hlav_mdct_hop
+        osm_ac_free(bitcast[Ptr[U8]?](tab_opt))
+        osm_ac_free(ov_raw)
+        osm_ac_free(spec_raw)
+        osm_ac_free(y512_raw)
+        osm_ac_free(out_raw)
+        return 0
+      end
+
+      if (pflags & 4) != 0
+        _ = osm_ac_memset(ov_raw, 0, ch * 256 * 8)
+      end
+
+      br = osm_hlav_br_init(&data[pos], plen)
+      c: Usize = 0
+      while c < ch
+        if !osm_hlav_mdct_decode_channel_spec(tab, &br, &spec_f[c * 256])
+          osm_ac_free(bitcast[Ptr[U8]?](tab_opt))
+          osm_ac_free(ov_raw)
+          osm_ac_free(spec_raw)
+          osm_ac_free(y512_raw)
+          osm_ac_free(out_raw)
+          return 0
+        end
+        c += 1
+      end
+
+      is_ms = ch == 2 and (pflags & 1) != 0
+      if is_ms
+        k: Usize = 0
+        while k < 256
+          sm = spec_f[k]
+          ss = spec_f[256 + k]
+          spec_f[k] = (sm + ss) * osm_hlav_inv_sqrt2
+          spec_f[256 + k] = (sm - ss) * osm_hlav_inv_sqrt2
+          k += 1
+        end
+      end
+
+      c = 0
+      while c < ch
+        osm_hlav_mdct_inverse_512(tab, &spec_f[c * 256], y512)
+        f: U32 = 0
+        while f < nfr
+          if written_frames + f.to_u64 < hdr.total_frames
+            val = ov_f[c * 256 + f.to_usize] + y512[f.to_usize]
+            out_i16[(written_frames + f.to_u64).to_usize * ch + c] = osm_hlav_clamp_f64_i16(val)
+          end
+          f += 1
+        end
+        n: Usize = 0
+        while n < 256
+          ov_f[c * 256 + n] = y512[256 + n]
+          n += 1
+        end
+        c += 1
+      end
+      written_frames += nfr.to_u64
+      pos += plen
+      p += 1
+    end
+
+    osm_ac_free(bitcast[Ptr[U8]?](tab_opt))
+    osm_ac_free(ov_raw)
+    osm_ac_free(spec_raw)
+    osm_ac_free(y512_raw)
+  end
+
+  if written_frames == 0
+    osm_ac_free(out_raw)
+    return 0
+  end
+
+  out_samples.* = out_i16
+  out_sample_rate.* = hdr.sample_rate
+  out_channels.* = hdr.channels
+  out_frame_count.* = hdr.total_frames.to_u32
+  1
+end
+
+# ---------------------------------------------------------------------------
+# HLAV Packet-by-Packet Streaming Decoder + HSKT O(log N) Seeking
+# ---------------------------------------------------------------------------
+
+struct OsmAcHlavSeekEntry
+  sample_offset: U64
+  byte_offset: U64
+end
+
+struct OsmAcHlavStream
+  data: Ptr[U8]?
+  size: Usize
+  pend: Usize
+  header: OsmAcHlavHeader
+  seek_entries: Ptr[OsmAcHlavSeekEntry]?
+  seek_count: U32
+  cur_packet: U32
+  cur_frame: U64
+  pkt_pcm: Ptr[I16]?
+  pkt_frames: U32
+  pkt_cursor: U32
+  pkt_cap_frames: U32
+  ch_i32_scratch: Ptr[I32]?
+  mdct_tab: Ptr[OsmAcHlavMdctTables]?
+  mdct_ov: Ptr[F64]?
+  mdct_spec: Ptr[F64]?
+  mdct_y512: Ptr[F64]?
+  looping: I32
+end
+
+@[nogc]
+def osm_hlav_stream_free_fields(st: Ptr[OsmAcHlavStream]) -> Void
+  osm_ac_free(st.data)
+  osm_ac_free(bitcast[Ptr[U8]?](st.seek_entries))
+  osm_ac_free(bitcast[Ptr[U8]?](st.pkt_pcm))
+  osm_ac_free(bitcast[Ptr[U8]?](st.ch_i32_scratch))
+  osm_ac_free(bitcast[Ptr[U8]?](st.mdct_tab))
+  osm_ac_free(bitcast[Ptr[U8]?](st.mdct_ov))
+  osm_ac_free(bitcast[Ptr[U8]?](st.mdct_spec))
+  osm_ac_free(bitcast[Ptr[U8]?](st.mdct_y512))
+  st.data = nil
+  st.seek_entries = nil
+  st.pkt_pcm = nil
+  st.ch_i32_scratch = nil
+  st.mdct_tab = nil
+  st.mdct_ov = nil
+  st.mdct_spec = nil
+  st.mdct_y512 = nil
+end
+
+@[nogc]
+def osm_hlav_stream_decode_packet(st: Ptr[OsmAcHlavStream], pkt_idx: U32) -> Bool
+  if pkt_idx >= st.seek_count return false end
+  d_opt = st.data
+  s_opt = st.seek_entries
+  pcm_opt = st.pkt_pcm
+  if d_opt == nil or s_opt == nil or pcm_opt == nil return false end
+  data: Ptr[U8] = d_opt
+  s_ent: Ptr[OsmAcHlavSeekEntry] = s_opt
+  out_i16: Ptr[I16] = pcm_opt
+
+  pos = s_ent[pkt_idx.to_usize].byte_offset.to_usize
+  if pos < osm_hlav_header_bytes or pos + osm_hlav_pkt_hdr_bytes > st.pend return false end
+  nfr = osm_ac_u32_le(&data[pos])
+  plen = osm_ac_u32_le(&data[pos + 4]).to_usize
+  pflags = osm_ac_u16_le(&data[pos + 8])
+  pres = osm_ac_u16_le(&data[pos + 10])
+  pos += osm_hlav_pkt_hdr_bytes
+  if pres != 0 or pos + plen > st.pend or nfr > st.pkt_cap_frames return false end
+
+  ch = st.header.channels.to_usize
+  is_ms = ch == 2 and (pflags & 1) != 0
+  mode = st.header.codec_mode
+
+  if mode == osm_hlav_codec_lms or mode == osm_hlav_codec_lossless
+    sc_opt = st.ch_i32_scratch
+    if sc_opt == nil return false end
+    ch_buf: Ptr[I32] = sc_opt
+    sub_pos: Usize = 0
+    pkt_ptr = &data[pos]
+    c: Usize = 0
+    while c < ch
+      ok = false
+      if mode == osm_hlav_codec_lms
+        ok = osm_hlav_lms_decode_channel(pkt_ptr, plen, &sub_pos, &ch_buf[c * nfr.to_usize], nfr)
+      else
+        ok = osm_hlav_lossless_decode_channel(pkt_ptr, plen, &sub_pos, &ch_buf[c * nfr.to_usize], nfr)
+      end
+      if !ok return false end
+      c += 1
+    end
+    f: U32 = 0
+    while f < nfr
+      base = f.to_usize * ch
+      if is_ms
+        mid = ch_buf[f.to_usize]
+        side = ch_buf[nfr.to_usize + f.to_usize]
+        if mode == osm_hlav_codec_lossless
+          l = mid + ((side + 1) >> 1)
+          r = l - side
+          out_i16[base] = osm_ac_clamp_s16(l).to_i16
+          out_i16[base + 1] = osm_ac_clamp_s16(r).to_i16
+        else
+          out_i16[base] = osm_ac_clamp_s16(mid + side).to_i16
+          out_i16[base + 1] = osm_ac_clamp_s16(mid - side).to_i16
+        end
+      else
+        c = 0
+        while c < ch
+          out_i16[base + c] = osm_ac_clamp_s16(ch_buf[c * nfr.to_usize + f.to_usize]).to_i16
+          c += 1
+        end
+      end
+      f += 1
+    end
+    st.pkt_frames = nfr
+    st.pkt_cursor = 0
+    return true
+  end
+
+  # Mode 1: HLAV-MDCT
+  if nfr > osm_hlav_mdct_hop return false end
+  tab_opt = st.mdct_tab
+  ov_opt = st.mdct_ov
+  spec_opt = st.mdct_spec
+  y512_opt = st.mdct_y512
+  if tab_opt == nil or ov_opt == nil or spec_opt == nil or y512_opt == nil return false end
+  tab: Ptr[OsmAcHlavMdctTables] = tab_opt
+  ov_f: Ptr[F64] = ov_opt
+  spec_f: Ptr[F64] = spec_opt
+  y512: Ptr[F64] = y512_opt
+
+  if (pflags & 4) != 0
+    _ = osm_ac_memset(bitcast[Ptr[U8]](ov_f), 0, ch * 256 * 8)
+  end
+  br = osm_hlav_br_init(&data[pos], plen)
+  c: Usize = 0
+  while c < ch
+    if !osm_hlav_mdct_decode_channel_spec(tab, &br, &spec_f[c * 256])
+      return false
+    end
+    c += 1
+  end
+  if is_ms
+    k: Usize = 0
+    while k < 256
+      sm = spec_f[k]
+      ss = spec_f[256 + k]
+      spec_f[k] = (sm + ss) * osm_hlav_inv_sqrt2
+      spec_f[256 + k] = (sm - ss) * osm_hlav_inv_sqrt2
+      k += 1
+    end
+  end
+  c = 0
+  while c < ch
+    osm_hlav_mdct_inverse_512(tab, &spec_f[c * 256], y512)
+    f: U32 = 0
+    while f < nfr
+      val = ov_f[c * 256 + f.to_usize] + y512[f.to_usize]
+      out_i16[f.to_usize * ch + c] = osm_hlav_clamp_f64_i16(val)
+      f += 1
+    end
+    n: Usize = 0
+    while n < 256
+      ov_f[c * 256 + n] = y512[256 + n]
+      n += 1
+    end
+    c += 1
+  end
+  st.pkt_frames = nfr
+  st.pkt_cursor = 0
+  true
+end
+
+@[nogc]
+@[export("osmium_hlav_stream_open_memory")]
+def osmium_hlav_stream_open_memory(data: Ptr[U8]?, size: Usize) -> Ptr[OsmAcHlavStream]?
+  if data == nil or size < osm_hlav_header_bytes return nil end
+  d: Ptr[U8] = data
+  hdr = OsmAcHlavHeader.zero()
+  pend: Usize = 0
+  if !osm_hlav_parse_and_verify(d, size, &hdr, &pend)
+    return nil
+  end
+
+  st_raw = osm_ac_calloc(1, sizeof[OsmAcHlavStream]())
+  if st_raw == nil return nil end
+  st = bitcast[Ptr[OsmAcHlavStream]](st_raw)
+
+  copy_raw = osm_ac_malloc(size)
+  if copy_raw == nil
+    osm_ac_free(st_raw)
+    return nil
+  end
+  copy_p: Ptr[U8] = copy_raw
+  _ = osm_ac_memcpy(copy_p, d, size)
+
+  st.data = copy_raw
+  st.size = size
+  st.pend = pend
+  st.header = hdr
+  st.seek_count = hdr.packet_count
+
+  seek_raw = osm_ac_calloc(hdr.packet_count.to_usize, sizeof[OsmAcHlavSeekEntry]())
+  if seek_raw == nil
+    osm_hlav_stream_free_fields(st)
+    osm_ac_free(st_raw)
+    return nil
+  end
+  s_ent = bitcast[Ptr[OsmAcHlavSeekEntry]](seek_raw)
+  st.seek_entries = s_ent
+
+  loaded_seek = false
+  if hdr.seek_table_offset > 0
+    so = hdr.seek_table_offset.to_usize
+    if so + 4 <= size and (size - so - 4) / 16 >= hdr.packet_count.to_usize and osm_ac_u32_le(&copy_p[so]) == osm_hlav_seek_magic_u32
+      valid_tbl = true
+      i: U32 = 0
+      while i < hdr.packet_count
+        eo = so + 4 + i.to_usize * 16
+        soff = osm_ac_u64_le(&copy_p[eo])
+        boff = osm_ac_u64_le(&copy_p[eo + 8])
+        if boff < osm_hlav_header_bytes.to_u64 or boff + osm_hlav_pkt_hdr_bytes.to_u64 > pend.to_u64
+          valid_tbl = false
+          break
+        end
+        s_ent[i.to_usize] = OsmAcHlavSeekEntry { sample_offset: soff, byte_offset: boff }
+        i += 1
+      end
+      if valid_tbl loaded_seek = true end
+    end
+  end
+
+  if !loaded_seek
+    pos = osm_hlav_header_bytes
+    f_acc: U64 = 0
+    i: U32 = 0
+    while i < hdr.packet_count
+      if pos + osm_hlav_pkt_hdr_bytes > pend
+        osm_hlav_stream_free_fields(st)
+        osm_ac_free(st_raw)
+        return nil
+      end
+      s_ent[i.to_usize] = OsmAcHlavSeekEntry { sample_offset: f_acc, byte_offset: pos.to_u64 }
+      nfr = osm_ac_u32_le(&copy_p[pos])
+      plen = osm_ac_u32_le(&copy_p[pos + 4]).to_usize
+      pos += osm_hlav_pkt_hdr_bytes
+      if pos + plen > pend
+        osm_hlav_stream_free_fields(st)
+        osm_ac_free(st_raw)
+        return nil
+      end
+      pos += plen
+      f_acc += nfr.to_u64
+      i += 1
+    end
+  end
+
+  ch = hdr.channels.to_usize
+  cap_fr: U32 = osm_hlav_lms_max_frames
+  if hdr.codec_mode == osm_hlav_codec_mdct
+    cap_fr = osm_hlav_mdct_hop
+  end
+  st.pkt_cap_frames = cap_fr
+  st.pkt_pcm = bitcast[Ptr[I16]?](osm_ac_calloc(cap_fr.to_usize * ch, 2))
+  if st.pkt_pcm == nil
+    osm_hlav_stream_free_fields(st)
+    osm_ac_free(st_raw)
+    return nil
+  end
+
+  if hdr.codec_mode == osm_hlav_codec_mdct
+    st.mdct_tab = osm_hlav_mdct_tables_alloc()
+    st.mdct_ov = bitcast[Ptr[F64]?](osm_ac_calloc(ch * 256, 8))
+    st.mdct_spec = bitcast[Ptr[F64]?](osm_ac_calloc(ch * 256, 8))
+    st.mdct_y512 = bitcast[Ptr[F64]?](osm_ac_calloc(512, 8))
+    if st.mdct_tab == nil or st.mdct_ov == nil or st.mdct_spec == nil or st.mdct_y512 == nil
+      osm_hlav_stream_free_fields(st)
+      osm_ac_free(st_raw)
+      return nil
+    end
+  else
+    st.ch_i32_scratch = bitcast[Ptr[I32]?](osm_ac_malloc(cap_fr.to_usize * 4 * ch))
+    if st.ch_i32_scratch == nil
+      osm_hlav_stream_free_fields(st)
+      osm_ac_free(st_raw)
+      return nil
+    end
+  end
+
+  if (hdr.flags & osm_hlav_flag_loop) != 0
+    st.looping = 1
+  end
+  st
+end
+
+@[nogc]
+@[export("osmium_hlav_stream_open_file")]
+def osmium_hlav_stream_open_file(path_utf8: Ptr[U8]?) -> Ptr[OsmAcHlavStream]?
+  if path_utf8 == nil return nil end
+  file_size: Usize = 0
+  raw_opt = osm_ac_read_file_bytes(path_utf8, &file_size)
+  if raw_opt == nil return nil end
+  st = osmium_hlav_stream_open_memory(raw_opt, file_size)
+  osm_ac_free(raw_opt)
+  st
+end
+
+@[nogc]
+@[export("osmium_hlav_stream_close")]
+def osmium_hlav_stream_close(st: Ptr[OsmAcHlavStream]?) -> Void
+  if st == nil return end
+  s: Ptr[OsmAcHlavStream] = st
+  osm_hlav_stream_free_fields(s)
+  osm_ac_free(bitcast[Ptr[U8]?](st))
+end
+
+@[nogc]
+@[export("osmium_hlav_stream_set_looping")]
+def osmium_hlav_stream_set_looping(st: Ptr[OsmAcHlavStream]?, enabled: I32) -> Void
+  if st == nil return end
+  s: Ptr[OsmAcHlavStream] = st
+  if enabled != 0
+    s.looping = 1
+  else
+    s.looping = 0
+  end
+end
+
+@[nogc]
+@[export("osmium_hlav_stream_info")]
+def osmium_hlav_stream_info(
+  st: Ptr[OsmAcHlavStream]?,
+  out_sample_rate: Ptr[U32]?,
+  out_channels: Ptr[U16]?,
+  out_total_frames: Ptr[U64]?,
+  out_codec_mode: Ptr[U16]?
+) -> I32
+  if st == nil return 0 end
+  s: Ptr[OsmAcHlavStream] = st
+  if out_sample_rate != nil out_sample_rate.* = s.header.sample_rate end
+  if out_channels != nil out_channels.* = s.header.channels end
+  if out_total_frames != nil out_total_frames.* = s.header.total_frames end
+  if out_codec_mode != nil out_codec_mode.* = s.header.codec_mode end
+  1
+end
+
+@[nogc]
+@[export("osmium_hlav_stream_seek")]
+def osmium_hlav_stream_seek(st: Ptr[OsmAcHlavStream]?, target_frame: U64) -> I32
+  if st == nil return 0 end
+  s: Ptr[OsmAcHlavStream] = st
+  tf = target_frame
+  if tf > s.header.total_frames tf = s.header.total_frames end
+  s.pkt_frames = 0
+  s.pkt_cursor = 0
+  s.cur_frame = tf
+  if s.seek_count == 0 or tf >= s.header.total_frames
+    s.cur_packet = s.seek_count
+    return 1
+  end
+  s_opt = s.seek_entries
+  if s_opt == nil return 0 end
+  s_ent: Ptr[OsmAcHlavSeekEntry] = s_opt
+
+  lo: U32 = 0
+  hi: U32 = s.seek_count - 1
+  while lo < hi
+    mid = lo + ((hi - lo + 1) >> 1)
+    if s_ent[mid.to_usize].sample_offset <= tf
+      lo = mid
+    else
+      hi = mid - 1
+    end
+  end
+
+  if s.header.codec_mode == osm_hlav_codec_mdct
+    ov_opt = s.mdct_ov
+    if ov_opt == nil return 0 end
+    _ = osm_ac_memset(bitcast[Ptr[U8]](ov_opt), 0, s.header.channels.to_usize * 256 * 8)
+    if lo > 0
+      if !osm_hlav_stream_decode_packet(s, lo - 1) return 0 end
+    end
+  end
+
+  if !osm_hlav_stream_decode_packet(s, lo)
+    return 0
+  end
+  s.cur_packet = lo + 1
+  pkt_start = s_ent[lo.to_usize].sample_offset
+  skip: U32 = 0
+  if tf > pkt_start
+    diff = tf - pkt_start
+    if diff > s.pkt_frames.to_u64
+      skip = s.pkt_frames
+    else
+      skip = diff.to_u32
+    end
+  end
+  s.pkt_cursor = skip
+  1
+end
+
+@[nogc]
+@[export("osmium_hlav_stream_read_i16")]
+def osmium_hlav_stream_read_i16(st: Ptr[OsmAcHlavStream]?, out_pcm: Ptr[I16]?, max_frames: U32) -> U32
+  if st == nil or out_pcm == nil or max_frames == 0 return 0 end
+  s: Ptr[OsmAcHlavStream] = st
+  dst: Ptr[I16] = out_pcm
+  pcm_opt = s.pkt_pcm
+  if pcm_opt == nil return 0 end
+  pkt_i16: Ptr[I16] = pcm_opt
+  ch = s.header.channels.to_usize
+
+  loop_end = s.header.loop_end
+  if loop_end == 0 or loop_end > s.header.total_frames
+    loop_end = s.header.total_frames
+  end
+  loop_start = s.header.loop_start
+  if loop_start >= loop_end loop_start = 0 end
+
+  written: U32 = 0
+  while written < max_frames
+    if s.looping != 0 and s.cur_frame >= loop_end
+      if osmium_hlav_stream_seek(st, loop_start) == 0 break end
+    elsif s.cur_frame >= s.header.total_frames
+      break
+    end
+
+    if s.pkt_cursor >= s.pkt_frames
+      got = false
+      while s.cur_packet < s.seek_count
+        if !osm_hlav_stream_decode_packet(s, s.cur_packet)
+          return written
+        end
+        s.cur_packet += 1
+        if s.pkt_frames > 0
+          got = true
+          break
+        end
+      end
+      if !got
+        if s.looping != 0 and loop_end > loop_start
+          if osmium_hlav_stream_seek(st, loop_start) == 0 break end
+          next
+        end
+        break
+      end
+    end
+
+    avail = s.pkt_frames - s.pkt_cursor
+    need = max_frames - written
+    take = avail
+    if need < take take = need end
+    limit_frame = s.header.total_frames
+    if s.looping != 0 limit_frame = loop_end end
+    rem_stream = (limit_frame - s.cur_frame).to_u32
+    if rem_stream < take take = rem_stream end
+    if take == 0 break end
+
+    _ = osm_ac_memcpy(
+      bitcast[Ptr[U8]](&dst[written.to_usize * ch]),
+      bitcast[Ptr[U8]](&pkt_i16[s.pkt_cursor.to_usize * ch]),
+      take.to_usize * ch * 2
+    )
+    s.pkt_cursor += take
+    s.cur_frame += take.to_u64
+    written += take
+  end
+  written
+end
+
+# ---------------------------------------------------------------------------
+# Unified Exported Decode & Free API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_audio_free_pcm")]
+def osmium_audio_free_pcm(pcm: Ptr[I16]?) -> Void
+  if pcm != nil
+    osm_ac_free(bitcast[Ptr[U8]?](pcm))
+  end
+end
+
+@[nogc]
+@[export("osmium_audio_decode_memory")]
+def osmium_audio_decode_memory(
+  data: Ptr[U8]?,
+  size: Usize,
+  out_samples: Ptr[Ptr[I16]?]?,
+  out_sample_rate: Ptr[U32]?,
+  out_channels: Ptr[U16]?,
+  out_frame_count: Ptr[U32]?
+) -> I32
+  if out_samples != nil out_samples.* = nil end
+  if out_sample_rate != nil out_sample_rate.* = 0 end
+  if out_channels != nil out_channels.* = 0 end
+  if out_frame_count != nil out_frame_count.* = 0 end
+
+  if data == nil or size == 0 or out_samples == nil or out_sample_rate == nil or out_channels == nil or out_frame_count == nil
+    return 0
+  end
+  d: Ptr[U8] = data
+  os: Ptr[Ptr[I16]?] = out_samples
+  osr: Ptr[U32] = out_sample_rate
+  och: Ptr[U16] = out_channels
+  ofc: Ptr[U32] = out_frame_count
+
+  fmt = osmium_audio_detect_format(data, size)
+  if fmt == osmium_audio_fmt_wav
+    return osm_ac_decode_wav(d, size, os, osr, och, ofc)
+  elsif fmt == osmium_audio_fmt_flac
+    return osm_ac_decode_flac(d, size, os, osr, och, ofc)
+  elsif fmt == osmium_audio_fmt_qoa
+    return osm_ac_decode_qoa(d, size, os, osr, och, ofc)
+  elsif fmt == osmium_audio_fmt_aiff
+    return osm_ac_decode_aiff(d, size, os, osr, och, ofc)
+  elsif fmt == osmium_audio_fmt_ogg
+    return osm_ac_decode_ogg(d, size, os, osr, och, ofc)
+  elsif fmt == osmium_audio_fmt_mp3
+    return osm_ac_decode_mp3(d, size, os, osr, och, ofc)
+  elsif fmt == osmium_audio_fmt_hlav
+    return osm_ac_decode_hlav(d, size, os, osr, och, ofc)
+  end
+  0
+end
+
+@[nogc]
+@[export("osmium_audio_decode_file")]
+def osmium_audio_decode_file(
+  path_utf8: Ptr[U8]?,
+  out_samples: Ptr[Ptr[I16]?]?,
+  out_sample_rate: Ptr[U32]?,
+  out_channels: Ptr[U16]?,
+  out_frame_count: Ptr[U32]?
+) -> I32
+  if out_samples != nil out_samples.* = nil end
+  if out_sample_rate != nil out_sample_rate.* = 0 end
+  if out_channels != nil out_channels.* = 0 end
+  if out_frame_count != nil out_frame_count.* = 0 end
+
+  if path_utf8 == nil return 0 end
+  file_size: Usize = 0
+  raw_opt = osm_ac_read_file_bytes(path_utf8, &file_size)
+  if raw_opt == nil return 0 end
+  rc = osmium_audio_decode_memory(raw_opt, file_size, out_samples, out_sample_rate, out_channels, out_frame_count)
+  osm_ac_free(raw_opt)
+  rc
+end

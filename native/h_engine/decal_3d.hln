@@ -1,0 +1,705 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - 2,048-slot category-budgeted 3D GPU decal manager in @[nogc] H.
+
+import "math_3d"
+
+extern "C" def osm_dec_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_dec_free(ptr: Ptr[U8]?) -> Void = "free"
+
+const osm_max_decals_3d: Usize = 2048
+const osm_decal_category_count: Usize = 5
+
+const osm_decal_cat_general: U32 = 0
+const osm_decal_cat_impact: U32 = 1
+const osm_decal_cat_splatter: U32 = 2
+const osm_decal_cat_scorch: U32 = 3
+const osm_decal_cat_wetness: U32 = 4
+
+const osm_decal_blend_alpha_color: U8 = 0
+const osm_decal_blend_roughness_wet: U8 = 1
+const osm_decal_blend_scorch_multiply: U8 = 2
+const osm_decal_blend_emissive_glow: U8 = 3
+
+@[repr(C)]
+struct OsmiumDecalEntry
+  desc: OsmiumDecalDesc3D
+  age_sec: F32
+  clip_edge_fade: F32
+  normal_angle_fade: F32
+  id: U32
+  texture_id: U32
+  category: U8
+  blend_mode: U8
+  active: U8
+  pad: U8
+end
+
+@[repr(C)]
+struct OsmiumDecalManagerH
+  entries: StaticArray[OsmiumDecalEntry, 2048]
+  cat_starts: StaticArray[U32, 5]
+  cat_caps: StaticArray[U32, 5]
+  cat_cursors: StaticArray[U32, 5]
+  next_slot: U32
+  next_id: U32
+  has_any: U8
+  budgets_ready: U8
+  pad: StaticArray[U8, 2]
+end
+
+@[nogc]
+priv def osm_decal_init_default_budgets(m: Ptr[OsmiumDecalManagerH]) -> Void
+  # Partition all 2,048 slots so rapid impact bursts cannot evict scorch, splatter, or wetness decals.
+  m.cat_starts[0] = 0;    m.cat_caps[0] = 256; m.cat_cursors[0] = 0 # General
+  m.cat_starts[1] = 256;  m.cat_caps[1] = 768; m.cat_cursors[1] = 0 # Impact
+  m.cat_starts[2] = 1024; m.cat_caps[2] = 512; m.cat_cursors[2] = 0 # Splatter
+  m.cat_starts[3] = 1536; m.cat_caps[3] = 256; m.cat_cursors[3] = 0 # Scorch
+  m.cat_starts[4] = 1792; m.cat_caps[4] = 256; m.cat_cursors[4] = 0 # Wetness
+  m.next_slot = 0
+  m.next_id = 1
+  m.budgets_ready = 1
+end
+
+@[nogc]
+priv def osm_decal_find_slot(m: Ptr[OsmiumDecalManagerH], decal_id: U32) -> I64
+  if decal_id == 0 or m.has_any == 0
+    return -1
+  end
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    if m.entries[i].active != 0 and m.entries[i].id == decal_id
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+priv def osm_decal_ensure_budgets(m: Ptr[OsmiumDecalManagerH]) -> Void
+  if m.budgets_ready == 0
+    osm_decal_init_default_budgets(m)
+  end
+end
+
+@[nogc]
+priv def osm_decal_clamp_cat(cat: U32) -> U32
+  if cat >= osm_decal_category_count.to_u32
+    return osm_decal_cat_general
+  end
+  cat
+end
+
+@[nogc]
+priv def osm_decal_cat_from_kind(kind: U32) -> U32
+  if kind == 0 return osm_decal_cat_impact end
+  if kind == 1 return osm_decal_cat_scorch end
+  if kind == 2 return osm_decal_cat_splatter end
+  osm_decal_cat_general
+end
+
+@[nogc]
+priv def osm_decal_blend_from_kind(kind: U32) -> U8
+  if kind == 1 return osm_decal_blend_scorch_multiply end
+  osm_decal_blend_alpha_color
+end
+
+@[nogc]
+priv def osm_decal_refresh_has_any(m: Ptr[OsmiumDecalManagerH]) -> Void
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    if m.entries[i].active != 0
+      m.has_any = 1
+      return
+    end
+    i += 1
+  end
+  m.has_any = 0
+end
+
+@[nogc]
+@[export("osmium_h_decal_create")]
+def osmium_h_decal_create() -> Ptr[OsmiumDecalManagerH]?
+  raw_opt = osm_dec_calloc(1, sizeof[OsmiumDecalManagerH]())
+  if raw_opt == nil
+    return nil
+  end
+  m = bitcast[Ptr[OsmiumDecalManagerH]](raw_opt)
+  osm_decal_init_default_budgets(m)
+  m
+end
+
+@[nogc]
+@[export("osmium_h_decal_destroy")]
+def osmium_h_decal_destroy(mgr: Ptr[OsmiumDecalManagerH]?) -> Void
+  if mgr == nil
+    return
+  end
+  osm_dec_free(bitcast[Ptr[U8]?](mgr))
+end
+
+@[nogc]
+@[export("osmium_h_decal3d_set_category_budgets")]
+def osmium_h_decal3d_set_category_budgets(
+  mgr: Ptr[OsmiumDecalManagerH]?,
+  general_cap: U32,
+  impact_cap: U32,
+  splatter_cap: U32,
+  scorch_cap: U32,
+  wetness_cap: U32
+) -> I32
+  if mgr == nil
+    return 0
+  end
+  total: U64 = general_cap.to_u64 + impact_cap.to_u64 + splatter_cap.to_u64 + scorch_cap.to_u64 + wetness_cap.to_u64
+  if total > osm_max_decals_3d.to_u64
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    m.entries[i].active = 0
+    i += 1
+  end
+  cursor: U32 = 0
+  m.cat_starts[0] = cursor; m.cat_caps[0] = general_cap;  m.cat_cursors[0] = 0; cursor += general_cap
+  m.cat_starts[1] = cursor; m.cat_caps[1] = impact_cap;   m.cat_cursors[1] = 0; cursor += impact_cap
+  m.cat_starts[2] = cursor; m.cat_caps[2] = splatter_cap; m.cat_cursors[2] = 0; cursor += splatter_cap
+  m.cat_starts[3] = cursor; m.cat_caps[3] = scorch_cap;   m.cat_cursors[3] = 0; cursor += scorch_cap
+  m.cat_starts[4] = cursor; m.cat_caps[4] = wetness_cap;  m.cat_cursors[4] = 0
+  m.next_slot = 0
+  m.next_id = 1
+  m.has_any = 0
+  m.budgets_ready = 1
+  1
+end
+
+@[nogc]
+@[export("osmium_h_decal3d_spawn_typed")]
+def osmium_h_decal3d_spawn_typed(
+  mgr: Ptr[OsmiumDecalManagerH]?,
+  desc: Ptr[OsmiumDecalDesc3D]?,
+  category: U32,
+  blend_mode: U32,
+  clip_edge_fade: F32,
+  normal_angle_fade: F32
+) -> U32
+  if mgr == nil or desc == nil
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  osm_decal_ensure_budgets(m)
+  cat = osm_decal_clamp_cat(category)
+  ci = cat.to_usize
+  cap = m.cat_caps[ci]
+  if cap == 0
+    return 0
+  end
+  start = m.cat_starts[ci]
+  local_slot = m.cat_cursors[ci] % cap
+  m.cat_cursors[ci] = (local_slot + 1) % cap
+  slot = start + local_slot
+  if slot >= osm_max_decals_3d.to_u32
+    return 0
+  end
+  m.next_slot = (slot + 1) % osm_max_decals_3d.to_u32
+  if m.next_id == 0 m.next_id = 1 end
+  decal_id = m.next_id
+  m.next_id += 1
+  if m.next_id == 0 m.next_id = 1 end
+
+  d: Ptr[OsmiumDecalDesc3D] = desc
+  bm: U32 = blend_mode
+  if bm > 3 bm = 0 end
+
+  e = OsmiumDecalEntry.zero()
+  e.desc = d.*
+  e.desc.half_extents.x = osm_f32_max(d.half_extents.x, 0.03.to_f32)
+  e.desc.half_extents.y = osm_f32_max(d.half_extents.y, 0.04.to_f32)
+  e.desc.half_extents.z = osm_f32_max(d.half_extents.z, 0.03.to_f32)
+  e.age_sec = 0.0.to_f32
+  e.clip_edge_fade = osm_f32_clamp(clip_edge_fade, 0.01.to_f32, 0.99.to_f32)
+  e.normal_angle_fade = osm_f32_clamp(normal_angle_fade, 0.0.to_f32, 0.99.to_f32)
+  e.id = decal_id
+  e.texture_id = 0
+  e.category = cat.to_u8
+  e.blend_mode = bm.to_u8
+  e.active = 1
+  m.entries[slot.to_usize] = e
+  m.has_any = 1
+  decal_id
+end
+
+@[nogc]
+@[export("osmium_h_decal_spawn")]
+def osmium_h_decal_spawn(mgr: Ptr[OsmiumDecalManagerH]?, desc: Ptr[OsmiumDecalDesc3D]?) -> U32
+  if mgr == nil or desc == nil
+    return 0
+  end
+  d: Ptr[OsmiumDecalDesc3D] = desc
+  cat = osm_decal_cat_from_kind(d.kind)
+  bm = osm_decal_blend_from_kind(d.kind).to_u32
+  osmium_h_decal3d_spawn_typed(mgr, desc, cat, bm, 0.25.to_f32, 0.25.to_f32)
+end
+
+@[nogc]
+@[export("osmium_h_decal_clear")]
+def osmium_h_decal_clear(mgr: Ptr[OsmiumDecalManagerH]?) -> Void
+  if mgr == nil
+    return
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  osm_decal_ensure_budgets(m)
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    m.entries[i].active = 0
+    i += 1
+  end
+  ci: Usize = 0
+  while ci < osm_decal_category_count
+    m.cat_cursors[ci] = 0
+    ci += 1
+  end
+  m.next_slot = 0
+  m.next_id = 1
+  m.has_any = 0
+end
+
+@[nogc]
+@[export("osmium_h_decal3d_clear_category")]
+def osmium_h_decal3d_clear_category(mgr: Ptr[OsmiumDecalManagerH]?, category: U32) -> U32
+  if mgr == nil or category >= osm_decal_category_count.to_u32
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  osm_decal_ensure_budgets(m)
+  cleared: U32 = 0
+  target = category.to_u8
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    if m.entries[i].active != 0 and m.entries[i].category == target
+      m.entries[i].active = 0
+      cleared += 1
+    end
+    i += 1
+  end
+  m.cat_cursors[category.to_usize] = 0
+  if cleared > 0
+    osm_decal_refresh_has_any(m)
+  end
+  cleared
+end
+
+@[nogc]
+@[export("osmium_h_decal3d_count_category")]
+def osmium_h_decal3d_count_category(mgr: Ptr[OsmiumDecalManagerH]?, category: U32) -> U32
+  if mgr == nil or category >= osm_decal_category_count.to_u32
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  if m.has_any == 0
+    return 0
+  end
+  target = category.to_u8
+  cnt: U32 = 0
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    if m.entries[i].active != 0 and m.entries[i].category == target
+      cnt += 1
+    end
+    i += 1
+  end
+  cnt
+end
+
+@[nogc]
+@[export("osmium_h_decal3d_clear_radius")]
+def osmium_h_decal3d_clear_radius(
+  mgr: Ptr[OsmiumDecalManagerH]?,
+  center: Ptr[OsmiumVec3d]?,
+  radius: F32,
+  category_mask: U32
+) -> U32
+  if mgr == nil or center == nil or radius <= 0.0.to_f32
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  if m.has_any == 0
+    return 0
+  end
+  c: Ptr[OsmiumVec3d] = center
+  r2 = (radius.to_f64) * (radius.to_f64)
+  mask = category_mask
+  if mask == 0 mask = 0xFFFFFFFF end
+  cleared: U32 = 0
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    if m.entries[i].active != 0
+      bit: U32 = 1.to_u32 << m.entries[i].category.to_u32
+      if (mask & bit) != 0
+        dx = m.entries[i].desc.world_position.x - c.x
+        dy = m.entries[i].desc.world_position.y - c.y
+        dz = m.entries[i].desc.world_position.z - c.z
+        if dx * dx + dy * dy + dz * dz <= r2
+          m.entries[i].active = 0
+          cleared += 1
+        end
+      end
+    end
+    i += 1
+  end
+  if cleared > 0
+    osm_decal_refresh_has_any(m)
+  end
+  cleared
+end
+
+@[nogc]
+@[export("osmium_h_decal3d_count_radius")]
+def osmium_h_decal3d_count_radius(
+  mgr: Ptr[OsmiumDecalManagerH]?,
+  center: Ptr[OsmiumVec3d]?,
+  radius: F32,
+  category_mask: U32
+) -> U32
+  if mgr == nil or center == nil or radius <= 0.0.to_f32
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  if m.has_any == 0
+    return 0
+  end
+  c: Ptr[OsmiumVec3d] = center
+  r2 = (radius.to_f64) * (radius.to_f64)
+  mask = category_mask
+  if mask == 0 mask = 0xFFFFFFFF end
+  cnt: U32 = 0
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    if m.entries[i].active != 0
+      bit: U32 = 1.to_u32 << m.entries[i].category.to_u32
+      if (mask & bit) != 0
+        dx = m.entries[i].desc.world_position.x - c.x
+        dy = m.entries[i].desc.world_position.y - c.y
+        dz = m.entries[i].desc.world_position.z - c.z
+        if dx * dx + dy * dy + dz * dz <= r2
+          cnt += 1
+        end
+      end
+    end
+    i += 1
+  end
+  cnt
+end
+
+@[nogc]
+@[export("osmium_h_decal3d_get_entry_meta")]
+def osmium_h_decal3d_get_entry_meta(
+  mgr: Ptr[OsmiumDecalManagerH]?,
+  decal_id: U32,
+  out_category: Ptr[U32]?,
+  out_blend_mode: Ptr[U32]?,
+  out_clip_fade: Ptr[F32]?,
+  out_normal_fade: Ptr[F32]?
+) -> I32
+  if mgr == nil or decal_id == 0
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  slot_i = osm_decal_find_slot(m, decal_id)
+  if slot_i < 0
+    return 0
+  end
+  e = m.entries[slot_i.to_usize]
+  if out_category != nil
+    oc: Ptr[U32] = out_category
+    oc.* = e.category.to_u32
+  end
+  if out_blend_mode != nil
+    ob: Ptr[U32] = out_blend_mode
+    ob.* = e.blend_mode.to_u32
+  end
+  if out_clip_fade != nil
+    ocl: Ptr[F32] = out_clip_fade
+    ocl.* = e.clip_edge_fade
+  end
+  if out_normal_fade != nil
+    onf: Ptr[F32] = out_normal_fade
+    onf.* = e.normal_angle_fade
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_decal_tick")]
+def osmium_h_decal_tick(mgr: Ptr[OsmiumDecalManagerH]?, dt: F32) -> Void
+  if mgr == nil or dt <= 0.0.to_f32
+    return
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  if m.has_any == 0
+    return
+  end
+  still_any: U8 = 0
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    if m.entries[i].active != 0
+      age = m.entries[i].age_sec + dt
+      m.entries[i].age_sec = age
+      life = m.entries[i].desc.lifetime_sec
+      if life > 0.0.to_f32 and age >= life
+        m.entries[i].active = 0
+      else
+        still_any = 1
+      end
+    end
+    i += 1
+  end
+  m.has_any = still_any
+end
+
+@[nogc]
+@[export("osmium_h_decal_active_count")]
+def osmium_h_decal_active_count(mgr: Ptr[OsmiumDecalManagerH]?) -> U32
+  if mgr == nil
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  if m.has_any == 0
+    return 0
+  end
+  cnt: U32 = 0
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    if m.entries[i].active != 0
+      cnt += 1
+    end
+    i += 1
+  end
+  cnt
+end
+
+@[nogc]
+@[export("osmium_h_decal3d_set_texture")]
+def osmium_h_decal3d_set_texture(mgr: Ptr[OsmiumDecalManagerH]?, decal_id: U32, texture_id: U32) -> I32
+  if mgr == nil or decal_id == 0
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  slot_i = osm_decal_find_slot(m, decal_id)
+  if slot_i < 0
+    return 0
+  end
+  m.entries[slot_i.to_usize].texture_id = texture_id
+  1
+end
+
+@[nogc]
+@[export("osmium_h_decal_build_gpu_ex")]
+def osmium_h_decal_build_gpu_ex(
+  mgr: Ptr[OsmiumDecalManagerH]?,
+  cam: Ptr[OsmiumCamera3D]?,
+  out_buf: Ptr[OsmiumGpuDecal3D]?,
+  out_tex_ids: Ptr[U32]?,
+  max_out: U32
+) -> U32
+  if mgr == nil or cam == nil or out_buf == nil or max_out == 0
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  if m.has_any == 0
+    return 0
+  end
+  c: Ptr[OsmiumCamera3D] = cam
+  ob: Ptr[OsmiumGpuDecal3D] = out_buf
+  ot_opt: Ptr[U32]? = out_tex_ids
+
+  max_dist = osm_f32_min(osm_f32_max(c.far_z, 120.0.to_f32), 180.0.to_f32)
+  max_d2 = max_dist * max_dist
+  fade_dist_denom = osm_f32_max(max_dist * 0.2.to_f32, 10.0.to_f32)
+
+  written: U32 = 0
+  model = OsmiumMat4.zero()
+  inv_m = OsmiumMat4.zero()
+  up_axis = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    if written >= max_out
+      break
+    end
+    if m.entries[i].active != 0
+      e = m.entries[i]
+      rel = osm_vec3d_diff_f32(e.desc.world_position, c.position)
+      d2 = rel.x * rel.x + rel.y * rel.y + rel.z * rel.z
+      if d2 <= max_d2
+        full_scale = OsmiumVec3 {
+          x: e.desc.half_extents.x * 2.0.to_f32,
+          y: e.desc.half_extents.y * 2.0.to_f32,
+          z: e.desc.half_extents.z * 2.0.to_f32
+        }
+        osm_mat4_trs(rel, e.desc.rotation, full_scale, &model)
+        if osm_mat4_invert_affine(&model, &inv_m)
+          fade: F32 = 1.0.to_f32
+          if e.desc.lifetime_sec > 0.0.to_f32
+            rem = osm_f32_max(0.0.to_f32, e.desc.lifetime_sec - e.age_sec)
+            fade_win = osm_f32_min(2.5.to_f32, e.desc.lifetime_sec * 0.25.to_f32)
+            if rem < fade_win
+              fade = osm_f32_clamp(rem / osm_f32_max(fade_win, 0.01.to_f32), 0.0.to_f32, 1.0.to_f32)
+            end
+          end
+          dist = osm_sqrtf(d2)
+          fade = fade * osm_f32_clamp((max_dist - dist) / fade_dist_denom, 0.0.to_f32, 1.0.to_f32)
+          if fade >= 0.01.to_f32
+            gd = OsmiumGpuDecal3D.zero()
+            k: Usize = 0
+            while k < 16
+              gd.model[k] = model.m[k]
+              gd.inv_model[k] = inv_m.m[k]
+              k += 1
+            end
+            gd.color[0] = osm_powf(e.desc.color.r.to_f32 / 255.0.to_f32, 2.2.to_f32)
+            gd.color[1] = osm_powf(e.desc.color.g.to_f32 / 255.0.to_f32, 2.2.to_f32)
+            gd.color[2] = osm_powf(e.desc.color.b.to_f32 / 255.0.to_f32, 2.2.to_f32)
+            gd.color[3] = e.desc.color.a.to_f32 / 255.0.to_f32
+            gkind = e.desc.kind
+            if e.texture_id > 0 and gkind >= 4
+              gkind = 5
+            end
+            gd.params[0] = gkind.to_f32
+            gd.params[1] = fade
+            gd.params[2] = e.age_sec
+            gd.params[3] = e.clip_edge_fade
+            up = osm_quat_rotate_vec3(e.desc.rotation, up_axis)
+            gd.normal_up[0] = up.x
+            gd.normal_up[1] = up.y
+            gd.normal_up[2] = up.z
+            # Pack blend_mode in the integer part and normal_angle_fade [0, 0.99] in the fractional part.
+            gd.normal_up[3] = e.blend_mode.to_f32 + e.normal_angle_fade
+            ob[written.to_usize] = gd
+            if ot_opt != nil
+              ot: Ptr[U32] = ot_opt
+              ot[written.to_usize] = e.texture_id
+            end
+            written += 1
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  written
+end
+
+@[nogc]
+@[export("osmium_h_decal_build_gpu")]
+def osmium_h_decal_build_gpu(
+  mgr: Ptr[OsmiumDecalManagerH]?,
+  cam: Ptr[OsmiumCamera3D]?,
+  out_buf: Ptr[OsmiumGpuDecal3D]?,
+  max_out: U32
+) -> U32
+  osmium_h_decal_build_gpu_ex(mgr, cam, out_buf, nil, max_out)
+end
+
+# Deactivates a decal by the monotonic 1-based ID returned from osmium_h_decal_spawn.
+@[nogc]
+@[export("osmium_h_decal_remove")]
+def osmium_h_decal_remove(mgr: Ptr[OsmiumDecalManagerH]?, decal_id: U32) -> I32
+  if mgr == nil or decal_id == 0
+    return 0
+  end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  slot_i = osm_decal_find_slot(m, decal_id)
+  if slot_i < 0
+    return 0
+  end
+  m.entries[slot_i.to_usize].active = 0
+  osm_decal_refresh_has_any(m)
+  1
+end
+
+@[nogc]
+@[export("osmium_h_decal_count_by_kind")]
+def osmium_h_decal_count_by_kind(mgr: Ptr[OsmiumDecalManagerH]?, kind: U32) -> U32
+  if mgr == nil return 0 end
+  m: Ptr[OsmiumDecalManagerH] = mgr
+  if m.has_any == 0 return 0 end
+  cnt: U32 = 0
+  i: Usize = 0
+  while i < osm_max_decals_3d
+    if m.entries[i].active != 0 and m.entries[i].desc.kind == kind
+      cnt += 1
+    end
+    i += 1
+  end
+  cnt
+end
+
+# Spawns a decal oriented so local +Y aligns with surface_normal with yaw rotation around it.
+@[nogc]
+@[export("osmium_h_decal3d_spawn_on_surface_typed")]
+def osmium_h_decal3d_spawn_on_surface_typed(
+  mgr: Ptr[OsmiumDecalManagerH]?,
+  world_pos: Ptr[OsmiumVec3d]?,
+  surface_normal: Ptr[OsmiumVec3]?,
+  half_x: F32,
+  half_y: F32,
+  half_z: F32,
+  yaw_rad: F32,
+  color: OsmiumColorRgba8,
+  kind: U32,
+  lifetime_sec: F32,
+  category: U32,
+  blend_mode: U32,
+  clip_edge_fade: F32,
+  normal_angle_fade: F32
+) -> U32
+  if mgr == nil or world_pos == nil or surface_normal == nil
+    return 0
+  end
+  up = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  n = osm_vec3_normalize(surface_normal.*, up)
+  align_q = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+  if n.y < -0.9999.to_f32
+    align_q = OsmiumQuat { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 0.0.to_f32 }
+  elsif n.y <= 0.9999.to_f32
+    align_q = osm_quat_normalize(OsmiumQuat { x: n.z, y: 0.0.to_f32, z: -n.x, w: 1.0.to_f32 + n.y })
+  end
+  hy = yaw_rad * 0.5.to_f32
+  yaw_q = OsmiumQuat { x: 0.0.to_f32, y: osm_sinf(hy), z: 0.0.to_f32, w: osm_cosf(hy) }
+  desc = OsmiumDecalDesc3D {
+    world_position: world_pos.*,
+    rotation: osm_quat_normalize(osm_quat_mul(align_q, yaw_q)),
+    half_extents: OsmiumVec3 { x: half_x, y: half_y, z: half_z },
+    color: color,
+    kind: kind,
+    lifetime_sec: lifetime_sec
+  }
+  osmium_h_decal3d_spawn_typed(mgr, &desc, category, blend_mode, clip_edge_fade, normal_angle_fade)
+end
+
+@[nogc]
+@[export("osmium_h_decal_spawn_on_surface")]
+def osmium_h_decal_spawn_on_surface(
+  mgr: Ptr[OsmiumDecalManagerH]?,
+  world_pos: Ptr[OsmiumVec3d]?,
+  surface_normal: Ptr[OsmiumVec3]?,
+  half_x: F32,
+  half_y: F32,
+  half_z: F32,
+  yaw_rad: F32,
+  color: OsmiumColorRgba8,
+  kind: U32,
+  lifetime_sec: F32
+) -> U32
+  cat = osm_decal_cat_from_kind(kind)
+  bm = osm_decal_blend_from_kind(kind).to_u32
+  osmium_h_decal3d_spawn_on_surface_typed(
+    mgr, world_pos, surface_normal,
+    half_x, half_y, half_z, yaw_rad,
+    color, kind, lifetime_sec,
+    cat, bm, 0.25.to_f32, 0.25.to_f32
+  )
+end

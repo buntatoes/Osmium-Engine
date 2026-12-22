@@ -1,0 +1,445 @@
+#version 450
+
+// Temporal super-resolution compute shader:
+// - 3x3 closest-depth velocity dilation and divergence estimation
+// - Pre-exposure ratio normalization across exposure transitions
+// - Reversible perceptual sqrt HDR space (zero darkening bias or hue shift)
+// - Interpolating Catmull-Rom unjittered reconstruction with 2x2 anti-ringing clamp
+// - 5-tap Catmull-Rom history resampling with neighborhood anti-ringing clamp
+// - Perceptual YCoCg variance ray-box clipping with motion-adaptive tightening
+// - Silhouette-safe disocclusion rejection with configurable min_disocc_accum floor
+// - Reactive / transparency mask and lock-mask stability with shading-change check
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_curr_color;
+layout(set = 0, binding = 1) uniform sampler2D u_curr_depth;
+layout(set = 0, binding = 2) uniform sampler2D u_prev_depth;
+layout(set = 0, binding = 3) uniform sampler2D u_motion_vec;
+layout(set = 0, binding = 4) uniform sampler2D u_history_color;
+layout(set = 0, binding = 5) uniform sampler2D u_history_meta;
+layout(set = 0, binding = 6) uniform sampler2D u_reactive_mask;
+layout(set = 0, binding = 7) uniform sampler2D u_lock_mask;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D u_out_color;
+layout(set = 0, binding = 9, rg16f) uniform writeonly image2D u_out_meta;
+
+// Push-constant layout matches VerglasPushConstants byte-for-byte (80 bytes).
+layout(push_constant) uniform TemporalPush {
+    uvec2 render_size;
+    uvec2 output_size;
+    vec2 jitter_px;
+    vec2 prev_jitter_px;
+    float rcas_attenuation;
+    float delta_time_ms;
+    // bit 0: reset_history, bit 1: reversed_z, bit 2: disable_perceptual, bit 3: disable_velocity_factor
+    uint reset_history;
+    uint frame_index;
+    vec2 motion_scale;
+    float near_plane;
+    float far_plane;
+    float pre_exposure;
+    float prev_pre_exposure;
+    float velocity_factor;
+    float min_disocc_accum;
+} pc;
+
+vec3 sanitize_hdr(vec3 c) {
+    vec3 safe = vec3(
+        (isnan(c.r) || isinf(c.r)) ? 0.0 : c.r,
+        (isnan(c.g) || isinf(c.g)) ? 0.0 : c.g,
+        (isnan(c.b) || isinf(c.b)) ? 0.0 : c.b
+    );
+    return clamp(safe, vec3(0.0), vec3(65504.0));
+}
+
+vec2 sanitize_vec2(vec2 v) {
+    return vec2(
+        (isnan(v.x) || isinf(v.x)) ? 0.0 : v.x,
+        (isnan(v.y) || isinf(v.y)) ? 0.0 : v.y
+    );
+}
+
+vec3 to_work(vec3 lin, bool use_percep) {
+    vec3 s = sanitize_hdr(lin);
+    return use_percep ? sqrt(s) : s;
+}
+
+vec3 from_work(vec3 w, bool use_percep) {
+    vec3 p = max(w, vec3(0.0));
+    return sanitize_hdr(use_percep ? (p * p) : p);
+}
+
+float luma_709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float catmull_rom_1d(float x) {
+    float t = abs(x);
+    if (t < 1.0) {
+        return (1.5 * t - 2.5) * t * t + 1.0;
+    }
+    if (t < 2.0) {
+        return ((-0.5 * t + 2.5) * t - 4.0) * t + 2.0;
+    }
+    return 0.0;
+}
+
+vec3 rgb_to_ycocg(vec3 c) {
+    return vec3(
+        0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+        0.5 * c.r - 0.5 * c.b,
+        -0.25 * c.r + 0.5 * c.g - 0.25 * c.b
+    );
+}
+
+vec3 ycocg_to_rgb(vec3 ycc) {
+    float t = ycc.x - ycc.z;
+    return vec3(t + ycc.y, ycc.x + ycc.z, t - ycc.y);
+}
+
+float linearize_depth(float raw_depth, bool reversed_z) {
+    float n = max(pc.near_plane, 1e-4);
+    float f = max(pc.far_plane, n + 1e-3);
+    float d = clamp(raw_depth, 0.0, 1.0);
+    float z = reversed_z ? (1.0 - d) : d;
+    float denom = max(n + (1.0 - z) * (f - n), 1e-6);
+    return (n * f) / denom;
+}
+
+vec3 clip_aabb_ray(vec3 center, vec3 ext, vec3 hist) {
+    vec3 v = hist - center;
+    vec3 a = abs(v);
+    vec3 r = vec3(
+        ext.x > 1e-6 ? a.x / ext.x : (a.x > 1e-6 ? 1e6 : 0.0),
+        ext.y > 1e-6 ? a.y / ext.y : (a.y > 1e-6 ? 1e6 : 0.0),
+        ext.z > 1e-6 ? a.z / ext.z : (a.z > 1e-6 ? 1e6 : 0.0)
+    );
+    float max_unit = max(r.x, max(r.y, r.z));
+    if (max_unit > 1.0) {
+        return center + v / max_unit;
+    }
+    return hist;
+}
+
+// 5-tap optimized Catmull-Rom history filter in working space with min/max anti-ringing clamp.
+vec3 sample_history_catmull_rom(vec2 uv, bool use_percep) {
+    vec2 tex_size = max(vec2(pc.output_size), vec2(1.0));
+    vec2 inv_size = 1.0 / tex_size;
+    vec2 sample_pos = uv * tex_size;
+    vec2 tc = floor(sample_pos - 0.5) + 0.5;
+    vec2 f = sample_pos - tc;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+
+    vec2 w12 = w1 + w2;
+    vec2 tc12 = tc + (w2 / max(w12, vec2(1e-5)));
+    vec2 tc0 = tc - 1.0;
+    vec2 tc3 = tc + 2.0;
+
+    vec2 uv0 = clamp(tc0 * inv_size, 0.5 * inv_size, vec2(1.0) - 0.5 * inv_size);
+    vec2 uv12 = clamp(tc12 * inv_size, 0.5 * inv_size, vec2(1.0) - 0.5 * inv_size);
+    vec2 uv3 = clamp(tc3 * inv_size, 0.5 * inv_size, vec2(1.0) - 0.5 * inv_size);
+
+    vec3 s_top = to_work(textureLod(u_history_color, vec2(uv12.x, uv0.y), 0.0).rgb, use_percep);
+    vec3 s_left = to_work(textureLod(u_history_color, vec2(uv0.x, uv12.y), 0.0).rgb, use_percep);
+    vec3 s_center = to_work(textureLod(u_history_color, vec2(uv12.x, uv12.y), 0.0).rgb, use_percep);
+    vec3 s_right = to_work(textureLod(u_history_color, vec2(uv3.x, uv12.y), 0.0).rgb, use_percep);
+    vec3 s_bot = to_work(textureLod(u_history_color, vec2(uv12.x, uv3.y), 0.0).rgb, use_percep);
+
+    float w_top = w12.x * w0.y;
+    float w_left = w0.x * w12.y;
+    float w_center = w12.x * w12.y;
+    float w_right = w3.x * w12.y;
+    float w_bot = w12.x * w3.y;
+
+    vec3 result = s_top * w_top + s_left * w_left + s_center * w_center + s_right * w_right + s_bot * w_bot;
+    float w_sum = w_top + w_left + w_center + w_right + w_bot;
+
+    vec3 filtered = (abs(w_sum) > 1e-5) ? (result / w_sum) : to_work(textureLod(u_history_color, uv, 0.0).rgb, use_percep);
+    vec3 tap_min = min(s_center, min(min(s_top, s_bot), min(s_left, s_right)));
+    vec3 tap_max = max(s_center, max(max(s_top, s_bot), max(s_left, s_right)));
+    return clamp(filtered, tap_min, tap_max);
+}
+
+void main() {
+    ivec2 out_coord = ivec2(gl_GlobalInvocationID.xy);
+    if (out_coord.x >= int(pc.output_size.x) || out_coord.y >= int(pc.output_size.y)) {
+        return;
+    }
+
+    bool reset_history = (pc.reset_history & 1u) != 0u;
+    bool reversed_z = (pc.reset_history & 2u) != 0u;
+    bool use_percep = (pc.reset_history & 4u) == 0u;
+    bool use_vel_factor = (pc.reset_history & 8u) == 0u;
+
+    vec2 out_size_f = max(vec2(pc.output_size), vec2(1.0));
+    vec2 ren_size_f = max(vec2(pc.render_size), vec2(1.0));
+    vec2 inv_ren = 1.0 / ren_size_f;
+    vec2 inv_out = 1.0 / out_size_f;
+    vec2 out_uv = (vec2(out_coord) + vec2(0.5)) * inv_out;
+
+    // Auto-detect full-size top-left atlas textures vs render-sized textures.
+    vec2 col_size = max(vec2(textureSize(u_curr_color, 0)), vec2(1.0));
+    vec2 col_texel = 1.0 / col_size;
+    vec2 col_scale = clamp(ren_size_f / col_size, vec2(1e-4), vec2(1.0));
+    vec2 col_hi = max(0.5 * col_texel, col_scale - 0.5 * col_texel);
+    bool col_exact = (abs(col_scale.x * col_size.x - ren_size_f.x) < 0.5 &&
+                      abs(col_scale.y * col_size.y - ren_size_f.y) < 0.5);
+
+    vec2 dep_size = max(vec2(textureSize(u_curr_depth, 0)), vec2(1.0));
+    vec2 dep_texel = 1.0 / dep_size;
+    vec2 dep_scale = clamp(ren_size_f / dep_size, vec2(1e-4), vec2(1.0));
+    vec2 dep_hi = max(0.5 * dep_texel, dep_scale - 0.5 * dep_texel);
+    bool dep_exact = (abs(dep_scale.x * dep_size.x - ren_size_f.x) < 0.5 &&
+                      abs(dep_scale.y * dep_size.y - ren_size_f.y) < 0.5);
+
+    vec2 mv_size = max(vec2(textureSize(u_motion_vec, 0)), vec2(1.0));
+    vec2 mv_texel = 1.0 / mv_size;
+    bool mv_is_full = (abs(mv_size.x - out_size_f.x) < 1.0 && abs(mv_size.y - out_size_f.y) < 1.0);
+    vec2 mv_hi = max(0.5 * mv_texel, vec2(1.0) - 0.5 * mv_texel);
+
+    // Jittered render-space position corresponding to the unjittered output pixel center:
+    // projection jitter shifts clip X/Y by +jitter_px, so world point p renders at p + jitter_px.
+    vec2 ren_pos = out_uv * ren_size_f + pc.jitter_px;
+    ivec2 ren_max = max(ivec2(pc.render_size) - ivec2(1), ivec2(0));
+    ivec2 ren_center = clamp(ivec2(floor(ren_pos)), ivec2(0), ren_max);
+    vec2 base_pos = ren_pos - vec2(0.5);
+    ivec2 core_base = ivec2(floor(base_pos));
+    vec2 f_cr = clamp(base_pos - vec2(core_base), vec2(0.0), vec2(1.0));
+    vec2 unjitter_uv = clamp(ren_pos * inv_ren, vec2(0.0), vec2(1.0));
+    vec2 unjitter_col_uv = clamp(unjitter_uv * col_scale, 0.5 * col_texel, col_hi);
+
+    // Pre-exposure normalization ratio keeps history invariant across exposure changes.
+    float curr_pe = (pc.pre_exposure > 1e-5) ? pc.pre_exposure : 1.0;
+    float prev_pe = (pc.prev_pre_exposure > 1e-5) ? pc.prev_pre_exposure : 1.0;
+    float exp_ratio = clamp(curr_pe / prev_pe, 0.0625, 16.0);
+    float exp_work = use_percep ? sqrt(exp_ratio) : exp_ratio;
+
+    // Symmetric 4x4 Catmull-Rom current-frame reconstruction clamped to its 2x2 core.
+    // Using the full 4-tap support avoids discontinuous 3x3 boundary jumps on smooth gradients.
+    float fx = f_cr.x;
+    float fx2 = fx * fx;
+    float fx3 = fx2 * fx;
+    float wx[4];
+    wx[0] = -0.5 * fx3 + fx2 - 0.5 * fx;
+    wx[1] =  1.5 * fx3 - 2.5 * fx2 + 1.0;
+    wx[2] = -1.5 * fx3 + 2.0 * fx2 + 0.5 * fx;
+    wx[3] =  0.5 * fx3 - 0.5 * fx2;
+
+    float fy = f_cr.y;
+    float fy2 = fy * fy;
+    float fy3 = fy2 * fy;
+    float wy[4];
+    wy[0] = -0.5 * fy3 + fy2 - 0.5 * fy;
+    wy[1] =  1.5 * fy3 - 2.5 * fy2 + 1.0;
+    wy[2] = -1.5 * fy3 + 2.0 * fy2 + 0.5 * fy;
+    wy[3] =  0.5 * fy3 - 0.5 * fy2;
+
+    vec3 curr_recon = vec3(0.0);
+    float curr_wsum = 0.0;
+    vec3 min2x2 = vec3(1e9);
+    vec3 max2x2 = vec3(-1e9);
+    for (int cy = 0; cy < 4; ++cy) {
+        for (int cx = 0; cx < 4; ++cx) {
+            ivec2 sc = clamp(core_base + ivec2(cx - 1, cy - 1), ivec2(0), ren_max);
+            vec3 c_w;
+            if (col_exact) {
+                c_w = to_work(texelFetch(u_curr_color, sc, 0).rgb, use_percep);
+            } else {
+                vec2 suv = (vec2(sc) + vec2(0.5)) * inv_ren;
+                vec2 col_uv = clamp(suv * col_scale, 0.5 * col_texel, col_hi);
+                c_w = to_work(textureLod(u_curr_color, col_uv, 0.0).rgb, use_percep);
+            }
+            float kw = wx[cx] * wy[cy];
+            curr_recon += c_w * kw;
+            curr_wsum += kw;
+            if ((cx == 1 || cx == 2) && (cy == 1 || cy == 2)) {
+                min2x2 = min(min2x2, c_w);
+                max2x2 = max(max2x2, c_w);
+            }
+        }
+    }
+    vec3 curr_work = (abs(curr_wsum) > 1e-5)
+        ? (curr_recon / curr_wsum)
+        : to_work(textureLod(u_curr_color, unjitter_col_uv, 0.0).rgb, use_percep);
+    curr_work = clamp(curr_work, min2x2, max2x2);
+
+    // Gather 3x3 current-frame neighborhood for YCoCg variance, closest-depth MV dilation,
+    // and velocity divergence.
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    vec3 min3x3 = vec3(1e9);
+    vec3 max3x3 = vec3(-1e9);
+    vec3 cross_min = vec3(1e9);
+    vec3 cross_max = vec3(-1e9);
+
+    float center_depth = reversed_z ? 0.0 : 1.0;
+    float best_depth = reversed_z ? -1.0 : 2.0;
+    ivec2 closest_coord = ren_center;
+    vec2 mv_min = vec2(1e6);
+    vec2 mv_max = vec2(-1e6);
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 sc = clamp(ren_center + ivec2(dx, dy), ivec2(0), ren_max);
+            vec2 suv = (vec2(sc) + vec2(0.5)) * inv_ren;
+            vec3 c_w;
+            if (col_exact) {
+                c_w = to_work(texelFetch(u_curr_color, sc, 0).rgb, use_percep);
+            } else {
+                vec2 col_uv = clamp(suv * col_scale, 0.5 * col_texel, col_hi);
+                c_w = to_work(textureLod(u_curr_color, col_uv, 0.0).rgb, use_percep);
+            }
+
+            vec3 ycc = rgb_to_ycocg(c_w);
+            m1 += ycc;
+            m2 += ycc * ycc;
+            min3x3 = min(min3x3, ycc);
+            max3x3 = max(max3x3, ycc);
+            if (dx == 0 || dy == 0) {
+                cross_min = min(cross_min, ycc);
+                cross_max = max(cross_max, ycc);
+            }
+
+            float d;
+            if (dep_exact) {
+                d = texelFetch(u_curr_depth, sc, 0).r;
+            } else {
+                vec2 dep_uv = clamp(suv * dep_scale, 0.5 * dep_texel, dep_hi);
+                d = textureLod(u_curr_depth, dep_uv, 0.0).r;
+            }
+            if (dx == 0 && dy == 0) {
+                center_depth = d;
+            }
+            bool closer = reversed_z ? (d > best_depth) : (d < best_depth);
+            if (closer) {
+                best_depth = d;
+                closest_coord = sc;
+            }
+
+            vec2 unjit_suv = clamp((vec2(sc) + vec2(0.5) - pc.jitter_px) * inv_ren, vec2(0.0), vec2(1.0));
+            vec2 mv_uv = mv_is_full ? clamp(unjit_suv, 0.5 * mv_texel, mv_hi) : suv;
+            vec2 n_mv = sanitize_vec2(textureLod(u_motion_vec, mv_uv, 0.0).xy) * pc.motion_scale;
+            mv_min = min(mv_min, n_mv);
+            mv_max = max(mv_max, n_mv);
+        }
+    }
+
+    vec3 mu = m1 / 9.0;
+    vec3 variance = max(m2 / 9.0 - mu * mu, vec3(0.0));
+    vec3 sigma = sqrt(variance);
+
+    // Closest-depth dilated motion vector prevents foreground halos on moving edges.
+    vec2 closest_uv = (vec2(closest_coord) + vec2(0.5)) * inv_ren;
+    vec2 closest_unjit_uv = clamp((vec2(closest_coord) + vec2(0.5) - pc.jitter_px) * inv_ren, vec2(0.0), vec2(1.0));
+    vec2 closest_mv_uv = mv_is_full ? clamp(closest_unjit_uv, 0.5 * mv_texel, mv_hi) : closest_uv;
+    vec2 vel = sanitize_vec2(textureLod(u_motion_vec, closest_mv_uv, 0.0).xy) * pc.motion_scale;
+    float vel_px = length(vel * out_size_f);
+    float vel_div_px = length((mv_max - mv_min) * out_size_f);
+
+    vec2 prev_uv = out_uv + vel;
+    bool in_bounds = prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0;
+
+    // Supports both single-channel R reactive masks and RG reactive + transparency/composite masks.
+    vec2 react_rg = clamp(textureLod(u_reactive_mask, closest_mv_uv, 0.0).rg, vec2(0.0), vec2(1.0));
+    float reactive = max(react_rg.r, react_rg.g);
+    float lock_val = clamp(textureLod(u_lock_mask, closest_mv_uv, 0.0).r, 0.0, 1.0);
+
+    float curr_luma = max(luma_709(curr_work), 0.0);
+
+    if (reset_history || !in_bounds) {
+        imageStore(u_out_color, out_coord, vec4(from_work(curr_work, use_percep), 1.0));
+        imageStore(u_out_meta, out_coord, vec4(0.0, lock_val, 0.0, 0.0));
+        return;
+    }
+
+    vec3 hist_work = sample_history_catmull_rom(prev_uv, use_percep) * exp_work;
+    vec2 hist_meta = textureLod(u_history_meta, prev_uv, 0.0).rg;
+    float prev_age = clamp(hist_meta.x, 0.0, 1.0);
+    float prev_lock = clamp(hist_meta.y, 0.0, 1.0);
+
+    // Silhouette-safe depth-delta disocclusion: compare both center depth vs prev center
+    // and 3x3 closest depth vs prev 5-tap closest depth so static object edges never shimmer.
+    vec2 pd_step = max(inv_out, inv_ren);
+    float prev_c = textureLod(u_prev_depth, prev_uv, 0.0).r;
+    float prev_n = textureLod(u_prev_depth, clamp(prev_uv + vec2(0.0, -pd_step.y), vec2(0.0), vec2(1.0)), 0.0).r;
+    float prev_s = textureLod(u_prev_depth, clamp(prev_uv + vec2(0.0,  pd_step.y), vec2(0.0), vec2(1.0)), 0.0).r;
+    float prev_w = textureLod(u_prev_depth, clamp(prev_uv + vec2(-pd_step.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).r;
+    float prev_e = textureLod(u_prev_depth, clamp(prev_uv + vec2( pd_step.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).r;
+    float prev_best = reversed_z
+        ? max(prev_c, max(max(prev_n, prev_s), max(prev_w, prev_e)))
+        : min(prev_c, min(min(prev_n, prev_s), min(prev_w, prev_e)));
+
+    float curr_lin_c = linearize_depth(center_depth, reversed_z);
+    float prev_lin_c = linearize_depth(prev_c, reversed_z);
+    float rel_c = abs(curr_lin_c - prev_lin_c) / max(max(curr_lin_c, prev_lin_c), 0.01);
+
+    float curr_lin_b = linearize_depth(best_depth, reversed_z);
+    float prev_lin_b = linearize_depth(prev_best, reversed_z);
+    float rel_b = abs(curr_lin_b - prev_lin_b) / max(max(curr_lin_b, prev_lin_b), 0.01);
+
+    float rel_depth = min(rel_c, rel_b);
+    float min_accum = clamp(pc.min_disocc_accum, 0.0, 0.5);
+
+    float disocc_scale = 1.0;
+    if (rel_depth > 0.05) {
+        if (rel_depth >= 0.18) {
+            disocc_scale = 0.0;
+        } else if (rel_depth >= 0.12) {
+            disocc_scale = mix(min_accum, 0.0, (rel_depth - 0.12) / 0.06);
+        } else {
+            disocc_scale = mix(1.0, min_accum, (rel_depth - 0.05) / 0.07);
+        }
+    }
+    bool severe_disocc = disocc_scale <= 0.001;
+
+    // Shading-change luminance check unlocks thin static lock masks on real lighting changes.
+    float hist_luma = max(luma_709(hist_work), 0.0);
+    float luma_diff = abs(curr_luma - hist_luma) / max(max(curr_luma, hist_luma), 0.1);
+    float effective_lock = max(lock_val, prev_lock * 0.85 * disocc_scale) * (1.0 - smoothstep(0.25, 0.65, luma_diff));
+
+    // Velocity-factor suppression damps sub-pixel popping during camera/object motion.
+    float vel_instability = 0.0;
+    if (use_vel_factor) {
+        float vf = clamp(pc.velocity_factor, 0.0, 1.0);
+        float mot = clamp(vel_px * 0.25, 0.0, 1.0);
+        vel_instability = clamp(mot * vf * (1.0 - clamp(luma_diff, 0.0, 1.0) * 0.5), 0.0, 1.0);
+    }
+
+    // Dynamic perceptual YCoCg variance clipping: preserve full 3x3 detail when static,
+    // smoothly tighten toward cross-5 bounds only under motion, divergence, or reactive spikes.
+    float motion_tighten = clamp(vel_px * 0.05 + vel_div_px * 0.07, 0.0, 0.55);
+    float gamma = max(1.50 + effective_lock * 0.25 - motion_tighten - reactive * 0.60 - vel_instability * 0.20, 0.55);
+    vec3 var_min = max(mu - sigma * gamma, min3x3);
+    vec3 var_max = min(mu + sigma * gamma, max3x3);
+    float cross_t = clamp(vel_px * 0.08 + vel_div_px * 0.10 + reactive * 0.55, 0.0, 0.60);
+    vec3 box_min = mix(var_min, max(var_min, cross_min), cross_t);
+    vec3 box_max = mix(var_max, min(var_max, cross_max), cross_t);
+    vec3 box_center = 0.5 * (box_min + box_max);
+    vec3 box_ext = max(0.5 * (box_max - box_min), vec3(0.0));
+
+    vec3 hist_ycc = rgb_to_ycocg(hist_work);
+    vec3 clipped_ycc = clip_aabb_ray(box_center, box_ext, hist_ycc);
+    vec3 clipped_work = max(ycocg_to_rgb(clipped_ycc), vec3(0.0));
+
+    // Symmetric perceptual blend preserves highlight energy, shadow contrast, and hue.
+    float base_hist_w = mix(0.62, 0.88, prev_age);
+    float hist_w = base_hist_w * disocc_scale * (1.0 - reactive * 0.92);
+    hist_w = clamp(hist_w + effective_lock * 0.06 * disocc_scale * (1.0 - reactive), 0.0, 0.92);
+    hist_w = clamp(hist_w + vel_instability * 0.03 * disocc_scale * (1.0 - reactive), 0.0, 0.92);
+    if (severe_disocc) {
+        hist_w = 0.0;
+    }
+
+    vec3 out_work = mix(curr_work, clipped_work, hist_w);
+    vec3 out_rgb = from_work(out_work, use_percep);
+
+    float next_age = severe_disocc ? 0.0 : clamp(prev_age + 0.125 * (1.0 - reactive * 0.75) * max(disocc_scale, 0.25), 0.0, 1.0);
+    imageStore(u_out_color, out_coord, vec4(out_rgb, 1.0));
+    imageStore(u_out_meta, out_coord, vec4(next_age, effective_lock, 0.0, 0.0));
+}

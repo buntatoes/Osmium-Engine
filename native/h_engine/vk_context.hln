@@ -1,0 +1,4957 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Shared Vulkan 1.0/1.1/1.2 Context, Swapchain, Texture/Atlas Registry,
+# Sampler Cache, HDR/Bloom Post-Process, and Framebuffer Capture in @[nogc] H
+# (replaces native/cpp_engine/vk_context.cpp).
+
+extern "C" def vkctx_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def vkctx_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def vkctx_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def vkctx_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def vkctx_memset(dst: Ptr[Void], v: I32, n: Usize) -> Ptr[Void] = "memset"
+extern "C" def vkctx_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def vkctx_strlen(s: Ptr[U8]) -> Usize = "strlen"
+extern "C" def vkctx_strcmp(a: Ptr[U8], b: Ptr[U8]) -> I32 = "strcmp"
+extern "C" def vkctx_printf(fmt: Ptr[U8], ...) -> I32 = "printf"
+
+# Cross-module pure-H engine kernels
+extern "C" def vkctx_dynlib_open(path_utf8: Ptr[U8]?) -> Ptr[Void]? = "osmium_dynlib_open"
+extern "C" def vkctx_dynlib_close(lib: Ptr[Void]?) -> Void = "osmium_dynlib_close"
+extern "C" def vkctx_dynlib_symbol(lib: Ptr[Void]?, sym: Ptr[U8]?) -> Ptr[Void]? = "osmium_dynlib_symbol"
+
+extern "C" def vkctx_compute_mip_levels(w: U32, h: U32, generate_mips: U8) -> U32 = "osmium_h_compute_mip_levels"
+extern "C" def vkctx_estimate_tex_vram_bytes(w: U32, h: U32, mips: U32) -> U64 = "osmium_h_estimate_tex_vram_bytes"
+extern "C" def vkctx_hash_sampler_cfg(
+  filter_mode: U32,
+  address_mode: U32,
+  mip_lod_bias: F32,
+  min_lod: F32,
+  max_lod: F32
+) -> U64 = "osmium_h_hash_sampler_cfg"
+
+extern "C" def vkctx_read_file_bytes(path_utf8: Ptr[U8]?, out_buf: Ptr[Ptr[U8]?]?, out_len: Ptr[Usize]?) -> I32 = "osmium_h_read_file_bytes"
+extern "C" def vkctx_png_free(ptr: Ptr[U8]?) -> Void = "osmium_h_png_free"
+extern "C" def vkctx_png_save_file(path_utf8: Ptr[U8]?, w: U32, h: U32, rgba8: Ptr[U8]?) -> I32 = "osmium_h_png_save_file"
+extern "C" def vkctx_oatlas_parse_header(
+  data: Ptr[U8]?,
+  size: Usize,
+  out_w: Ptr[U32]?,
+  out_h: Ptr[U32]?,
+  out_rcnt: Ptr[U32]?,
+  out_off: Ptr[Usize]?
+) -> I32 = "osmium_h_oatlas_parse_header"
+extern "C" def vkctx_oatlas_read_region(
+  data: Ptr[U8]?,
+  size: Usize,
+  io_cursor: Ptr[Usize]?,
+  out_name_ptr: Ptr[Ptr[U8]?]?,
+  out_name_len: Ptr[U32]?,
+  out_u: Ptr[F32]?,
+  out_v: Ptr[F32]?,
+  out_w: Ptr[F32]?,
+  out_h: Ptr[F32]?,
+  out_px_w: Ptr[U32]?,
+  out_px_h: Ptr[U32]?
+) -> I32 = "osmium_h_oatlas_read_region"
+
+extern "C" def vkctx_build_builtin_font_rgba8(out_rgba: Ptr[U8]?) -> Void = "osmium_h_build_builtin_font_rgba8"
+extern "C" def vkctx_find_shader_file(filename: Ptr[U8]?, out_path: Ptr[U8]?, out_cap: Usize) -> I32 = "osmium_h_find_shader_file"
+extern "C" def vkctx_tonemap_fp16_rgba_to_srgb8(
+  src_fp16: Ptr[U16]?,
+  pixel_count: Usize,
+  exposure: F32,
+  dst_rgba8: Ptr[U8]?
+) -> Void = "osmium_h_tonemap_fp16_rgba_to_srgb8"
+extern "C" def vkctx_swizzle_copy_rgba8(
+  src: Ptr[U8]?,
+  pixel_count: Usize,
+  swap_rb: U8,
+  dst: Ptr[U8]?
+) -> Void = "osmium_h_swizzle_copy_rgba8"
+
+# ── Vulkan 1.0 / 1.1 / 1.2 Constants ───────────────────────────────────────────
+const vk_max_frames_in_flight: U32 = 2
+const vk_max_textures: U32 = 2048
+const vk_max_swapchain_images: U32 = 16
+const vk_max_sampler_cache: U32 = 256
+const vk_u32_max: U32 = 0xFFFFFFFF
+const vk_u64_max: U64 = 0xFFFFFFFFFFFFFFFF
+
+const vk_success: I32 = 0
+const vk_suboptimal_khr: I32 = 1000001003
+const vk_error_out_of_date_khr: I32 = -1000001004
+const vk_api_version_1_2: U32 = 4202496
+const vk_app_version_0_1_0: U32 = 4096
+const vk_queue_family_ignored: U32 = 0xFFFFFFFF
+const vk_subpass_external: U32 = 0xFFFFFFFF
+
+const vk_stype_application_info: U32 = 0
+const vk_stype_instance_create_info: U32 = 1
+const vk_stype_device_queue_create_info: U32 = 2
+const vk_stype_device_create_info: U32 = 3
+const vk_stype_submit_info: U32 = 4
+const vk_stype_memory_allocate_info: U32 = 5
+const vk_stype_fence_create_info: U32 = 8
+const vk_stype_semaphore_create_info: U32 = 9
+const vk_stype_buffer_create_info: U32 = 12
+const vk_stype_image_create_info: U32 = 14
+const vk_stype_image_view_create_info: U32 = 15
+const vk_stype_shader_module_create_info: U32 = 16
+const vk_stype_pipeline_shader_stage_create_info: U32 = 18
+const vk_stype_pipeline_vertex_input_state_create_info: U32 = 19
+const vk_stype_pipeline_input_assembly_state_create_info: U32 = 20
+const vk_stype_pipeline_viewport_state_create_info: U32 = 22
+const vk_stype_pipeline_rasterization_state_create_info: U32 = 23
+const vk_stype_pipeline_multisample_state_create_info: U32 = 24
+const vk_stype_pipeline_depth_stencil_state_create_info: U32 = 25
+const vk_stype_pipeline_color_blend_state_create_info: U32 = 26
+const vk_stype_pipeline_dynamic_state_create_info: U32 = 27
+const vk_stype_graphics_pipeline_create_info: U32 = 28
+const vk_stype_compute_pipeline_create_info: U32 = 29
+const vk_stype_pipeline_layout_create_info: U32 = 30
+const vk_stype_sampler_create_info: U32 = 31
+const vk_stype_descriptor_set_layout_create_info: U32 = 32
+const vk_stype_descriptor_pool_create_info: U32 = 33
+const vk_stype_descriptor_set_allocate_info: U32 = 34
+const vk_stype_write_descriptor_set: U32 = 35
+const vk_stype_framebuffer_create_info: U32 = 37
+const vk_stype_render_pass_create_info: U32 = 38
+const vk_stype_command_pool_create_info: U32 = 39
+const vk_stype_command_buffer_allocate_info: U32 = 40
+const vk_stype_command_buffer_begin_info: U32 = 42
+const vk_stype_render_pass_begin_info: U32 = 43
+const vk_stype_image_memory_barrier: U32 = 45
+const vk_stype_swapchain_create_info_khr: U32 = 1000001000
+const vk_stype_present_info_khr: U32 = 1000001001
+const vk_stype_win32_surface_create_info_khr: U32 = 1000009000
+const vk_stype_xlib_surface_create_info_khr: U32 = 1000004000
+
+const vk_format_r8_unorm: U32 = 9
+const vk_format_r8g8b8a8_unorm: U32 = 37
+const vk_format_b8g8r8a8_unorm: U32 = 44
+const vk_format_b8g8r8a8_srgb: U32 = 50
+const vk_format_r16g16_sfloat: U32 = 83
+const vk_format_r16g16b16a16_unorm: U32 = 91
+const vk_format_r16g16b16a16_uint: U32 = 95
+const vk_format_r16g16b16a16_sfloat: U32 = 97
+const vk_format_r32_sfloat: U32 = 100
+const vk_format_r32g32_sfloat: U32 = 103
+const vk_format_r32g32b32_sfloat: U32 = 106
+const vk_format_r32g32b32a32_sfloat: U32 = 109
+const vk_format_d16_unorm: U32 = 124
+const vk_format_d32_sfloat: U32 = 126
+const vk_format_d24_unorm_s8_uint: U32 = 129
+
+const vk_color_space_srgb_nonlinear_khr: U32 = 0
+const vk_present_mode_fifo_khr: U32 = 2
+const vk_composite_alpha_opaque_bit_khr: U32 = 1
+const vk_image_type_2d: U32 = 1
+const vk_image_tiling_optimal: U32 = 0
+const vk_image_view_type_2d: U32 = 1
+const vk_image_view_type_2d_array: U32 = 5
+const vk_sharing_mode_exclusive: U32 = 0
+const vk_sample_count_1_bit: U32 = 1
+
+const vk_image_layout_undefined: U32 = 0
+const vk_image_layout_general: U32 = 1
+const vk_image_layout_color_attachment_optimal: U32 = 2
+const vk_image_layout_depth_stencil_attachment_optimal: U32 = 3
+const vk_image_layout_depth_stencil_read_only_optimal: U32 = 4
+const vk_image_layout_shader_read_only_optimal: U32 = 5
+const vk_image_layout_transfer_src_optimal: U32 = 6
+const vk_image_layout_transfer_dst_optimal: U32 = 7
+const vk_image_layout_present_src_khr: U32 = 1000001002
+
+const vk_image_usage_transfer_src_bit: U32 = 1
+const vk_image_usage_transfer_dst_bit: U32 = 2
+const vk_image_usage_sampled_bit: U32 = 4
+const vk_image_usage_storage_bit: U32 = 8
+const vk_image_usage_color_attachment_bit: U32 = 16
+const vk_image_usage_depth_stencil_attachment_bit: U32 = 32
+
+const vk_image_aspect_color_bit: U32 = 1
+const vk_image_aspect_depth_bit: U32 = 2
+
+const vk_buffer_usage_transfer_src_bit: U32 = 1
+const vk_buffer_usage_transfer_dst_bit: U32 = 2
+const vk_buffer_usage_uniform_buffer_bit: U32 = 16
+const vk_buffer_usage_storage_buffer_bit: U32 = 32
+const vk_buffer_usage_index_buffer_bit: U32 = 64
+const vk_buffer_usage_vertex_buffer_bit: U32 = 128
+
+const vk_memory_property_device_local_bit: U32 = 1
+const vk_memory_property_host_visible_bit: U32 = 2
+const vk_memory_property_host_coherent_bit: U32 = 4
+
+const vk_format_feature_depth_stencil_attachment_bit: U32 = 512
+const vk_format_feature_blit_src_bit: U32 = 1024
+const vk_format_feature_blit_dst_bit: U32 = 2048
+const vk_format_feature_sampled_image_filter_linear_bit: U32 = 4096
+
+const vk_queue_graphics_bit: U32 = 1
+const vk_command_pool_create_reset_command_buffer_bit: U32 = 2
+const vk_command_buffer_level_primary: U32 = 0
+const vk_command_buffer_usage_one_time_submit_bit: U32 = 1
+const vk_fence_create_signaled_bit: U32 = 1
+
+const vk_descriptor_type_combined_image_sampler: U32 = 1
+const vk_descriptor_type_storage_image: U32 = 3
+const vk_descriptor_type_uniform_buffer: U32 = 6
+const vk_descriptor_type_storage_buffer: U32 = 7
+
+const vk_shader_stage_vertex_bit: U32 = 1
+const vk_shader_stage_fragment_bit: U32 = 16
+const vk_shader_stage_compute_bit: U32 = 32
+
+const vk_filter_nearest: U32 = 0
+const vk_filter_linear: U32 = 1
+const vk_sampler_mipmap_mode_nearest: U32 = 0
+const vk_sampler_mipmap_mode_linear: U32 = 1
+const vk_sampler_address_mode_repeat: U32 = 0
+const vk_sampler_address_mode_mirrored_repeat: U32 = 1
+const vk_sampler_address_mode_clamp_to_edge: U32 = 2
+const vk_sampler_address_mode_clamp_to_border: U32 = 3
+const vk_border_color_int_opaque_black: U32 = 3
+const vk_border_color_float_opaque_white: U32 = 4
+
+const vk_attachment_load_op_load: U32 = 0
+const vk_attachment_load_op_clear: U32 = 1
+const vk_attachment_load_op_dont_care: U32 = 2
+const vk_attachment_store_op_store: U32 = 0
+const vk_attachment_store_op_dont_care: U32 = 1
+
+const vk_pipeline_bind_point_graphics: U32 = 0
+const vk_pipeline_bind_point_compute: U32 = 1
+const vk_subpass_contents_inline: U32 = 0
+const vk_dependency_by_region_bit: U32 = 1
+
+const vk_pipeline_stage_top_of_pipe_bit: U32 = 1
+const vk_pipeline_stage_fragment_shader_bit: U32 = 128
+const vk_pipeline_stage_early_fragment_tests_bit: U32 = 256
+const vk_pipeline_stage_late_fragment_tests_bit: U32 = 512
+const vk_pipeline_stage_color_attachment_output_bit: U32 = 1024
+const vk_pipeline_stage_compute_shader_bit: U32 = 2048
+const vk_pipeline_stage_transfer_bit: U32 = 4096
+const vk_pipeline_stage_bottom_of_pipe_bit: U32 = 8192
+
+const vk_access_shader_read_bit: U32 = 32
+const vk_access_shader_write_bit: U32 = 64
+const vk_access_color_attachment_read_bit: U32 = 128
+const vk_access_color_attachment_write_bit: U32 = 256
+const vk_access_depth_stencil_attachment_write_bit: U32 = 1024
+const vk_access_transfer_read_bit: U32 = 2048
+const vk_access_transfer_write_bit: U32 = 4096
+const vk_access_memory_read_bit: U32 = 32768
+
+const vk_primitive_topology_line_list: U32 = 1
+const vk_primitive_topology_triangle_list: U32 = 3
+const vk_polygon_mode_fill: U32 = 0
+const vk_cull_mode_none: U32 = 0
+const vk_cull_mode_front_bit: U32 = 1
+const vk_cull_mode_back_bit: U32 = 2
+const vk_front_face_counter_clockwise: U32 = 0
+const vk_front_face_clockwise: U32 = 1
+const vk_compare_op_less: U32 = 1
+const vk_compare_op_less_or_equal: U32 = 3
+const vk_compare_op_always: U32 = 7
+const vk_blend_factor_one: U32 = 1
+const vk_blend_factor_src_alpha: U32 = 6
+const vk_blend_factor_one_minus_src_alpha: U32 = 7
+const vk_blend_op_add: U32 = 0
+const vk_color_component_rgba: U32 = 15
+const vk_dynamic_state_viewport: U32 = 0
+const vk_dynamic_state_scissor: U32 = 1
+const vk_dynamic_state_depth_bias: U32 = 3
+const vk_vertex_input_rate_vertex: U32 = 0
+const vk_index_type_uint32: U32 = 1
+
+const vkctx_tex_filter_nearest: U32 = 0
+const vkctx_tex_filter_bilinear: U32 = 1
+const vkctx_tex_filter_trilinear: U32 = 2
+const vkctx_tex_filter_aniso_4x: U32 = 3
+const vkctx_tex_filter_aniso_8x: U32 = 4
+const vkctx_tex_filter_aniso_16x: U32 = 5
+
+const vkctx_tex_addr_repeat: U32 = 0
+const vkctx_tex_addr_clamp_to_edge: U32 = 1
+const vkctx_tex_addr_mirrored_repeat: U32 = 2
+
+# ── Vulkan 64-bit C-ABI Struct Layouts ─────────────────────────────────────────
+@[repr(C)]
+struct VkExtent2D
+  width: U32
+  height: U32
+end
+
+@[repr(C)]
+struct VkExtent3D
+  width: U32
+  height: U32
+  depth: U32
+end
+
+@[repr(C)]
+struct VkOffset2D
+  x: I32
+  y: I32
+end
+
+@[repr(C)]
+struct VkOffset3D
+  x: I32
+  y: I32
+  z: I32
+end
+
+@[repr(C)]
+struct VkRect2D
+  offset: VkOffset2D
+  extent: VkExtent2D
+end
+static_assert(sizeof[VkRect2D]() == 16, "VkRect2D must be 16 bytes")
+
+@[repr(C)]
+struct VkViewport
+  x: F32
+  y: F32
+  width: F32
+  height: F32
+  min_depth: F32
+  max_depth: F32
+end
+static_assert(sizeof[VkViewport]() == 24, "VkViewport must be 24 bytes")
+
+@[repr(C)]
+struct VkClearValue
+  f0: F32
+  f1: F32
+  f2: F32
+  f3: F32
+end
+static_assert(sizeof[VkClearValue]() == 16, "VkClearValue must be 16 bytes")
+
+@[repr(C)]
+struct VkComponentMapping
+  r: U32
+  g: U32
+  b: U32
+  a: U32
+end
+
+@[repr(C)]
+struct VkImageSubresourceRange
+  aspect_mask: U32
+  base_mip_level: U32
+  level_count: U32
+  base_array_layer: U32
+  layer_count: U32
+end
+
+@[repr(C)]
+struct VkImageSubresourceLayers
+  aspect_mask: U32
+  mip_level: U32
+  base_array_layer: U32
+  layer_count: U32
+end
+
+@[repr(C)]
+struct VkApplicationInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  p_application_name: Ptr[U8]?
+  application_version: U32
+  pad1: U32
+  p_engine_name: Ptr[U8]?
+  engine_version: U32
+  api_version: U32
+end
+static_assert(sizeof[VkApplicationInfo]() == 48, "VkApplicationInfo must be 48 bytes")
+
+@[repr(C)]
+struct VkInstanceCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  pad1: U32
+  p_application_info: Ptr[VkApplicationInfo]?
+  enabled_layer_count: U32
+  pad2: U32
+  pp_enabled_layer_names: Ptr[Ptr[U8]]?
+  enabled_extension_count: U32
+  pad3: U32
+  pp_enabled_extension_names: Ptr[Ptr[U8]]?
+end
+static_assert(sizeof[VkInstanceCreateInfo]() == 64, "VkInstanceCreateInfo must be 64 bytes")
+
+@[repr(C)]
+struct VkLayerProperties
+  layer_name: StaticArray[U8, 256]
+  spec_version: U32
+  implementation_version: U32
+  description: StaticArray[U8, 256]
+end
+static_assert(sizeof[VkLayerProperties]() == 520, "VkLayerProperties must be 520 bytes")
+
+@[repr(C)]
+struct VkPhysicalDeviceFeatures
+  raw: StaticArray[U32, 55]
+end
+static_assert(sizeof[VkPhysicalDeviceFeatures]() == 220, "VkPhysicalDeviceFeatures must be 220 bytes")
+
+@[repr(C)]
+struct VkPhysicalDeviceProperties
+  raw: StaticArray[U64, 103]
+end
+static_assert(sizeof[VkPhysicalDeviceProperties]() == 824, "VkPhysicalDeviceProperties must be 824 bytes")
+
+@[repr(C)]
+struct VkQueueFamilyProperties
+  queue_flags: U32
+  queue_count: U32
+  timestamp_valid_bits: U32
+  min_image_transfer_granularity: VkExtent3D
+end
+static_assert(sizeof[VkQueueFamilyProperties]() == 24, "VkQueueFamilyProperties must be 24 bytes")
+
+@[repr(C)]
+struct VkMemoryType
+  property_flags: U32
+  heap_index: U32
+end
+
+@[repr(C)]
+struct VkMemoryHeap
+  size: U64
+  flags: U32
+  pad0: U32
+end
+
+@[repr(C)]
+struct VkPhysicalDeviceMemoryProperties
+  memory_type_count: U32
+  memory_types: StaticArray[VkMemoryType, 32]
+  memory_heap_count: U32
+  memory_heaps: StaticArray[VkMemoryHeap, 16]
+end
+static_assert(sizeof[VkPhysicalDeviceMemoryProperties]() == 520, "VkPhysicalDeviceMemoryProperties must be 520 bytes")
+
+@[repr(C)]
+struct VkFormatProperties
+  linear_tiling_features: U32
+  optimal_tiling_features: U32
+  buffer_features: U32
+end
+static_assert(sizeof[VkFormatProperties]() == 12, "VkFormatProperties must be 12 bytes")
+
+@[repr(C)]
+struct VkDeviceQueueCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  queue_family_index: U32
+  queue_count: U32
+  pad1: U32
+  p_queue_priorities: Ptr[F32]?
+end
+static_assert(sizeof[VkDeviceQueueCreateInfo]() == 40, "VkDeviceQueueCreateInfo must be 40 bytes")
+
+@[repr(C)]
+struct VkDeviceCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  queue_create_info_count: U32
+  p_queue_create_infos: Ptr[VkDeviceQueueCreateInfo]?
+  enabled_layer_count: U32
+  pad1: U32
+  pp_enabled_layer_names: Ptr[Ptr[U8]]?
+  enabled_extension_count: U32
+  pad2: U32
+  pp_enabled_extension_names: Ptr[Ptr[U8]]?
+  p_enabled_features: Ptr[VkPhysicalDeviceFeatures]?
+end
+static_assert(sizeof[VkDeviceCreateInfo]() == 72, "VkDeviceCreateInfo must be 72 bytes")
+
+@[repr(C)]
+struct VkMemoryRequirements
+  size: U64
+  alignment: U64
+  memory_type_bits: U32
+  pad0: U32
+end
+static_assert(sizeof[VkMemoryRequirements]() == 24, "VkMemoryRequirements must be 24 bytes")
+
+@[repr(C)]
+struct VkMemoryAllocateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  allocation_size: U64
+  memory_type_index: U32
+  pad1: U32
+end
+static_assert(sizeof[VkMemoryAllocateInfo]() == 32, "VkMemoryAllocateInfo must be 32 bytes")
+
+@[repr(C)]
+struct VkBufferCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  pad1: U32
+  size: U64
+  usage: U32
+  sharing_mode: U32
+  queue_family_index_count: U32
+  pad2: U32
+  p_queue_family_indices: Ptr[U32]?
+end
+static_assert(sizeof[VkBufferCreateInfo]() == 56, "VkBufferCreateInfo must be 56 bytes")
+
+@[repr(C)]
+struct VkImageCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  image_type: U32
+  format: U32
+  extent: VkExtent3D
+  mip_levels: U32
+  array_layers: U32
+  samples: U32
+  tiling: U32
+  usage: U32
+  sharing_mode: U32
+  queue_family_index_count: U32
+  pad1: U32
+  p_queue_family_indices: Ptr[U32]?
+  initial_layout: U32
+  pad2: U32
+end
+static_assert(sizeof[VkImageCreateInfo]() == 88, "VkImageCreateInfo must be 88 bytes")
+
+@[repr(C)]
+struct VkImageViewCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  pad1: U32
+  image: U64
+  view_type: U32
+  format: U32
+  components: VkComponentMapping
+  subresource_range: VkImageSubresourceRange
+  pad2: U32
+end
+static_assert(sizeof[VkImageViewCreateInfo]() == 80, "VkImageViewCreateInfo must be 80 bytes")
+
+@[repr(C)]
+struct VkShaderModuleCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  pad1: U32
+  code_size: Usize
+  p_code: Ptr[U32]?
+end
+static_assert(sizeof[VkShaderModuleCreateInfo]() == 40, "VkShaderModuleCreateInfo must be 40 bytes")
+
+@[repr(C)]
+struct VkSamplerCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  mag_filter: U32
+  min_filter: U32
+  mipmap_mode: U32
+  address_mode_u: U32
+  address_mode_v: U32
+  address_mode_w: U32
+  mip_lod_bias: F32
+  anisotropy_enable: U32
+  max_anisotropy: F32
+  compare_enable: U32
+  compare_op: U32
+  min_lod: F32
+  max_lod: F32
+  border_color: U32
+  unnormalized_coordinates: U32
+end
+static_assert(sizeof[VkSamplerCreateInfo]() == 80, "VkSamplerCreateInfo must be 80 bytes")
+
+@[repr(C)]
+struct VkCommandPoolCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  queue_family_index: U32
+end
+static_assert(sizeof[VkCommandPoolCreateInfo]() == 24, "VkCommandPoolCreateInfo must be 24 bytes")
+
+@[repr(C)]
+struct VkCommandBufferAllocateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  command_pool: U64
+  level: U32
+  command_buffer_count: U32
+end
+static_assert(sizeof[VkCommandBufferAllocateInfo]() == 32, "VkCommandBufferAllocateInfo must be 32 bytes")
+
+@[repr(C)]
+struct VkCommandBufferBeginInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  pad1: U32
+  p_inheritance_info: Ptr[Void]?
+end
+static_assert(sizeof[VkCommandBufferBeginInfo]() == 32, "VkCommandBufferBeginInfo must be 32 bytes")
+
+@[repr(C)]
+struct VkSubmitInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  wait_semaphore_count: U32
+  pad1: U32
+  p_wait_semaphores: Ptr[U64]?
+  p_wait_dst_stage_mask: Ptr[U32]?
+  command_buffer_count: U32
+  pad2: U32
+  p_command_buffers: Ptr[U64]?
+  signal_semaphore_count: U32
+  pad3: U32
+  p_signal_semaphores: Ptr[U64]?
+end
+static_assert(sizeof[VkSubmitInfo]() == 72, "VkSubmitInfo must be 72 bytes")
+
+@[repr(C)]
+struct VkSemaphoreCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  pad1: U32
+end
+static_assert(sizeof[VkSemaphoreCreateInfo]() == 24, "VkSemaphoreCreateInfo must be 24 bytes")
+
+@[repr(C)]
+struct VkFenceCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  pad1: U32
+end
+static_assert(sizeof[VkFenceCreateInfo]() == 24, "VkFenceCreateInfo must be 24 bytes")
+
+@[repr(C)]
+struct VkDescriptorPoolSize
+  desc_type: U32
+  descriptor_count: U32
+end
+static_assert(sizeof[VkDescriptorPoolSize]() == 8, "VkDescriptorPoolSize must be 8 bytes")
+
+@[repr(C)]
+struct VkDescriptorPoolCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  max_sets: U32
+  pool_size_count: U32
+  pad1: U32
+  p_pool_sizes: Ptr[VkDescriptorPoolSize]?
+end
+static_assert(sizeof[VkDescriptorPoolCreateInfo]() == 40, "VkDescriptorPoolCreateInfo must be 40 bytes")
+
+@[repr(C)]
+struct VkDescriptorSetLayoutBinding
+  binding: U32
+  descriptor_type: U32
+  descriptor_count: U32
+  stage_flags: U32
+  p_immutable_samplers: Ptr[U64]?
+end
+static_assert(sizeof[VkDescriptorSetLayoutBinding]() == 24, "VkDescriptorSetLayoutBinding must be 24 bytes")
+
+@[repr(C)]
+struct VkDescriptorSetLayoutCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  binding_count: U32
+  p_bindings: Ptr[VkDescriptorSetLayoutBinding]?
+end
+static_assert(sizeof[VkDescriptorSetLayoutCreateInfo]() == 32, "VkDescriptorSetLayoutCreateInfo must be 32 bytes")
+
+@[repr(C)]
+struct VkDescriptorSetAllocateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  descriptor_pool: U64
+  descriptor_set_count: U32
+  pad1: U32
+  p_set_layouts: Ptr[U64]?
+end
+static_assert(sizeof[VkDescriptorSetAllocateInfo]() == 40, "VkDescriptorSetAllocateInfo must be 40 bytes")
+
+@[repr(C)]
+struct VkDescriptorImageInfo
+  sampler: U64
+  image_view: U64
+  image_layout: U32
+  pad0: U32
+end
+static_assert(sizeof[VkDescriptorImageInfo]() == 24, "VkDescriptorImageInfo must be 24 bytes")
+
+@[repr(C)]
+struct VkDescriptorBufferInfo
+  buffer: U64
+  offset: U64
+  range: U64
+end
+static_assert(sizeof[VkDescriptorBufferInfo]() == 24, "VkDescriptorBufferInfo must be 24 bytes")
+
+@[repr(C)]
+struct VkWriteDescriptorSet
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  dst_set: U64
+  dst_binding: U32
+  dst_array_element: U32
+  descriptor_count: U32
+  descriptor_type: U32
+  p_image_info: Ptr[VkDescriptorImageInfo]?
+  p_buffer_info: Ptr[VkDescriptorBufferInfo]?
+  p_texel_buffer_view: Ptr[U64]?
+end
+static_assert(sizeof[VkWriteDescriptorSet]() == 64, "VkWriteDescriptorSet must be 64 bytes")
+
+@[repr(C)]
+struct VkAttachmentDescription
+  flags: U32
+  format: U32
+  samples: U32
+  load_op: U32
+  store_op: U32
+  stencil_load_op: U32
+  stencil_store_op: U32
+  initial_layout: U32
+  final_layout: U32
+end
+static_assert(sizeof[VkAttachmentDescription]() == 36, "VkAttachmentDescription must be 36 bytes")
+
+@[repr(C)]
+struct VkAttachmentReference
+  attachment: U32
+  layout: U32
+end
+static_assert(sizeof[VkAttachmentReference]() == 8, "VkAttachmentReference must be 8 bytes")
+
+@[repr(C)]
+struct VkSubpassDescription
+  flags: U32
+  pipeline_bind_point: U32
+  input_attachment_count: U32
+  pad0: U32
+  p_input_attachments: Ptr[VkAttachmentReference]?
+  color_attachment_count: U32
+  pad1: U32
+  p_color_attachments: Ptr[VkAttachmentReference]?
+  p_resolve_attachments: Ptr[VkAttachmentReference]?
+  p_depth_stencil_attachment: Ptr[VkAttachmentReference]?
+  preserve_attachment_count: U32
+  pad2: U32
+  p_preserve_attachments: Ptr[U32]?
+end
+static_assert(sizeof[VkSubpassDescription]() == 72, "VkSubpassDescription must be 72 bytes")
+
+@[repr(C)]
+struct VkSubpassDependency
+  src_subpass: U32
+  dst_subpass: U32
+  src_stage_mask: U32
+  dst_stage_mask: U32
+  src_access_mask: U32
+  dst_access_mask: U32
+  dependency_flags: U32
+end
+static_assert(sizeof[VkSubpassDependency]() == 28, "VkSubpassDependency must be 28 bytes")
+
+@[repr(C)]
+struct VkRenderPassCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  attachment_count: U32
+  p_attachments: Ptr[VkAttachmentDescription]?
+  subpass_count: U32
+  pad1: U32
+  p_subpasses: Ptr[VkSubpassDescription]?
+  dependency_count: U32
+  pad2: U32
+  p_dependencies: Ptr[VkSubpassDependency]?
+end
+static_assert(sizeof[VkRenderPassCreateInfo]() == 64, "VkRenderPassCreateInfo must be 64 bytes")
+
+@[repr(C)]
+struct VkFramebufferCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  pad1: U32
+  render_pass: U64
+  attachment_count: U32
+  pad2: U32
+  p_attachments: Ptr[U64]?
+  width: U32
+  height: U32
+  layers: U32
+  pad3: U32
+end
+static_assert(sizeof[VkFramebufferCreateInfo]() == 64, "VkFramebufferCreateInfo must be 64 bytes")
+
+@[repr(C)]
+struct VkRenderPassBeginInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  render_pass: U64
+  framebuffer: U64
+  render_area: VkRect2D
+  clear_value_count: U32
+  pad1: U32
+  p_clear_values: Ptr[VkClearValue]?
+end
+static_assert(sizeof[VkRenderPassBeginInfo]() == 64, "VkRenderPassBeginInfo must be 64 bytes")
+
+@[repr(C)]
+struct VkPushConstantRange
+  stage_flags: U32
+  offset: U32
+  size: U32
+end
+static_assert(sizeof[VkPushConstantRange]() == 12, "VkPushConstantRange must be 12 bytes")
+
+@[repr(C)]
+struct VkPipelineLayoutCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  set_layout_count: U32
+  p_set_layouts: Ptr[U64]?
+  push_constant_range_count: U32
+  pad1: U32
+  p_push_constant_ranges: Ptr[VkPushConstantRange]?
+end
+static_assert(sizeof[VkPipelineLayoutCreateInfo]() == 48, "VkPipelineLayoutCreateInfo must be 48 bytes")
+
+@[repr(C)]
+struct VkPipelineShaderStageCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  stage: U32
+  module: U64
+  p_name: Ptr[U8]?
+  p_specialization_info: Ptr[Void]?
+end
+static_assert(sizeof[VkPipelineShaderStageCreateInfo]() == 48, "VkPipelineShaderStageCreateInfo must be 48 bytes")
+
+@[repr(C)]
+struct VkComputePipelineCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  pad1: U32
+  stage: VkPipelineShaderStageCreateInfo
+  layout: U64
+  base_pipeline_handle: U64
+  base_pipeline_index: I32
+  pad2: U32
+end
+static_assert(sizeof[VkComputePipelineCreateInfo]() == 96, "VkComputePipelineCreateInfo must be 96 bytes")
+
+@[repr(C)]
+struct VkVertexInputBindingDescription
+  binding: U32
+  stride: U32
+  input_rate: U32
+end
+static_assert(sizeof[VkVertexInputBindingDescription]() == 12, "VkVertexInputBindingDescription must be 12 bytes")
+
+@[repr(C)]
+struct VkVertexInputAttributeDescription
+  location: U32
+  binding: U32
+  format: U32
+  offset: U32
+end
+static_assert(sizeof[VkVertexInputAttributeDescription]() == 16, "VkVertexInputAttributeDescription must be 16 bytes")
+
+@[repr(C)]
+struct VkPipelineVertexInputStateCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  vertex_binding_description_count: U32
+  p_vertex_binding_descriptions: Ptr[VkVertexInputBindingDescription]?
+  vertex_attribute_description_count: U32
+  pad1: U32
+  p_vertex_attribute_descriptions: Ptr[VkVertexInputAttributeDescription]?
+end
+static_assert(sizeof[VkPipelineVertexInputStateCreateInfo]() == 48, "VkPipelineVertexInputStateCreateInfo must be 48 bytes")
+
+@[repr(C)]
+struct VkPipelineInputAssemblyStateCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  topology: U32
+  primitive_restart_enable: U32
+  pad1: U32
+end
+static_assert(sizeof[VkPipelineInputAssemblyStateCreateInfo]() == 32, "VkPipelineInputAssemblyStateCreateInfo must be 32 bytes")
+
+@[repr(C)]
+struct VkPipelineViewportStateCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  viewport_count: U32
+  p_viewports: Ptr[VkViewport]?
+  scissor_count: U32
+  pad1: U32
+  p_scissors: Ptr[VkRect2D]?
+end
+static_assert(sizeof[VkPipelineViewportStateCreateInfo]() == 48, "VkPipelineViewportStateCreateInfo must be 48 bytes")
+
+@[repr(C)]
+struct VkPipelineRasterizationStateCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  depth_clamp_enable: U32
+  rasterizer_discard_enable: U32
+  polygon_mode: U32
+  cull_mode: U32
+  front_face: U32
+  depth_bias_enable: U32
+  depth_bias_constant_factor: F32
+  depth_bias_clamp: F32
+  depth_bias_slope_factor: F32
+  line_width: F32
+  pad1: U32
+end
+static_assert(sizeof[VkPipelineRasterizationStateCreateInfo]() == 64, "VkPipelineRasterizationStateCreateInfo must be 64 bytes")
+
+@[repr(C)]
+struct VkPipelineMultisampleStateCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  rasterization_samples: U32
+  sample_shading_enable: U32
+  min_sample_shading: F32
+  p_sample_mask: Ptr[U32]?
+  alpha_to_coverage_enable: U32
+  alpha_to_one_enable: U32
+end
+static_assert(sizeof[VkPipelineMultisampleStateCreateInfo]() == 48, "VkPipelineMultisampleStateCreateInfo must be 48 bytes")
+
+@[repr(C)]
+struct VkStencilOpState
+  fail_op: U32
+  pass_op: U32
+  depth_fail_op: U32
+  compare_op: U32
+  compare_mask: U32
+  write_mask: U32
+  reference: U32
+end
+static_assert(sizeof[VkStencilOpState]() == 28, "VkStencilOpState must be 28 bytes")
+
+@[repr(C)]
+struct VkPipelineDepthStencilStateCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  depth_test_enable: U32
+  depth_write_enable: U32
+  depth_compare_op: U32
+  depth_bounds_test_enable: U32
+  stencil_test_enable: U32
+  front: VkStencilOpState
+  back: VkStencilOpState
+  min_depth_bounds: F32
+  max_depth_bounds: F32
+end
+static_assert(sizeof[VkPipelineDepthStencilStateCreateInfo]() == 104, "VkPipelineDepthStencilStateCreateInfo must be 104 bytes")
+
+@[repr(C)]
+struct VkPipelineColorBlendAttachmentState
+  blend_enable: U32
+  src_color_blend_factor: U32
+  dst_color_blend_factor: U32
+  color_blend_op: U32
+  src_alpha_blend_factor: U32
+  dst_alpha_blend_factor: U32
+  alpha_blend_op: U32
+  color_write_mask: U32
+end
+static_assert(sizeof[VkPipelineColorBlendAttachmentState]() == 32, "VkPipelineColorBlendAttachmentState must be 32 bytes")
+
+@[repr(C)]
+struct VkPipelineColorBlendStateCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  logic_op_enable: U32
+  logic_op: U32
+  attachment_count: U32
+  p_attachments: Ptr[VkPipelineColorBlendAttachmentState]?
+  blend_constants: StaticArray[F32, 4]
+end
+static_assert(sizeof[VkPipelineColorBlendStateCreateInfo]() == 56, "VkPipelineColorBlendStateCreateInfo must be 56 bytes")
+
+@[repr(C)]
+struct VkPipelineDynamicStateCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  dynamic_state_count: U32
+  p_dynamic_states: Ptr[U32]?
+end
+static_assert(sizeof[VkPipelineDynamicStateCreateInfo]() == 32, "VkPipelineDynamicStateCreateInfo must be 32 bytes")
+
+@[repr(C)]
+struct VkGraphicsPipelineCreateInfo
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  stage_count: U32
+  p_stages: Ptr[VkPipelineShaderStageCreateInfo]?
+  p_vertex_input_state: Ptr[VkPipelineVertexInputStateCreateInfo]?
+  p_input_assembly_state: Ptr[VkPipelineInputAssemblyStateCreateInfo]?
+  p_tessellation_state: Ptr[Void]?
+  p_viewport_state: Ptr[VkPipelineViewportStateCreateInfo]?
+  p_rasterization_state: Ptr[VkPipelineRasterizationStateCreateInfo]?
+  p_multisample_state: Ptr[VkPipelineMultisampleStateCreateInfo]?
+  p_depth_stencil_state: Ptr[VkPipelineDepthStencilStateCreateInfo]?
+  p_color_blend_state: Ptr[VkPipelineColorBlendStateCreateInfo]?
+  p_dynamic_state: Ptr[VkPipelineDynamicStateCreateInfo]?
+  layout: U64
+  render_pass: U64
+  subpass: U32
+  pad1: U32
+  base_pipeline_handle: U64
+  base_pipeline_index: I32
+  pad2: U32
+end
+static_assert(sizeof[VkGraphicsPipelineCreateInfo]() == 144, "VkGraphicsPipelineCreateInfo must be 144 bytes")
+
+@[repr(C)]
+struct VkImageMemoryBarrier
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  src_access_mask: U32
+  dst_access_mask: U32
+  old_layout: U32
+  new_layout: U32
+  src_queue_family_index: U32
+  dst_queue_family_index: U32
+  image: U64
+  subresource_range: VkImageSubresourceRange
+  pad1: U32
+end
+static_assert(sizeof[VkImageMemoryBarrier]() == 72, "VkImageMemoryBarrier must be 72 bytes")
+
+@[repr(C)]
+struct VkBufferImageCopy
+  buffer_offset: U64
+  buffer_row_length: U32
+  buffer_image_height: U32
+  image_subresource: VkImageSubresourceLayers
+  image_offset: VkOffset3D
+  image_extent: VkExtent3D
+end
+static_assert(sizeof[VkBufferImageCopy]() == 56, "VkBufferImageCopy must be 56 bytes")
+
+@[repr(C)]
+struct VkImageBlit
+  src_subresource: VkImageSubresourceLayers
+  src_offsets: StaticArray[VkOffset3D, 2]
+  dst_subresource: VkImageSubresourceLayers
+  dst_offsets: StaticArray[VkOffset3D, 2]
+end
+static_assert(sizeof[VkImageBlit]() == 80, "VkImageBlit must be 80 bytes")
+
+@[repr(C)]
+struct VkSurfaceCapabilitiesKHR
+  min_image_count: U32
+  max_image_count: U32
+  current_extent: VkExtent2D
+  min_image_extent: VkExtent2D
+  max_image_extent: VkExtent2D
+  max_image_array_layers: U32
+  supported_transforms: U32
+  current_transform: U32
+  supported_composite_alpha: U32
+  supported_usage_flags: U32
+end
+static_assert(sizeof[VkSurfaceCapabilitiesKHR]() == 52, "VkSurfaceCapabilitiesKHR must be 52 bytes")
+
+@[repr(C)]
+struct VkSurfaceFormatKHR
+  format: U32
+  color_space: U32
+end
+static_assert(sizeof[VkSurfaceFormatKHR]() == 8, "VkSurfaceFormatKHR must be 8 bytes")
+
+@[repr(C)]
+struct VkSwapchainCreateInfoKHR
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  pad1: U32
+  surface: U64
+  min_image_count: U32
+  image_format: U32
+  image_color_space: U32
+  image_extent: VkExtent2D
+  image_array_layers: U32
+  image_usage: U32
+  image_sharing_mode: U32
+  queue_family_index_count: U32
+  pad2: U32
+  p_queue_family_indices: Ptr[U32]?
+  pre_transform: U32
+  composite_alpha: U32
+  present_mode: U32
+  clipped: U32
+  old_swapchain: U64
+end
+static_assert(sizeof[VkSwapchainCreateInfoKHR]() == 104, "VkSwapchainCreateInfoKHR must be 104 bytes")
+
+@[repr(C)]
+struct VkPresentInfoKHR
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  wait_semaphore_count: U32
+  pad1: U32
+  p_wait_semaphores: Ptr[U64]?
+  swapchain_count: U32
+  pad2: U32
+  p_swapchains: Ptr[U64]?
+  p_image_indices: Ptr[U32]?
+  p_results: Ptr[I32]?
+end
+static_assert(sizeof[VkPresentInfoKHR]() == 64, "VkPresentInfoKHR must be 64 bytes")
+
+@[repr(C)]
+struct VkWin32SurfaceCreateInfoKHR
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  pad1: U32
+  hinstance: Ptr[Void]?
+  hwnd: Ptr[Void]?
+end
+static_assert(sizeof[VkWin32SurfaceCreateInfoKHR]() == 40, "VkWin32SurfaceCreateInfoKHR must be 40 bytes")
+
+@[repr(C)]
+struct VkXlibSurfaceCreateInfoKHR
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  flags: U32
+  pad1: U32
+  dpy: Ptr[Void]?
+  window: U64
+end
+static_assert(sizeof[VkXlibSurfaceCreateInfoKHR]() == 40, "VkXlibSurfaceCreateInfoKHR must be 40 bytes")
+
+# ── Shared Osmium Engine Structs (matching include/osmium/osmium_world_ext.h) ──
+@[repr(C)]
+struct VkCtxRect
+  x: F32
+  y: F32
+  w: F32
+  h: F32
+end
+static_assert(sizeof[VkCtxRect]() == 16, "VkCtxRect must be 16 bytes")
+
+@[repr(C)]
+struct VkCtxSamplerConfig
+  filter_mode: U32
+  address_mode: U32
+  mip_lod_bias: F32
+  min_lod: F32
+  max_lod: F32
+  generate_mipmaps: U8
+  reserved: StaticArray[U8, 3]
+end
+static_assert(sizeof[VkCtxSamplerConfig]() == 24, "VkCtxSamplerConfig must match OsmiumTextureSamplerConfig")
+
+@[repr(C)]
+struct VkCtxTextureStats
+  texture_count: U32
+  sampler_cache_count: U32
+  total_mip_levels: U32
+  swap_count: U32
+  estimated_vram_bytes: U64
+  max_hw_anisotropy: F32
+  global_filter_mode: U32
+end
+static_assert(sizeof[VkCtxTextureStats]() == 32, "VkCtxTextureStats must match OsmiumTextureStats")
+
+@[repr(C)]
+struct VkCtxBloomPush
+  params0: StaticArray[F32, 4]
+  params1: StaticArray[F32, 4]
+end
+static_assert(sizeof[VkCtxBloomPush]() == 32, "VkCtxBloomPush must be 32 bytes")
+
+@[repr(C)]
+struct VkCtxOffscreenRT
+  image: U64
+  memory: U64
+  view: U64
+  fb: U64
+  width: U32
+  height: U32
+end
+
+@[repr(C)]
+struct VkCtxAtlasRegion
+  name: Ptr[U8]?
+  u: F32
+  v: F32
+  w: F32
+  h: F32
+  px_w: U32
+  px_h: U32
+end
+
+@[repr(C)]
+struct VkCtxAtlasRegionInput
+  name: Ptr[U8]?
+  u: F32
+  v: F32
+  w: F32
+  h: F32
+  px_w: U32
+  px_h: U32
+end
+static_assert(sizeof[VkCtxAtlasRegionInput]() == 32, "VkCtxAtlasRegionInput must be 32 bytes")
+
+@[repr(C)]
+struct VkCtxTextureGpu
+  image: U64
+  memory: U64
+  view: U64
+  vram_bytes: U64
+  regions: Ptr[VkCtxAtlasRegion]?
+  width: U32
+  height: U32
+  mip_levels: U32
+  region_count: U32
+  custom_sampler: VkCtxSamplerConfig
+  has_custom_sampler: U8
+  pad: StaticArray[U8, 7]
+end
+
+@[repr(C)]
+struct VkCtxSamplerCacheEntry
+  key: U64
+  sampler: U64
+end
+
+# ── Vulkan Function Pointer Typedefs (Win64 winapi / Linux C ABI) ──────────────
+@[cfg(windows)]
+type PfnVkGetInstanceProcAddr = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[U8]) -> Ptr[Void]?
+@[cfg(not(windows))]
+type PfnVkGetInstanceProcAddr = @[nogc] Fn(U64, Ptr[U8]) -> Ptr[Void]?
+
+@[cfg(windows)]
+type PfnVkEnumInstanceLayers = @[nogc] @[callconv("winapi")] Fn(Ptr[U32], Ptr[VkLayerProperties]?) -> I32
+@[cfg(not(windows))]
+type PfnVkEnumInstanceLayers = @[nogc] Fn(Ptr[U32], Ptr[VkLayerProperties]?) -> I32
+
+@[cfg(windows)]
+type PfnVkCreateInstance = @[nogc] @[callconv("winapi")] Fn(Ptr[VkInstanceCreateInfo], Ptr[Void]?, Ptr[U64]) -> I32
+@[cfg(not(windows))]
+type PfnVkCreateInstance = @[nogc] Fn(Ptr[VkInstanceCreateInfo], Ptr[Void]?, Ptr[U64]) -> I32
+
+@[cfg(windows)]
+type PfnVkDestroyHandle1 = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[Void]?) -> Void
+@[cfg(not(windows))]
+type PfnVkDestroyHandle1 = @[nogc] Fn(U64, Ptr[Void]?) -> Void
+
+@[cfg(windows)]
+type PfnVkDestroyHandle2 = @[nogc] @[callconv("winapi")] Fn(U64, U64, Ptr[Void]?) -> Void
+@[cfg(not(windows))]
+type PfnVkDestroyHandle2 = @[nogc] Fn(U64, U64, Ptr[Void]?) -> Void
+
+@[cfg(windows)]
+type PfnVkWaitIdle1 = @[nogc] @[callconv("winapi")] Fn(U64) -> I32
+@[cfg(not(windows))]
+type PfnVkWaitIdle1 = @[nogc] Fn(U64) -> I32
+
+@[cfg(windows)]
+type PfnVkEnumPhysDevs = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[U32], Ptr[U64]?) -> I32
+@[cfg(not(windows))]
+type PfnVkEnumPhysDevs = @[nogc] Fn(U64, Ptr[U32], Ptr[U64]?) -> I32
+
+@[cfg(windows)]
+type PfnVkGetPhysDevFeatures = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[VkPhysicalDeviceFeatures]) -> Void
+@[cfg(not(windows))]
+type PfnVkGetPhysDevFeatures = @[nogc] Fn(U64, Ptr[VkPhysicalDeviceFeatures]) -> Void
+
+@[cfg(windows)]
+type PfnVkGetPhysDevProps = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[VkPhysicalDeviceProperties]) -> Void
+@[cfg(not(windows))]
+type PfnVkGetPhysDevProps = @[nogc] Fn(U64, Ptr[VkPhysicalDeviceProperties]) -> Void
+
+@[cfg(windows)]
+type PfnVkGetPhysDevQueueProps = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[U32], Ptr[VkQueueFamilyProperties]?) -> Void
+@[cfg(not(windows))]
+type PfnVkGetPhysDevQueueProps = @[nogc] Fn(U64, Ptr[U32], Ptr[VkQueueFamilyProperties]?) -> Void
+
+@[cfg(windows)]
+type PfnVkGetPhysDevMemProps = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[VkPhysicalDeviceMemoryProperties]) -> Void
+@[cfg(not(windows))]
+type PfnVkGetPhysDevMemProps = @[nogc] Fn(U64, Ptr[VkPhysicalDeviceMemoryProperties]) -> Void
+
+@[cfg(windows)]
+type PfnVkGetPhysDevFmtProps = @[nogc] @[callconv("winapi")] Fn(U64, U32, Ptr[VkFormatProperties]) -> Void
+@[cfg(not(windows))]
+type PfnVkGetPhysDevFmtProps = @[nogc] Fn(U64, U32, Ptr[VkFormatProperties]) -> Void
+
+@[cfg(windows)]
+type PfnVkCreateDevice = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[VkDeviceCreateInfo], Ptr[Void]?, Ptr[U64]) -> I32
+@[cfg(not(windows))]
+type PfnVkCreateDevice = @[nogc] Fn(U64, Ptr[VkDeviceCreateInfo], Ptr[Void]?, Ptr[U64]) -> I32
+
+@[cfg(windows)]
+type PfnVkGetDeviceProcAddr = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[U8]) -> Ptr[Void]?
+@[cfg(not(windows))]
+type PfnVkGetDeviceProcAddr = @[nogc] Fn(U64, Ptr[U8]) -> Ptr[Void]?
+
+@[cfg(windows)]
+type PfnVkCreateWin32Surface = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[VkWin32SurfaceCreateInfoKHR], Ptr[Void]?, Ptr[U64]) -> I32
+@[cfg(not(windows))]
+type PfnVkCreateWin32Surface = @[nogc] Fn(U64, Ptr[VkWin32SurfaceCreateInfoKHR], Ptr[Void]?, Ptr[U64]) -> I32
+
+@[cfg(not(windows))]
+type PfnVkCreateXlibSurface = @[nogc] Fn(U64, Ptr[VkXlibSurfaceCreateInfoKHR], Ptr[Void]?, Ptr[U64]) -> I32
+
+@[cfg(windows)]
+type PfnVkGetSurfaceSupport = @[nogc] @[callconv("winapi")] Fn(U64, U32, U64, Ptr[U32]) -> I32
+@[cfg(not(windows))]
+type PfnVkGetSurfaceSupport = @[nogc] Fn(U64, U32, U64, Ptr[U32]) -> I32
+
+@[cfg(windows)]
+type PfnVkGetSurfaceCaps = @[nogc] @[callconv("winapi")] Fn(U64, U64, Ptr[VkSurfaceCapabilitiesKHR]) -> I32
+@[cfg(not(windows))]
+type PfnVkGetSurfaceCaps = @[nogc] Fn(U64, U64, Ptr[VkSurfaceCapabilitiesKHR]) -> I32
+
+@[cfg(windows)]
+type PfnVkGetSurfaceFormats = @[nogc] @[callconv("winapi")] Fn(U64, U64, Ptr[U32], Ptr[VkSurfaceFormatKHR]?) -> I32
+@[cfg(not(windows))]
+type PfnVkGetSurfaceFormats = @[nogc] Fn(U64, U64, Ptr[U32], Ptr[VkSurfaceFormatKHR]?) -> I32
+
+@[cfg(windows)]
+type PfnVkGetDeviceQueue = @[nogc] @[callconv("winapi")] Fn(U64, U32, U32, Ptr[U64]) -> Void
+@[cfg(not(windows))]
+type PfnVkGetDeviceQueue = @[nogc] Fn(U64, U32, U32, Ptr[U64]) -> Void
+
+@[cfg(windows)]
+type PfnVkCreateObj = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[Void], Ptr[Void]?, Ptr[U64]) -> I32
+@[cfg(not(windows))]
+type PfnVkCreateObj = @[nogc] Fn(U64, Ptr[Void], Ptr[Void]?, Ptr[U64]) -> I32
+
+@[cfg(windows)]
+type PfnVkCreateGraphicsPipelines = @[nogc] @[callconv("winapi")] Fn(U64, U64, U32, Ptr[VkGraphicsPipelineCreateInfo], Ptr[Void]?, Ptr[U64]) -> I32
+@[cfg(not(windows))]
+type PfnVkCreateGraphicsPipelines = @[nogc] Fn(U64, U64, U32, Ptr[VkGraphicsPipelineCreateInfo], Ptr[Void]?, Ptr[U64]) -> I32
+
+@[cfg(windows)]
+type PfnVkCreateComputePipelines = @[nogc] @[callconv("winapi")] Fn(U64, U64, U32, Ptr[VkComputePipelineCreateInfo], Ptr[Void]?, Ptr[U64]) -> I32
+@[cfg(not(windows))]
+type PfnVkCreateComputePipelines = @[nogc] Fn(U64, U64, U32, Ptr[VkComputePipelineCreateInfo], Ptr[Void]?, Ptr[U64]) -> I32
+
+@[cfg(windows)]
+type PfnVkCmdDispatch = @[nogc] @[callconv("winapi")] Fn(U64, U32, U32, U32) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdDispatch = @[nogc] Fn(U64, U32, U32, U32) -> Void
+
+@[cfg(windows)]
+type PfnVkResetDescPool = @[nogc] @[callconv("winapi")] Fn(U64, U64, U32) -> I32
+@[cfg(not(windows))]
+type PfnVkResetDescPool = @[nogc] Fn(U64, U64, U32) -> I32
+
+@[cfg(windows)]
+type PfnVkAllocDescSets = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[VkDescriptorSetAllocateInfo], Ptr[U64]) -> I32
+@[cfg(not(windows))]
+type PfnVkAllocDescSets = @[nogc] Fn(U64, Ptr[VkDescriptorSetAllocateInfo], Ptr[U64]) -> I32
+
+@[cfg(windows)]
+type PfnVkUpdateDescSets = @[nogc] @[callconv("winapi")] Fn(U64, U32, Ptr[VkWriteDescriptorSet], U32, Ptr[Void]?) -> Void
+@[cfg(not(windows))]
+type PfnVkUpdateDescSets = @[nogc] Fn(U64, U32, Ptr[VkWriteDescriptorSet], U32, Ptr[Void]?) -> Void
+
+@[cfg(windows)]
+type PfnVkGetMemReqs = @[nogc] @[callconv("winapi")] Fn(U64, U64, Ptr[VkMemoryRequirements]) -> Void
+@[cfg(not(windows))]
+type PfnVkGetMemReqs = @[nogc] Fn(U64, U64, Ptr[VkMemoryRequirements]) -> Void
+
+@[cfg(windows)]
+type PfnVkBindMem = @[nogc] @[callconv("winapi")] Fn(U64, U64, U64, U64) -> I32
+@[cfg(not(windows))]
+type PfnVkBindMem = @[nogc] Fn(U64, U64, U64, U64) -> I32
+
+@[cfg(windows)]
+type PfnVkMapMemory = @[nogc] @[callconv("winapi")] Fn(U64, U64, U64, U64, U32, Ptr[Ptr[Void]?]) -> I32
+@[cfg(not(windows))]
+type PfnVkMapMemory = @[nogc] Fn(U64, U64, U64, U64, U32, Ptr[Ptr[Void]?]) -> I32
+
+@[cfg(windows)]
+type PfnVkUnmapMemory = @[nogc] @[callconv("winapi")] Fn(U64, U64) -> Void
+@[cfg(not(windows))]
+type PfnVkUnmapMemory = @[nogc] Fn(U64, U64) -> Void
+
+@[cfg(windows)]
+type PfnVkAllocCmdBufs = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[VkCommandBufferAllocateInfo], Ptr[U64]) -> I32
+@[cfg(not(windows))]
+type PfnVkAllocCmdBufs = @[nogc] Fn(U64, Ptr[VkCommandBufferAllocateInfo], Ptr[U64]) -> I32
+
+@[cfg(windows)]
+type PfnVkFreeCmdBufs = @[nogc] @[callconv("winapi")] Fn(U64, U64, U32, Ptr[U64]) -> Void
+@[cfg(not(windows))]
+type PfnVkFreeCmdBufs = @[nogc] Fn(U64, U64, U32, Ptr[U64]) -> Void
+
+@[cfg(windows)]
+type PfnVkResetCmdBuf = @[nogc] @[callconv("winapi")] Fn(U64, U32) -> I32
+@[cfg(not(windows))]
+type PfnVkResetCmdBuf = @[nogc] Fn(U64, U32) -> I32
+
+@[cfg(windows)]
+type PfnVkBeginCmdBuf = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[VkCommandBufferBeginInfo]) -> I32
+@[cfg(not(windows))]
+type PfnVkBeginCmdBuf = @[nogc] Fn(U64, Ptr[VkCommandBufferBeginInfo]) -> I32
+
+@[cfg(windows)]
+type PfnVkQueueSubmit = @[nogc] @[callconv("winapi")] Fn(U64, U32, Ptr[VkSubmitInfo], U64) -> I32
+@[cfg(not(windows))]
+type PfnVkQueueSubmit = @[nogc] Fn(U64, U32, Ptr[VkSubmitInfo], U64) -> I32
+
+@[cfg(windows)]
+type PfnVkWaitForFences = @[nogc] @[callconv("winapi")] Fn(U64, U32, Ptr[U64], U32, U64) -> I32
+@[cfg(not(windows))]
+type PfnVkWaitForFences = @[nogc] Fn(U64, U32, Ptr[U64], U32, U64) -> I32
+
+@[cfg(windows)]
+type PfnVkResetFences = @[nogc] @[callconv("winapi")] Fn(U64, U32, Ptr[U64]) -> I32
+@[cfg(not(windows))]
+type PfnVkResetFences = @[nogc] Fn(U64, U32, Ptr[U64]) -> I32
+
+@[cfg(windows)]
+type PfnVkGetSwapchainImages = @[nogc] @[callconv("winapi")] Fn(U64, U64, Ptr[U32], Ptr[U64]?) -> I32
+@[cfg(not(windows))]
+type PfnVkGetSwapchainImages = @[nogc] Fn(U64, U64, Ptr[U32], Ptr[U64]?) -> I32
+
+@[cfg(windows)]
+type PfnVkAcquireNextImage = @[nogc] @[callconv("winapi")] Fn(U64, U64, U64, U64, U64, Ptr[U32]) -> I32
+@[cfg(not(windows))]
+type PfnVkAcquireNextImage = @[nogc] Fn(U64, U64, U64, U64, U64, Ptr[U32]) -> I32
+
+@[cfg(windows)]
+type PfnVkQueuePresent = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[VkPresentInfoKHR]) -> I32
+@[cfg(not(windows))]
+type PfnVkQueuePresent = @[nogc] Fn(U64, Ptr[VkPresentInfoKHR]) -> I32
+
+@[cfg(windows)]
+type PfnVkCmdBeginRenderPass = @[nogc] @[callconv("winapi")] Fn(U64, Ptr[VkRenderPassBeginInfo], U32) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdBeginRenderPass = @[nogc] Fn(U64, Ptr[VkRenderPassBeginInfo], U32) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdVoid1 = @[nogc] @[callconv("winapi")] Fn(U64) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdVoid1 = @[nogc] Fn(U64) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdBindPipeline = @[nogc] @[callconv("winapi")] Fn(U64, U32, U64) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdBindPipeline = @[nogc] Fn(U64, U32, U64) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdSetViewport = @[nogc] @[callconv("winapi")] Fn(U64, U32, U32, Ptr[VkViewport]) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdSetViewport = @[nogc] Fn(U64, U32, U32, Ptr[VkViewport]) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdSetScissor = @[nogc] @[callconv("winapi")] Fn(U64, U32, U32, Ptr[VkRect2D]) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdSetScissor = @[nogc] Fn(U64, U32, U32, Ptr[VkRect2D]) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdPushConstants = @[nogc] @[callconv("winapi")] Fn(U64, U64, U32, U32, U32, Ptr[Void]) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdPushConstants = @[nogc] Fn(U64, U64, U32, U32, U32, Ptr[Void]) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdBindDescSets = @[nogc] @[callconv("winapi")] Fn(U64, U32, U64, U32, U32, Ptr[U64], U32, Ptr[U32]?) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdBindDescSets = @[nogc] Fn(U64, U32, U64, U32, U32, Ptr[U64], U32, Ptr[U32]?) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdBindVertexBufs = @[nogc] @[callconv("winapi")] Fn(U64, U32, U32, Ptr[U64], Ptr[U64]) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdBindVertexBufs = @[nogc] Fn(U64, U32, U32, Ptr[U64], Ptr[U64]) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdBindIndexBuf = @[nogc] @[callconv("winapi")] Fn(U64, U64, U64, U32) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdBindIndexBuf = @[nogc] Fn(U64, U64, U64, U32) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdDraw = @[nogc] @[callconv("winapi")] Fn(U64, U32, U32, U32, U32) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdDraw = @[nogc] Fn(U64, U32, U32, U32, U32) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdDrawIndexed = @[nogc] @[callconv("winapi")] Fn(U64, U32, U32, U32, I32, U32) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdDrawIndexed = @[nogc] Fn(U64, U32, U32, U32, I32, U32) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdDrawIndexedIndirect = @[nogc] @[callconv("winapi")] Fn(U64, U64, U64, U32, U32) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdDrawIndexedIndirect = @[nogc] Fn(U64, U64, U64, U32, U32) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdSetDepthBias = @[nogc] @[callconv("winapi")] Fn(U64, F32, F32, F32) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdSetDepthBias = @[nogc] Fn(U64, F32, F32, F32) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdPipelineBarrier = @[nogc] @[callconv("winapi")] Fn(U64, U32, U32, U32, U32, Ptr[Void]?, U32, Ptr[Void]?, U32, Ptr[VkImageMemoryBarrier]?) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdPipelineBarrier = @[nogc] Fn(U64, U32, U32, U32, U32, Ptr[Void]?, U32, Ptr[Void]?, U32, Ptr[VkImageMemoryBarrier]?) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdCopyBufToImg = @[nogc] @[callconv("winapi")] Fn(U64, U64, U64, U32, U32, Ptr[VkBufferImageCopy]) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdCopyBufToImg = @[nogc] Fn(U64, U64, U64, U32, U32, Ptr[VkBufferImageCopy]) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdCopyImgToBuf = @[nogc] @[callconv("winapi")] Fn(U64, U64, U32, U64, U32, Ptr[VkBufferImageCopy]) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdCopyImgToBuf = @[nogc] Fn(U64, U64, U32, U64, U32, Ptr[VkBufferImageCopy]) -> Void
+
+@[cfg(windows)]
+type PfnVkCmdBlitImage = @[nogc] @[callconv("winapi")] Fn(U64, U64, U32, U64, U32, U32, Ptr[VkImageBlit], U32) -> Void
+@[cfg(not(windows))]
+type PfnVkCmdBlitImage = @[nogc] Fn(U64, U64, U32, U64, U32, U32, Ptr[VkImageBlit], U32) -> Void
+
+# ── Shared Vulkan Context State Struct ─────────────────────────────────────────
+@[repr(C)]
+struct OsmiumVkContext
+  hwnd: Ptr[Void]?
+  hinstance: Ptr[Void]?
+  width: U32
+  height: U32
+  initialized: U8
+  headless: U8
+  vulkan_active: U8
+  validation_active: U8
+  needs_swapchain_rebuild: U8
+  swapchain_supports_transfer_src: U8
+  capture_rt_valid: U8
+  sampler_anisotropy_enabled: U8
+  rgba8_linear_blit_supported: U8
+  pad_flags: StaticArray[U8, 3]
+  last_presented_img_idx: U32
+  swapchain_generation: U64
+
+  vk_dll: Ptr[Void]?
+  pfn_get_instance_proc_addr: Ptr[Void]?
+
+  # Global procs
+  pfn_enum_instance_layers: Ptr[Void]?
+  pfn_create_instance: Ptr[Void]?
+
+  # Instance procs
+  pfn_destroy_instance: Ptr[Void]?
+  pfn_enum_phys_devs: Ptr[Void]?
+  pfn_get_phys_dev_features: Ptr[Void]?
+  pfn_get_phys_dev_props: Ptr[Void]?
+  pfn_get_phys_dev_queue_props: Ptr[Void]?
+  pfn_get_phys_dev_mem_props: Ptr[Void]?
+  pfn_get_phys_dev_fmt_props: Ptr[Void]?
+  pfn_create_device: Ptr[Void]?
+  pfn_get_device_proc_addr: Ptr[Void]?
+  pfn_create_win32_surface: Ptr[Void]?
+  pfn_create_xlib_surface: Ptr[Void]?
+  pfn_get_surface_support: Ptr[Void]?
+  pfn_get_surface_caps: Ptr[Void]?
+  pfn_get_surface_formats: Ptr[Void]?
+  pfn_destroy_surface: Ptr[Void]?
+
+  # Device procs
+  pfn_destroy_device: Ptr[Void]?
+  pfn_device_wait_idle: Ptr[Void]?
+  pfn_get_device_queue: Ptr[Void]?
+  pfn_create_render_pass: Ptr[Void]?
+  pfn_destroy_render_pass: Ptr[Void]?
+  pfn_create_framebuffer: Ptr[Void]?
+  pfn_destroy_framebuffer: Ptr[Void]?
+  pfn_create_shader_module: Ptr[Void]?
+  pfn_destroy_shader_module: Ptr[Void]?
+  pfn_create_pipeline_layout: Ptr[Void]?
+  pfn_destroy_pipeline_layout: Ptr[Void]?
+  pfn_create_graphics_pipelines: Ptr[Void]?
+  pfn_create_compute_pipelines: Ptr[Void]?
+  pfn_cmd_dispatch: Ptr[Void]?
+  pfn_destroy_pipeline: Ptr[Void]?
+  pfn_create_desc_set_layout: Ptr[Void]?
+  pfn_destroy_desc_set_layout: Ptr[Void]?
+  pfn_create_desc_pool: Ptr[Void]?
+  pfn_destroy_desc_pool: Ptr[Void]?
+  pfn_reset_desc_pool: Ptr[Void]?
+  pfn_alloc_desc_sets: Ptr[Void]?
+  pfn_update_desc_sets: Ptr[Void]?
+  pfn_create_sampler: Ptr[Void]?
+  pfn_destroy_sampler: Ptr[Void]?
+  pfn_create_image: Ptr[Void]?
+  pfn_destroy_image: Ptr[Void]?
+  pfn_get_image_mem_reqs: Ptr[Void]?
+  pfn_alloc_memory: Ptr[Void]?
+  pfn_free_memory: Ptr[Void]?
+  pfn_bind_image_memory: Ptr[Void]?
+  pfn_create_image_view: Ptr[Void]?
+  pfn_destroy_image_view: Ptr[Void]?
+  pfn_create_buffer: Ptr[Void]?
+  pfn_destroy_buffer: Ptr[Void]?
+  pfn_get_buffer_mem_reqs: Ptr[Void]?
+  pfn_bind_buffer_memory: Ptr[Void]?
+  pfn_map_memory: Ptr[Void]?
+  pfn_unmap_memory: Ptr[Void]?
+  pfn_create_cmd_pool: Ptr[Void]?
+  pfn_destroy_cmd_pool: Ptr[Void]?
+  pfn_alloc_cmd_bufs: Ptr[Void]?
+  pfn_free_cmd_bufs: Ptr[Void]?
+  pfn_reset_cmd_buf: Ptr[Void]?
+  pfn_begin_cmd_buf: Ptr[Void]?
+  pfn_end_cmd_buf: Ptr[Void]?
+  pfn_queue_submit: Ptr[Void]?
+  pfn_queue_wait_idle: Ptr[Void]?
+  pfn_create_semaphore: Ptr[Void]?
+  pfn_destroy_semaphore: Ptr[Void]?
+  pfn_create_fence: Ptr[Void]?
+  pfn_destroy_fence: Ptr[Void]?
+  pfn_wait_for_fences: Ptr[Void]?
+  pfn_reset_fences: Ptr[Void]?
+  pfn_cmd_begin_render_pass: Ptr[Void]?
+  pfn_cmd_end_render_pass: Ptr[Void]?
+  pfn_cmd_bind_pipeline: Ptr[Void]?
+  pfn_cmd_set_viewport: Ptr[Void]?
+  pfn_cmd_set_scissor: Ptr[Void]?
+  pfn_cmd_push_constants: Ptr[Void]?
+  pfn_cmd_bind_desc_sets: Ptr[Void]?
+  pfn_cmd_bind_vertex_bufs: Ptr[Void]?
+  pfn_cmd_bind_index_buf: Ptr[Void]?
+  pfn_cmd_draw: Ptr[Void]?
+  pfn_cmd_draw_indexed: Ptr[Void]?
+  pfn_cmd_draw_indexed_indirect: Ptr[Void]?
+  pfn_cmd_set_depth_bias: Ptr[Void]?
+  pfn_cmd_pipeline_barrier: Ptr[Void]?
+  pfn_cmd_copy_buf_to_img: Ptr[Void]?
+  pfn_cmd_copy_img_to_buf: Ptr[Void]?
+  pfn_cmd_blit_image: Ptr[Void]?
+  pfn_create_swapchain: Ptr[Void]?
+  pfn_destroy_swapchain: Ptr[Void]?
+  pfn_get_swapchain_images: Ptr[Void]?
+  pfn_acquire_next_image: Ptr[Void]?
+  pfn_queue_present: Ptr[Void]?
+
+  # Core Vulkan handles
+  instance: U64
+  surface: U64
+  physical_device: U64
+  device: U64
+  graphics_queue: U64
+  graphics_family: U32
+  current_frame: U32
+
+  swapchain: U64
+  swapchain_format: U32
+  hdr_format: U32
+  swapchain_extent: VkExtent2D
+  swapchain_image_count: U32
+  pad_sw: U32
+  swapchain_images: StaticArray[U64, 16]
+  swapchain_views: StaticArray[U64, 16]
+  framebuffers: StaticArray[U64, 16]
+
+  render_pass: U64
+  capture_render_pass: U64
+  hdr_scene_pass: U64
+  hdr_post_pass: U64
+
+  desc_pool: U64
+  sampler: U64
+  linear_sampler: U64
+  repeat_linear_sampler: U64
+
+  bloom_desc_layout: U64
+  bloom_pipeline_layout: U64
+  bloom_post_pipeline: U64
+  bloom_comp_pipeline: U64
+  bloom_set_extract: U64
+  bloom_set_blur_h: U64
+  bloom_set_blur_v: U64
+  bloom_set_comp: U64
+  rt_scene: VkCtxOffscreenRT
+  rt_bloom_a: VkCtxOffscreenRT
+  rt_bloom_b: VkCtxOffscreenRT
+  rt_capture: VkCtxOffscreenRT
+
+  cmd_pool: U64
+  cmd_buffers: StaticArray[U64, 2]
+  image_available: StaticArray[U64, 2]
+  render_finished: StaticArray[U64, 16]
+  in_flight: StaticArray[U64, 2]
+
+  font_texture_id: U32
+  texture_count: U32
+  texture_cap: U32
+  texture_swap_count: U32
+  textures: Ptr[VkCtxTextureGpu]?
+
+  max_hw_anisotropy: F32
+  pad_aniso: U32
+  texture_generation: U64
+  global_tex_sampler: VkCtxSamplerConfig
+
+  sampler_cache_count: U32
+  pad_sc: U32
+  sampler_cache: StaticArray[VkCtxSamplerCacheEntry, 256]
+end
+
+# ── Utility helpers ────────────────────────────────────────────────────────────
+@[nogc]
+def vkctx_clampf(v: F32, lo: F32, hi: F32) -> F32
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def vkctx_clamp_u32(v: U32, lo: U32, hi: U32) -> U32
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def vkctx_copy_str(dst_opt: Ptr[U8]?, cap: Usize, src: Ptr[U8]) -> Void
+  if dst_opt == nil or cap == 0 return end
+  dst: Ptr[U8] = dst_opt
+  len = vkctx_strlen(src)
+  n = len
+  if n >= cap
+    n = cap - 1
+  end
+  if n > 0
+    _ = vkctx_memcpy(dst, src, n)
+  end
+  dst[n] = 0
+end
+
+@[nogc]
+def vkctx_to_vk_addr(mode: U32) -> U32
+  if mode == vkctx_tex_addr_clamp_to_edge
+    return vk_sampler_address_mode_clamp_to_edge
+  end
+  if mode == vkctx_tex_addr_mirrored_repeat
+    return vk_sampler_address_mode_mirrored_repeat
+  end
+  vk_sampler_address_mode_repeat
+end
+
+# ── Safe Vulkan Dispatch Wrappers (used by vk_context, vk_renderer_2d, vk_renderer_3d) ──
+@[nogc]
+def vkctx_device_wait_idle(c: Ptr[OsmiumVkContext]) -> Void
+  if c.device == 0 return end
+  fp_opt = c.pfn_device_wait_idle
+  if fp_opt != nil
+    fp = bitcast[PfnVkWaitIdle1](fp_opt)
+    _ = fp(c.device)
+  end
+end
+
+@[nogc]
+def vkctx_destroy_device_obj(c: Ptr[OsmiumVkContext], pfn_opt: Ptr[Void]?, handle: U64) -> Void
+  if c.device == 0 or handle == 0 or pfn_opt == nil return end
+  fp = bitcast[PfnVkDestroyHandle2](pfn_opt)
+  fp(c.device, handle, nil)
+end
+
+@[nogc]
+def vkctx_create_device_obj(c: Ptr[OsmiumVkContext], pfn_opt: Ptr[Void]?, ci: Ptr[Void], out_h: Ptr[U64]) -> I32
+  if c.device == 0 or pfn_opt == nil return -1 end
+  fp = bitcast[PfnVkCreateObj](pfn_opt)
+  fp(c.device, ci, nil, out_h)
+end
+
+@[nogc]
+def vkctx_create_graphics_pipeline(c: Ptr[OsmiumVkContext], ci: Ptr[VkGraphicsPipelineCreateInfo], out_p: Ptr[U64]) -> I32
+  if c.device == 0 return -1 end
+  fp_opt = c.pfn_create_graphics_pipelines
+  if fp_opt == nil return -1 end
+  fp = bitcast[PfnVkCreateGraphicsPipelines](fp_opt)
+  fp(c.device, 0, 1, ci, nil, out_p)
+end
+
+@[nogc]
+def vkctx_create_compute_pipeline(c: Ptr[OsmiumVkContext], ci: Ptr[VkComputePipelineCreateInfo], out_p: Ptr[U64]) -> I32
+  if c.device == 0 return -1 end
+  fp_opt = c.pfn_create_compute_pipelines
+  if fp_opt == nil return -1 end
+  fp = bitcast[PfnVkCreateComputePipelines](fp_opt)
+  fp(c.device, 0, 1, ci, nil, out_p)
+end
+
+@[nogc]
+def vkctx_cmd_bind_compute_pipeline(c: Ptr[OsmiumVkContext], cmd: U64, pipe: U64) -> Void
+  fp_opt = c.pfn_cmd_bind_pipeline
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdBindPipeline](fp_opt)
+    fp(cmd, vk_pipeline_bind_point_compute, pipe)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_bind_compute_desc_sets(c: Ptr[OsmiumVkContext], cmd: U64, layout: U64, first_set: U32, cnt: U32, sets: Ptr[U64]) -> Void
+  fp_opt = c.pfn_cmd_bind_desc_sets
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdBindDescSets](fp_opt)
+    fp(cmd, vk_pipeline_bind_point_compute, layout, first_set, cnt, sets, 0, nil)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_dispatch(c: Ptr[OsmiumVkContext], cmd: U64, gx: U32, gy: U32, gz: U32) -> Void
+  fp_opt = c.pfn_cmd_dispatch
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdDispatch](fp_opt)
+    fp(cmd, gx, gy, gz)
+  end
+end
+
+@[nogc]
+def vkctx_alloc_desc_sets(c: Ptr[OsmiumVkContext], ai: Ptr[VkDescriptorSetAllocateInfo], out_sets: Ptr[U64]) -> I32
+  if c.device == 0 return -1 end
+  fp_opt = c.pfn_alloc_desc_sets
+  if fp_opt == nil return -1 end
+  fp = bitcast[PfnVkAllocDescSets](fp_opt)
+  fp(c.device, ai, out_sets)
+end
+
+@[nogc]
+def vkctx_update_desc_sets(c: Ptr[OsmiumVkContext], cnt: U32, writes: Ptr[VkWriteDescriptorSet]) -> Void
+  if c.device == 0 return end
+  fp_opt = c.pfn_update_desc_sets
+  if fp_opt != nil
+    fp = bitcast[PfnVkUpdateDescSets](fp_opt)
+    fp(c.device, cnt, writes, 0, nil)
+  end
+end
+
+@[nogc]
+def vkctx_reset_desc_pool(c: Ptr[OsmiumVkContext], pool: U64) -> Void
+  if c.device == 0 or pool == 0 return end
+  fp_opt = c.pfn_reset_desc_pool
+  if fp_opt != nil
+    fp = bitcast[PfnVkResetDescPool](fp_opt)
+    _ = fp(c.device, pool, 0)
+  end
+end
+
+@[nogc]
+def vkctx_map_memory(c: Ptr[OsmiumVkContext], mem: U64, offset: U64, size: U64, out_p: Ptr[Ptr[Void]?]) -> I32
+  if c.device == 0 or mem == 0 return -1 end
+  fp_opt = c.pfn_map_memory
+  if fp_opt == nil return -1 end
+  fp = bitcast[PfnVkMapMemory](fp_opt)
+  fp(c.device, mem, offset, size, 0, out_p)
+end
+
+@[nogc]
+def vkctx_unmap_memory(c: Ptr[OsmiumVkContext], mem: U64) -> Void
+  if c.device == 0 or mem == 0 return end
+  fp_opt = c.pfn_unmap_memory
+  if fp_opt != nil
+    fp = bitcast[PfnVkUnmapMemory](fp_opt)
+    fp(c.device, mem)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_begin_render_pass(c: Ptr[OsmiumVkContext], cmd: U64, rpbi: Ptr[VkRenderPassBeginInfo]) -> Void
+  fp_opt = c.pfn_cmd_begin_render_pass
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdBeginRenderPass](fp_opt)
+    fp(cmd, rpbi, vk_subpass_contents_inline)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_end_render_pass(c: Ptr[OsmiumVkContext], cmd: U64) -> Void
+  fp_opt = c.pfn_cmd_end_render_pass
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdVoid1](fp_opt)
+    fp(cmd)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_bind_pipeline(c: Ptr[OsmiumVkContext], cmd: U64, pipe: U64) -> Void
+  fp_opt = c.pfn_cmd_bind_pipeline
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdBindPipeline](fp_opt)
+    fp(cmd, vk_pipeline_bind_point_graphics, pipe)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_set_viewport(c: Ptr[OsmiumVkContext], cmd: U64, vp: Ptr[VkViewport]) -> Void
+  fp_opt = c.pfn_cmd_set_viewport
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdSetViewport](fp_opt)
+    fp(cmd, 0, 1, vp)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_set_scissor(c: Ptr[OsmiumVkContext], cmd: U64, sc: Ptr[VkRect2D]) -> Void
+  fp_opt = c.pfn_cmd_set_scissor
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdSetScissor](fp_opt)
+    fp(cmd, 0, 1, sc)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_push_constants(c: Ptr[OsmiumVkContext], cmd: U64, layout: U64, stages: U32, offset: U32, size: U32, data: Ptr[Void]) -> Void
+  fp_opt = c.pfn_cmd_push_constants
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdPushConstants](fp_opt)
+    fp(cmd, layout, stages, offset, size, data)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_bind_desc_sets(c: Ptr[OsmiumVkContext], cmd: U64, layout: U64, first_set: U32, cnt: U32, sets: Ptr[U64]) -> Void
+  fp_opt = c.pfn_cmd_bind_desc_sets
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdBindDescSets](fp_opt)
+    fp(cmd, vk_pipeline_bind_point_graphics, layout, first_set, cnt, sets, 0, nil)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_bind_vertex_buf(c: Ptr[OsmiumVkContext], cmd: U64, buf: U64) -> Void
+  fp_opt = c.pfn_cmd_bind_vertex_bufs
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdBindVertexBufs](fp_opt)
+    b: U64 = buf
+    off: U64 = 0
+    fp(cmd, 0, 1, &b, &off)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_bind_index_buf(c: Ptr[OsmiumVkContext], cmd: U64, buf: U64) -> Void
+  fp_opt = c.pfn_cmd_bind_index_buf
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdBindIndexBuf](fp_opt)
+    fp(cmd, buf, 0, vk_index_type_uint32)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_draw(c: Ptr[OsmiumVkContext], cmd: U64, vcnt: U32, icnt: U32, first_v: U32, first_i: U32) -> Void
+  fp_opt = c.pfn_cmd_draw
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdDraw](fp_opt)
+    fp(cmd, vcnt, icnt, first_v, first_i)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_draw_indexed(c: Ptr[OsmiumVkContext], cmd: U64, idxcnt: U32, icnt: U32, first_idx: U32, voff: I32, first_i: U32) -> Void
+  fp_opt = c.pfn_cmd_draw_indexed
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdDrawIndexed](fp_opt)
+    fp(cmd, idxcnt, icnt, first_idx, voff, first_i)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_set_depth_bias(c: Ptr[OsmiumVkContext], cmd: U64, cfactor: F32, clamp: F32, sfactor: F32) -> Void
+  fp_opt = c.pfn_cmd_set_depth_bias
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdSetDepthBias](fp_opt)
+    fp(cmd, cfactor, clamp, sfactor)
+  end
+end
+
+@[nogc]
+def vkctx_cmd_image_barrier(c: Ptr[OsmiumVkContext], cmd: U64, src_stage: U32, dst_stage: U32, bar: Ptr[VkImageMemoryBarrier]) -> Void
+  fp_opt = c.pfn_cmd_pipeline_barrier
+  if fp_opt != nil
+    fp = bitcast[PfnVkCmdPipelineBarrier](fp_opt)
+    fp(cmd, src_stage, dst_stage, 0, 0, nil, 0, nil, 1, bar)
+  end
+end
+
+@[nogc]
+def vkctx_set_viewport_scissor(c: Ptr[OsmiumVkContext], cmd: U64, w: U32, h: U32) -> Void
+  vp = VkViewport {
+    x: 0.0,
+    y: 0.0,
+    width: w.to_f32,
+    height: h.to_f32,
+    min_depth: 0.0,
+    max_depth: 1.0
+  }
+  vkctx_cmd_set_viewport(c, cmd, &vp)
+  sc = VkRect2D {
+    offset: VkOffset2D { x: 0, y: 0 },
+    extent: VkExtent2D { width: w, height: h }
+  }
+  vkctx_cmd_set_scissor(c, cmd, &sc)
+end
+
+# ── Loader & Proc Resolution ───────────────────────────────────────────────────
+@[cfg(windows)]
+@[nogc]
+def vkctx_open_vulkan_dll() -> Ptr[Void]?
+  vkctx_dynlib_open("vulkan-1.dll")
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def vkctx_open_vulkan_dll() -> Ptr[Void]?
+  lib = vkctx_dynlib_open("libvulkan.so.1")
+  if lib != nil return lib end
+  vkctx_dynlib_open("libvulkan.so")
+end
+
+@[nogc]
+def vkctx_get_inst_proc(c: Ptr[OsmiumVkContext], inst: U64, name: Ptr[U8]) -> Ptr[Void]?
+  fp_opt = c.pfn_get_instance_proc_addr
+  if fp_opt == nil return nil end
+  fp = bitcast[PfnVkGetInstanceProcAddr](fp_opt)
+  fp(inst, name)
+end
+
+@[nogc]
+def vkctx_get_dev_proc(c: Ptr[OsmiumVkContext], name: Ptr[U8]) -> Ptr[Void]?
+  fp_opt = c.pfn_get_device_proc_addr
+  if fp_opt == nil return nil end
+  fp = bitcast[PfnVkGetDeviceProcAddr](fp_opt)
+  fp(c.device, name)
+end
+
+@[nogc]
+def vkctx_load_loader(c: Ptr[OsmiumVkContext]) -> Bool
+  dll_opt = vkctx_open_vulkan_dll()
+  if dll_opt == nil return false end
+  c.vk_dll = dll_opt
+  gipa = vkctx_dynlib_symbol(dll_opt, "vkGetInstanceProcAddr")
+  if gipa == nil return false end
+  c.pfn_get_instance_proc_addr = gipa
+
+  c.pfn_enum_instance_layers = vkctx_get_inst_proc(c, 0, "vkEnumerateInstanceLayerProperties")
+  c.pfn_create_instance = vkctx_get_inst_proc(c, 0, "vkCreateInstance")
+  if c.pfn_enum_instance_layers == nil or c.pfn_create_instance == nil
+    return false
+  end
+  true
+end
+
+@[cfg(windows)]
+@[nogc]
+def vkctx_load_platform_surface_proc(c: Ptr[OsmiumVkContext]) -> Void
+  c.pfn_create_win32_surface = vkctx_get_inst_proc(c, c.instance, "vkCreateWin32SurfaceKHR")
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def vkctx_load_platform_surface_proc(c: Ptr[OsmiumVkContext]) -> Void
+  c.pfn_create_xlib_surface = vkctx_get_inst_proc(c, c.instance, "vkCreateXlibSurfaceKHR")
+end
+
+@[nogc]
+def vkctx_load_instance_procs(c: Ptr[OsmiumVkContext]) -> Bool
+  inst = c.instance
+  c.pfn_destroy_instance = vkctx_get_inst_proc(c, inst, "vkDestroyInstance")
+  c.pfn_enum_phys_devs = vkctx_get_inst_proc(c, inst, "vkEnumeratePhysicalDevices")
+  c.pfn_get_phys_dev_features = vkctx_get_inst_proc(c, inst, "vkGetPhysicalDeviceFeatures")
+  c.pfn_get_phys_dev_props = vkctx_get_inst_proc(c, inst, "vkGetPhysicalDeviceProperties")
+  c.pfn_get_phys_dev_queue_props = vkctx_get_inst_proc(c, inst, "vkGetPhysicalDeviceQueueFamilyProperties")
+  c.pfn_get_phys_dev_mem_props = vkctx_get_inst_proc(c, inst, "vkGetPhysicalDeviceMemoryProperties")
+  c.pfn_get_phys_dev_fmt_props = vkctx_get_inst_proc(c, inst, "vkGetPhysicalDeviceFormatProperties")
+  c.pfn_create_device = vkctx_get_inst_proc(c, inst, "vkCreateDevice")
+  c.pfn_get_device_proc_addr = vkctx_get_inst_proc(c, inst, "vkGetDeviceProcAddr")
+
+  if c.pfn_destroy_instance == nil or c.pfn_enum_phys_devs == nil or c.pfn_get_phys_dev_features == nil
+    return false
+  end
+  if c.pfn_get_phys_dev_props == nil or c.pfn_get_phys_dev_queue_props == nil or c.pfn_get_phys_dev_mem_props == nil
+    return false
+  end
+  if c.pfn_get_phys_dev_fmt_props == nil or c.pfn_create_device == nil or c.pfn_get_device_proc_addr == nil
+    return false
+  end
+
+  c.pfn_get_surface_support = vkctx_get_inst_proc(c, inst, "vkGetPhysicalDeviceSurfaceSupportKHR")
+  c.pfn_get_surface_caps = vkctx_get_inst_proc(c, inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+  c.pfn_get_surface_formats = vkctx_get_inst_proc(c, inst, "vkGetPhysicalDeviceSurfaceFormatsKHR")
+  c.pfn_destroy_surface = vkctx_get_inst_proc(c, inst, "vkDestroySurfaceKHR")
+  vkctx_load_platform_surface_proc(c)
+
+  if c.headless == 0
+    if c.pfn_get_surface_support == nil or c.pfn_get_surface_caps == nil or c.pfn_get_surface_formats == nil or c.pfn_destroy_surface == nil
+      return false
+    end
+  end
+  true
+end
+
+@[nogc]
+def vkctx_load_device_procs(c: Ptr[OsmiumVkContext]) -> Bool
+  c.pfn_destroy_device = vkctx_get_dev_proc(c, "vkDestroyDevice")
+  c.pfn_device_wait_idle = vkctx_get_dev_proc(c, "vkDeviceWaitIdle")
+  c.pfn_get_device_queue = vkctx_get_dev_proc(c, "vkGetDeviceQueue")
+  c.pfn_create_render_pass = vkctx_get_dev_proc(c, "vkCreateRenderPass")
+  c.pfn_destroy_render_pass = vkctx_get_dev_proc(c, "vkDestroyRenderPass")
+  c.pfn_create_framebuffer = vkctx_get_dev_proc(c, "vkCreateFramebuffer")
+  c.pfn_destroy_framebuffer = vkctx_get_dev_proc(c, "vkDestroyFramebuffer")
+  c.pfn_create_shader_module = vkctx_get_dev_proc(c, "vkCreateShaderModule")
+  c.pfn_destroy_shader_module = vkctx_get_dev_proc(c, "vkDestroyShaderModule")
+  c.pfn_create_pipeline_layout = vkctx_get_dev_proc(c, "vkCreatePipelineLayout")
+  c.pfn_destroy_pipeline_layout = vkctx_get_dev_proc(c, "vkDestroyPipelineLayout")
+  c.pfn_create_graphics_pipelines = vkctx_get_dev_proc(c, "vkCreateGraphicsPipelines")
+  c.pfn_create_compute_pipelines = vkctx_get_dev_proc(c, "vkCreateComputePipelines")
+  c.pfn_cmd_dispatch = vkctx_get_dev_proc(c, "vkCmdDispatch")
+  c.pfn_destroy_pipeline = vkctx_get_dev_proc(c, "vkDestroyPipeline")
+  c.pfn_create_desc_set_layout = vkctx_get_dev_proc(c, "vkCreateDescriptorSetLayout")
+  c.pfn_destroy_desc_set_layout = vkctx_get_dev_proc(c, "vkDestroyDescriptorSetLayout")
+  c.pfn_create_desc_pool = vkctx_get_dev_proc(c, "vkCreateDescriptorPool")
+  c.pfn_destroy_desc_pool = vkctx_get_dev_proc(c, "vkDestroyDescriptorPool")
+  c.pfn_reset_desc_pool = vkctx_get_dev_proc(c, "vkResetDescriptorPool")
+  c.pfn_alloc_desc_sets = vkctx_get_dev_proc(c, "vkAllocateDescriptorSets")
+  c.pfn_update_desc_sets = vkctx_get_dev_proc(c, "vkUpdateDescriptorSets")
+  c.pfn_create_sampler = vkctx_get_dev_proc(c, "vkCreateSampler")
+  c.pfn_destroy_sampler = vkctx_get_dev_proc(c, "vkDestroySampler")
+  c.pfn_create_image = vkctx_get_dev_proc(c, "vkCreateImage")
+  c.pfn_destroy_image = vkctx_get_dev_proc(c, "vkDestroyImage")
+  c.pfn_get_image_mem_reqs = vkctx_get_dev_proc(c, "vkGetImageMemoryRequirements")
+  c.pfn_alloc_memory = vkctx_get_dev_proc(c, "vkAllocateMemory")
+  c.pfn_free_memory = vkctx_get_dev_proc(c, "vkFreeMemory")
+  c.pfn_bind_image_memory = vkctx_get_dev_proc(c, "vkBindImageMemory")
+  c.pfn_create_image_view = vkctx_get_dev_proc(c, "vkCreateImageView")
+  c.pfn_destroy_image_view = vkctx_get_dev_proc(c, "vkDestroyImageView")
+  c.pfn_create_buffer = vkctx_get_dev_proc(c, "vkCreateBuffer")
+  c.pfn_destroy_buffer = vkctx_get_dev_proc(c, "vkDestroyBuffer")
+  c.pfn_get_buffer_mem_reqs = vkctx_get_dev_proc(c, "vkGetBufferMemoryRequirements")
+  c.pfn_bind_buffer_memory = vkctx_get_dev_proc(c, "vkBindBufferMemory")
+  c.pfn_map_memory = vkctx_get_dev_proc(c, "vkMapMemory")
+  c.pfn_unmap_memory = vkctx_get_dev_proc(c, "vkUnmapMemory")
+  c.pfn_create_cmd_pool = vkctx_get_dev_proc(c, "vkCreateCommandPool")
+  c.pfn_destroy_cmd_pool = vkctx_get_dev_proc(c, "vkDestroyCommandPool")
+  c.pfn_alloc_cmd_bufs = vkctx_get_dev_proc(c, "vkAllocateCommandBuffers")
+  c.pfn_free_cmd_bufs = vkctx_get_dev_proc(c, "vkFreeCommandBuffers")
+  c.pfn_reset_cmd_buf = vkctx_get_dev_proc(c, "vkResetCommandBuffer")
+  c.pfn_begin_cmd_buf = vkctx_get_dev_proc(c, "vkBeginCommandBuffer")
+  c.pfn_end_cmd_buf = vkctx_get_dev_proc(c, "vkEndCommandBuffer")
+  c.pfn_queue_submit = vkctx_get_dev_proc(c, "vkQueueSubmit")
+  c.pfn_queue_wait_idle = vkctx_get_dev_proc(c, "vkQueueWaitIdle")
+  c.pfn_create_semaphore = vkctx_get_dev_proc(c, "vkCreateSemaphore")
+  c.pfn_destroy_semaphore = vkctx_get_dev_proc(c, "vkDestroySemaphore")
+  c.pfn_create_fence = vkctx_get_dev_proc(c, "vkCreateFence")
+  c.pfn_destroy_fence = vkctx_get_dev_proc(c, "vkDestroyFence")
+  c.pfn_wait_for_fences = vkctx_get_dev_proc(c, "vkWaitForFences")
+  c.pfn_reset_fences = vkctx_get_dev_proc(c, "vkResetFences")
+  c.pfn_cmd_begin_render_pass = vkctx_get_dev_proc(c, "vkCmdBeginRenderPass")
+  c.pfn_cmd_end_render_pass = vkctx_get_dev_proc(c, "vkCmdEndRenderPass")
+  c.pfn_cmd_bind_pipeline = vkctx_get_dev_proc(c, "vkCmdBindPipeline")
+  c.pfn_cmd_set_viewport = vkctx_get_dev_proc(c, "vkCmdSetViewport")
+  c.pfn_cmd_set_scissor = vkctx_get_dev_proc(c, "vkCmdSetScissor")
+  c.pfn_cmd_push_constants = vkctx_get_dev_proc(c, "vkCmdPushConstants")
+  c.pfn_cmd_bind_desc_sets = vkctx_get_dev_proc(c, "vkCmdBindDescriptorSets")
+  c.pfn_cmd_bind_vertex_bufs = vkctx_get_dev_proc(c, "vkCmdBindVertexBuffers")
+  c.pfn_cmd_bind_index_buf = vkctx_get_dev_proc(c, "vkCmdBindIndexBuffer")
+  c.pfn_cmd_draw = vkctx_get_dev_proc(c, "vkCmdDraw")
+  c.pfn_cmd_draw_indexed = vkctx_get_dev_proc(c, "vkCmdDrawIndexed")
+  c.pfn_cmd_draw_indexed_indirect = vkctx_get_dev_proc(c, "vkCmdDrawIndexedIndirect")
+  c.pfn_cmd_set_depth_bias = vkctx_get_dev_proc(c, "vkCmdSetDepthBias")
+  c.pfn_cmd_pipeline_barrier = vkctx_get_dev_proc(c, "vkCmdPipelineBarrier")
+  c.pfn_cmd_copy_buf_to_img = vkctx_get_dev_proc(c, "vkCmdCopyBufferToImage")
+  c.pfn_cmd_copy_img_to_buf = vkctx_get_dev_proc(c, "vkCmdCopyImageToBuffer")
+  c.pfn_cmd_blit_image = vkctx_get_dev_proc(c, "vkCmdBlitImage")
+
+  if c.pfn_destroy_device == nil or c.pfn_device_wait_idle == nil or c.pfn_get_device_queue == nil
+    return false
+  end
+  if c.pfn_create_render_pass == nil or c.pfn_create_framebuffer == nil or c.pfn_create_shader_module == nil
+    return false
+  end
+  if c.pfn_create_pipeline_layout == nil or c.pfn_create_graphics_pipelines == nil or c.pfn_create_desc_set_layout == nil
+    return false
+  end
+  if c.pfn_create_desc_pool == nil or c.pfn_alloc_desc_sets == nil or c.pfn_update_desc_sets == nil
+    return false
+  end
+  if c.pfn_create_sampler == nil or c.pfn_create_image == nil or c.pfn_alloc_memory == nil or c.pfn_create_buffer == nil
+    return false
+  end
+  if c.pfn_create_cmd_pool == nil or c.pfn_alloc_cmd_bufs == nil or c.pfn_begin_cmd_buf == nil or c.pfn_queue_submit == nil
+    return false
+  end
+
+  c.pfn_create_swapchain = vkctx_get_dev_proc(c, "vkCreateSwapchainKHR")
+  c.pfn_destroy_swapchain = vkctx_get_dev_proc(c, "vkDestroySwapchainKHR")
+  c.pfn_get_swapchain_images = vkctx_get_dev_proc(c, "vkGetSwapchainImagesKHR")
+  c.pfn_acquire_next_image = vkctx_get_dev_proc(c, "vkAcquireNextImageKHR")
+  c.pfn_queue_present = vkctx_get_dev_proc(c, "vkQueuePresentKHR")
+
+  if c.headless == 0
+    if c.pfn_create_swapchain == nil or c.pfn_destroy_swapchain == nil or c.pfn_get_swapchain_images == nil
+      return false
+    end
+    if c.pfn_acquire_next_image == nil or c.pfn_queue_present == nil
+      return false
+    end
+  end
+  true
+end
+
+# ── Memory, Buffer, Image & One-Shot Command Helpers ───────────────────────────
+@[nogc]
+def vkctx_find_memory_type(c: Ptr[OsmiumVkContext], type_filter: U32, props: U32) -> U32
+  fp_opt = c.pfn_get_phys_dev_mem_props
+  if fp_opt == nil or c.physical_device == 0 return vk_u32_max end
+  fp = bitcast[PfnVkGetPhysDevMemProps](fp_opt)
+  mem_props = VkPhysicalDeviceMemoryProperties {
+    memory_type_count: 0,
+    memory_types: StaticArray[VkMemoryType, 32].zero(),
+    memory_heap_count: 0,
+    memory_heaps: StaticArray[VkMemoryHeap, 16].zero()
+  }
+  fp(c.physical_device, &mem_props)
+  i: U32 = 0
+  while i < mem_props.memory_type_count and i < 32
+    bit: U32 = 1 << i
+    if (type_filter & bit) != 0 and (mem_props.memory_types[i.to_usize].property_flags & props) == props
+      return i
+    end
+    i = i + 1
+  end
+  # Fallback for UMA / non-coherent integrated adapters when COHERENT was requested alongside HOST_VISIBLE.
+  host_coh = vk_memory_property_host_visible_bit | vk_memory_property_host_coherent_bit
+  if (props & host_coh) == host_coh
+    j: U32 = 0
+    while j < mem_props.memory_type_count and j < 32
+      bit: U32 = 1 << j
+      if (type_filter & bit) != 0 and (mem_props.memory_types[j.to_usize].property_flags & vk_memory_property_host_visible_bit) != 0
+        return j
+      end
+      j = j + 1
+    end
+  end
+  # Fallback for device-local requests on software / UMA GPUs that omit DEVICE_LOCAL_BIT.
+  if (props & vk_memory_property_host_visible_bit) == 0
+    k: U32 = 0
+    while k < mem_props.memory_type_count and k < 32
+      bit: U32 = 1 << k
+      if (type_filter & bit) != 0
+        return k
+      end
+      k = k + 1
+    end
+  end
+  vk_u32_max
+end
+
+@[nogc]
+def vkctx_create_buffer(
+  c: Ptr[OsmiumVkContext],
+  size: U64,
+  usage: U32,
+  props: U32,
+  out_buf: Ptr[U64],
+  out_mem: Ptr[U64]
+) -> Bool
+  out_buf[0] = 0
+  out_mem[0] = 0
+  if c.device == 0 or size == 0 return false end
+
+  bci = VkBufferCreateInfo {
+    s_type: vk_stype_buffer_create_info,
+    pad0: 0,
+    p_next: nil,
+    flags: 0,
+    pad1: 0,
+    size: size,
+    usage: usage,
+    sharing_mode: vk_sharing_mode_exclusive,
+    queue_family_index_count: 0,
+    pad2: 0,
+    p_queue_family_indices: nil
+  }
+  buf: U64 = 0
+  if vkctx_create_device_obj(c, c.pfn_create_buffer, bitcast[Ptr[Void]](&bci), &buf) != vk_success
+    return false
+  end
+
+  req = VkMemoryRequirements { size: 0, alignment: 0, memory_type_bits: 0, pad0: 0 }
+  req_fp_opt = c.pfn_get_buffer_mem_reqs
+  if req_fp_opt == nil
+    vkctx_destroy_device_obj(c, c.pfn_destroy_buffer, buf)
+    return false
+  end
+  req_fp = bitcast[PfnVkGetMemReqs](req_fp_opt)
+  req_fp(c.device, buf, &req)
+
+  type_idx = vkctx_find_memory_type(c, req.memory_type_bits, props)
+  if type_idx == vk_u32_max
+    vkctx_destroy_device_obj(c, c.pfn_destroy_buffer, buf)
+    return false
+  end
+
+  mai = VkMemoryAllocateInfo {
+    s_type: vk_stype_memory_allocate_info,
+    pad0: 0,
+    p_next: nil,
+    allocation_size: req.size,
+    memory_type_index: type_idx,
+    pad1: 0
+  }
+  mem: U64 = 0
+  if vkctx_create_device_obj(c, c.pfn_alloc_memory, bitcast[Ptr[Void]](&mai), &mem) != vk_success
+    vkctx_destroy_device_obj(c, c.pfn_destroy_buffer, buf)
+    return false
+  end
+
+  bind_fp_opt = c.pfn_bind_buffer_memory
+  if bind_fp_opt != nil
+    bind_fp = bitcast[PfnVkBindMem](bind_fp_opt)
+    _ = bind_fp(c.device, buf, mem, 0)
+  end
+  out_buf[0] = buf
+  out_mem[0] = mem
+  true
+end
+
+@[nogc]
+def vkctx_create_image_2d(
+  c: Ptr[OsmiumVkContext],
+  w: U32,
+  h: U32,
+  fmt: U32,
+  usage: U32,
+  aspect: U32,
+  array_layers: U32,
+  mip_levels: U32,
+  out_img: Ptr[U64],
+  out_mem: Ptr[U64],
+  out_view: Ptr[U64]
+) -> Bool
+  out_img[0] = 0
+  out_mem[0] = 0
+  out_view[0] = 0
+  if c.device == 0 or w == 0 or h == 0 return false end
+
+  mips = mip_levels
+  if mips < 1 mips = 1 end
+  layers = array_layers
+  if layers < 1 layers = 1 end
+
+  ici = VkImageCreateInfo {
+    s_type: vk_stype_image_create_info,
+    pad0: 0,
+    p_next: nil,
+    flags: 0,
+    image_type: vk_image_type_2d,
+    format: fmt,
+    extent: VkExtent3D { width: w, height: h, depth: 1 },
+    mip_levels: mips,
+    array_layers: layers,
+    samples: vk_sample_count_1_bit,
+    tiling: vk_image_tiling_optimal,
+    usage: usage,
+    sharing_mode: vk_sharing_mode_exclusive,
+    queue_family_index_count: 0,
+    pad1: 0,
+    p_queue_family_indices: nil,
+    initial_layout: vk_image_layout_undefined,
+    pad2: 0
+  }
+  img: U64 = 0
+  if vkctx_create_device_obj(c, c.pfn_create_image, bitcast[Ptr[Void]](&ici), &img) != vk_success
+    return false
+  end
+
+  req = VkMemoryRequirements { size: 0, alignment: 0, memory_type_bits: 0, pad0: 0 }
+  req_fp_opt = c.pfn_get_image_mem_reqs
+  if req_fp_opt == nil
+    vkctx_destroy_device_obj(c, c.pfn_destroy_image, img)
+    return false
+  end
+  req_fp = bitcast[PfnVkGetMemReqs](req_fp_opt)
+  req_fp(c.device, img, &req)
+
+  type_idx = vkctx_find_memory_type(c, req.memory_type_bits, vk_memory_property_device_local_bit)
+  if type_idx == vk_u32_max
+    vkctx_destroy_device_obj(c, c.pfn_destroy_image, img)
+    return false
+  end
+
+  mai = VkMemoryAllocateInfo {
+    s_type: vk_stype_memory_allocate_info,
+    pad0: 0,
+    p_next: nil,
+    allocation_size: req.size,
+    memory_type_index: type_idx,
+    pad1: 0
+  }
+  mem: U64 = 0
+  if vkctx_create_device_obj(c, c.pfn_alloc_memory, bitcast[Ptr[Void]](&mai), &mem) != vk_success
+    vkctx_destroy_device_obj(c, c.pfn_destroy_image, img)
+    return false
+  end
+
+  bind_fp_opt = c.pfn_bind_image_memory
+  if bind_fp_opt != nil
+    bind_fp = bitcast[PfnVkBindMem](bind_fp_opt)
+    _ = bind_fp(c.device, img, mem, 0)
+  end
+
+  vtype = vk_image_view_type_2d
+  if layers > 1 vtype = vk_image_view_type_2d_array end
+  ivci = VkImageViewCreateInfo {
+    s_type: vk_stype_image_view_create_info,
+    pad0: 0,
+    p_next: nil,
+    flags: 0,
+    pad1: 0,
+    image: img,
+    view_type: vtype,
+    format: fmt,
+    components: VkComponentMapping { r: 0, g: 0, b: 0, a: 0 },
+    subresource_range: VkImageSubresourceRange {
+      aspect_mask: aspect,
+      base_mip_level: 0,
+      level_count: mips,
+      base_array_layer: 0,
+      layer_count: layers
+    },
+    pad2: 0
+  }
+  view: U64 = 0
+  if vkctx_create_device_obj(c, c.pfn_create_image_view, bitcast[Ptr[Void]](&ivci), &view) != vk_success
+    vkctx_destroy_device_obj(c, c.pfn_destroy_image, img)
+    vkctx_destroy_device_obj(c, c.pfn_free_memory, mem)
+    return false
+  end
+
+  out_img[0] = img
+  out_mem[0] = mem
+  out_view[0] = view
+  true
+end
+
+@[nogc]
+def vkctx_begin_one_shot(c: Ptr[OsmiumVkContext]) -> U64
+  if c.device == 0 or c.cmd_pool == 0 return 0 end
+  alloc_opt = c.pfn_alloc_cmd_bufs
+  beg_opt = c.pfn_begin_cmd_buf
+  if alloc_opt == nil or beg_opt == nil return 0 end
+  ai = VkCommandBufferAllocateInfo {
+    s_type: vk_stype_command_buffer_allocate_info,
+    pad0: 0,
+    p_next: nil,
+    command_pool: c.cmd_pool,
+    level: vk_command_buffer_level_primary,
+    command_buffer_count: 1
+  }
+  cmd: U64 = 0
+  fp_alloc = bitcast[PfnVkAllocCmdBufs](alloc_opt)
+  if fp_alloc(c.device, &ai, &cmd) != vk_success or cmd == 0
+    return 0
+  end
+  bi = VkCommandBufferBeginInfo {
+    s_type: vk_stype_command_buffer_begin_info,
+    pad0: 0,
+    p_next: nil,
+    flags: vk_command_buffer_usage_one_time_submit_bit,
+    pad1: 0,
+    p_inheritance_info: nil
+  }
+  fp_beg = bitcast[PfnVkBeginCmdBuf](beg_opt)
+  _ = fp_beg(cmd, &bi)
+  cmd
+end
+
+@[nogc]
+def vkctx_end_one_shot(c: Ptr[OsmiumVkContext], cmd: U64) -> Void
+  if c.device == 0 or cmd == 0 return end
+  end_opt = c.pfn_end_cmd_buf
+  if end_opt != nil
+    fp_end = bitcast[PfnVkWaitIdle1](end_opt)
+    _ = fp_end(cmd)
+  end
+  cmd_local: U64 = cmd
+  si = VkSubmitInfo {
+    s_type: vk_stype_submit_info,
+    pad0: 0,
+    p_next: nil,
+    wait_semaphore_count: 0,
+    pad1: 0,
+    p_wait_semaphores: nil,
+    p_wait_dst_stage_mask: nil,
+    command_buffer_count: 1,
+    pad2: 0,
+    p_command_buffers: &cmd_local,
+    signal_semaphore_count: 0,
+    pad3: 0,
+    p_signal_semaphores: nil
+  }
+  sub_opt = c.pfn_queue_submit
+  if sub_opt != nil and c.graphics_queue != 0
+    fp_sub = bitcast[PfnVkQueueSubmit](sub_opt)
+    _ = fp_sub(c.graphics_queue, 1, &si, 0)
+  end
+  wait_opt = c.pfn_queue_wait_idle
+  if wait_opt != nil and c.graphics_queue != 0
+    fp_wait = bitcast[PfnVkWaitIdle1](wait_opt)
+    _ = fp_wait(c.graphics_queue)
+  end
+  free_opt = c.pfn_free_cmd_bufs
+  if free_opt != nil and c.cmd_pool != 0
+    fp_free = bitcast[PfnVkFreeCmdBufs](free_opt)
+    fp_free(c.device, c.cmd_pool, 1, &cmd_local)
+  end
+end
+
+# ── SPIR-V Shader Module Loader ────────────────────────────────────────────────
+@[nogc]
+def vkctx_create_shader_module(c: Ptr[OsmiumVkContext], spv_filename_opt: Ptr[U8]?) -> U64
+  if c.device == 0 or spv_filename_opt == nil return 0 end
+  path_buf = StaticArray[U8, 1024].zero()
+  if vkctx_find_shader_file(spv_filename_opt, &path_buf[0], 1024) == 0
+    _ = vkctx_printf("[osmium][error] Could not locate shader SPIR-V '%s' (set OSMIUM_SHADERS_DIR or place shaders/ beside executable or CWD)\n".cstr, spv_filename_opt)
+    return 0
+  end
+  raw_buf: Ptr[U8]? = nil
+  raw_len: Usize = 0
+  if vkctx_read_file_bytes(&path_buf[0], &raw_buf, &raw_len) == 0
+    return 0
+  end
+  if raw_buf == nil or raw_len == 0 or (raw_len % 4) != 0
+    if raw_buf != nil vkctx_png_free(raw_buf) end
+    return 0
+  end
+  smci = VkShaderModuleCreateInfo {
+    s_type: vk_stype_shader_module_create_info,
+    pad0: 0,
+    p_next: nil,
+    flags: 0,
+    pad1: 0,
+    code_size: raw_len,
+    p_code: bitcast[Ptr[U32]?]((&raw_buf).volatile_load())
+  }
+  mod: U64 = 0
+  res = vkctx_create_device_obj(c, c.pfn_create_shader_module, bitcast[Ptr[Void]](&smci), &mod)
+  vkctx_png_free(raw_buf)
+  if res != vk_success return 0 end
+  mod
+end
+
+# ── Texture Registry, Atlas Regions & Sampler Cache ────────────────────────────
+@[nogc]
+def vkctx_free_regions(regs_opt: Ptr[VkCtxAtlasRegion]?, count: U32) -> Void
+  if regs_opt == nil return end
+  regs: Ptr[VkCtxAtlasRegion] = regs_opt
+  i: U32 = 0
+  while i < count
+    n_opt = regs[i.to_usize].name
+    if n_opt != nil vkctx_free(n_opt) end
+    i = i + 1
+  end
+  vkctx_free(bitcast[Ptr[U8]?](regs))
+end
+
+@[nogc]
+def vkctx_clone_regions(src_opt: Ptr[VkCtxAtlasRegion]?, count: U32) -> Ptr[VkCtxAtlasRegion]?
+  if src_opt == nil or count == 0 return nil end
+  src: Ptr[VkCtxAtlasRegion] = src_opt
+  mem_opt = vkctx_calloc(count.to_usize, sizeof[VkCtxAtlasRegion]())
+  if mem_opt == nil return nil end
+  dst = bitcast[Ptr[VkCtxAtlasRegion]](mem_opt)
+  i: U32 = 0
+  while i < count
+    dst[i.to_usize] = src[i.to_usize]
+    dst[i.to_usize].name = nil
+    sn_opt = src[i.to_usize].name
+    if sn_opt != nil
+      sn: Ptr[U8] = sn_opt
+      nlen = vkctx_strlen(sn)
+      nb_opt = vkctx_malloc(nlen + 1)
+      if nb_opt != nil
+        nb: Ptr[U8] = nb_opt
+        if nlen > 0 _ = vkctx_memcpy(nb, sn, nlen) end
+        nb[nlen] = 0
+        dst[i.to_usize].name = nb_opt
+      end
+    end
+    i = i + 1
+  end
+  bitcast[Ptr[VkCtxAtlasRegion]?](dst)
+end
+
+@[nogc]
+def vkctx_ensure_texture_slot(c: Ptr[OsmiumVkContext]) -> Bool
+  if c.texture_count >= vk_max_textures return false end
+  if c.texture_count < c.texture_cap and c.textures != nil return true end
+  new_cap = c.texture_cap * 2
+  if new_cap < 64 new_cap = 64 end
+  if new_cap > vk_max_textures new_cap = vk_max_textures end
+  np_opt = vkctx_realloc(bitcast[Ptr[U8]?](c.textures), new_cap.to_usize * sizeof[VkCtxTextureGpu]())
+  if np_opt == nil return false end
+  c.textures = bitcast[Ptr[VkCtxTextureGpu]?](np_opt)
+  c.texture_cap = new_cap
+  true
+end
+
+@[nogc]
+def vkctx_upload_texture_internal(
+  c: Ptr[OsmiumVkContext],
+  w: U32,
+  h: U32,
+  pixels_opt: Ptr[U8]?,
+  regions_opt: Ptr[VkCtxAtlasRegion]?,
+  region_count: U32
+) -> U32
+  if pixels_opt == nil or w == 0 or h == 0 or c.texture_count >= vk_max_textures
+    vkctx_free_regions(regions_opt, region_count)
+    return 0
+  end
+  if !vkctx_ensure_texture_slot(c)
+    vkctx_free_regions(regions_opt, region_count)
+    return 0
+  end
+  texs_opt = c.textures
+  if texs_opt == nil
+    vkctx_free_regions(regions_opt, region_count)
+    return 0
+  end
+  texs: Ptr[VkCtxTextureGpu] = texs_opt
+
+  gen_mips: U8 = 0
+  if c.global_tex_sampler.generate_mipmaps != 0 and (c.vulkan_active == 0 or c.rgba8_linear_blit_supported != 0)
+    gen_mips = 1
+  end
+  mips = vkctx_compute_mip_levels(w, h, gen_mips)
+  vram = vkctx_estimate_tex_vram_bytes(w, h, mips)
+
+  if c.vulkan_active == 0
+    id = c.texture_count
+    _ = vkctx_memset(bitcast[Ptr[Void]](&texs[id.to_usize]), 0, sizeof[VkCtxTextureGpu]())
+    texs[id.to_usize].width = w
+    texs[id.to_usize].height = h
+    texs[id.to_usize].mip_levels = mips
+    texs[id.to_usize].vram_bytes = vram
+    texs[id.to_usize].regions = regions_opt
+    texs[id.to_usize].region_count = region_count
+    c.texture_count = id + 1
+    return id
+  end
+
+  byte_size: U64 = w.to_u64 * h.to_u64 * 4
+  staging: U64 = 0
+  staging_mem: U64 = 0
+  if !vkctx_create_buffer(
+    c,
+    byte_size,
+    vk_buffer_usage_transfer_src_bit,
+    vk_memory_property_host_visible_bit | vk_memory_property_host_coherent_bit,
+    &staging,
+    &staging_mem
+  )
+    vkctx_free_regions(regions_opt, region_count)
+    return 0
+  end
+
+  mapped: Ptr[Void]? = nil
+  if vkctx_map_memory(c, staging_mem, 0, byte_size, &mapped) == vk_success and mapped != nil
+    px: Ptr[U8] = pixels_opt
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](mapped), px, byte_size.to_usize)
+    vkctx_unmap_memory(c, staging_mem)
+  else
+    vkctx_destroy_device_obj(c, c.pfn_destroy_buffer, staging)
+    vkctx_destroy_device_obj(c, c.pfn_free_memory, staging_mem)
+    vkctx_free_regions(regions_opt, region_count)
+    return 0
+  end
+
+  usage: U32 = vk_image_usage_transfer_dst_bit | vk_image_usage_sampled_bit
+  if mips > 1
+    usage = usage | vk_image_usage_transfer_src_bit
+  end
+  img: U64 = 0
+  mem: U64 = 0
+  view: U64 = 0
+  if !vkctx_create_image_2d(
+    c, w, h, vk_format_r8g8b8a8_unorm, usage, vk_image_aspect_color_bit, 1, mips,
+    &img, &mem, &view
+  )
+    vkctx_destroy_device_obj(c, c.pfn_destroy_buffer, staging)
+    vkctx_destroy_device_obj(c, c.pfn_free_memory, staging_mem)
+    vkctx_free_regions(regions_opt, region_count)
+    return 0
+  end
+
+  cmd = vkctx_begin_one_shot(c)
+  bar = VkImageMemoryBarrier {
+    s_type: vk_stype_image_memory_barrier,
+    pad0: 0,
+    p_next: nil,
+    src_access_mask: 0,
+    dst_access_mask: vk_access_transfer_write_bit,
+    old_layout: vk_image_layout_undefined,
+    new_layout: vk_image_layout_transfer_dst_optimal,
+    src_queue_family_index: vk_queue_family_ignored,
+    dst_queue_family_index: vk_queue_family_ignored,
+    image: img,
+    subresource_range: VkImageSubresourceRange {
+      aspect_mask: vk_image_aspect_color_bit,
+      base_mip_level: 0,
+      level_count: mips,
+      base_array_layer: 0,
+      layer_count: 1
+    },
+    pad1: 0
+  }
+  vkctx_cmd_image_barrier(c, cmd, vk_pipeline_stage_top_of_pipe_bit, vk_pipeline_stage_transfer_bit, &bar)
+
+  reg = VkBufferImageCopy {
+    buffer_offset: 0,
+    buffer_row_length: 0,
+    buffer_image_height: 0,
+    image_subresource: VkImageSubresourceLayers {
+      aspect_mask: vk_image_aspect_color_bit,
+      mip_level: 0,
+      base_array_layer: 0,
+      layer_count: 1
+    },
+    image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+    image_extent: VkExtent3D { width: w, height: h, depth: 1 }
+  }
+  cp_opt = c.pfn_cmd_copy_buf_to_img
+  if cp_opt != nil
+    fp_cp = bitcast[PfnVkCmdCopyBufToImg](cp_opt)
+    fp_cp(cmd, staging, img, vk_image_layout_transfer_dst_optimal, 1, &reg)
+  end
+
+  blit_opt = c.pfn_cmd_blit_image
+  if mips > 1 and blit_opt != nil
+    fp_blit = bitcast[PfnVkCmdBlitImage](blit_opt)
+    mip_w: I32 = w.to_i32
+    mip_h: I32 = h.to_i32
+    mi: U32 = 1
+    while mi < mips
+      bar.subresource_range.base_mip_level = mi - 1
+      bar.subresource_range.level_count = 1
+      bar.old_layout = vk_image_layout_transfer_dst_optimal
+      bar.new_layout = vk_image_layout_transfer_src_optimal
+      bar.src_access_mask = vk_access_transfer_write_bit
+      bar.dst_access_mask = vk_access_transfer_read_bit
+      vkctx_cmd_image_barrier(c, cmd, vk_pipeline_stage_transfer_bit, vk_pipeline_stage_transfer_bit, &bar)
+
+      next_w: I32 = mip_w / 2
+      if next_w < 1 next_w = 1 end
+      next_h: I32 = mip_h / 2
+      if next_h < 1 next_h = 1 end
+
+      blit = VkImageBlit {
+        src_subresource: VkImageSubresourceLayers {
+          aspect_mask: vk_image_aspect_color_bit,
+          mip_level: mi - 1,
+          base_array_layer: 0,
+          layer_count: 1
+        },
+        src_offsets: [
+          VkOffset3D { x: 0, y: 0, z: 0 },
+          VkOffset3D { x: mip_w, y: mip_h, z: 1 }
+        ],
+        dst_subresource: VkImageSubresourceLayers {
+          aspect_mask: vk_image_aspect_color_bit,
+          mip_level: mi,
+          base_array_layer: 0,
+          layer_count: 1
+        },
+        dst_offsets: [
+          VkOffset3D { x: 0, y: 0, z: 0 },
+          VkOffset3D { x: next_w, y: next_h, z: 1 }
+        ]
+      }
+      fp_blit(
+        cmd,
+        img, vk_image_layout_transfer_src_optimal,
+        img, vk_image_layout_transfer_dst_optimal,
+        1, &blit, vk_filter_linear
+      )
+
+      bar.old_layout = vk_image_layout_transfer_src_optimal
+      bar.new_layout = vk_image_layout_shader_read_only_optimal
+      bar.src_access_mask = vk_access_transfer_read_bit
+      bar.dst_access_mask = vk_access_shader_read_bit
+      vkctx_cmd_image_barrier(c, cmd, vk_pipeline_stage_transfer_bit, vk_pipeline_stage_fragment_shader_bit, &bar)
+      mip_w = next_w
+      mip_h = next_h
+      mi = mi + 1
+    end
+
+    bar.subresource_range.base_mip_level = mips - 1
+    bar.subresource_range.level_count = 1
+    bar.old_layout = vk_image_layout_transfer_dst_optimal
+    bar.new_layout = vk_image_layout_shader_read_only_optimal
+    bar.src_access_mask = vk_access_transfer_write_bit
+    bar.dst_access_mask = vk_access_shader_read_bit
+    vkctx_cmd_image_barrier(c, cmd, vk_pipeline_stage_transfer_bit, vk_pipeline_stage_fragment_shader_bit, &bar)
+  else
+    bar.subresource_range.base_mip_level = 0
+    bar.subresource_range.level_count = 1
+    bar.old_layout = vk_image_layout_transfer_dst_optimal
+    bar.new_layout = vk_image_layout_shader_read_only_optimal
+    bar.src_access_mask = vk_access_transfer_write_bit
+    bar.dst_access_mask = vk_access_shader_read_bit
+    vkctx_cmd_image_barrier(c, cmd, vk_pipeline_stage_transfer_bit, vk_pipeline_stage_fragment_shader_bit, &bar)
+  end
+  vkctx_end_one_shot(c, cmd)
+
+  vkctx_destroy_device_obj(c, c.pfn_destroy_buffer, staging)
+  vkctx_destroy_device_obj(c, c.pfn_free_memory, staging_mem)
+
+  id = c.texture_count
+  _ = vkctx_memset(bitcast[Ptr[Void]](&texs[id.to_usize]), 0, sizeof[VkCtxTextureGpu]())
+  texs[id.to_usize].image = img
+  texs[id.to_usize].memory = mem
+  texs[id.to_usize].view = view
+  texs[id.to_usize].width = w
+  texs[id.to_usize].height = h
+  texs[id.to_usize].mip_levels = mips
+  texs[id.to_usize].vram_bytes = vram
+  texs[id.to_usize].regions = regions_opt
+  texs[id.to_usize].region_count = region_count
+  c.texture_count = id + 1
+  id
+end
+
+@[nogc]
+def vkctx_upload_default_textures(c: Ptr[OsmiumVkContext]) -> Void
+  white: StaticArray[U8, 4] = [255, 255, 255, 255]
+  _ = vkctx_upload_texture_internal(c, 1, 1, &white[0], nil, 0)
+  font_px_opt = vkctx_malloc(128 * 48 * 4)
+  if font_px_opt != nil
+    vkctx_build_builtin_font_rgba8(font_px_opt)
+    c.font_texture_id = vkctx_upload_texture_internal(c, 128, 48, font_px_opt, nil, 0)
+    vkctx_free(font_px_opt)
+  end
+end
+
+@[nogc]
+def vkctx_get_or_create_sampler(c: Ptr[OsmiumVkContext], cfg: Ptr[VkCtxSamplerConfig]) -> U64
+  if c.vulkan_active == 0 or c.device == 0 return c.repeat_linear_sampler end
+  key = vkctx_hash_sampler_cfg(cfg.filter_mode, cfg.address_mode, cfg.mip_lod_bias, cfg.min_lod, cfg.max_lod)
+  i: U32 = 0
+  while i < c.sampler_cache_count
+    if c.sampler_cache[i.to_usize].key == key
+      return c.sampler_cache[i.to_usize].sampler
+    end
+    i = i + 1
+  end
+
+  addr = vkctx_to_vk_addr(cfg.address_mode)
+  min_l = vkctx_clampf(cfg.min_lod, 0.0, 16.0)
+  raw_max: F32 = 16.0
+  if cfg.max_lod > 0.0 raw_max = cfg.max_lod end
+  max_l = vkctx_clampf(raw_max, min_l, 16.0)
+
+  mag_f = vk_filter_linear
+  min_f = vk_filter_linear
+  mip_m = vk_sampler_mipmap_mode_linear
+  aniso_en: U32 = 0
+  max_aniso: F32 = 1.0
+
+  if cfg.filter_mode == vkctx_tex_filter_nearest
+    mag_f = vk_filter_nearest
+    min_f = vk_filter_nearest
+    mip_m = vk_sampler_mipmap_mode_nearest
+  elsif cfg.filter_mode == vkctx_tex_filter_bilinear
+    mip_m = vk_sampler_mipmap_mode_nearest
+  elsif cfg.filter_mode == vkctx_tex_filter_trilinear
+    aniso_en = 0
+  else
+    req: F32 = 16.0
+    if cfg.filter_mode == vkctx_tex_filter_aniso_4x
+      req = 4.0
+    elsif cfg.filter_mode == vkctx_tex_filter_aniso_8x
+      req = 8.0
+    end
+    if c.sampler_anisotropy_enabled != 0
+      aniso_en = 1
+      max_aniso = req
+      if max_aniso > c.max_hw_anisotropy max_aniso = c.max_hw_anisotropy end
+    end
+  end
+
+  sci = VkSamplerCreateInfo {
+    s_type: vk_stype_sampler_create_info,
+    pad0: 0,
+    p_next: nil,
+    flags: 0,
+    mag_filter: mag_f,
+    min_filter: min_f,
+    mipmap_mode: mip_m,
+    address_mode_u: addr,
+    address_mode_v: addr,
+    address_mode_w: addr,
+    mip_lod_bias: vkctx_clampf(cfg.mip_lod_bias, -8.0, 8.0),
+    anisotropy_enable: aniso_en,
+    max_anisotropy: max_aniso,
+    compare_enable: 0,
+    compare_op: 0,
+    min_lod: min_l,
+    max_lod: max_l,
+    border_color: vk_border_color_int_opaque_black,
+    unnormalized_coordinates: 0
+  }
+  created: U64 = 0
+  if vkctx_create_device_obj(c, c.pfn_create_sampler, bitcast[Ptr[Void]](&sci), &created) != vk_success
+    return c.repeat_linear_sampler
+  end
+  if c.sampler_cache_count < vk_max_sampler_cache
+    c.sampler_cache[c.sampler_cache_count.to_usize] = VkCtxSamplerCacheEntry { key: key, sampler: created }
+    c.sampler_cache_count = c.sampler_cache_count + 1
+  end
+  created
+end
+
+@[nogc]
+def vkctx_get_sampler_for_texture(c: Ptr[OsmiumVkContext], texture_id: U32, is_2d_default: U8) -> U64
+  if c.vulkan_active == 0 or c.device == 0
+    if is_2d_default != 0 return c.sampler end
+    return c.repeat_linear_sampler
+  end
+  texs_opt = c.textures
+  if texs_opt != nil and texture_id < c.texture_count
+    texs: Ptr[VkCtxTextureGpu] = texs_opt
+    if texs[texture_id.to_usize].has_custom_sampler != 0
+      return vkctx_get_or_create_sampler(c, &texs[texture_id.to_usize].custom_sampler)
+    end
+  end
+  if is_2d_default != 0 return c.sampler end
+  vkctx_get_or_create_sampler(c, &c.global_tex_sampler)
+end
+
+# ── Offscreen Render Targets & Bloom Passes ────────────────────────────────────
+@[nogc]
+def vkctx_destroy_offscreen_rt(c: Ptr[OsmiumVkContext], rt: Ptr[VkCtxOffscreenRT]) -> Void
+  if c.device != 0
+    vkctx_destroy_device_obj(c, c.pfn_destroy_framebuffer, rt.fb)
+    vkctx_destroy_device_obj(c, c.pfn_destroy_image_view, rt.view)
+    vkctx_destroy_device_obj(c, c.pfn_destroy_image, rt.image)
+    vkctx_destroy_device_obj(c, c.pfn_free_memory, rt.memory)
+  end
+  rt.image = 0
+  rt.memory = 0
+  rt.view = 0
+  rt.fb = 0
+  rt.width = 0
+  rt.height = 0
+end
+
+@[nogc]
+def vkctx_create_offscreen_rt_fmt(
+  c: Ptr[OsmiumVkContext],
+  w: U32,
+  h: U32,
+  fmt: U32,
+  rp: U64,
+  rt: Ptr[VkCtxOffscreenRT]
+) -> Bool
+  vkctx_destroy_offscreen_rt(c, rt)
+  if c.device == 0 or rp == 0 or w == 0 or h == 0 return false end
+  usage = vk_image_usage_color_attachment_bit | vk_image_usage_sampled_bit | vk_image_usage_transfer_src_bit
+  if !vkctx_create_image_2d(c, w, h, fmt, usage, vk_image_aspect_color_bit, 1, 1, &rt.image, &rt.memory, &rt.view)
+    return false
+  end
+  att_view: U64 = rt.view
+  fbi = VkFramebufferCreateInfo {
+    s_type: vk_stype_framebuffer_create_info,
+    pad0: 0,
+    p_next: nil,
+    flags: 0,
+    pad1: 0,
+    render_pass: rp,
+    attachment_count: 1,
+    pad2: 0,
+    p_attachments: &att_view,
+    width: w,
+    height: h,
+    layers: 1,
+    pad3: 0
+  }
+  if vkctx_create_device_obj(c, c.pfn_create_framebuffer, bitcast[Ptr[Void]](&fbi), &rt.fb) != vk_success
+    vkctx_destroy_offscreen_rt(c, rt)
+    return false
+  end
+  rt.width = w
+  rt.height = h
+  true
+end
+
+@[nogc]
+def vkctx_write_bloom_pair(c: Ptr[OsmiumVkContext], dst: U64, v0: U64, v1: U64) -> Void
+  if dst == 0 return end
+  i0 = VkDescriptorImageInfo { sampler: c.linear_sampler, image_view: v0, image_layout: vk_image_layout_shader_read_only_optimal, pad0: 0 }
+  i1 = VkDescriptorImageInfo { sampler: c.linear_sampler, image_view: v1, image_layout: vk_image_layout_shader_read_only_optimal, pad0: 0 }
+  writes: StaticArray[VkWriteDescriptorSet, 2] = [
+    VkWriteDescriptorSet {
+      s_type: vk_stype_write_descriptor_set, pad0: 0, p_next: nil, dst_set: dst,
+      dst_binding: 0, dst_array_element: 0, descriptor_count: 1,
+      descriptor_type: vk_descriptor_type_combined_image_sampler,
+      p_image_info: &i0, p_buffer_info: nil, p_texel_buffer_view: nil
+    },
+    VkWriteDescriptorSet {
+      s_type: vk_stype_write_descriptor_set, pad0: 0, p_next: nil, dst_set: dst,
+      dst_binding: 1, dst_array_element: 0, descriptor_count: 1,
+      descriptor_type: vk_descriptor_type_combined_image_sampler,
+      p_image_info: &i1, p_buffer_info: nil, p_texel_buffer_view: nil
+    }
+  ]
+  vkctx_update_desc_sets(c, 2, &writes[0])
+end
+
+@[nogc]
+def vkctx_update_bloom_desc_sets(c: Ptr[OsmiumVkContext]) -> Void
+  if c.device == 0 or c.linear_sampler == 0 or c.rt_scene.view == 0 or c.rt_bloom_a.view == 0 or c.rt_bloom_b.view == 0
+    return
+  end
+  vkctx_write_bloom_pair(c, c.bloom_set_extract, c.rt_scene.view, c.rt_scene.view)
+  vkctx_write_bloom_pair(c, c.bloom_set_blur_h, c.rt_bloom_a.view, c.rt_bloom_a.view)
+  vkctx_write_bloom_pair(c, c.bloom_set_blur_v, c.rt_bloom_b.view, c.rt_bloom_b.view)
+  vkctx_write_bloom_pair(c, c.bloom_set_comp, c.rt_scene.view, c.rt_bloom_a.view)
+end
+
+@[nogc]
+def vkctx_create_bloom_targets(c: Ptr[OsmiumVkContext], w: U32, h: U32) -> Bool
+  if c.hdr_scene_pass == 0 or c.hdr_post_pass == 0 return true end
+  bw = w / 2
+  if bw < 1 bw = 1 end
+  bh = h / 2
+  if bh < 1 bh = 1 end
+  if !vkctx_create_offscreen_rt_fmt(c, w, h, c.hdr_format, c.hdr_scene_pass, &c.rt_scene)
+    return false
+  end
+  if !vkctx_create_offscreen_rt_fmt(c, bw, bh, c.hdr_format, c.hdr_post_pass, &c.rt_bloom_a)
+    return false
+  end
+  if !vkctx_create_offscreen_rt_fmt(c, bw, bh, c.hdr_format, c.hdr_post_pass, &c.rt_bloom_b)
+    return false
+  end
+  vkctx_update_bloom_desc_sets(c)
+  true
+end
+
+@[nogc]
+def vkctx_run_bloom_subpass(
+  c: Ptr[OsmiumVkContext],
+  cmd: U64,
+  fb: U64,
+  pw: U32,
+  ph: U32,
+  dset: U64,
+  mode: F32,
+  threshold: F32,
+  intensity: F32,
+  sx: F32,
+  sy: F32,
+  io_draw_calls: Ptr[U32]
+) -> Void
+  prp = VkRenderPassBeginInfo {
+    s_type: vk_stype_render_pass_begin_info,
+    pad0: 0,
+    p_next: nil,
+    render_pass: c.hdr_post_pass,
+    framebuffer: fb,
+    render_area: VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: pw, height: ph } },
+    clear_value_count: 0,
+    pad1: 0,
+    p_clear_values: nil
+  }
+  vkctx_cmd_begin_render_pass(c, cmd, &prp)
+  vkctx_cmd_bind_pipeline(c, cmd, c.bloom_post_pipeline)
+  vkctx_set_viewport_scissor(c, cmd, pw, ph)
+  bp = VkCtxBloomPush {
+    params0: [mode, threshold, intensity, 0.0],
+    params1: [sx, sy, 0.0, 0.0]
+  }
+  vkctx_cmd_push_constants(c, cmd, c.bloom_pipeline_layout, vk_shader_stage_fragment_bit, 0, 32, bitcast[Ptr[Void]](&bp))
+  ds_local: U64 = dset
+  vkctx_cmd_bind_desc_sets(c, cmd, c.bloom_pipeline_layout, 0, 1, &ds_local)
+  vkctx_cmd_draw(c, cmd, 3, 1, 0, 0)
+  io_draw_calls[0] = io_draw_calls[0] + 1
+  vkctx_cmd_end_render_pass(c, cmd)
+end
+
+@[nogc]
+def vkctx_run_bloom_passes_scaled(
+  c: Ptr[OsmiumVkContext],
+  cmd: U64,
+  threshold: F32,
+  intensity: F32,
+  src_scale_x: F32,
+  src_scale_y: F32,
+  io_draw_calls: Ptr[U32]
+) -> Void
+  if c.bloom_post_pipeline == 0 or c.rt_bloom_a.fb == 0 or c.rt_bloom_b.fb == 0 return end
+  bw = c.rt_bloom_a.width
+  bh = c.rt_bloom_a.height
+  bw_safe = bw
+  if bw_safe < 1 bw_safe = 1 end
+  bh_safe = bh
+  if bh_safe < 1 bh_safe = 1 end
+  inv_bw: F32 = 1.0 / bw_safe.to_f32
+  inv_bh: F32 = 1.0 / bh_safe.to_f32
+  vkctx_run_bloom_subpass(c, cmd, c.rt_bloom_a.fb, bw, bh, c.bloom_set_extract, 0.0, threshold, intensity, src_scale_x, src_scale_y, io_draw_calls)
+  vkctx_run_bloom_subpass(c, cmd, c.rt_bloom_b.fb, bw, bh, c.bloom_set_blur_h, 1.0, threshold, intensity, inv_bw, 0.0, io_draw_calls)
+  vkctx_run_bloom_subpass(c, cmd, c.rt_bloom_a.fb, bw, bh, c.bloom_set_blur_v, 1.0, threshold, intensity, 0.0, inv_bh, io_draw_calls)
+end
+
+@[nogc]
+def vkctx_run_bloom_passes(c: Ptr[OsmiumVkContext], cmd: U64, threshold: F32, intensity: F32, io_draw_calls: Ptr[U32]) -> Void
+  vkctx_run_bloom_passes_scaled(c, cmd, threshold, intensity, 0.0, 0.0, io_draw_calls)
+end
+
+# ── Swapchain & HDR/Bloom Pipeline Construction ────────────────────────────────
+@[nogc]
+def vkctx_make_hdr_render_pass(c: Ptr[OsmiumVkContext], load_op: U32, out_rp: Ptr[U64]) -> Bool
+  att = VkAttachmentDescription {
+    flags: 0,
+    format: c.hdr_format,
+    samples: vk_sample_count_1_bit,
+    load_op: load_op,
+    store_op: vk_attachment_store_op_store,
+    stencil_load_op: vk_attachment_load_op_dont_care,
+    stencil_store_op: vk_attachment_store_op_dont_care,
+    initial_layout: vk_image_layout_undefined,
+    final_layout: vk_image_layout_shader_read_only_optimal
+  }
+  cref = VkAttachmentReference { attachment: 0, layout: vk_image_layout_color_attachment_optimal }
+  sp = VkSubpassDescription {
+    flags: 0,
+    pipeline_bind_point: vk_pipeline_bind_point_graphics,
+    input_attachment_count: 0, pad0: 0, p_input_attachments: nil,
+    color_attachment_count: 1, pad1: 0, p_color_attachments: &cref,
+    p_resolve_attachments: nil, p_depth_stencil_attachment: nil,
+    preserve_attachment_count: 0, pad2: 0, p_preserve_attachments: nil
+  }
+  deps: StaticArray[VkSubpassDependency, 2] = [
+    VkSubpassDependency {
+      src_subpass: vk_subpass_external, dst_subpass: 0,
+      src_stage_mask: vk_pipeline_stage_fragment_shader_bit,
+      dst_stage_mask: vk_pipeline_stage_color_attachment_output_bit,
+      src_access_mask: vk_access_shader_read_bit,
+      dst_access_mask: vk_access_color_attachment_write_bit,
+      dependency_flags: vk_dependency_by_region_bit
+    },
+    VkSubpassDependency {
+      src_subpass: 0, dst_subpass: vk_subpass_external,
+      src_stage_mask: vk_pipeline_stage_color_attachment_output_bit,
+      dst_stage_mask: vk_pipeline_stage_fragment_shader_bit,
+      src_access_mask: vk_access_color_attachment_write_bit,
+      dst_access_mask: vk_access_shader_read_bit,
+      dependency_flags: vk_dependency_by_region_bit
+    }
+  ]
+  rpci = VkRenderPassCreateInfo {
+    s_type: vk_stype_render_pass_create_info, pad0: 0, p_next: nil, flags: 0,
+    attachment_count: 1, p_attachments: &att,
+    subpass_count: 1, pad1: 0, p_subpasses: &sp,
+    dependency_count: 2, pad2: 0, p_dependencies: &deps[0]
+  }
+  vkctx_create_device_obj(c, c.pfn_create_render_pass, bitcast[Ptr[Void]](&rpci), out_rp) == vk_success
+end
+
+@[nogc]
+def vkctx_init_bloom_pipelines_and_sets(c: Ptr[OsmiumVkContext], create_comp_pipe: U8) -> Void
+  bv_mod = vkctx_create_shader_module(c, "bloom_post.vert.spv")
+  bf_mod = vkctx_create_shader_module(c, "bloom_post.frag.spv")
+  if bv_mod != 0 and bf_mod != 0
+    bstages: StaticArray[VkPipelineShaderStageCreateInfo, 2] = [
+      VkPipelineShaderStageCreateInfo {
+        s_type: vk_stype_pipeline_shader_stage_create_info, pad0: 0, p_next: nil, flags: 0,
+        stage: vk_shader_stage_vertex_bit, module: bv_mod, p_name: "main", p_specialization_info: nil
+      },
+      VkPipelineShaderStageCreateInfo {
+        s_type: vk_stype_pipeline_shader_stage_create_info, pad0: 0, p_next: nil, flags: 0,
+        stage: vk_shader_stage_fragment_bit, module: bf_mod, p_name: "main", p_specialization_info: nil
+      }
+    ]
+    bpcr = VkPushConstantRange { stage_flags: vk_shader_stage_fragment_bit, offset: 0, size: 32 }
+    dsl_local: U64 = c.bloom_desc_layout
+    bplci = VkPipelineLayoutCreateInfo {
+      s_type: vk_stype_pipeline_layout_create_info, pad0: 0, p_next: nil, flags: 0,
+      set_layout_count: 1, p_set_layouts: &dsl_local,
+      push_constant_range_count: 1, pad1: 0, p_push_constant_ranges: &bpcr
+    }
+    _ = vkctx_create_device_obj(c, c.pfn_create_pipeline_layout, bitcast[Ptr[Void]](&bplci), &c.bloom_pipeline_layout)
+
+    vi = VkPipelineVertexInputStateCreateInfo {
+      s_type: vk_stype_pipeline_vertex_input_state_create_info, pad0: 0, p_next: nil, flags: 0,
+      vertex_binding_description_count: 0, p_vertex_binding_descriptions: nil,
+      vertex_attribute_description_count: 0, pad1: 0, p_vertex_attribute_descriptions: nil
+    }
+    ia = VkPipelineInputAssemblyStateCreateInfo {
+      s_type: vk_stype_pipeline_input_assembly_state_create_info, pad0: 0, p_next: nil, flags: 0,
+      topology: vk_primitive_topology_triangle_list, primitive_restart_enable: 0, pad1: 0
+    }
+    vp = VkPipelineViewportStateCreateInfo {
+      s_type: vk_stype_pipeline_viewport_state_create_info, pad0: 0, p_next: nil, flags: 0,
+      viewport_count: 1, p_viewports: nil, scissor_count: 1, pad1: 0, p_scissors: nil
+    }
+    rs = VkPipelineRasterizationStateCreateInfo {
+      s_type: vk_stype_pipeline_rasterization_state_create_info, pad0: 0, p_next: nil, flags: 0,
+      depth_clamp_enable: 0, rasterizer_discard_enable: 0,
+      polygon_mode: vk_polygon_mode_fill, cull_mode: vk_cull_mode_none,
+      front_face: vk_front_face_clockwise, depth_bias_enable: 0,
+      depth_bias_constant_factor: 0.0, depth_bias_clamp: 0.0, depth_bias_slope_factor: 0.0,
+      line_width: 1.0, pad1: 0
+    }
+    ms = VkPipelineMultisampleStateCreateInfo {
+      s_type: vk_stype_pipeline_multisample_state_create_info, pad0: 0, p_next: nil, flags: 0,
+      rasterization_samples: vk_sample_count_1_bit, sample_shading_enable: 0,
+      min_sample_shading: 0.0, p_sample_mask: nil, alpha_to_coverage_enable: 0, alpha_to_one_enable: 0
+    }
+    obc = VkPipelineColorBlendAttachmentState {
+      blend_enable: 0, src_color_blend_factor: 0, dst_color_blend_factor: 0, color_blend_op: 0,
+      src_alpha_blend_factor: 0, dst_alpha_blend_factor: 0, alpha_blend_op: 0,
+      color_write_mask: vk_color_component_rgba
+    }
+    ocb = VkPipelineColorBlendStateCreateInfo {
+      s_type: vk_stype_pipeline_color_blend_state_create_info, pad0: 0, p_next: nil, flags: 0,
+      logic_op_enable: 0, logic_op: 0, attachment_count: 1, p_attachments: &obc,
+      blend_constants: [0.0, 0.0, 0.0, 0.0]
+    }
+    dyn_states: StaticArray[U32, 2] = [vk_dynamic_state_viewport, vk_dynamic_state_scissor]
+    dyn = VkPipelineDynamicStateCreateInfo {
+      s_type: vk_stype_pipeline_dynamic_state_create_info, pad0: 0, p_next: nil, flags: 0,
+      dynamic_state_count: 2, p_dynamic_states: &dyn_states[0]
+    }
+    gpci = VkGraphicsPipelineCreateInfo {
+      s_type: vk_stype_graphics_pipeline_create_info, pad0: 0, p_next: nil, flags: 0,
+      stage_count: 2, p_stages: &bstages[0],
+      p_vertex_input_state: &vi, p_input_assembly_state: &ia, p_tessellation_state: nil,
+      p_viewport_state: &vp, p_rasterization_state: &rs, p_multisample_state: &ms,
+      p_depth_stencil_state: nil, p_color_blend_state: &ocb, p_dynamic_state: &dyn,
+      layout: c.bloom_pipeline_layout, render_pass: c.hdr_post_pass,
+      subpass: 0, pad1: 0, base_pipeline_handle: 0, base_pipeline_index: -1, pad2: 0
+    }
+    _ = vkctx_create_graphics_pipeline(c, &gpci, &c.bloom_post_pipeline)
+    if create_comp_pipe != 0 and c.render_pass != 0
+      gpci.render_pass = c.render_pass
+      _ = vkctx_create_graphics_pipeline(c, &gpci, &c.bloom_comp_pipeline)
+    end
+  end
+  vkctx_destroy_device_obj(c, c.pfn_destroy_shader_module, bv_mod)
+  vkctx_destroy_device_obj(c, c.pfn_destroy_shader_module, bf_mod)
+
+  blayouts: StaticArray[U64, 4] = [c.bloom_desc_layout, c.bloom_desc_layout, c.bloom_desc_layout, c.bloom_desc_layout]
+  bsets = StaticArray[U64, 4].zero()
+  bdsai = VkDescriptorSetAllocateInfo {
+    s_type: vk_stype_descriptor_set_allocate_info, pad0: 0, p_next: nil,
+    descriptor_pool: c.desc_pool, descriptor_set_count: 4, pad1: 0, p_set_layouts: &blayouts[0]
+  }
+  if vkctx_alloc_desc_sets(c, &bdsai, &bsets[0]) == vk_success
+    c.bloom_set_extract = bsets[0]
+    c.bloom_set_blur_h = bsets[1]
+    c.bloom_set_blur_v = bsets[2]
+    c.bloom_set_comp = bsets[3]
+  end
+end
+
+@[nogc]
+def vkctx_cleanup_swapchain(c: Ptr[OsmiumVkContext]) -> Void
+  vkctx_destroy_offscreen_rt(c, &c.rt_capture)
+  c.capture_rt_valid = 0
+  vkctx_destroy_offscreen_rt(c, &c.rt_bloom_b)
+  vkctx_destroy_offscreen_rt(c, &c.rt_bloom_a)
+  vkctx_destroy_offscreen_rt(c, &c.rt_scene)
+  i: U32 = 0
+  while i < vk_max_swapchain_images
+    if c.render_finished[i.to_usize] != 0
+      vkctx_destroy_device_obj(c, c.pfn_destroy_semaphore, c.render_finished[i.to_usize])
+      c.render_finished[i.to_usize] = 0
+    end
+    i = i + 1
+  end
+  i = 0
+  while i < c.swapchain_image_count and i < vk_max_swapchain_images
+    vkctx_destroy_device_obj(c, c.pfn_destroy_framebuffer, c.framebuffers[i.to_usize])
+    vkctx_destroy_device_obj(c, c.pfn_destroy_image_view, c.swapchain_views[i.to_usize])
+    c.framebuffers[i.to_usize] = 0
+    c.swapchain_views[i.to_usize] = 0
+    c.swapchain_images[i.to_usize] = 0
+    i = i + 1
+  end
+  c.swapchain_image_count = 0
+  if c.swapchain != 0
+    vkctx_destroy_device_obj(c, c.pfn_destroy_swapchain, c.swapchain)
+    c.swapchain = 0
+  end
+end
+
+@[nogc]
+def vkctx_rebuild_swapchain(c: Ptr[OsmiumVkContext]) -> Bool
+  if c.surface == 0 or c.width == 0 or c.height == 0 return false end
+  caps_opt = c.pfn_get_surface_caps
+  fmts_opt = c.pfn_get_surface_formats
+  sw_imgs_opt = c.pfn_get_swapchain_images
+  if caps_opt == nil or fmts_opt == nil or sw_imgs_opt == nil return false end
+
+  vkctx_device_wait_idle(c)
+  vkctx_cleanup_swapchain(c)
+
+  caps = VkSurfaceCapabilitiesKHR {
+    min_image_count: 0, max_image_count: 0,
+    current_extent: VkExtent2D { width: 0, height: 0 },
+    min_image_extent: VkExtent2D { width: 0, height: 0 },
+    max_image_extent: VkExtent2D { width: 0, height: 0 },
+    max_image_array_layers: 0, supported_transforms: 0, current_transform: 0,
+    supported_composite_alpha: 0, supported_usage_flags: 0
+  }
+  fp_caps = bitcast[PfnVkGetSurfaceCaps](caps_opt)
+  _ = fp_caps(c.physical_device, c.surface, &caps)
+
+  fmt_count: U32 = 0
+  fp_fmts = bitcast[PfnVkGetSurfaceFormats](fmts_opt)
+  _ = fp_fmts(c.physical_device, c.surface, &fmt_count, nil)
+  if fmt_count == 0 return false end
+
+  fmts_mem_opt = vkctx_calloc(fmt_count.to_usize, sizeof[VkSurfaceFormatKHR]())
+  if fmts_mem_opt == nil return false end
+  fmts = bitcast[Ptr[VkSurfaceFormatKHR]](fmts_mem_opt)
+  _ = fp_fmts(c.physical_device, c.surface, &fmt_count, fmts)
+
+  chosen = fmts[0]
+  fi: U32 = 0
+  while fi < fmt_count
+    if fmts[fi.to_usize].format == vk_format_b8g8r8a8_unorm and fmts[fi.to_usize].color_space == vk_color_space_srgb_nonlinear_khr
+      chosen = fmts[fi.to_usize]
+      break
+    end
+    fi = fi + 1
+  end
+  vkctx_free(fmts_mem_opt)
+  c.swapchain_format = chosen.format
+
+  extent = VkExtent2D { width: c.width, height: c.height }
+  if caps.current_extent.width != vk_u32_max
+    extent = caps.current_extent
+  else
+    extent.width = vkctx_clamp_u32(c.width, caps.min_image_extent.width, caps.max_image_extent.width)
+    extent.height = vkctx_clamp_u32(c.height, caps.min_image_extent.height, caps.max_image_extent.height)
+  end
+  if extent.width == 0 or extent.height == 0 return false end
+  c.swapchain_extent = extent
+
+  img_count = caps.min_image_count + 1
+  if caps.max_image_count > 0 and img_count > caps.max_image_count
+    img_count = caps.max_image_count
+  end
+  if img_count > vk_max_swapchain_images
+    img_count = vk_max_swapchain_images
+  end
+
+  if (caps.supported_usage_flags & vk_image_usage_transfer_src_bit) != 0
+    c.swapchain_supports_transfer_src = 1
+  else
+    c.swapchain_supports_transfer_src = 0
+  end
+  c.last_presented_img_idx = vk_u32_max
+
+  img_usage = vk_image_usage_color_attachment_bit
+  if c.swapchain_supports_transfer_src != 0
+    img_usage = img_usage | vk_image_usage_transfer_src_bit
+  end
+
+  sci = VkSwapchainCreateInfoKHR {
+    s_type: vk_stype_swapchain_create_info_khr, pad0: 0, p_next: nil, flags: 0, pad1: 0,
+    surface: c.surface,
+    min_image_count: img_count,
+    image_format: chosen.format,
+    image_color_space: chosen.color_space,
+    image_extent: extent,
+    image_array_layers: 1,
+    image_usage: img_usage,
+    image_sharing_mode: vk_sharing_mode_exclusive,
+    queue_family_index_count: 0, pad2: 0, p_queue_family_indices: nil,
+    pre_transform: caps.current_transform,
+    composite_alpha: vk_composite_alpha_opaque_bit_khr,
+    present_mode: vk_present_mode_fifo_khr,
+    clipped: 1,
+    old_swapchain: 0
+  }
+  if vkctx_create_device_obj(c, c.pfn_create_swapchain, bitcast[Ptr[Void]](&sci), &c.swapchain) != vk_success
+    return false
+  end
+
+  fp_sw_imgs = bitcast[PfnVkGetSwapchainImages](sw_imgs_opt)
+  real_cnt: U32 = 0
+  _ = fp_sw_imgs(c.device, c.swapchain, &real_cnt, nil)
+  if real_cnt > vk_max_swapchain_images real_cnt = vk_max_swapchain_images end
+  _ = fp_sw_imgs(c.device, c.swapchain, &real_cnt, &c.swapchain_images[0])
+  c.swapchain_image_count = real_cnt
+
+  i: U32 = 0
+  while i < real_cnt
+    ivci = VkImageViewCreateInfo {
+      s_type: vk_stype_image_view_create_info, pad0: 0, p_next: nil, flags: 0, pad1: 0,
+      image: c.swapchain_images[i.to_usize],
+      view_type: vk_image_view_type_2d,
+      format: c.swapchain_format,
+      components: VkComponentMapping { r: 0, g: 0, b: 0, a: 0 },
+      subresource_range: VkImageSubresourceRange {
+        aspect_mask: vk_image_aspect_color_bit, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1
+      },
+      pad2: 0
+    }
+    if vkctx_create_device_obj(c, c.pfn_create_image_view, bitcast[Ptr[Void]](&ivci), &c.swapchain_views[i.to_usize]) != vk_success
+      return false
+    end
+    v_att: U64 = c.swapchain_views[i.to_usize]
+    fbi = VkFramebufferCreateInfo {
+      s_type: vk_stype_framebuffer_create_info, pad0: 0, p_next: nil, flags: 0, pad1: 0,
+      render_pass: c.render_pass,
+      attachment_count: 1, pad2: 0, p_attachments: &v_att,
+      width: c.swapchain_extent.width, height: c.swapchain_extent.height, layers: 1, pad3: 0
+    }
+    if vkctx_create_device_obj(c, c.pfn_create_framebuffer, bitcast[Ptr[Void]](&fbi), &c.framebuffers[i.to_usize]) != vk_success
+      return false
+    end
+    smci_sw = VkSemaphoreCreateInfo { s_type: vk_stype_semaphore_create_info, pad0: 0, p_next: nil, flags: 0, pad1: 0 }
+    if vkctx_create_device_obj(c, c.pfn_create_semaphore, bitcast[Ptr[Void]](&smci_sw), &c.render_finished[i.to_usize]) != vk_success
+      return false
+    end
+    i = i + 1
+  end
+
+  _ = vkctx_create_bloom_targets(c, c.swapchain_extent.width, c.swapchain_extent.height)
+  c.needs_swapchain_rebuild = 0
+  c.swapchain_generation = c.swapchain_generation + 1
+  true
+end
+
+@[nogc]
+def vkctx_ensure_swapchain(c: Ptr[OsmiumVkContext]) -> Bool
+  if c.vulkan_active == 0 or c.headless != 0 or c.surface == 0 return false end
+  if c.swapchain == 0 or c.needs_swapchain_rebuild != 0
+    return vkctx_rebuild_swapchain(c)
+  end
+  true
+end
+
+@[nogc]
+def vkctx_begin_frame(c: Ptr[OsmiumVkContext], out_frame_idx: Ptr[U32], out_img_idx: Ptr[U32], out_cmd: Ptr[U64]) -> Bool
+  if !vkctx_ensure_swapchain(c) return false end
+  wait_opt = c.pfn_wait_for_fences
+  acq_opt = c.pfn_acquire_next_image
+  rst_f_opt = c.pfn_reset_fences
+  rst_c_opt = c.pfn_reset_cmd_buf
+  beg_opt = c.pfn_begin_cmd_buf
+  if wait_opt == nil or acq_opt == nil or rst_f_opt == nil or rst_c_opt == nil or beg_opt == nil
+    return false
+  end
+
+  frame = c.current_frame
+  fence = c.in_flight[frame.to_usize]
+  fp_wait = bitcast[PfnVkWaitForFences](wait_opt)
+  _ = fp_wait(c.device, 1, &fence, 1, vk_u64_max)
+
+  img_idx: U32 = 0
+  fp_acq = bitcast[PfnVkAcquireNextImage](acq_opt)
+  acq = fp_acq(c.device, c.swapchain, vk_u64_max, c.image_available[frame.to_usize], 0, &img_idx)
+  if acq == vk_error_out_of_date_khr
+    _ = vkctx_rebuild_swapchain(c)
+    return false
+  end
+  if acq != vk_success and acq != vk_suboptimal_khr
+    return false
+  end
+  if img_idx >= c.swapchain_image_count or img_idx >= vk_max_swapchain_images
+    vkctx_device_wait_idle(c)
+    if c.image_available[frame.to_usize] != 0
+      vkctx_destroy_device_obj(c, c.pfn_destroy_semaphore, c.image_available[frame.to_usize])
+      c.image_available[frame.to_usize] = 0
+    end
+    smci_r = VkSemaphoreCreateInfo { s_type: vk_stype_semaphore_create_info, pad0: 0, p_next: nil, flags: 0, pad1: 0 }
+    _ = vkctx_create_device_obj(c, c.pfn_create_semaphore, bitcast[Ptr[Void]](&smci_r), &c.image_available[frame.to_usize])
+    _ = vkctx_rebuild_swapchain(c)
+    return false
+  end
+
+  fp_rst_f = bitcast[PfnVkResetFences](rst_f_opt)
+  _ = fp_rst_f(c.device, 1, &fence)
+
+  cmd = c.cmd_buffers[frame.to_usize]
+  fp_rst_c = bitcast[PfnVkResetCmdBuf](rst_c_opt)
+  _ = fp_rst_c(cmd, 0)
+  bi = VkCommandBufferBeginInfo {
+    s_type: vk_stype_command_buffer_begin_info, pad0: 0, p_next: nil, flags: 0, pad1: 0, p_inheritance_info: nil
+  }
+  fp_beg = bitcast[PfnVkBeginCmdBuf](beg_opt)
+  _ = fp_beg(cmd, &bi)
+
+  out_frame_idx[0] = frame
+  out_img_idx[0] = img_idx
+  out_cmd[0] = cmd
+  true
+end
+
+@[nogc]
+def vkctx_end_frame_and_present(c: Ptr[OsmiumVkContext], frame_idx: U32, img_idx: U32, cmd: U64) -> Void
+  end_opt = c.pfn_end_cmd_buf
+  if end_opt != nil
+    fp_end = bitcast[PfnVkWaitIdle1](end_opt)
+    _ = fp_end(cmd)
+  end
+
+  if img_idx >= vk_max_swapchain_images or c.render_finished[img_idx.to_usize] == 0
+    c.current_frame = (frame_idx + 1) % vk_max_frames_in_flight
+    return
+  end
+  wait_stage: U32 = vk_pipeline_stage_color_attachment_output_bit
+  wait_sem: U64 = c.image_available[frame_idx.to_usize]
+  sig_sem: U64 = c.render_finished[img_idx.to_usize]
+  cmd_local: U64 = cmd
+  si = VkSubmitInfo {
+    s_type: vk_stype_submit_info, pad0: 0, p_next: nil,
+    wait_semaphore_count: 1, pad1: 0, p_wait_semaphores: &wait_sem,
+    p_wait_dst_stage_mask: &wait_stage,
+    command_buffer_count: 1, pad2: 0, p_command_buffers: &cmd_local,
+    signal_semaphore_count: 1, pad3: 0, p_signal_semaphores: &sig_sem
+  }
+  sub_opt = c.pfn_queue_submit
+  if sub_opt != nil
+    fp_sub = bitcast[PfnVkQueueSubmit](sub_opt)
+    _ = fp_sub(c.graphics_queue, 1, &si, c.in_flight[frame_idx.to_usize])
+  end
+
+  sw_local: U64 = c.swapchain
+  idx_local: U32 = img_idx
+  pi = VkPresentInfoKHR {
+    s_type: vk_stype_present_info_khr, pad0: 0, p_next: nil,
+    wait_semaphore_count: 1, pad1: 0, p_wait_semaphores: &sig_sem,
+    swapchain_count: 1, pad2: 0, p_swapchains: &sw_local,
+    p_image_indices: &idx_local, p_results: nil
+  }
+  pres_opt = c.pfn_queue_present
+  if pres_opt != nil
+    fp_pres = bitcast[PfnVkQueuePresent](pres_opt)
+    pres = fp_pres(c.graphics_queue, &pi)
+    if pres == vk_error_out_of_date_khr or pres == vk_suboptimal_khr
+      _ = vkctx_rebuild_swapchain(c)
+    elsif pres == vk_success
+      c.last_presented_img_idx = img_idx
+    end
+  end
+  c.current_frame = (frame_idx + 1) % vk_max_frames_in_flight
+end
+
+# ── Shutdown & Reset ───────────────────────────────────────────────────────────
+@[nogc]
+def vkctx_shutdown_internal(c: Ptr[OsmiumVkContext]) -> Void
+  vkctx_device_wait_idle(c)
+  vkctx_cleanup_swapchain(c)
+  if c.device != 0
+    texs_opt = c.textures
+    if texs_opt != nil
+      texs: Ptr[VkCtxTextureGpu] = texs_opt
+      ti: U32 = 0
+      while ti < c.texture_count
+        vkctx_destroy_device_obj(c, c.pfn_destroy_image_view, texs[ti.to_usize].view)
+        vkctx_destroy_device_obj(c, c.pfn_destroy_image, texs[ti.to_usize].image)
+        vkctx_destroy_device_obj(c, c.pfn_free_memory, texs[ti.to_usize].memory)
+        ti = ti + 1
+      end
+    end
+    si: U32 = 0
+    while si < c.sampler_cache_count
+      vkctx_destroy_device_obj(c, c.pfn_destroy_sampler, c.sampler_cache[si.to_usize].sampler)
+      si = si + 1
+    end
+    vkctx_destroy_device_obj(c, c.pfn_destroy_sampler, c.repeat_linear_sampler)
+    vkctx_destroy_device_obj(c, c.pfn_destroy_sampler, c.linear_sampler)
+    vkctx_destroy_device_obj(c, c.pfn_destroy_sampler, c.sampler)
+    vkctx_destroy_device_obj(c, c.pfn_destroy_desc_pool, c.desc_pool)
+    fi: U32 = 0
+    while fi < vk_max_frames_in_flight
+      vkctx_destroy_device_obj(c, c.pfn_destroy_fence, c.in_flight[fi.to_usize])
+      vkctx_destroy_device_obj(c, c.pfn_destroy_semaphore, c.image_available[fi.to_usize])
+      fi = fi + 1
+    end
+    vkctx_destroy_device_obj(c, c.pfn_destroy_pipeline, c.bloom_comp_pipeline)
+    vkctx_destroy_device_obj(c, c.pfn_destroy_pipeline, c.bloom_post_pipeline)
+    vkctx_destroy_device_obj(c, c.pfn_destroy_pipeline_layout, c.bloom_pipeline_layout)
+    vkctx_destroy_device_obj(c, c.pfn_destroy_render_pass, c.hdr_post_pass)
+    vkctx_destroy_device_obj(c, c.pfn_destroy_render_pass, c.hdr_scene_pass)
+    vkctx_destroy_device_obj(c, c.pfn_destroy_render_pass, c.capture_render_pass)
+    vkctx_destroy_device_obj(c, c.pfn_destroy_render_pass, c.render_pass)
+    vkctx_destroy_device_obj(c, c.pfn_destroy_desc_set_layout, c.bloom_desc_layout)
+    vkctx_destroy_device_obj(c, c.pfn_destroy_cmd_pool, c.cmd_pool)
+    dd_opt = c.pfn_destroy_device
+    if dd_opt != nil
+      fp_dd = bitcast[PfnVkDestroyHandle1](dd_opt)
+      fp_dd(c.device, nil)
+    end
+  end
+
+  texs2_opt = c.textures
+  if texs2_opt != nil
+    texs2: Ptr[VkCtxTextureGpu] = texs2_opt
+    ti2: U32 = 0
+    while ti2 < c.texture_count
+      vkctx_free_regions(texs2[ti2.to_usize].regions, texs2[ti2.to_usize].region_count)
+      ti2 = ti2 + 1
+    end
+    vkctx_free(bitcast[Ptr[U8]?](texs2))
+    c.textures = nil
+  end
+  c.texture_count = 0
+  c.texture_cap = 0
+  c.sampler_cache_count = 0
+  c.font_texture_id = 0
+  c.repeat_linear_sampler = 0
+  c.linear_sampler = 0
+  c.sampler = 0
+  c.desc_pool = 0
+  c.bloom_set_extract = 0
+  c.bloom_set_blur_h = 0
+  c.bloom_set_blur_v = 0
+  c.bloom_set_comp = 0
+  fi2: U32 = 0
+  while fi2 < vk_max_frames_in_flight
+    c.in_flight[fi2.to_usize] = 0
+    c.image_available[fi2.to_usize] = 0
+    c.cmd_buffers[fi2.to_usize] = 0
+    fi2 = fi2 + 1
+  end
+  c.bloom_comp_pipeline = 0
+  c.bloom_post_pipeline = 0
+  c.bloom_pipeline_layout = 0
+  c.hdr_post_pass = 0
+  c.hdr_scene_pass = 0
+  c.capture_render_pass = 0
+  c.render_pass = 0
+  c.bloom_desc_layout = 0
+  c.cmd_pool = 0
+  c.device = 0
+  c.physical_device = 0
+  c.graphics_queue = 0
+  if c.instance != 0
+    if c.surface != 0 and c.pfn_destroy_surface != nil
+      fp_ds = bitcast[PfnVkDestroyHandle2](c.pfn_destroy_surface)
+      fp_ds(c.instance, c.surface, nil)
+    end
+    if c.pfn_destroy_instance != nil
+      fp_di = bitcast[PfnVkDestroyHandle1](c.pfn_destroy_instance)
+      fp_di(c.instance, nil)
+    end
+  end
+  c.surface = 0
+  c.instance = 0
+  if c.vk_dll != nil
+    vkctx_dynlib_close(c.vk_dll)
+    c.vk_dll = nil
+  end
+  c.vulkan_active = 0
+  c.initialized = 0
+end
+
+# ── Win32 Surface Creation Helper ──────────────────────────────────────────────
+@[cfg(windows)]
+@[nogc]
+def vkctx_surface_ext_count() -> U32
+  2
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def vkctx_surface_ext_count() -> U32
+  2
+end
+
+@[cfg(windows)]
+@[nogc]
+def vkctx_platform_surface_ext_name() -> Ptr[U8]
+  "VK_KHR_win32_surface"
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def vkctx_platform_surface_ext_name() -> Ptr[U8]
+  "VK_KHR_xlib_surface"
+end
+
+@[cfg(windows)]
+@[nogc]
+def vkctx_platform_loader_missing_msg() -> Ptr[U8]
+  "vulkan-1.dll loader not available — ensure Vulkan Runtime / GPU driver is installed, or run headless"
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def vkctx_platform_loader_missing_msg() -> Ptr[U8]
+  "libvulkan.so.1 loader not available — install vulkan-loader / GPU ICD driver, or run with headless=1"
+end
+
+@[cfg(windows)]
+@[nogc]
+def vkctx_platform_surface_fail_msg() -> Ptr[U8]
+  "vkCreateWin32SurfaceKHR failed — check HWND/HINSTANCE handle or GPU driver WSI support"
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def vkctx_platform_surface_fail_msg() -> Ptr[U8]
+  "vkCreateXlibSurfaceKHR failed — ensure DISPLAY is X11/XWayland with VK_KHR_xlib_surface ICD support, or run with headless=1"
+end
+
+@[cfg(windows)]
+@[nogc]
+def vkctx_create_platform_surface(c: Ptr[OsmiumVkContext]) -> Bool
+  if c.headless != 0 or c.hwnd == nil return true end
+  fp_opt = c.pfn_create_win32_surface
+  if fp_opt == nil return false end
+  sci = VkWin32SurfaceCreateInfoKHR {
+    s_type: vk_stype_win32_surface_create_info_khr, pad0: 0, p_next: nil, flags: 0, pad1: 0,
+    hinstance: c.hinstance, hwnd: c.hwnd
+  }
+  fp = bitcast[PfnVkCreateWin32Surface](fp_opt)
+  fp(c.instance, &sci, nil, &c.surface) == vk_success
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def vkctx_create_platform_surface(c: Ptr[OsmiumVkContext]) -> Bool
+  if c.headless != 0 or c.hwnd == nil or c.hinstance == nil return true end
+  fp_opt = c.pfn_create_xlib_surface
+  if fp_opt == nil return false end
+  xsci = VkXlibSurfaceCreateInfoKHR {
+    s_type: vk_stype_xlib_surface_create_info_khr, pad0: 0, p_next: nil, flags: 0, pad1: 0,
+    dpy: c.hinstance,
+    window: bitcast[U64](c.hwnd)
+  }
+  fp = bitcast[PfnVkCreateXlibSurface](fp_opt)
+  fp(c.instance, &xsci, nil, &c.surface) == vk_success
+end
+
+# ── Exported C-ABI Functions (osmium_h_vkctx_*) ────────────────────────────────
+@[export("osmium_h_vkctx_create")]
+@[nogc]
+def osmium_h_vkctx_create() -> Ptr[OsmiumVkContext]?
+  mem_opt = vkctx_calloc(1, sizeof[OsmiumVkContext]())
+  if mem_opt == nil return nil end
+  c = bitcast[Ptr[OsmiumVkContext]](mem_opt)
+  c.width = 1280
+  c.height = 720
+  c.last_presented_img_idx = vk_u32_max
+  c.swapchain_format = vk_format_b8g8r8a8_unorm
+  c.hdr_format = vk_format_r16g16b16a16_sfloat
+  c.swapchain_extent = VkExtent2D { width: 1280, height: 720 }
+  c.max_hw_anisotropy = 1.0
+  c.texture_generation = 1
+  c.global_tex_sampler = VkCtxSamplerConfig {
+    filter_mode: vkctx_tex_filter_aniso_16x,
+    address_mode: vkctx_tex_addr_repeat,
+    mip_lod_bias: 0.0,
+    min_lod: 0.0,
+    max_lod: 16.0,
+    generate_mipmaps: 1,
+    reserved: [0, 0, 0]
+  }
+  bitcast[Ptr[OsmiumVkContext]?](c)
+end
+
+@[export("osmium_h_vkctx_destroy")]
+@[nogc]
+def osmium_h_vkctx_destroy(c_opt: Ptr[OsmiumVkContext]?) -> Void
+  if c_opt == nil return end
+  c: Ptr[OsmiumVkContext] = c_opt
+  vkctx_shutdown_internal(c)
+  vkctx_free(bitcast[Ptr[U8]?](c))
+end
+
+@[export("osmium_h_vkctx_shutdown")]
+@[nogc]
+def osmium_h_vkctx_shutdown(c_opt: Ptr[OsmiumVkContext]?) -> Void
+  if c_opt == nil return end
+  c: Ptr[OsmiumVkContext] = c_opt
+  vkctx_shutdown_internal(c)
+end
+
+@[export("osmium_h_vkctx_init")]
+@[nogc]
+def osmium_h_vkctx_init(
+  c_opt: Ptr[OsmiumVkContext]?,
+  native_hwnd: Ptr[Void]?,
+  native_hinstance: Ptr[Void]?,
+  w: U32,
+  h: U32,
+  enable_validation: U8,
+  is_headless: U8,
+  out_info: Ptr[U8]?,
+  out_info_cap: Usize
+) -> I32
+  if c_opt == nil return 0 end
+  c: Ptr[OsmiumVkContext] = c_opt
+  if c.initialized != 0 return 1 end
+
+  c.hwnd = native_hwnd
+  c.hinstance = native_hinstance
+  c.width = 1280
+  if w > 0 c.width = w end
+  c.height = 720
+  if h > 0 c.height = h end
+  if is_headless != 0 or native_hwnd == nil
+    c.headless = 1
+  else
+    c.headless = 0
+  end
+  c.validation_active = enable_validation
+
+  if !vkctx_load_loader(c)
+    vkctx_copy_str(out_info, out_info_cap, vkctx_platform_loader_missing_msg())
+    if c.headless != 0
+      vkctx_upload_default_textures(c)
+      c.initialized = 1
+      return 1
+    end
+    return 0
+  end
+
+  app_info = VkApplicationInfo {
+    s_type: vk_stype_application_info, pad0: 0, p_next: nil,
+    p_application_name: "Osmium Engine",
+    application_version: vk_app_version_0_1_0, pad1: 0,
+    p_engine_name: "OsmiumEngine",
+    engine_version: vk_app_version_0_1_0,
+    api_version: vk_api_version_1_2
+  }
+
+  exts: StaticArray[Ptr[U8], 2] = ["VK_KHR_surface", "VK_KHR_win32_surface"]
+  exts[1] = vkctx_platform_surface_ext_name()
+  ext_cnt: U32 = 0
+  if c.headless == 0
+    ext_cnt = vkctx_surface_ext_count()
+  end
+
+  val_layer: Ptr[U8] = "VK_LAYER_KHRONOS_validation"
+  layer_cnt: U32 = 0
+  if c.validation_active != 0
+    el_opt = c.pfn_enum_instance_layers
+    if el_opt != nil
+      fp_el = bitcast[PfnVkEnumInstanceLayers](el_opt)
+      avail_cnt: U32 = 0
+      _ = fp_el(&avail_cnt, nil)
+      found: U8 = 0
+      if avail_cnt > 0
+        lm_opt = vkctx_calloc(avail_cnt.to_usize, sizeof[VkLayerProperties]())
+        if lm_opt != nil
+          lm = bitcast[Ptr[VkLayerProperties]](lm_opt)
+          _ = fp_el(&avail_cnt, lm)
+          li: U32 = 0
+          while li < avail_cnt
+            if vkctx_strcmp(&lm[li.to_usize].layer_name[0], val_layer) == 0
+              found = 1
+              break
+            end
+            li = li + 1
+          end
+          vkctx_free(lm_opt)
+        end
+      end
+      if found != 0
+        layer_cnt = 1
+      else
+        c.validation_active = 0
+      end
+    else
+      c.validation_active = 0
+    end
+  end
+
+  ext_ptr: Ptr[Ptr[U8]]? = nil
+  if ext_cnt > 0 ext_ptr = &exts[0] end
+  layer_ptr: Ptr[Ptr[U8]]? = nil
+  if layer_cnt > 0 layer_ptr = &val_layer end
+
+  ici = VkInstanceCreateInfo {
+    s_type: vk_stype_instance_create_info, pad0: 0, p_next: nil, flags: 0, pad1: 0,
+    p_application_info: &app_info,
+    enabled_layer_count: layer_cnt, pad2: 0, pp_enabled_layer_names: layer_ptr,
+    enabled_extension_count: ext_cnt, pad3: 0, pp_enabled_extension_names: ext_ptr
+  }
+  ci_opt = c.pfn_create_instance
+  inst_ok = false
+  if ci_opt != nil
+    fp_ci = bitcast[PfnVkCreateInstance](ci_opt)
+    if fp_ci(&ici, nil, &c.instance) == vk_success and vkctx_load_instance_procs(c)
+      inst_ok = true
+    end
+  end
+  if !inst_ok
+    vkctx_copy_str(out_info, out_info_cap, "Vulkan instance creation failed")
+    vkctx_shutdown_internal(c)
+    if c.headless != 0
+      vkctx_upload_default_textures(c)
+      c.initialized = 1
+      return 1
+    end
+    return 0
+  end
+
+  if !vkctx_create_platform_surface(c)
+    vkctx_copy_str(out_info, out_info_cap, vkctx_platform_surface_fail_msg())
+    vkctx_shutdown_internal(c)
+    return 0
+  end
+
+  epd_opt = c.pfn_enum_phys_devs
+  gpu_count: U32 = 0
+  if epd_opt != nil
+    fp_epd = bitcast[PfnVkEnumPhysDevs](epd_opt)
+    _ = fp_epd(c.instance, &gpu_count, nil)
+  end
+  if gpu_count == 0
+    vkctx_copy_str(out_info, out_info_cap, "No Vulkan physical devices available")
+    vkctx_shutdown_internal(c)
+    if c.headless != 0
+      vkctx_upload_default_textures(c)
+      c.initialized = 1
+      return 1
+    end
+    return 0
+  end
+
+  gpus_opt = vkctx_calloc(gpu_count.to_usize, sizeof[U64]())
+  if gpus_opt == nil
+    vkctx_shutdown_internal(c)
+    return 0
+  end
+  gpus = bitcast[Ptr[U64]](gpus_opt)
+  fp_epd2 = bitcast[PfnVkEnumPhysDevs](c.pfn_enum_phys_devs)
+  _ = fp_epd2(c.instance, &gpu_count, gpus)
+  fp_qprops = bitcast[PfnVkGetPhysDevQueueProps](c.pfn_get_phys_dev_queue_props)
+
+  gi: U32 = 0
+  while gi < gpu_count and c.physical_device == 0
+    gpu = gpus[gi.to_usize]
+    q_count: U32 = 0
+    fp_qprops(gpu, &q_count, nil)
+    if q_count > 0
+      qp_opt = vkctx_calloc(q_count.to_usize, sizeof[VkQueueFamilyProperties]())
+      if qp_opt != nil
+        qp = bitcast[Ptr[VkQueueFamilyProperties]](qp_opt)
+        fp_qprops(gpu, &q_count, qp)
+        qi: U32 = 0
+        while qi < q_count
+          if (qp[qi.to_usize].queue_flags & vk_queue_graphics_bit) != 0
+            ok_q = true
+            if c.surface != 0 and c.pfn_get_surface_support != nil
+              present_ok: U32 = 0
+              fp_sup = bitcast[PfnVkGetSurfaceSupport](c.pfn_get_surface_support)
+              _ = fp_sup(gpu, qi, c.surface, &present_ok)
+              if present_ok == 0 ok_q = false end
+            end
+            if ok_q
+              c.physical_device = gpu
+              c.graphics_family = qi
+              break
+            end
+          end
+          qi = qi + 1
+        end
+        vkctx_free(qp_opt)
+      end
+    end
+    gi = gi + 1
+  end
+  vkctx_free(gpus_opt)
+
+  if c.physical_device == 0
+    vkctx_copy_str(out_info, out_info_cap, "No suitable Vulkan graphics queue found")
+    vkctx_shutdown_internal(c)
+    return 0
+  end
+
+  sup_feats = VkPhysicalDeviceFeatures { raw: StaticArray[U32, 55].zero() }
+  dev_props = VkPhysicalDeviceProperties { raw: StaticArray[U64, 103].zero() }
+  rgba8_props = VkFormatProperties { linear_tiling_features: 0, optimal_tiling_features: 0, buffer_features: 0 }
+  fp_feat = bitcast[PfnVkGetPhysDevFeatures](c.pfn_get_phys_dev_features)
+  fp_prop = bitcast[PfnVkGetPhysDevProps](c.pfn_get_phys_dev_props)
+  fp_fmt = bitcast[PfnVkGetPhysDevFmtProps](c.pfn_get_phys_dev_fmt_props)
+  fp_feat(c.physical_device, &sup_feats)
+  fp_prop(c.physical_device, &dev_props)
+  fp_fmt(c.physical_device, vk_format_r8g8b8a8_unorm, &rgba8_props)
+
+  # offsetof(VkPhysicalDeviceFeatures, samplerAnisotropy) == 76 => raw[19]
+  if sup_feats.raw[19] != 0
+    c.sampler_anisotropy_enabled = 1
+    # offsetof(VkPhysicalDeviceProperties, limits.maxSamplerAnisotropy) == 568
+    p_bytes = bitcast[Ptr[U8]](&dev_props)
+    p_aniso = bitcast[Ptr[F32]](&p_bytes[568])
+    c.max_hw_anisotropy = vkctx_clampf(p_aniso[0], 1.0, 16.0)
+  else
+    c.sampler_anisotropy_enabled = 0
+    c.max_hw_anisotropy = 1.0
+  end
+
+  req_blit_mask = vk_format_feature_sampled_image_filter_linear_bit | vk_format_feature_blit_src_bit | vk_format_feature_blit_dst_bit
+  if (rgba8_props.optimal_tiling_features & req_blit_mask) == req_blit_mask
+    c.rgba8_linear_blit_supported = 1
+  else
+    c.rgba8_linear_blit_supported = 0
+  end
+
+  en_feats = VkPhysicalDeviceFeatures { raw: StaticArray[U32, 55].zero() }
+  if c.sampler_anisotropy_enabled != 0 en_feats.raw[19] = 1 end
+
+  prio: F32 = 1.0
+  qci = VkDeviceQueueCreateInfo {
+    s_type: vk_stype_device_queue_create_info, pad0: 0, p_next: nil, flags: 0,
+    queue_family_index: c.graphics_family, queue_count: 1, pad1: 0, p_queue_priorities: &prio
+  }
+  sw_ext: Ptr[U8] = "VK_KHR_swapchain"
+  dev_ext_cnt: U32 = 0
+  dev_ext_ptr: Ptr[Ptr[U8]]? = nil
+  if c.headless == 0
+    dev_ext_cnt = 1
+    dev_ext_ptr = &sw_ext
+  end
+
+  dci = VkDeviceCreateInfo {
+    s_type: vk_stype_device_create_info, pad0: 0, p_next: nil, flags: 0,
+    queue_create_info_count: 1, p_queue_create_infos: &qci,
+    enabled_layer_count: 0, pad1: 0, pp_enabled_layer_names: nil,
+    enabled_extension_count: dev_ext_cnt, pad2: 0, pp_enabled_extension_names: dev_ext_ptr,
+    p_enabled_features: &en_feats
+  }
+  fp_cdev = bitcast[PfnVkCreateDevice](c.pfn_create_device)
+  if fp_cdev(c.physical_device, &dci, nil, &c.device) != vk_success or !vkctx_load_device_procs(c)
+    vkctx_copy_str(out_info, out_info_cap, "vkCreateDevice failed")
+    vkctx_shutdown_internal(c)
+    return 0
+  end
+
+  fp_gdq = bitcast[PfnVkGetDeviceQueue](c.pfn_get_device_queue)
+  fp_gdq(c.device, c.graphics_family, 0, &c.graphics_queue)
+
+  cpci = VkCommandPoolCreateInfo {
+    s_type: vk_stype_command_pool_create_info, pad0: 0, p_next: nil,
+    flags: vk_command_pool_create_reset_command_buffer_bit, queue_family_index: c.graphics_family
+  }
+  _ = vkctx_create_device_obj(c, c.pfn_create_cmd_pool, bitcast[Ptr[Void]](&cpci), &c.cmd_pool)
+
+  pool_sizes: StaticArray[VkDescriptorPoolSize, 3] = [
+    VkDescriptorPoolSize { desc_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 4096 },
+    VkDescriptorPoolSize { desc_type: vk_descriptor_type_storage_buffer, descriptor_count: 1024 },
+    VkDescriptorPoolSize { desc_type: vk_descriptor_type_uniform_buffer, descriptor_count: 1024 }
+  ]
+  dpci = VkDescriptorPoolCreateInfo {
+    s_type: vk_stype_descriptor_pool_create_info, pad0: 0, p_next: nil, flags: 0,
+    max_sets: 2048, pool_size_count: 3, pad1: 0, p_pool_sizes: &pool_sizes[0]
+  }
+  _ = vkctx_create_device_obj(c, c.pfn_create_desc_pool, bitcast[Ptr[Void]](&dpci), &c.desc_pool)
+
+  sci_s = VkSamplerCreateInfo {
+    s_type: vk_stype_sampler_create_info, pad0: 0, p_next: nil, flags: 0,
+    mag_filter: vk_filter_nearest, min_filter: vk_filter_nearest,
+    mipmap_mode: vk_sampler_mipmap_mode_nearest,
+    address_mode_u: vk_sampler_address_mode_clamp_to_edge,
+    address_mode_v: vk_sampler_address_mode_clamp_to_edge,
+    address_mode_w: vk_sampler_address_mode_clamp_to_edge,
+    mip_lod_bias: 0.0, anisotropy_enable: 0, max_anisotropy: 1.0,
+    compare_enable: 0, compare_op: 0, min_lod: 0.0, max_lod: 0.0,
+    border_color: 0, unnormalized_coordinates: 0
+  }
+  _ = vkctx_create_device_obj(c, c.pfn_create_sampler, bitcast[Ptr[Void]](&sci_s), &c.sampler)
+
+  sci_s.mag_filter = vk_filter_linear
+  sci_s.min_filter = vk_filter_linear
+  _ = vkctx_create_device_obj(c, c.pfn_create_sampler, bitcast[Ptr[Void]](&sci_s), &c.linear_sampler)
+
+  sci_s.address_mode_u = vk_sampler_address_mode_repeat
+  sci_s.address_mode_v = vk_sampler_address_mode_repeat
+  sci_s.address_mode_w = vk_sampler_address_mode_repeat
+  _ = vkctx_create_device_obj(c, c.pfn_create_sampler, bitcast[Ptr[Void]](&sci_s), &c.repeat_linear_sampler)
+
+  b_bindings: StaticArray[VkDescriptorSetLayoutBinding, 2] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: vk_shader_stage_fragment_bit, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: vk_shader_stage_fragment_bit, p_immutable_samplers: nil }
+  ]
+  bdsl = VkDescriptorSetLayoutCreateInfo {
+    s_type: vk_stype_descriptor_set_layout_create_info, pad0: 0, p_next: nil, flags: 0,
+    binding_count: 2, p_bindings: &b_bindings[0]
+  }
+  _ = vkctx_create_device_obj(c, c.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&bdsl), &c.bloom_desc_layout)
+
+  c.vulkan_active = 1
+  vkctx_upload_default_textures(c)
+
+  if c.headless != 0
+    cap_att = VkAttachmentDescription {
+      flags: 0, format: vk_format_r8g8b8a8_unorm, samples: vk_sample_count_1_bit,
+      load_op: vk_attachment_load_op_clear, store_op: vk_attachment_store_op_store,
+      stencil_load_op: vk_attachment_load_op_dont_care, stencil_store_op: vk_attachment_store_op_dont_care,
+      initial_layout: vk_image_layout_undefined, final_layout: vk_image_layout_transfer_src_optimal
+    }
+    cap_ref = VkAttachmentReference { attachment: 0, layout: vk_image_layout_color_attachment_optimal }
+    cap_sp = VkSubpassDescription {
+      flags: 0, pipeline_bind_point: vk_pipeline_bind_point_graphics,
+      input_attachment_count: 0, pad0: 0, p_input_attachments: nil,
+      color_attachment_count: 1, pad1: 0, p_color_attachments: &cap_ref,
+      p_resolve_attachments: nil, p_depth_stencil_attachment: nil,
+      preserve_attachment_count: 0, pad2: 0, p_preserve_attachments: nil
+    }
+    cap_dep = VkSubpassDependency {
+      src_subpass: 0, dst_subpass: vk_subpass_external,
+      src_stage_mask: vk_pipeline_stage_color_attachment_output_bit,
+      dst_stage_mask: vk_pipeline_stage_transfer_bit,
+      src_access_mask: vk_access_color_attachment_write_bit,
+      dst_access_mask: vk_access_transfer_read_bit,
+      dependency_flags: 0
+    }
+    cap_rpci = VkRenderPassCreateInfo {
+      s_type: vk_stype_render_pass_create_info, pad0: 0, p_next: nil, flags: 0,
+      attachment_count: 1, p_attachments: &cap_att,
+      subpass_count: 1, pad1: 0, p_subpasses: &cap_sp,
+      dependency_count: 1, pad2: 0, p_dependencies: &cap_dep
+    }
+    _ = vkctx_create_device_obj(c, c.pfn_create_render_pass, bitcast[Ptr[Void]](&cap_rpci), &c.capture_render_pass)
+
+    c.swapchain_extent = VkExtent2D { width: c.width, height: c.height }
+    if vkctx_make_hdr_render_pass(c, vk_attachment_load_op_clear, &c.hdr_scene_pass) and vkctx_make_hdr_render_pass(c, vk_attachment_load_op_dont_care, &c.hdr_post_pass)
+      vkctx_init_bloom_pipelines_and_sets(c, 0)
+      _ = vkctx_create_bloom_targets(c, c.width, c.height)
+      if c.capture_render_pass != 0
+        _ = vkctx_create_offscreen_rt_fmt(c, c.width, c.height, vk_format_r8g8b8a8_unorm, c.capture_render_pass, &c.rt_capture)
+      end
+      c.swapchain_generation = c.swapchain_generation + 1
+    end
+    c.initialized = 1
+    vkctx_copy_str(out_info, out_info_cap, "Vulkan headless device ready (WYSIWYG post-FX offscreen capture active)")
+    return 1
+  end
+
+  # Windowed surface swapchain format & render passes
+  fmt_count: U32 = 0
+  fp_sf = bitcast[PfnVkGetSurfaceFormats](c.pfn_get_surface_formats)
+  _ = fp_sf(c.physical_device, c.surface, &fmt_count, nil)
+  c.swapchain_format = vk_format_b8g8r8a8_unorm
+  if fmt_count > 0
+    fmts_opt = vkctx_calloc(fmt_count.to_usize, sizeof[VkSurfaceFormatKHR]())
+    if fmts_opt != nil
+      fmts = bitcast[Ptr[VkSurfaceFormatKHR]](fmts_opt)
+      _ = fp_sf(c.physical_device, c.surface, &fmt_count, fmts)
+      c.swapchain_format = fmts[0].format
+      fi: U32 = 0
+      while fi < fmt_count
+        if fmts[fi.to_usize].format == vk_format_b8g8r8a8_unorm and fmts[fi.to_usize].color_space == vk_color_space_srgb_nonlinear_khr
+          c.swapchain_format = fmts[fi.to_usize].format
+          break
+        end
+        fi = fi + 1
+      end
+      vkctx_free(fmts_opt)
+    end
+  end
+
+  color_att = VkAttachmentDescription {
+    flags: 0, format: c.swapchain_format, samples: vk_sample_count_1_bit,
+    load_op: vk_attachment_load_op_clear, store_op: vk_attachment_store_op_store,
+    stencil_load_op: vk_attachment_load_op_dont_care, stencil_store_op: vk_attachment_store_op_dont_care,
+    initial_layout: vk_image_layout_undefined, final_layout: vk_image_layout_present_src_khr
+  }
+  color_ref = VkAttachmentReference { attachment: 0, layout: vk_image_layout_color_attachment_optimal }
+  subpass = VkSubpassDescription {
+    flags: 0, pipeline_bind_point: vk_pipeline_bind_point_graphics,
+    input_attachment_count: 0, pad0: 0, p_input_attachments: nil,
+    color_attachment_count: 1, pad1: 0, p_color_attachments: &color_ref,
+    p_resolve_attachments: nil, p_depth_stencil_attachment: nil,
+    preserve_attachment_count: 0, pad2: 0, p_preserve_attachments: nil
+  }
+  dep = VkSubpassDependency {
+    src_subpass: vk_subpass_external, dst_subpass: 0,
+    src_stage_mask: vk_pipeline_stage_color_attachment_output_bit,
+    dst_stage_mask: vk_pipeline_stage_color_attachment_output_bit,
+    src_access_mask: 0,
+    dst_access_mask: vk_access_color_attachment_write_bit,
+    dependency_flags: 0
+  }
+  rpci = VkRenderPassCreateInfo {
+    s_type: vk_stype_render_pass_create_info, pad0: 0, p_next: nil, flags: 0,
+    attachment_count: 1, p_attachments: &color_att,
+    subpass_count: 1, pad1: 0, p_subpasses: &subpass,
+    dependency_count: 1, pad2: 0, p_dependencies: &dep
+  }
+  if vkctx_create_device_obj(c, c.pfn_create_render_pass, bitcast[Ptr[Void]](&rpci), &c.render_pass) != vk_success
+    vkctx_copy_str(out_info, out_info_cap, "vkCreateRenderPass failed")
+    vkctx_shutdown_internal(c)
+    return 0
+  end
+
+  if !vkctx_make_hdr_render_pass(c, vk_attachment_load_op_clear, &c.hdr_scene_pass) or !vkctx_make_hdr_render_pass(c, vk_attachment_load_op_dont_care, &c.hdr_post_pass)
+    vkctx_copy_str(out_info, out_info_cap, "vkCreateRenderPass (HDR) failed")
+    vkctx_shutdown_internal(c)
+    return 0
+  end
+
+  vkctx_init_bloom_pipelines_and_sets(c, 1)
+
+  cbai = VkCommandBufferAllocateInfo {
+    s_type: vk_stype_command_buffer_allocate_info, pad0: 0, p_next: nil,
+    command_pool: c.cmd_pool, level: vk_command_buffer_level_primary, command_buffer_count: vk_max_frames_in_flight
+  }
+  fp_acb = bitcast[PfnVkAllocCmdBufs](c.pfn_alloc_cmd_bufs)
+  _ = fp_acb(c.device, &cbai, &c.cmd_buffers[0])
+
+  smci = VkSemaphoreCreateInfo { s_type: vk_stype_semaphore_create_info, pad0: 0, p_next: nil, flags: 0, pad1: 0 }
+  fci = VkFenceCreateInfo { s_type: vk_stype_fence_create_info, pad0: 0, p_next: nil, flags: vk_fence_create_signaled_bit, pad1: 0 }
+  si: U32 = 0
+  while si < vk_max_frames_in_flight
+    _ = vkctx_create_device_obj(c, c.pfn_create_semaphore, bitcast[Ptr[Void]](&smci), &c.image_available[si.to_usize])
+    _ = vkctx_create_device_obj(c, c.pfn_create_fence, bitcast[Ptr[Void]](&fci), &c.in_flight[si.to_usize])
+    si = si + 1
+  end
+
+  if !vkctx_rebuild_swapchain(c)
+    vkctx_copy_str(out_info, out_info_cap, "rebuild_swapchain failed")
+    vkctx_shutdown_internal(c)
+    return 0
+  end
+
+  c.initialized = 1
+  vkctx_copy_str(out_info, out_info_cap, "Vulkan shared context active")
+  1
+end
+
+@[export("osmium_h_vkctx_resize")]
+@[nogc]
+def osmium_h_vkctx_resize(c_opt: Ptr[OsmiumVkContext]?, w: U32, h: U32) -> Void
+  if c_opt == nil or w == 0 or h == 0 return end
+  c: Ptr[OsmiumVkContext] = c_opt
+  if c.width != w or c.height != h
+    c.width = w
+    c.height = h
+    c.needs_swapchain_rebuild = 1
+  end
+end
+
+@[export("osmium_h_vkctx_ensure_swapchain")]
+@[nogc]
+def osmium_h_vkctx_ensure_swapchain(c_opt: Ptr[OsmiumVkContext]?) -> I32
+  if c_opt == nil return 0 end
+  c: Ptr[OsmiumVkContext] = c_opt
+  if vkctx_ensure_swapchain(c) return 1 end
+  0
+end
+
+@[export("osmium_h_vkctx_upload_texture")]
+@[nogc]
+def osmium_h_vkctx_upload_texture(
+  c_opt: Ptr[OsmiumVkContext]?,
+  w: U32,
+  h: U32,
+  pixels: Ptr[U8]?,
+  regions_in: Ptr[VkCtxAtlasRegionInput]?,
+  region_count: U32
+) -> U32
+  if c_opt == nil return 0 end
+  c: Ptr[OsmiumVkContext] = c_opt
+  regs: Ptr[VkCtxAtlasRegion]? = nil
+  rcnt: U32 = 0
+  if regions_in != nil and region_count > 0
+    src: Ptr[VkCtxAtlasRegionInput] = regions_in
+    mem_opt = vkctx_calloc(region_count.to_usize, sizeof[VkCtxAtlasRegion]())
+    if mem_opt != nil
+      dst = bitcast[Ptr[VkCtxAtlasRegion]](mem_opt)
+      i: U32 = 0
+      while i < region_count
+        dst[i.to_usize].u = src[i.to_usize].u
+        dst[i.to_usize].v = src[i.to_usize].v
+        dst[i.to_usize].w = src[i.to_usize].w
+        dst[i.to_usize].h = src[i.to_usize].h
+        dst[i.to_usize].px_w = src[i.to_usize].px_w
+        dst[i.to_usize].px_h = src[i.to_usize].px_h
+        sn_opt = src[i.to_usize].name
+        if sn_opt != nil
+          sn: Ptr[U8] = sn_opt
+          nlen = vkctx_strlen(sn)
+          nb_opt = vkctx_malloc(nlen + 1)
+          if nb_opt != nil
+            nb: Ptr[U8] = nb_opt
+            if nlen > 0 _ = vkctx_memcpy(nb, sn, nlen) end
+            nb[nlen] = 0
+            dst[i.to_usize].name = nb_opt
+          end
+        end
+        i = i + 1
+      end
+      regs = bitcast[Ptr[VkCtxAtlasRegion]?](dst)
+      rcnt = region_count
+    end
+  end
+  vkctx_upload_texture_internal(c, w, h, pixels, regs, rcnt)
+end
+
+@[export("osmium_h_vkctx_swap_texture_rgba8")]
+@[nogc]
+def osmium_h_vkctx_swap_texture_rgba8(
+  c_opt: Ptr[OsmiumVkContext]?,
+  texture_id: U32,
+  w: U32,
+  h: U32,
+  pixels: Ptr[U8]?
+) -> I32
+  if c_opt == nil or pixels == nil or w == 0 or h == 0 return 0 end
+  c: Ptr[OsmiumVkContext] = c_opt
+  texs_opt = c.textures
+  if texs_opt == nil or texture_id >= c.texture_count return 0 end
+  texs: Ptr[VkCtxTextureGpu] = texs_opt
+
+  if c.vulkan_active == 0
+    mips = vkctx_compute_mip_levels(w, h, c.global_tex_sampler.generate_mipmaps)
+    texs[texture_id.to_usize].width = w
+    texs[texture_id.to_usize].height = h
+    texs[texture_id.to_usize].mip_levels = mips
+    texs[texture_id.to_usize].vram_bytes = vkctx_estimate_tex_vram_bytes(w, h, mips)
+    c.texture_swap_count = c.texture_swap_count + 1
+    c.texture_generation = c.texture_generation + 1
+    return 1
+  end
+
+  vkctx_device_wait_idle(c)
+  saved_regs = vkctx_clone_regions(texs[texture_id.to_usize].regions, texs[texture_id.to_usize].region_count)
+  saved_rcnt = texs[texture_id.to_usize].region_count
+  saved_has_custom = texs[texture_id.to_usize].has_custom_sampler
+  saved_custom = texs[texture_id.to_usize].custom_sampler
+
+  prev_cnt = c.texture_count
+  tmp_id = vkctx_upload_texture_internal(c, w, h, pixels, saved_regs, saved_rcnt)
+  if tmp_id == 0 or c.texture_count <= prev_cnt
+    return 0
+  end
+
+  # Re-fetch textures pointer in case realloc occurred
+  texs2_opt = c.textures
+  if texs2_opt == nil return 0 end
+  texs2: Ptr[VkCtxTextureGpu] = texs2_opt
+  last_idx = c.texture_count - 1
+  replacement = texs2[last_idx.to_usize]
+  c.texture_count = last_idx
+  replacement.has_custom_sampler = saved_has_custom
+  replacement.custom_sampler = saved_custom
+
+  old = texs2[texture_id.to_usize]
+  vkctx_destroy_device_obj(c, c.pfn_destroy_image_view, old.view)
+  vkctx_destroy_device_obj(c, c.pfn_destroy_image, old.image)
+  vkctx_destroy_device_obj(c, c.pfn_free_memory, old.memory)
+  vkctx_free_regions(old.regions, old.region_count)
+  texs2[texture_id.to_usize] = replacement
+
+  c.texture_swap_count = c.texture_swap_count + 1
+  c.texture_generation = c.texture_generation + 1
+  1
+end
+
+@[export("osmium_h_vkctx_set_global_texture_filter")]
+@[nogc]
+def osmium_h_vkctx_set_global_texture_filter(c_opt: Ptr[OsmiumVkContext]?, cfg_opt: Ptr[VkCtxSamplerConfig]?) -> I32
+  if c_opt == nil or cfg_opt == nil return 0 end
+  c: Ptr[OsmiumVkContext] = c_opt
+  cfg: Ptr[VkCtxSamplerConfig] = cfg_opt
+  norm = cfg[0]
+  if norm.filter_mode > vkctx_tex_filter_aniso_16x norm.filter_mode = vkctx_tex_filter_aniso_16x end
+  if norm.address_mode > vkctx_tex_addr_mirrored_repeat norm.address_mode = vkctx_tex_addr_mirrored_repeat end
+  norm.mip_lod_bias = vkctx_clampf(norm.mip_lod_bias, -8.0, 8.0)
+  norm.min_lod = vkctx_clampf(norm.min_lod, 0.0, 16.0)
+  raw_max: F32 = 16.0
+  if norm.max_lod > 0.0 raw_max = norm.max_lod end
+  norm.max_lod = vkctx_clampf(raw_max, norm.min_lod, 16.0)
+  c.global_tex_sampler = norm
+  if c.vulkan_active != 0
+    _ = vkctx_get_or_create_sampler(c, &c.global_tex_sampler)
+  end
+  c.texture_generation = c.texture_generation + 1
+  1
+end
+
+@[export("osmium_h_vkctx_get_global_texture_filter")]
+@[nogc]
+def osmium_h_vkctx_get_global_texture_filter(c_opt: Ptr[OsmiumVkContext]?, out_cfg_opt: Ptr[VkCtxSamplerConfig]?) -> Void
+  if c_opt == nil or out_cfg_opt == nil return end
+  c: Ptr[OsmiumVkContext] = c_opt
+  out_cfg: Ptr[VkCtxSamplerConfig] = out_cfg_opt
+  out_cfg[0] = c.global_tex_sampler
+end
+
+@[export("osmium_h_vkctx_set_texture_sampler_config")]
+@[nogc]
+def osmium_h_vkctx_set_texture_sampler_config(
+  c_opt: Ptr[OsmiumVkContext]?,
+  texture_id: U32,
+  cfg_opt: Ptr[VkCtxSamplerConfig]?
+) -> I32
+  if c_opt == nil or cfg_opt == nil return 0 end
+  c: Ptr[OsmiumVkContext] = c_opt
+  texs_opt = c.textures
+  if texs_opt == nil or texture_id >= c.texture_count return 0 end
+  texs: Ptr[VkCtxTextureGpu] = texs_opt
+  cfg: Ptr[VkCtxSamplerConfig] = cfg_opt
+  norm = cfg[0]
+  if norm.filter_mode > vkctx_tex_filter_aniso_16x norm.filter_mode = vkctx_tex_filter_aniso_16x end
+  if norm.address_mode > vkctx_tex_addr_mirrored_repeat norm.address_mode = vkctx_tex_addr_mirrored_repeat end
+  norm.mip_lod_bias = vkctx_clampf(norm.mip_lod_bias, -8.0, 8.0)
+  norm.min_lod = vkctx_clampf(norm.min_lod, 0.0, 16.0)
+  raw_max: F32 = 16.0
+  if norm.max_lod > 0.0 raw_max = norm.max_lod end
+  norm.max_lod = vkctx_clampf(raw_max, norm.min_lod, 16.0)
+  texs[texture_id.to_usize].has_custom_sampler = 1
+  texs[texture_id.to_usize].custom_sampler = norm
+  if c.vulkan_active != 0
+    _ = vkctx_get_or_create_sampler(c, &norm)
+  end
+  c.texture_generation = c.texture_generation + 1
+  1
+end
+
+@[export("osmium_h_vkctx_get_texture_stats")]
+@[nogc]
+def osmium_h_vkctx_get_texture_stats(c_opt: Ptr[OsmiumVkContext]?, out_stats_opt: Ptr[VkCtxTextureStats]?) -> Void
+  if out_stats_opt == nil return end
+  out_s: Ptr[VkCtxTextureStats] = out_stats_opt
+  _ = vkctx_memset(bitcast[Ptr[Void]](out_s), 0, sizeof[VkCtxTextureStats]())
+  if c_opt == nil return end
+  c: Ptr[OsmiumVkContext] = c_opt
+  out_s.texture_count = c.texture_count
+  out_s.sampler_cache_count = c.sampler_cache_count
+  out_s.swap_count = c.texture_swap_count
+  out_s.max_hw_anisotropy = c.max_hw_anisotropy
+  out_s.global_filter_mode = c.global_tex_sampler.filter_mode
+  texs_opt = c.textures
+  if texs_opt != nil
+    texs: Ptr[VkCtxTextureGpu] = texs_opt
+    i: U32 = 0
+    while i < c.texture_count
+      ml = texs[i.to_usize].mip_levels
+      if ml < 1 ml = 1 end
+      out_s.total_mip_levels = out_s.total_mip_levels + ml
+      out_s.estimated_vram_bytes = out_s.estimated_vram_bytes + texs[i.to_usize].vram_bytes
+      i = i + 1
+    end
+  end
+end
+
+@[export("osmium_h_vkctx_load_oatlas_texture")]
+@[nogc]
+def osmium_h_vkctx_load_oatlas_texture(
+  c_opt: Ptr[OsmiumVkContext]?,
+  oatlas_path_opt: Ptr[U8]?,
+  out_tex_id_opt: Ptr[U32]?,
+  out_error: Ptr[U8]?,
+  out_error_cap: Usize
+) -> I32
+  if out_tex_id_opt != nil
+    p: Ptr[U32] = out_tex_id_opt
+    p[0] = 0
+  end
+  if c_opt == nil or oatlas_path_opt == nil
+    vkctx_copy_str(out_error, out_error_cap, "Invalid .oatlas path")
+    return 0
+  end
+  path: Ptr[U8] = oatlas_path_opt
+  if path[0] == 0
+    vkctx_copy_str(out_error, out_error_cap, "Invalid .oatlas path")
+    return 0
+  end
+  c: Ptr[OsmiumVkContext] = c_opt
+
+  raw: Ptr[U8]? = nil
+  raw_len: Usize = 0
+  if vkctx_read_file_bytes(oatlas_path_opt, &raw, &raw_len) == 0
+    if raw != nil vkctx_png_free(raw) end
+    vkctx_copy_str(out_error, out_error_cap, "Failed to read .oatlas file")
+    return 0
+  end
+  if raw == nil
+    vkctx_copy_str(out_error, out_error_cap, "Failed to read .oatlas file")
+    return 0
+  end
+  raw_p = bitcast[Ptr[U8]]((&raw).volatile_load())
+
+  aw: U32 = 0
+  ah: U32 = 0
+  rcnt: U32 = 0
+  cursor: Usize = 0
+  if vkctx_oatlas_parse_header(raw, raw_len, &aw, &ah, &rcnt, &cursor) == 0
+    vkctx_png_free(raw)
+    vkctx_copy_str(out_error, out_error_cap, "Invalid or truncated .oatlas payload")
+    return 0
+  end
+
+  regs: Ptr[VkCtxAtlasRegion]? = nil
+  if rcnt > 0
+    rm_opt = vkctx_calloc(rcnt.to_usize, sizeof[VkCtxAtlasRegion]())
+    if rm_opt == nil
+      vkctx_png_free(raw)
+      vkctx_copy_str(out_error, out_error_cap, "Out of memory for .oatlas regions")
+      return 0
+    end
+    rdst = bitcast[Ptr[VkCtxAtlasRegion]](rm_opt)
+    ri: U32 = 0
+    while ri < rcnt
+      nptr: Ptr[U8]? = nil
+      nlen: U32 = 0
+      ru: F32 = 0.0
+      rv: F32 = 0.0
+      rw: F32 = 1.0
+      rh: F32 = 1.0
+      pxw: U32 = 0
+      pxh: U32 = 0
+      if vkctx_oatlas_read_region(raw, raw_len, &cursor, &nptr, &nlen, &ru, &rv, &rw, &rh, &pxw, &pxh) == 0
+        vkctx_free_regions(bitcast[Ptr[VkCtxAtlasRegion]?](rdst), ri)
+        vkctx_png_free(raw)
+        vkctx_copy_str(out_error, out_error_cap, "Truncated .oatlas region record")
+        return 0
+      end
+      rdst[ri.to_usize].u = ru
+      rdst[ri.to_usize].v = rv
+      rdst[ri.to_usize].w = rw
+      rdst[ri.to_usize].h = rh
+      rdst[ri.to_usize].px_w = pxw
+      rdst[ri.to_usize].px_h = pxh
+      nptr_val = nptr
+      if nptr_val != nil and nlen > 0
+        np: Ptr[U8] = nptr_val
+        nb_opt = vkctx_malloc(nlen.to_usize + 1)
+        if nb_opt != nil
+          nb: Ptr[U8] = nb_opt
+          _ = vkctx_memcpy(nb, np, nlen.to_usize)
+          nb[nlen.to_usize] = 0
+          rdst[ri.to_usize].name = nb_opt
+        end
+      end
+      ri = ri + 1
+    end
+    regs = bitcast[Ptr[VkCtxAtlasRegion]?](rdst)
+  end
+
+  tid = vkctx_upload_texture_internal(c, aw, ah, &raw_p[20], regs, rcnt)
+  vkctx_png_free(raw)
+  if out_tex_id_opt != nil
+    p: Ptr[U32] = out_tex_id_opt
+    p[0] = tid
+  end
+  if tid != 0 or c.vulkan_active == 0
+    return 1
+  end
+  0
+end
+
+@[export("osmium_h_vkctx_get_atlas_region")]
+@[nogc]
+def osmium_h_vkctx_get_atlas_region(
+  c_opt: Ptr[OsmiumVkContext]?,
+  texture_id: U32,
+  region_name_opt: Ptr[U8]?,
+  out_uv_opt: Ptr[VkCtxRect]?
+) -> I32
+  if c_opt == nil or region_name_opt == nil or out_uv_opt == nil return 0 end
+  c: Ptr[OsmiumVkContext] = c_opt
+  texs_opt = c.textures
+  if texs_opt == nil or texture_id >= c.texture_count return 0 end
+  texs: Ptr[VkCtxTextureGpu] = texs_opt
+  regs_opt = texs[texture_id.to_usize].regions
+  if regs_opt == nil return 0 end
+  regs: Ptr[VkCtxAtlasRegion] = regs_opt
+  rcnt = texs[texture_id.to_usize].region_count
+  rname: Ptr[U8] = region_name_opt
+  out_uv: Ptr[VkCtxRect] = out_uv_opt
+  i: U32 = 0
+  while i < rcnt
+    rn_opt = regs[i.to_usize].name
+    if rn_opt != nil
+      rn: Ptr[U8] = rn_opt
+      if vkctx_strcmp(rn, rname) == 0
+        out_uv.x = regs[i.to_usize].u
+        out_uv.y = regs[i.to_usize].v
+        out_uv.w = regs[i.to_usize].w
+        out_uv.h = regs[i.to_usize].h
+        return 1
+      end
+    end
+    i = i + 1
+  end
+  0
+end
+
+# ── Framebuffer Capture (Windowed Swapchain / Headless WYSIWYG / HDR FP16) ────
+@[export("osmium_h_vkctx_capture_frame_rgba8")]
+@[nogc]
+def osmium_h_vkctx_capture_frame_rgba8(
+  c_opt: Ptr[OsmiumVkContext]?,
+  exposure: F32,
+  out_w_opt: Ptr[U32]?,
+  out_h_opt: Ptr[U32]?,
+  out_buf_opt: Ptr[Ptr[U8]?]?
+) -> I32
+  if out_w_opt != nil
+    pw: Ptr[U32] = out_w_opt
+    pw[0] = 0
+  end
+  if out_h_opt != nil
+    ph: Ptr[U32] = out_h_opt
+    ph[0] = 0
+  end
+  if out_buf_opt != nil
+    pb: Ptr[Ptr[U8]?] = out_buf_opt
+    pb[0] = nil
+  end
+  if c_opt == nil or out_w_opt == nil or out_h_opt == nil or out_buf_opt == nil return 0 end
+  c: Ptr[OsmiumVkContext] = c_opt
+  if c.vulkan_active == 0 or c.device == 0 or c.pfn_cmd_copy_img_to_buf == nil return 0 end
+
+  vkctx_device_wait_idle(c)
+  fp_copy = bitcast[PfnVkCmdCopyImgToBuf](c.pfn_cmd_copy_img_to_buf)
+  out_w: Ptr[U32] = out_w_opt
+  out_h: Ptr[U32] = out_h_opt
+  out_buf: Ptr[Ptr[U8]?] = out_buf_opt
+
+  # Path A: Windowed swapchain image readback
+  if c.headless == 0 and c.swapchain_supports_transfer_src != 0 and c.last_presented_img_idx < c.swapchain_image_count and c.swapchain_extent.width > 0 and c.swapchain_extent.height > 0
+    cw = c.swapchain_extent.width
+    ch = c.swapchain_extent.height
+    bytes: U64 = cw.to_u64 * ch.to_u64 * 4
+    staging: U64 = 0
+    staging_mem: U64 = 0
+    if vkctx_create_buffer(c, bytes, vk_buffer_usage_transfer_dst_bit, vk_memory_property_host_visible_bit | vk_memory_property_host_coherent_bit, &staging, &staging_mem)
+      src_img = c.swapchain_images[c.last_presented_img_idx.to_usize]
+      cmd = vkctx_begin_one_shot(c)
+      bar = VkImageMemoryBarrier {
+        s_type: vk_stype_image_memory_barrier, pad0: 0, p_next: nil,
+        src_access_mask: vk_access_memory_read_bit, dst_access_mask: vk_access_transfer_read_bit,
+        old_layout: vk_image_layout_present_src_khr, new_layout: vk_image_layout_transfer_src_optimal,
+        src_queue_family_index: vk_queue_family_ignored, dst_queue_family_index: vk_queue_family_ignored,
+        image: src_img,
+        subresource_range: VkImageSubresourceRange { aspect_mask: vk_image_aspect_color_bit, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
+        pad1: 0
+      }
+      vkctx_cmd_image_barrier(c, cmd, vk_pipeline_stage_bottom_of_pipe_bit, vk_pipeline_stage_transfer_bit, &bar)
+
+      reg = VkBufferImageCopy {
+        buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+        image_subresource: VkImageSubresourceLayers { aspect_mask: vk_image_aspect_color_bit, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+        image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+        image_extent: VkExtent3D { width: cw, height: ch, depth: 1 }
+      }
+      fp_copy(cmd, src_img, vk_image_layout_transfer_src_optimal, staging, 1, &reg)
+
+      bar.old_layout = vk_image_layout_transfer_src_optimal
+      bar.new_layout = vk_image_layout_present_src_khr
+      bar.src_access_mask = vk_access_transfer_read_bit
+      bar.dst_access_mask = vk_access_memory_read_bit
+      vkctx_cmd_image_barrier(c, cmd, vk_pipeline_stage_transfer_bit, vk_pipeline_stage_bottom_of_pipe_bit, &bar)
+      vkctx_end_one_shot(c, cmd)
+
+      mapped: Ptr[Void]? = nil
+      ok_a = false
+      if vkctx_map_memory(c, staging_mem, 0, bytes, &mapped) == vk_success and mapped != nil
+        dst_opt = vkctx_malloc(bytes.to_usize)
+        if dst_opt != nil
+          is_bgra: U8 = 0
+          if c.swapchain_format == vk_format_b8g8r8a8_unorm or c.swapchain_format == vk_format_b8g8r8a8_srgb
+            is_bgra = 1
+          end
+          px_cnt: Usize = cw.to_usize * ch.to_usize
+          vkctx_swizzle_copy_rgba8(bitcast[Ptr[U8]?](mapped), px_cnt, is_bgra, dst_opt)
+          out_w[0] = cw
+          out_h[0] = ch
+          out_buf[0] = dst_opt
+          ok_a = true
+        end
+        vkctx_unmap_memory(c, staging_mem)
+      end
+      vkctx_destroy_device_obj(c, c.pfn_destroy_buffer, staging)
+      vkctx_destroy_device_obj(c, c.pfn_free_memory, staging_mem)
+      if ok_a return 1 end
+    end
+  end
+
+  # Path A2: Headless WYSIWYG post-processed RGBA8 capture target
+  if c.headless != 0 and c.capture_rt_valid != 0 and c.rt_capture.image != 0 and c.rt_capture.width > 0 and c.rt_capture.height > 0
+    cw = c.rt_capture.width
+    ch = c.rt_capture.height
+    bytes: U64 = cw.to_u64 * ch.to_u64 * 4
+    staging: U64 = 0
+    staging_mem: U64 = 0
+    if vkctx_create_buffer(c, bytes, vk_buffer_usage_transfer_dst_bit, vk_memory_property_host_visible_bit | vk_memory_property_host_coherent_bit, &staging, &staging_mem)
+      cmd = vkctx_begin_one_shot(c)
+      reg = VkBufferImageCopy {
+        buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+        image_subresource: VkImageSubresourceLayers { aspect_mask: vk_image_aspect_color_bit, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+        image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+        image_extent: VkExtent3D { width: cw, height: ch, depth: 1 }
+      }
+      fp_copy(cmd, c.rt_capture.image, vk_image_layout_transfer_src_optimal, staging, 1, &reg)
+      vkctx_end_one_shot(c, cmd)
+
+      mapped: Ptr[Void]? = nil
+      ok_a2 = false
+      if vkctx_map_memory(c, staging_mem, 0, bytes, &mapped) == vk_success and mapped != nil
+        dst_opt = vkctx_malloc(bytes.to_usize)
+        if dst_opt != nil
+          dst: Ptr[U8] = dst_opt
+          _ = vkctx_memcpy(dst, bitcast[Ptr[U8]](mapped), bytes.to_usize)
+          ai: Usize = 3
+          while ai < bytes.to_usize
+            dst[ai] = 255
+            ai = ai + 4
+          end
+          out_w[0] = cw
+          out_h[0] = ch
+          out_buf[0] = dst_opt
+          ok_a2 = true
+        end
+        vkctx_unmap_memory(c, staging_mem)
+      end
+      vkctx_destroy_device_obj(c, c.pfn_destroy_buffer, staging)
+      vkctx_destroy_device_obj(c, c.pfn_free_memory, staging_mem)
+      if ok_a2 return 1 end
+    end
+  end
+
+  # Path B: Offscreen HDR rt_scene FP16 readback + ACES tonemap
+  if c.rt_scene.image != 0 and c.rt_scene.width > 0 and c.rt_scene.height > 0
+    cw = c.rt_scene.width
+    ch = c.rt_scene.height
+    bytes: U64 = cw.to_u64 * ch.to_u64 * 8
+    staging: U64 = 0
+    staging_mem: U64 = 0
+    if !vkctx_create_buffer(c, bytes, vk_buffer_usage_transfer_dst_bit, vk_memory_property_host_visible_bit | vk_memory_property_host_coherent_bit, &staging, &staging_mem)
+      return 0
+    end
+    cmd = vkctx_begin_one_shot(c)
+    bar = VkImageMemoryBarrier {
+      s_type: vk_stype_image_memory_barrier, pad0: 0, p_next: nil,
+      src_access_mask: vk_access_shader_read_bit, dst_access_mask: vk_access_transfer_read_bit,
+      old_layout: vk_image_layout_shader_read_only_optimal, new_layout: vk_image_layout_transfer_src_optimal,
+      src_queue_family_index: vk_queue_family_ignored, dst_queue_family_index: vk_queue_family_ignored,
+      image: c.rt_scene.image,
+      subresource_range: VkImageSubresourceRange { aspect_mask: vk_image_aspect_color_bit, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
+      pad1: 0
+    }
+    vkctx_cmd_image_barrier(c, cmd, vk_pipeline_stage_fragment_shader_bit, vk_pipeline_stage_transfer_bit, &bar)
+
+    reg = VkBufferImageCopy {
+      buffer_offset: 0, buffer_row_length: 0, buffer_image_height: 0,
+      image_subresource: VkImageSubresourceLayers { aspect_mask: vk_image_aspect_color_bit, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+      image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+      image_extent: VkExtent3D { width: cw, height: ch, depth: 1 }
+    }
+    fp_copy(cmd, c.rt_scene.image, vk_image_layout_transfer_src_optimal, staging, 1, &reg)
+
+    bar.old_layout = vk_image_layout_transfer_src_optimal
+    bar.new_layout = vk_image_layout_shader_read_only_optimal
+    bar.src_access_mask = vk_access_transfer_read_bit
+    bar.dst_access_mask = vk_access_shader_read_bit
+    vkctx_cmd_image_barrier(c, cmd, vk_pipeline_stage_transfer_bit, vk_pipeline_stage_fragment_shader_bit, &bar)
+    vkctx_end_one_shot(c, cmd)
+
+    mapped: Ptr[Void]? = nil
+    exp = exposure
+    if exp < 0.1 exp = 0.1 end
+    ok_b = false
+    if vkctx_map_memory(c, staging_mem, 0, bytes, &mapped) == vk_success and mapped != nil
+      px_cnt: Usize = cw.to_usize * ch.to_usize
+      dst_opt = vkctx_malloc(px_cnt * 4)
+      if dst_opt != nil
+        vkctx_tonemap_fp16_rgba_to_srgb8(bitcast[Ptr[U16]?](mapped), px_cnt, exp, dst_opt)
+        out_w[0] = cw
+        out_h[0] = ch
+        out_buf[0] = dst_opt
+        ok_b = true
+      end
+      vkctx_unmap_memory(c, staging_mem)
+    end
+    vkctx_destroy_device_obj(c, c.pfn_destroy_buffer, staging)
+    vkctx_destroy_device_obj(c, c.pfn_free_memory, staging_mem)
+    if ok_b return 1 end
+  end
+  0
+end
+
+@[export("osmium_h_vkctx_capture_frame_png")]
+@[nogc]
+def osmium_h_vkctx_capture_frame_png(c_opt: Ptr[OsmiumVkContext]?, exposure: F32, png_path_opt: Ptr[U8]?) -> I32
+  if c_opt == nil or png_path_opt == nil return 0 end
+  w: U32 = 0
+  h: U32 = 0
+  rgba: Ptr[U8]? = nil
+  if osmium_h_vkctx_capture_frame_rgba8(c_opt, exposure, &w, &h, &rgba) == 0 or rgba == nil
+    return 0
+  end
+  rgba_loaded = (&rgba).volatile_load()
+  ok = vkctx_png_save_file(png_path_opt, w, h, rgba_loaded)
+  vkctx_free(rgba_loaded)
+  ok
+end
+
+@[export("osmium_h_vkctx_free_capture_buf")]
+@[nogc]
+def osmium_h_vkctx_free_capture_buf(buf: Ptr[U8]?) -> Void
+  if buf != nil vkctx_free(buf) end
+end
+
+# ── State Accessors for C++ Bridge Synchronization ─────────────────────────────
+@[export("osmium_h_vkctx_get_state")]
+@[nogc]
+def osmium_h_vkctx_get_state(
+  c_opt: Ptr[OsmiumVkContext]?,
+  out_w: Ptr[U32]?,
+  out_h: Ptr[U32]?,
+  out_initialized: Ptr[U8]?,
+  out_headless: Ptr[U8]?,
+  out_vulkan_active: Ptr[U8]?,
+  out_validation_active: Ptr[U8]?,
+  out_last_presented_idx: Ptr[U32]?,
+  out_font_tex_id: Ptr[U32]?,
+  out_tex_count: Ptr[U32]?
+) -> Void
+  if c_opt == nil return end
+  c: Ptr[OsmiumVkContext] = c_opt
+  if out_w != nil
+    p: Ptr[U32] = out_w
+    p[0] = c.width
+  end
+  if out_h != nil
+    p: Ptr[U32] = out_h
+    p[0] = c.height
+  end
+  if out_initialized != nil
+    p: Ptr[U8] = out_initialized
+    p[0] = c.initialized
+  end
+  if out_headless != nil
+    p: Ptr[U8] = out_headless
+    p[0] = c.headless
+  end
+  if out_vulkan_active != nil
+    p: Ptr[U8] = out_vulkan_active
+    p[0] = c.vulkan_active
+  end
+  if out_validation_active != nil
+    p: Ptr[U8] = out_validation_active
+    p[0] = c.validation_active
+  end
+  if out_last_presented_idx != nil
+    p: Ptr[U32] = out_last_presented_idx
+    p[0] = c.last_presented_img_idx
+  end
+  if out_font_tex_id != nil
+    p: Ptr[U32] = out_font_tex_id
+    p[0] = c.font_texture_id
+  end
+  if out_tex_count != nil
+    p: Ptr[U32] = out_tex_count
+    p[0] = c.texture_count
+  end
+end
+
+@[export("osmium_h_vkctx_set_viewport_scissor")]
+@[nogc]
+def osmium_h_vkctx_set_viewport_scissor(c_opt: Ptr[OsmiumVkContext]?, cmd: U64, w: U32, h: U32) -> Void
+  if c_opt == nil or cmd == 0 return end
+  c: Ptr[OsmiumVkContext] = c_opt
+  vkctx_set_viewport_scissor(c, cmd, w, h)
+end
+
+@[export("osmium_h_vkctx_run_bloom_passes")]
+@[nogc]
+def osmium_h_vkctx_run_bloom_passes(
+  c_opt: Ptr[OsmiumVkContext]?,
+  cmd: U64,
+  threshold: F32,
+  intensity: F32,
+  io_draw_calls_opt: Ptr[U32]?
+) -> Void
+  if c_opt == nil or cmd == 0 or io_draw_calls_opt == nil return end
+  c: Ptr[OsmiumVkContext] = c_opt
+  io_dc: Ptr[U32] = io_draw_calls_opt
+  vkctx_run_bloom_passes(c, cmd, threshold, intensity, io_dc)
+end

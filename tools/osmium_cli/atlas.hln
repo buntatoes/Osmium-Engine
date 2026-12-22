@@ -1,0 +1,511 @@
+import fs
+import json
+import math
+import path
+import result
+import str
+
+import bytes_io
+import png_wav
+
+class AtlasRegion
+  name: String
+  u: F32
+  v: F32
+  w: F32
+  h: F32
+  px_x: I32
+  px_y: I32
+  px_w: I32
+  px_h: I32
+
+  def initialize(
+    @name: String,
+    @u: F32,
+    @v: F32,
+    @w: F32,
+    @h: F32,
+    @px_x: I32,
+    @px_y: I32,
+    @px_w: I32,
+    @px_h: I32
+  )
+  end
+end
+
+class PackedAtlas
+  width: I32
+  height: I32
+  rgba: Array[U8]
+  regions: Array[AtlasRegion]
+
+  def initialize(@width: I32, @height: I32, @rgba: Array[U8], @regions: Array[AtlasRegion])
+  end
+end
+
+class AtlasPackItem
+  name: String
+  width: I32
+  height: I32
+  rgba: Array[U8]
+
+  def initialize(@name: String, @width: I32, @height: I32, @rgba: Array[U8])
+  end
+end
+
+class AtlasPlacement
+  item: AtlasPackItem
+  x: I32
+  y: I32
+
+  def initialize(@item: AtlasPackItem, @x: I32, @y: I32)
+  end
+end
+
+def next_pow2(n: I32) -> I32
+  v: I32 = 1
+  while v < n
+    v = v * 2
+  end
+  v
+end
+
+class AtlasPacker
+  items: Array[AtlasPackItem]
+
+  def initialize()
+    @items = Array[AtlasPackItem].new()
+  end
+
+  def add_rgba(name: String, width: I32, height: I32, rgba: Slice[U8]) -> Result[Bool, String]
+    if width <= 0 or height <= 0
+      return Result[Bool, String].err("atlas item '#{name}' has invalid dimensions #{width}x#{height}")
+    end
+    expected = width.to_usize * height.to_usize * 4
+    if rgba.len != expected
+      return Result[Bool, String].err("atlas item '#{name}' RGBA byte count #{rgba.len} != #{expected}")
+    end
+    buf = Array[U8].new()
+    i: Usize = 0
+    while i < rgba.len
+      buf.push(rgba[i])
+      i += 1
+    end
+    @items.push(AtlasPackItem.new(name, width, height, buf))
+    Result[Bool, String].ok(true)
+  end
+
+  def add_png(name: String, png_path: String) -> Result[Bool, String]
+    img = png_wav.read_png_file(png_path)?
+    self.add_rgba(name, img.width, img.height, img.rgba.as_slice)
+  end
+
+  def add_sprite_sheet(png_path: String, cols: I32, rows: I32, prefix: String = "") -> Result[Bool, String]
+    if cols <= 0 or rows <= 0
+      return Result[Bool, String].err("invalid sprite sheet grid #{cols}x#{rows} for '#{png_path}' (cols and rows must be > 0)")
+    end
+    img = png_wav.read_png_file(png_path)?
+    if (img.width % cols) != 0 or (img.height % rows) != 0
+      return Result[Bool, String].err("sprite sheet '#{png_path}' dimensions #{img.width}x#{img.height} are not evenly divisible by grid #{cols}x#{rows}")
+    end
+    cw = img.width / cols
+    ch = img.height / rows
+    base = prefix
+    if base == "" base = path.stem(png_path) end
+    src_stride = img.width.to_usize * 4
+    cw4 = cw.to_usize * 4
+
+    idx: I32 = 0
+    ry: I32 = 0
+    while ry < rows
+      cx: I32 = 0
+      while cx < cols
+        cell = Array[U8].new()
+        py: I32 = 0
+        while py < ch
+          src_y = (ry * ch + py).to_usize
+          src_x = (cx * cw).to_usize * 4
+          off = src_y * src_stride + src_x
+          k: Usize = 0
+          while k < cw4
+            cell.push(img.rgba[off + k])
+            k += 1
+          end
+          py += 1
+        end
+        _ = self.add_rgba("#{base}_#{idx}", cw, ch, cell.as_slice)?
+        idx += 1
+        cx += 1
+      end
+      ry += 1
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def pack(padding: I32 = 1, min_size: I32 = 32, max_size: I32 = 2048) -> Result[PackedAtlas, String]
+    if @items.len == 0
+      return Result[PackedAtlas, String].err("cannot pack atlas: no sprites/images were added")
+    end
+
+    # Sort descending by height, then width, then name ascending.
+    sorted = Array[AtlasPackItem].new()
+    i: Usize = 0
+    while i < @items.len
+      sorted.push(@items[i])
+      i += 1
+    end
+    i = 0
+    while i < sorted.len
+      j = i + 1
+      while j < sorted.len
+        a = sorted[i]
+        b = sorted[j]
+        swap = false
+        if b.height > a.height
+          swap = true
+        elsif b.height == a.height and b.width > a.width
+          swap = true
+        elsif b.height == a.height and b.width == a.width and bytes_io.str_less(b.name, a.name)
+          swap = true
+        end
+        if swap
+          sorted[i] = b
+          sorted[j] = a
+        end
+        j += 1
+      end
+      i += 1
+    end
+
+    max_w: I32 = 0
+    max_h: I32 = 0
+    total_area: I64 = 0
+    i = 0
+    while i < sorted.len
+      it = sorted[i]
+      w = it.width + padding * 2
+      h = it.height + padding * 2
+      if w > max_w max_w = w end
+      if h > max_h max_h = h end
+      total_area += w.to_i64 * h.to_i64
+      i += 1
+    end
+    if max_w > max_size or max_h > max_size
+      return Result[PackedAtlas, String].err("sprite exceeds maximum atlas dimension #{max_size}x#{max_size}")
+    end
+
+    sqrt_w = math.ceil_f64(math.sqrt_f64(total_area.to_f64)).to_i32
+    tw = next_pow2(max_w)
+    p_sqrt = next_pow2(sqrt_w)
+    if p_sqrt > tw tw = p_sqrt end
+    if min_size > tw tw = min_size end
+    if tw > max_size tw = max_size end
+
+    atlas_w = tw
+    atlas_h = min_size
+    placements = Array[AtlasPlacement].new()
+
+    while true
+      pls = Array[AtlasPlacement].new()
+      shelf_y = padding
+      shelf_h: I32 = 0
+      cursor_x = padding
+      k: Usize = 0
+      while k < sorted.len
+        it = sorted[k]
+        if cursor_x + it.width + padding > atlas_w
+          shelf_y += shelf_h + padding
+          shelf_h = 0
+          cursor_x = padding
+        end
+        pls.push(AtlasPlacement.new(it, cursor_x, shelf_y))
+        cursor_x += it.width + padding
+        if it.height > shelf_h shelf_h = it.height end
+        k += 1
+      end
+      used_raw = shelf_y + shelf_h + padding
+      clamp_raw = used_raw
+      if clamp_raw < min_size clamp_raw = min_size end
+      used_h = next_pow2(clamp_raw)
+      if used_h <= atlas_w or atlas_w >= max_size
+        if used_h > max_size
+          return Result[PackedAtlas, String].err("atlas packing overflow: sprites require height > #{max_size}")
+        end
+        placements = pls
+        atlas_h = used_h
+        break
+      end
+      atlas_w *= 2
+    end
+
+    atlas_rgba = png_wav.rgba_buf_new(atlas_w, atlas_h)
+    dst_stride = atlas_w.to_usize * 4
+    regions = Array[AtlasRegion].new()
+    pi: Usize = 0
+    while pi < placements.len
+      pl = placements[pi]
+      it = pl.item
+      src_stride = it.width.to_usize * 4
+      row: I32 = 0
+      while row < it.height
+        dst_off = (pl.y + row).to_usize * dst_stride + pl.x.to_usize * 4
+        src_off = row.to_usize * src_stride
+        b: Usize = 0
+        while b < src_stride
+          atlas_rgba[dst_off + b] = it.rgba[src_off + b]
+          b += 1
+        end
+        row += 1
+      end
+      regions.push(AtlasRegion.new(
+        it.name,
+        (pl.x.to_f64 / atlas_w.to_f64).to_f32,
+        (pl.y.to_f64 / atlas_h.to_f64).to_f32,
+        (it.width.to_f64 / atlas_w.to_f64).to_f32,
+        (it.height.to_f64 / atlas_h.to_f64).to_f32,
+        pl.x,
+        pl.y,
+        it.width,
+        it.height
+      ))
+      pi += 1
+    end
+
+    Result[PackedAtlas, String].ok(PackedAtlas.new(atlas_w, atlas_h, atlas_rgba, regions))
+  end
+end
+
+def write_oatlas(out_path: String, packed: PackedAtlas) -> Result[String, String]
+  w = bytes_io.ByteWriter.new()
+  w.write_ascii("OATL")
+  w.write_u32_le(1)
+  w.write_u32_le(packed.width.to_u32)
+  w.write_u32_le(packed.height.to_u32)
+  w.write_u32_le(packed.regions.len.to_u32)
+  w.write_bytes(packed.rgba.as_slice)
+  i: Usize = 0
+  while i < packed.regions.len
+    r = packed.regions[i]
+    w.write_str32_le(r.name)
+    w.write_f32_le(r.u)
+    w.write_f32_le(r.v)
+    w.write_f32_le(r.w)
+    w.write_f32_le(r.h)
+    w.write_u32_le(r.px_w.to_u32)
+    w.write_u32_le(r.px_h.to_u32)
+    i += 1
+  end
+  _ = bytes_io.write_bytes_checked(out_path, w.as_slice())?
+  Result[String, String].ok(out_path)
+end
+
+def read_oatlas(file_path: String) -> Result[PackedAtlas, String]
+  bytes = bytes_io.read_bytes_checked(file_path, "ensure the atlas was baked or check asset path")?
+  r = bytes_io.ByteReader.new(bytes.as_slice, file_path)
+  magic = r.read_bytes(4, "OATL magic")?
+  if String.from_bytes(magic.ptr, 4) != "OATL"
+    return Result[PackedAtlas, String].err("#{file_path}: invalid .oatlas magic header (expected 'OATL')")
+  end
+  ver = r.read_u32_le("version")?
+  if ver != 1
+    return Result[PackedAtlas, String].err("#{file_path}: unsupported .oatlas version #{ver} (expected 1)")
+  end
+  w = r.read_u32_le("width")?.to_i32
+  h = r.read_u32_le("height")?.to_i32
+  rcnt = r.read_u32_le("region_count")?
+  if w <= 0 or h <= 0
+    return Result[PackedAtlas, String].err("#{file_path}: invalid atlas dimensions #{w}x#{h}")
+  end
+  px_len = w.to_usize * h.to_usize * 4
+  px_sl = r.read_bytes(px_len, "RGBA pixel payload")?
+  rgba = Array[U8].new()
+  k: Usize = 0
+  while k < px_len
+    rgba.push(px_sl[k])
+    k += 1
+  end
+  regions = Array[AtlasRegion].new()
+  ri: U32 = 0
+  while ri < rcnt
+    rname = r.read_str32_le("region[#{ri}].name")?
+    u = r.read_f32_le("region[#{ri}].u")?
+    v = r.read_f32_le("region[#{ri}].v")?
+    rw = r.read_f32_le("region[#{ri}].w")?
+    rh = r.read_f32_le("region[#{ri}].h")?
+    pw = r.read_u32_le("region[#{ri}].px_w")?.to_i32
+    ph = r.read_u32_le("region[#{ri}].px_h")?.to_i32
+    px_x = math.round_f64(u.to_f64 * w.to_f64).to_i32
+    px_y = math.round_f64(v.to_f64 * h.to_f64).to_i32
+    regions.push(AtlasRegion.new(rname, u, v, rw, rh, px_x, px_y, pw, ph))
+    ri += 1
+  end
+  Result[PackedAtlas, String].ok(PackedAtlas.new(w, h, rgba, regions))
+end
+
+def atlas_find_region(a: PackedAtlas, name: String) -> AtlasRegion?
+  i: Usize = 0
+  while i < a.regions.len
+    if a.regions[i].name == name return a.regions[i] end
+    i += 1
+  end
+  nil
+end
+
+def slice_sheet_to_oatlas(
+  png_path: String,
+  out_oatlas_path: String,
+  cols: I32,
+  rows: I32,
+  prefix: String = "",
+  padding: I32 = 0,
+  trim_empty: Bool = false
+) -> Result[JsonValue, String]
+  if cols <= 0 or rows <= 0
+    return Result[JsonValue, String].err("slice-sheet: invalid grid #{cols}x#{rows} (both --cols and --rows must be >= 1)")
+  end
+  img = png_wav.read_png_file(png_path, "check that '#{png_path}' exists and is a valid PNG")?
+  if (img.width % cols) != 0 or (img.height % rows) != 0
+    return Result[JsonValue, String].err("slice-sheet: '#{png_path}' (#{img.width}x#{img.height}) is not evenly divisible by #{cols}x#{rows}")
+  end
+  cell_w = img.width / cols
+  cell_h = img.height / rows
+  base = prefix
+  if base == "" base = path.stem(png_path) end
+  out_p = out_oatlas_path
+  if out_p == "" out_p = path.join(path.dirname(png_path), "#{path.stem(png_path)}.oatlas") end
+
+  packed: PackedAtlas = PackedAtlas.new(0, 0, Array[U8].new(), Array[AtlasRegion].new())
+  if !trim_empty and padding <= 0
+    regs = Array[AtlasRegion].new()
+    idx: I32 = 0
+    ry: I32 = 0
+    while ry < rows
+      cx: I32 = 0
+      while cx < cols
+        px_x = cx * cell_w
+        px_y = ry * cell_h
+        regs.push(AtlasRegion.new(
+          "#{base}_#{idx}",
+          (px_x.to_f64 / img.width.to_f64).to_f32,
+          (px_y.to_f64 / img.height.to_f64).to_f32,
+          (cell_w.to_f64 / img.width.to_f64).to_f32,
+          (cell_h.to_f64 / img.height.to_f64).to_f32,
+          px_x, px_y, cell_w, cell_h
+        ))
+        idx += 1
+        cx += 1
+      end
+      ry += 1
+    end
+    packed = PackedAtlas.new(img.width, img.height, img.rgba, regs)
+  else
+    packer = AtlasPacker.new()
+    src_stride = img.width.to_usize * 4
+    cw4 = cell_w.to_usize * 4
+    idx: I32 = 0
+    ry: I32 = 0
+    while ry < rows
+      cx: I32 = 0
+      while cx < cols
+        cell = Array[U8].new()
+        non_empty = !trim_empty
+        py: I32 = 0
+        while py < cell_h
+          src_y = (ry * cell_h + py).to_usize
+          off = src_y * src_stride + cx.to_usize * cw4
+          b: Usize = 0
+          while b < cw4
+            val = img.rgba[off + b]
+            if !non_empty and (b % 4) == 3 and val > 0
+              non_empty = true
+            end
+            cell.push(val)
+            b += 1
+          end
+          py += 1
+        end
+        if non_empty
+          _ = packer.add_rgba("#{base}_#{idx}", cell_w, cell_h, cell.as_slice)?
+        end
+        idx += 1
+        cx += 1
+      end
+      ry += 1
+    end
+    packed = packer.pack(padding, 32, 2048)?
+  end
+
+  _ = write_oatlas(out_p, packed)?
+  reg_names = Array[JsonValue].new()
+  i: Usize = 0
+  while i < packed.regions.len
+    reg_names.push(json.j_str(packed.regions[i].name))
+    i += 1
+  end
+  fields = Array[json.JsonField].new()
+  fields.push(bytes_io.jf("oatlas_path", json.j_str(out_p)))
+  fields.push(bytes_io.jf("width", json.j_int(packed.width.to_i64)))
+  fields.push(bytes_io.jf("height", json.j_int(packed.height.to_i64)))
+  fields.push(bytes_io.jf("region_count", json.j_int(packed.regions.len.to_i64)))
+  fields.push(bytes_io.jf("regions", json.j_arr(reg_names)))
+  Result[JsonValue, String].ok(json.j_obj(fields))
+end
+
+def pack_directory_to_oatlas(input_dir: String, out_oatlas_path: String, padding: I32 = 1, preview_png_path: String = "") -> Result[JsonValue, String]
+  if !fs.is_dir(input_dir)
+    return Result[JsonValue, String].err("pack-atlas: input directory '#{input_dir}' does not exist")
+  end
+  names = fs.list_names(input_dir)?
+  packer = AtlasPacker.new()
+  count = 0
+  i: Usize = 0
+  while i < names.len
+    nm = names[i]
+    if str.ends_with(str.to_lower(nm), ".png")
+      fp = path.join(input_dir, nm)
+      _ = packer.add_png(path.stem(nm), fp)?
+      count += 1
+    end
+    i += 1
+  end
+  if count == 0
+    return Result[JsonValue, String].err("pack-atlas: no .png files found in '#{input_dir}'")
+  end
+  packed = packer.pack(padding, 32, 2048)?
+  _ = write_oatlas(out_oatlas_path, packed)?
+  if preview_png_path != ""
+    _ = png_wav.write_png_file(preview_png_path, packed.width, packed.height, packed.rgba.as_slice)?
+  end
+  fields = Array[json.JsonField].new()
+  fields.push(bytes_io.jf("oatlas_path", json.j_str(out_oatlas_path)))
+  fields.push(bytes_io.jf("width", json.j_int(packed.width.to_i64)))
+  fields.push(bytes_io.jf("height", json.j_int(packed.height.to_i64)))
+  fields.push(bytes_io.jf("region_count", json.j_int(packed.regions.len.to_i64)))
+  Result[JsonValue, String].ok(json.j_obj(fields))
+end
+
+def generate_sandbox_assets_2d(assets_dir: String) -> Result[Bool, String]
+  _ = bytes_io.mkdir_p(assets_dir)?
+  player_p = path.join(assets_dir, "player_sheet.png")
+  gem_p = path.join(assets_dir, "gem_sheet.png")
+  tileset_p = path.join(assets_dir, "tileset.png")
+  bounce_p = path.join(assets_dir, "bounce.wav")
+
+  _ = png_wav.write_png_file(player_p, 64, 32, png_wav.build_player_sheet_rgba().as_slice)?
+  _ = png_wav.write_png_file(gem_p, 64, 32, png_wav.build_gem_sheet_rgba().as_slice)?
+  _ = png_wav.write_png_file(tileset_p, 64, 32, png_wav.build_tileset_rgba().as_slice)?
+
+  comb = AtlasPacker.new()
+  _ = comb.add_sprite_sheet(player_p, 2, 1, "player")?
+  _ = comb.add_sprite_sheet(gem_p, 2, 1, "gem")?
+  _ = comb.add_sprite_sheet(tileset_p, 2, 1, "tile")?
+  packed_comb = comb.pack(1, 32, 2048)?
+  _ = write_oatlas(path.join(assets_dir, "sandbox_atlas.oatlas"), packed_comb)?
+  _ = png_wav.write_png_file(path.join(assets_dir, "sandbox_atlas.png"), packed_comb.width, packed_comb.height, packed_comb.rgba.as_slice)?
+
+  _ = slice_sheet_to_oatlas(gem_p, path.join(assets_dir, "gem_sheet.oatlas"), 2, 1, "gem", 0, false)?
+  _ = slice_sheet_to_oatlas(player_p, path.join(assets_dir, "player_sheet.oatlas"), 2, 1, "player", 0, false)?
+  _ = slice_sheet_to_oatlas(tileset_p, path.join(assets_dir, "tileset.oatlas"), 2, 1, "tile", 0, false)?
+  _ = png_wav.gen_bounce_wav_bytes(bounce_p)?
+  Result[Bool, String].ok(true)
+end

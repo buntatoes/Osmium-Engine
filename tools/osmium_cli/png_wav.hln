@@ -1,0 +1,678 @@
+import "std/compress/flate" as flate
+import "std/hash/adler32" as adler32
+import "std/hash/crc32" as crc32
+import math
+import path
+import result
+
+import bytes_io
+
+class PngImage
+  width: I32
+  height: I32
+  rgba: Array[U8]
+
+  def initialize(@width: I32, @height: I32, @rgba: Array[U8])
+  end
+end
+
+def zlib_compress_stored_or_fixed(raw: Slice[U8]) -> Array[U8]
+  comp = flate.compress_fixed(raw)
+  out = Array[U8].new()
+  out.push(0x78)
+  out.push(0x9C)
+  i: Usize = 0
+  while i < comp.len
+    out.push(comp[i])
+    i += 1
+  end
+  ad = adler32.checksum(raw)
+  out.push(((ad >> 24) & 0xFF).to_u8)
+  out.push(((ad >> 16) & 0xFF).to_u8)
+  out.push(((ad >> 8) & 0xFF).to_u8)
+  out.push((ad & 0xFF).to_u8)
+  out
+end
+
+def zlib_decompress(zbytes: Slice[U8], ctx: String) -> Result[Array[U8], String]
+  if zbytes.len < 6
+    return Result[Array[U8], String].err("#{ctx}: zlib stream truncated (#{zbytes.len} bytes, minimum 6)")
+  end
+  cmf = zbytes[0].to_u32
+  flg = zbytes[1].to_u32
+  if (cmf & 0x0F) != 8
+    return Result[Array[U8], String].err("#{ctx}: unsupported zlib compression method #{cmf & 0x0F} (expected DEFLATE=8)")
+  end
+  if (((cmf << 8) | flg) % 31) != 0
+    return Result[Array[U8], String].err("#{ctx}: corrupt zlib header checksum (CMF=0x#{cmf} FLG=0x#{flg})")
+  end
+  start_off: Usize = 2
+  if (flg & 0x20) != 0
+    if zbytes.len < 10
+      return Result[Array[U8], String].err("#{ctx}: truncated zlib FDICT header")
+    end
+    start_off = 6
+  end
+  if start_off + 4 > zbytes.len
+    return Result[Array[U8], String].err("#{ctx}: zlib payload missing trailing Adler-32 checksum")
+  end
+  deflate_sl = zbytes.slice(start_off, zbytes.len - 4)
+  dec = flate.decompress_slice(deflate_sl)?
+  expected_ad = ((zbytes[zbytes.len - 4].to_u32 << 24) | \
+                 (zbytes[zbytes.len - 3].to_u32 << 16) | \
+                 (zbytes[zbytes.len - 2].to_u32 << 8) | \
+                 zbytes[zbytes.len - 1].to_u32)
+  actual_ad = adler32.checksum(dec.as_slice)
+  if actual_ad != expected_ad
+    return Result[Array[U8], String].err("#{ctx}: zlib Adler-32 checksum mismatch (file corrupt: expected #{expected_ad}, computed #{actual_ad})")
+  end
+  Result[Array[U8], String].ok(dec)
+end
+
+def paeth_pred(a: I32, b: I32, c: I32) -> I32
+  p = a + b - c
+  pa = p - a
+  if pa < 0 pa = 0 - pa end
+  pb = p - b
+  if pb < 0 pb = 0 - pb end
+  pc = p - c
+  if pc < 0 pc = 0 - pc end
+  if pa <= pb and pa <= pc return a end
+  if pb <= pc return b end
+  c
+end
+
+def unfilter_scanline(ftype: U8, row: Array[U8], prev: Array[U8], bpp: Usize, ctx: String) -> Result[Bool, String]
+  len = row.len
+  if ftype == 0
+    return Result[Bool, String].ok(true)
+  elsif ftype == 1
+    i = bpp
+    while i < len
+      row[i] = ((row[i].to_i32 + row[i - bpp].to_i32) & 0xFF).to_u8
+      i += 1
+    end
+    return Result[Bool, String].ok(true)
+  elsif ftype == 2
+    i: Usize = 0
+    while i < len
+      row[i] = ((row[i].to_i32 + prev[i].to_i32) & 0xFF).to_u8
+      i += 1
+    end
+    return Result[Bool, String].ok(true)
+  elsif ftype == 3
+    i: Usize = 0
+    while i < len
+      a: I32 = 0
+      if i >= bpp a = row[i - bpp].to_i32 end
+      b = prev[i].to_i32
+      row[i] = ((row[i].to_i32 + ((a + b) >> 1)) & 0xFF).to_u8
+      i += 1
+    end
+    return Result[Bool, String].ok(true)
+  elsif ftype == 4
+    i: Usize = 0
+    while i < len
+      a: I32 = 0
+      if i >= bpp a = row[i - bpp].to_i32 end
+      b = prev[i].to_i32
+      c: I32 = 0
+      if i >= bpp c = prev[i - bpp].to_i32 end
+      row[i] = ((row[i].to_i32 + paeth_pred(a, b, c)) & 0xFF).to_u8
+      i += 1
+    end
+    return Result[Bool, String].ok(true)
+  end
+  Result[Bool, String].err("#{ctx}: unsupported PNG scanline filter type #{ftype} (valid: 0..4)")
+end
+
+def decode_png_bytes(bytes: Slice[U8], ctx: String) -> Result[PngImage, String]
+  if bytes.len < 8
+    return Result[PngImage, String].err("#{ctx}: file too small (#{bytes.len} bytes) to be a valid PNG")
+  end
+  sig: StaticArray[U8, 8] = [137.to_u8, 80.to_u8, 78.to_u8, 71.to_u8, 13.to_u8, 10.to_u8, 26.to_u8, 10.to_u8]
+  si: Usize = 0
+  while si < 8
+    if bytes[si] != sig[si]
+      return Result[PngImage, String].err("#{ctx}: invalid PNG signature (not a PNG file)")
+    end
+    si += 1
+  end
+
+  r = ByteReader.new(bytes, ctx)
+  r.pos = 8
+
+  width: I32 = 0
+  height: I32 = 0
+  bit_depth: U8 = 8
+  color_type: U8 = 6
+  interlace: U8 = 0
+  has_ihdr = false
+  plte = Array[U8].new()
+  trns = Array[U8].new()
+  idat = Array[U8].new()
+
+  while r.pos + 12 <= bytes.len
+    clen = r.read_u32_be("PNG chunk length")?.to_usize
+    ctype = r.read_bytes(4, "PNG chunk type")?
+    payload = r.read_bytes(clen, "PNG chunk payload")?
+    _crc = r.read_u32_be("PNG chunk CRC32")?
+
+    ctype_s = String.from_bytes(ctype.ptr, 4)
+    if ctype_s == "IHDR"
+      if payload.len < 13
+        return Result[PngImage, String].err("#{ctx}: corrupt PNG IHDR chunk (length #{payload.len} < 13)")
+      end
+      hr = ByteReader.new(payload, "#{ctx} IHDR")
+      width = hr.read_u32_be("width")?.to_i32
+      height = hr.read_u32_be("height")?.to_i32
+      bit_depth = hr.read_u8("bit_depth")?
+      color_type = hr.read_u8("color_type")?
+      comp_m = hr.read_u8("compression")?
+      filt_m = hr.read_u8("filter")?
+      interlace = hr.read_u8("interlace")?
+      if comp_m != 0 or filt_m != 0
+        return Result[PngImage, String].err("#{ctx}: unsupported PNG compression/filter method")
+      end
+      has_ihdr = true
+    elsif ctype_s == "PLTE"
+      pi: Usize = 0
+      while pi < payload.len
+        plte.push(payload[pi])
+        pi += 1
+      end
+    elsif ctype_s == "tRNS"
+      ti: Usize = 0
+      while ti < payload.len
+        trns.push(payload[ti])
+        ti += 1
+      end
+    elsif ctype_s == "IDAT"
+      ii: Usize = 0
+      while ii < payload.len
+        idat.push(payload[ii])
+        ii += 1
+      end
+    elsif ctype_s == "IEND"
+      break
+    end
+  end
+
+  if !has_ihdr or width <= 0 or height <= 0
+    return Result[PngImage, String].err("#{ctx}: PNG missing valid IHDR dimensions")
+  end
+  if interlace != 0
+    return Result[PngImage, String].err("#{ctx}: interlaced PNGs are not supported — re-export without Adam7 interlacing")
+  end
+
+  channels: Usize = 0
+  if color_type == 0
+    channels = 1
+  elsif color_type == 2
+    channels = 3
+  elsif color_type == 3
+    channels = 1
+  elsif color_type == 4
+    channels = 2
+  elsif color_type == 6
+    channels = 4
+  else
+    return Result[PngImage, String].err("#{ctx}: unsupported PNG color_type=#{color_type}")
+  end
+
+  raw = zlib_decompress(idat.as_slice, "#{ctx} IDAT")?
+  bd = bit_depth.to_usize
+  row_bytes = (width.to_usize * bd * channels + 7) / 8
+  bpp_calc = (bd * channels + 7) / 8
+  bpp: Usize = 1
+  if bpp_calc > 1 bpp = bpp_calc end
+  expected_raw = height.to_usize * (1 + row_bytes)
+  if raw.len < expected_raw
+    return Result[PngImage, String].err("#{ctx}: truncated decompressed PNG IDAT data (#{raw.len} bytes, expected #{expected_raw})")
+  end
+
+  rgba = Array[U8].new()
+  prev = Array[U8].new()
+  k: Usize = 0
+  while k < row_bytes
+    prev.push(0)
+    k += 1
+  end
+
+  y: I32 = 0
+  while y < height
+    off = y.to_usize * (1 + row_bytes)
+    ftype = raw[off]
+    row = Array[U8].new()
+    ri: Usize = 0
+    while ri < row_bytes
+      row.push(raw[off + 1 + ri])
+      ri += 1
+    end
+    _ = unfilter_scanline(ftype, row, prev, bpp, "#{ctx} row #{y}")?
+
+    if color_type == 6 and bit_depth == 8
+      xi: Usize = 0
+      while xi < row_bytes
+        rgba.push(row[xi])
+        xi += 1
+      end
+    elsif color_type == 2 and bit_depth == 8
+      xi: I32 = 0
+      while xi < width
+        p = xi.to_usize * 3
+        rgba.push(row[p])
+        rgba.push(row[p + 1])
+        rgba.push(row[p + 2])
+        rgba.push(255)
+        xi += 1
+      end
+    elsif color_type == 4 and bit_depth == 8
+      xi: I32 = 0
+      while xi < width
+        p = xi.to_usize * 2
+        g = row[p]
+        rgba.push(g)
+        rgba.push(g)
+        rgba.push(g)
+        rgba.push(row[p + 1])
+        xi += 1
+      end
+    elsif color_type == 0
+      xi: I32 = 0
+      while xi < width
+        g = sample_subbyte_gray(row, xi.to_usize, bit_depth)
+        rgba.push(g)
+        rgba.push(g)
+        rgba.push(g)
+        rgba.push(255)
+        xi += 1
+      end
+    elsif color_type == 3
+      xi: I32 = 0
+      while xi < width
+        idx = sample_subbyte_index(row, xi.to_usize, bit_depth)
+        poff = idx * 3
+        if poff + 2 < plte.len
+          rgba.push(plte[poff])
+          rgba.push(plte[poff + 1])
+          rgba.push(plte[poff + 2])
+        else
+          rgba.push(255)
+          rgba.push(0)
+          rgba.push(255)
+        end
+        alpha: U8 = 255.to_u8
+        if idx < trns.len alpha = trns[idx] end
+        rgba.push(alpha)
+        xi += 1
+      end
+    else
+      return Result[PngImage, String].err("#{ctx}: unsupported PNG combination color_type=#{color_type}, bit_depth=#{bit_depth}")
+    end
+
+    prev = row
+    y += 1
+  end
+
+  Result[PngImage, String].ok(PngImage.new(width, height, rgba))
+end
+
+def sample_subbyte_index(row: Array[U8], x: Usize, bit_depth: U8) -> Usize
+  if bit_depth == 8 return row[x].to_usize end
+  if bit_depth == 4
+    b = row[x >> 1].to_u32
+    if (x & 1) == 0 return (b >> 4).to_usize end
+    return (b & 0x0F).to_usize
+  end
+  if bit_depth == 2
+    b = row[x >> 2].to_u32
+    shift = (3 - (x & 3)) * 2
+    return ((b >> shift.to_u32) & 0x03).to_usize
+  end
+  if bit_depth == 1
+    b = row[x >> 3].to_u32
+    shift = 7 - (x & 7)
+    return ((b >> shift.to_u32) & 1).to_usize
+  end
+  0
+end
+
+def sample_subbyte_gray(row: Array[U8], x: Usize, bit_depth: U8) -> U8
+  v = sample_subbyte_index(row, x, bit_depth).to_u32
+  if bit_depth == 8 return v.to_u8 end
+  if bit_depth == 4 return (v * 17).to_u8 end
+  if bit_depth == 2 return (v * 85).to_u8 end
+  if bit_depth == 1
+    if v != 0 return 255.to_u8 end
+    return 0.to_u8
+  end
+  0
+end
+
+def write_png_chunk(w: ByteWriter, tag: String, payload: Slice[U8]) -> Void
+  w.write_u32_be(payload.len.to_u32)
+  tb = Array[U8].new()
+  i: Usize = 0
+  while i < 4 and i < tag.len
+    tb.push(tag[i])
+    w.write_u8(tag[i])
+    i += 1
+  end
+  i = 0
+  while i < payload.len
+    tb.push(payload[i])
+    w.write_u8(payload[i])
+    i += 1
+  end
+  crc = crc32.checksum(tb.as_slice)
+  w.write_u32_be(crc)
+end
+
+def encode_png_bytes(width: I32, height: I32, rgba: Slice[U8]) -> Result[Array[U8], String]
+  if width <= 0 or height <= 0
+    return Result[Array[U8], String].err("cannot encode PNG with non-positive dimensions #{width}x#{height}")
+  end
+  expected = width.to_usize * height.to_usize * 4
+  if rgba.len != expected
+    return Result[Array[U8], String].err("PNG RGBA buffer size mismatch: got #{rgba.len} bytes for #{width}x#{height}x4 (expected #{expected})")
+  end
+
+  raw = ByteWriter.new()
+  stride = width.to_usize * 4
+  y: I32 = 0
+  while y < height
+    raw.write_u8(0)
+    off = y.to_usize * stride
+    raw.write_bytes(rgba.slice(off, off + stride))
+    y += 1
+  end
+
+  zdata = zlib_compress_stored_or_fixed(raw.as_slice())
+
+  out = ByteWriter.new()
+  out.write_u8(137); out.write_u8(80); out.write_u8(78); out.write_u8(71)
+  out.write_u8(13); out.write_u8(10); out.write_u8(26); out.write_u8(10)
+
+  ihdr = ByteWriter.new()
+  ihdr.write_u32_be(width.to_u32)
+  ihdr.write_u32_be(height.to_u32)
+  ihdr.write_u8(8)
+  ihdr.write_u8(6)
+  ihdr.write_u8(0)
+  ihdr.write_u8(0)
+  ihdr.write_u8(0)
+  write_png_chunk(out, "IHDR", ihdr.as_slice())
+  write_png_chunk(out, "IDAT", zdata.as_slice)
+  empty = Array[U8].new()
+  write_png_chunk(out, "IEND", empty.as_slice)
+
+  res = Array[U8].new()
+  s = out.as_slice()
+  i: Usize = 0
+  while i < s.len
+    res.push(s[i])
+    i += 1
+  end
+  Result[Array[U8], String].ok(res)
+end
+
+def read_png_file(file_path: String, hint: String = "") -> Result[PngImage, String]
+  bytes = read_bytes_checked(file_path, hint)?
+  decode_png_bytes(bytes.as_slice, file_path)
+end
+
+def write_png_file(file_path: String, width: I32, height: I32, rgba: Slice[U8]) -> Result[Bool, String]
+  encoded = encode_png_bytes(width, height, rgba)?
+  write_bytes_checked(file_path, encoded.as_slice)
+end
+
+def write_wav_pcm16_mono(file_path: String, sample_rate: I32, samples: Array[I32]) -> Result[Bool, String]
+  data_bytes = (samples.len * 2).to_u32
+  w = ByteWriter.new()
+  w.write_ascii("RIFF")
+  w.write_u32_le(36 + data_bytes)
+  w.write_ascii("WAVE")
+  w.write_ascii("fmt ")
+  w.write_u32_le(16)
+  w.write_u16_le(1)
+  w.write_u16_le(1)
+  w.write_u32_le(sample_rate.to_u32)
+  w.write_u32_le((sample_rate * 2).to_u32)
+  w.write_u16_le(2)
+  w.write_u16_le(16)
+  w.write_ascii("data")
+  w.write_u32_le(data_bytes)
+  i: Usize = 0
+  while i < samples.len
+    v = samples[i]
+    if v < -32767 v = -32767 end
+    if v > 32767 v = 32767 end
+    w.write_u16_le((v & 0xFFFF).to_u16)
+    i += 1
+  end
+  write_bytes_checked(file_path, w.as_slice())
+end
+
+# Sample 2D sprite & WAV generators.
+def rgba_buf_new(w: I32, h: I32) -> Array[U8]
+  buf = Array[U8].new()
+  total = w.to_usize * h.to_usize * 4
+  i: Usize = 0
+  while i < total
+    buf.push(0)
+    i += 1
+  end
+  buf
+end
+
+def put_px(buf: Array[U8], w: I32, h: I32, x: I32, y: I32, r: U8, g: U8, b: U8, a: U8) -> Void
+  if x < 0 or y < 0 or x >= w or y >= h return end
+  off = (y * w + x).to_usize * 4
+  buf[off + 0] = r
+  buf[off + 1] = g
+  buf[off + 2] = b
+  buf[off + 3] = a
+end
+
+def fill_rect_px(buf: Array[U8], w: I32, h: I32, x0: I32, y0: I32, rw: I32, rh: I32, r: U8, g: U8, b: U8, a: U8) -> Void
+  dy: I32 = 0
+  while dy < rh
+    dx: I32 = 0
+    while dx < rw
+      put_px(buf, w, h, x0 + dx, y0 + dy, r, g, b, a)
+      dx += 1
+    end
+    dy += 1
+  end
+end
+
+def build_player_sheet_rgba() -> Array[U8]
+  w: I32 = 64
+  h: I32 = 32
+  buf = rgba_buf_new(w, h)
+  frame: I32 = 0
+  while frame < 2
+    ox = frame * 32
+    bob: I32 = 0
+    if frame == 1 bob = -2 end
+    fill_rect_px(buf, w, h, ox + 6, 5 + bob, 20, 21, 210, 74, 24, 255)
+    fill_rect_px(buf, w, h, ox + 7, 6 + bob, 18, 19, 255, 118, 42, 255)
+    fill_rect_px(buf, w, h, ox + 8, 7 + bob, 16, 4, 255, 178, 102, 255)
+    fill_rect_px(buf, w, h, ox + 10, 11 + bob, 14, 5, 22, 32, 48, 255)
+    fill_rect_px(buf, w, h, ox + 12, 12 + bob, 10, 3, 120, 232, 255, 255)
+    if frame == 0
+      fill_rect_px(buf, w, h, ox + 8, 26, 6, 4, 62, 72, 92, 255)
+      fill_rect_px(buf, w, h, ox + 18, 26, 6, 4, 62, 72, 92, 255)
+    else
+      fill_rect_px(buf, w, h, ox + 6, 24, 6, 4, 62, 72, 92, 255)
+      fill_rect_px(buf, w, h, ox + 20, 23, 6, 4, 62, 72, 92, 255)
+    end
+    frame += 1
+  end
+  buf
+end
+
+def build_gem_sheet_rgba() -> Array[U8]
+  w: I32 = 64
+  h: I32 = 32
+  buf = rgba_buf_new(w, h)
+  frame: I32 = 0
+  while frame < 2
+    ox = frame * 32
+    pulse: I32 = 0
+    if frame == 1 pulse = 24 end
+    y: I32 = 0
+    while y < 32
+      x: I32 = 0
+      while x < 32
+        dx = math.abs_f64(x.to_f64 - 15.5)
+        dy = math.abs_f64(y.to_f64 - 15.5)
+        d = dx + dy * 0.92
+        if d <= 11.5
+          if d > 9.5
+            put_px(buf, w, h, ox + x, y, 42, 130, 165, 255)
+          elsif x < 16 and y < 16
+            r = math.min_i64(178 + pulse.to_i64, 255).to_u8
+            put_px(buf, w, h, ox + x, y, r, 244, 255, 255)
+          elsif d < 5.0
+            r = math.min_i64(148 + pulse.to_i64, 255).to_u8
+            put_px(buf, w, h, ox + x, y, r, 228, 246, 255)
+          else
+            g = math.min_i64(196 + pulse.to_i64, 255).to_u8
+            put_px(buf, w, h, ox + x, y, 92, g, 224, 255)
+          end
+        end
+        x += 1
+      end
+      y += 1
+    end
+    if frame == 1
+      fill_rect_px(buf, w, h, ox + 15, 2, 2, 4, 255, 255, 255, 255)
+      fill_rect_px(buf, w, h, ox + 26, 15, 4, 2, 255, 255, 255, 255)
+    end
+    frame += 1
+  end
+  buf
+end
+
+def build_tileset_rgba() -> Array[U8]
+  w: I32 = 64
+  h: I32 = 32
+  buf = rgba_buf_new(w, h)
+  fill_rect_px(buf, w, h, 0, 0, 32, 32, 40, 50, 68, 255)
+  fill_rect_px(buf, w, h, 1, 1, 30, 30, 58, 72, 99, 255)
+  fill_rect_px(buf, w, h, 2, 2, 28, 2, 82, 102, 136, 255)
+  fill_rect_px(buf, w, h, 2, 28, 28, 2, 34, 42, 58, 255)
+  fill_rect_px(buf, w, h, 4, 4, 3, 3, 98, 122, 160, 255)
+  fill_rect_px(buf, w, h, 25, 4, 3, 3, 98, 122, 160, 255)
+  fill_rect_px(buf, w, h, 4, 25, 3, 3, 98, 122, 160, 255)
+  fill_rect_px(buf, w, h, 25, 25, 3, 3, 98, 122, 160, 255)
+  fill_rect_px(buf, w, h, 32, 0, 32, 32, 46, 68, 96, 255)
+  fill_rect_px(buf, w, h, 33, 1, 30, 30, 76, 108, 148, 255)
+  fill_rect_px(buf, w, h, 33, 2, 30, 4, 126, 208, 232, 255)
+  fill_rect_px(buf, w, h, 34, 12, 28, 2, 52, 78, 112, 255)
+  fill_rect_px(buf, w, h, 34, 22, 28, 2, 52, 78, 112, 255)
+  buf
+end
+
+def gen_bounce_wav_bytes(out_path: String) -> Result[Bool, String]
+  sr: I32 = 22050
+  cnt = (sr.to_f64 * 0.14).to_i64
+  samples = Array[I32].new()
+  i: I64 = 0
+  while i < cnt
+    t = i.to_f64 / sr.to_f64
+    fade = math.min_f64(1.0, i.to_f64 / 80.0)
+    env = math.exp_f64(0.0 - t * 24.0) * fade
+    freq = 440.0 + 380.0 * (1.0 - math.exp_f64(0.0 - t * 18.0))
+    pi2 = 6.283185307179586
+    s1 = math.sin_f64(pi2 * freq * t) * 0.65
+    s2 = math.sin_f64(pi2 * freq * 1.5 * t) * 0.25
+    val = ((s1 + s2) * env * 24000.0).to_i32
+    samples.push(val)
+    i += 1
+  end
+  write_wav_pcm16_mono(out_path, sr, samples)
+end
+
+def generate_pbr_textures3d(assets_dir: String) -> Result[Array[String], String]
+  tex_dir = path.join(assets_dir, "textures3d")
+  _ = mkdir_p(tex_dir)?
+  w: I32 = 128
+  generated = Array[String].new()
+
+  names: Array[String] = [
+    "asphalt_albedo.png", "asphalt_normal.png",
+    "grass_albedo.png", "grass_normal.png",
+    "dirt_albedo.png", "dirt_normal.png",
+    "rock_albedo.png", "rock_normal.png",
+    "terrain_splat.png"
+  ]
+
+  ni: Usize = 0
+  while ni < names.len
+    fname = names[ni]
+    buf = rgba_buf_new(w, w)
+    y: I32 = 0
+    while y < w
+      x: I32 = 0
+      while x < w
+        if fname == "asphalt_albedo.png"
+          n = (((x * 73 + y * 139) ^ (x * y * 17)) & 31) % 22
+          v = 48 + n
+          put_px(buf, w, w, x, y, v.to_u8, (v + 1).to_u8, (v + 4).to_u8, 255)
+        elsif fname == "asphalt_normal.png"
+          nx = 128 + ((((x * 37 + y * 97) & 7) - 3) * 3)
+          ny = 128 + ((((x * 53 + y * 41) & 7) - 3) * 3)
+          put_px(buf, w, w, x, y, nx.to_u8, ny.to_u8, 250, 255)
+        elsif fname == "grass_albedo.png"
+          n = (((x * 59 + y * 113) ^ (x * 13 + y)) & 31)
+          put_px(buf, w, w, x, y, (56 + (n % 20)).to_u8, (118 + (n % 34)).to_u8, (46 + (n % 16)).to_u8, 255)
+        elsif fname == "grass_normal.png"
+          nx = 128 + ((((x * 29 + y * 71) & 7) - 3) * 4)
+          ny = 128 + ((((x * 61 + y * 19) & 7) - 3) * 4)
+          put_px(buf, w, w, x, y, nx.to_u8, ny.to_u8, 248, 255)
+        elsif fname == "dirt_albedo.png"
+          n = (((x * 43 + y * 83) ^ (x * y)) & 31)
+          put_px(buf, w, w, x, y, (116 + (n % 26)).to_u8, (90 + (n % 20)).to_u8, (66 + (n % 16)).to_u8, 255)
+        elsif fname == "dirt_normal.png"
+          nx = 128 + ((((x * 31 + y * 89) & 7) - 3) * 5)
+          ny = 128 + ((((x * 47 + y * 23) & 7) - 3) * 5)
+          put_px(buf, w, w, x, y, nx.to_u8, ny.to_u8, 244, 255)
+        elsif fname == "rock_albedo.png"
+          n = (((x * 89 + y * 47) ^ (x + y * 31)) & 31)
+          v = 96 + (n % 28)
+          put_px(buf, w, w, x, y, v.to_u8, (v - 2).to_u8, (v - 5).to_u8, 255)
+        elsif fname == "rock_normal.png"
+          nx = 128 + ((((x * 17 + y * 101) & 15) - 7) * 3)
+          ny = 128 + ((((x * 79 + y * 37) & 15) - 7) * 3)
+          put_px(buf, w, w, x, y, nx.to_u8, ny.to_u8, 238, 255)
+        else
+          u = x.to_f64 / w.to_f64
+          v = y.to_f64 / w.to_f64
+          road_x = math.abs_f64(u - 0.5) < 0.055 or math.abs_f64(v - 0.5) < 0.055
+          plaza = math.abs_f64(u - 0.5) < 0.14 and math.abs_f64(v - 0.5) < 0.14
+          shoulder = math.abs_f64(u - 0.5) < 0.085 or math.abs_f64(v - 0.5) < 0.085
+          rock = (u - 0.82) * (u - 0.82) + (v - 0.2) * (v - 0.2) < 0.018
+          if road_x or plaza
+            put_px(buf, w, w, x, y, 230, 10, 15, 0)
+          elsif rock
+            put_px(buf, w, w, x, y, 5, 25, 45, 180)
+          elsif shoulder
+            put_px(buf, w, w, x, y, 35, 70, 150, 0)
+          else
+            put_px(buf, w, w, x, y, 5, 225, 25, 0)
+          end
+        end
+        x += 1
+      end
+      y += 1
+    end
+    out_p = path.join(tex_dir, fname)
+    _ = write_png_file(out_p, w, w, buf.as_slice)?
+    generated.push(out_p)
+    ni += 1
+  end
+  Result[Array[String], String].ok(generated)
+end

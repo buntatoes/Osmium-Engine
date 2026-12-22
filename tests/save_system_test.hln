@@ -1,0 +1,403 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit tests for Osmium pure @[nogc] H game save/load system (save_system.hln).
+
+import "std/test" as t
+import "save_system"
+
+extern "C" def test_save_fopen(path: Ptr[U8], mode: Ptr[U8]) -> Ptr[Void]? = "fopen"
+extern "C" def test_save_fclose(fp: Ptr[Void]) -> I32 = "fclose"
+extern "C" def test_save_fseek(fp: Ptr[Void], off: I64, whence: I32) -> I32 = "fseek"
+extern "C" def test_save_ftell(fp: Ptr[Void]) -> I64 = "ftell"
+extern "C" def test_save_fread(buf: Ptr[U8], sz: Usize, n: Usize, fp: Ptr[Void]) -> Usize = "fread"
+extern "C" def test_save_fwrite(buf: Ptr[U8], sz: Usize, n: Usize, fp: Ptr[Void]) -> Usize = "fwrite"
+extern "C" def test_save_malloc(sz: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def test_save_free(p: Ptr[U8]?) -> Void = "free"
+extern "C" def test_save_memcmp(a: Ptr[U8], b: Ptr[U8], n: Usize) -> I32 = "memcmp"
+extern "C" def test_save_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+
+def test_save_abi_struct_sizes() -> Void
+  t.assert_eq_u64(sizeof[OsmiumSaveEntitySnapshot]().to_u64, 160, "OsmiumSaveEntitySnapshot == 160 bytes")
+  t.assert_eq_u64(sizeof[OsmiumSaveSlotMeta]().to_u64, 216, "OsmiumSaveSlotMeta == 216 bytes")
+end
+
+def test_save_kv_all_types_overwrite_and_remove() -> Void
+  s = osmium_save_create()
+  t.assert(s != nil, "save store created")
+  defer osmium_save_destroy(s)
+
+  t.assert_eq_u64(osmium_save_kv_count(s).to_u64, 0, "initial kv_count == 0")
+  t.assert_eq_u64(osmium_save_has_key(s, "missing").to_u64, 0, "missing key reports 0")
+
+  # Set all 5 types
+  t.assert_eq_u64(osmium_save_set_i64(s, "gold", -9876543210123).to_u64, 1, "set i64")
+  t.assert_eq_u64(osmium_save_set_f64(s, "playtime", 12345.678901234).to_u64, 1, "set f64")
+  t.assert_eq_u64(osmium_save_set_bool(s, "hardcore", 42).to_u64, 1, "set bool true")
+  t.assert_eq_u64(osmium_save_set_bool(s, "tutorial_done", 0).to_u64, 1, "set bool false")
+  t.assert_eq_u64(osmium_save_set_str(s, "player_name", "Aria of Osmium").to_u64, 1, "set str")
+  t.assert_eq_u64(osmium_save_set_str(s, "empty_str", "").to_u64, 1, "set empty str")
+
+  raw_in = StaticArray[U8, 6].zero()
+  raw_in[0] = 0xDE
+  raw_in[1] = 0xAD
+  raw_in[2] = 0x00
+  raw_in[3] = 0xBE
+  raw_in[4] = 0xEF
+  raw_in[5] = 0x7F
+  t.assert_eq_u64(osmium_save_set_bytes(s, "inventory_blob", &raw_in[0], 6).to_u64, 1, "set bytes")
+  t.assert_eq_u64(osmium_save_set_bytes(s, "empty_blob", nil, 0).to_u64, 1, "set empty bytes")
+  t.assert_eq_u64(osmium_save_kv_count(s).to_u64, 8, "kv_count == 8")
+
+  # Read back all values
+  iv: I64 = 0
+  t.assert_eq_u64(osmium_save_get_i64(s, "gold", &iv).to_u64, 1, "get i64")
+  t.assert(iv == -9876543210123, "i64 value matches")
+  t.assert_eq_u64(osmium_save_get_i64(s, "playtime", &iv).to_u64, 0, "type mismatch rejected")
+  t.assert_eq_u64(osmium_save_get_i64(s, "missing", &iv).to_u64, 0, "missing i64 rejected")
+
+  fv: F64 = 0.0
+  t.assert_eq_u64(osmium_save_get_f64(s, "playtime", &fv).to_u64, 1, "get f64")
+  t.assert(fv == 12345.678901234, "f64 exact bit match")
+
+  bv: I32 = -1
+  t.assert_eq_u64(osmium_save_get_bool(s, "hardcore", &bv).to_u64, 1, "get bool true")
+  t.assert_eq_u64(bv.to_u64, 1, "bool normalized to 1")
+  t.assert_eq_u64(osmium_save_get_bool(s, "tutorial_done", &bv).to_u64, 1, "get bool false")
+  t.assert_eq_u64(bv.to_u64, 0, "bool false == 0")
+
+  sbuf = StaticArray[U8, 64].zero()
+  slen = osmium_save_get_str(s, "player_name", &sbuf[0], 64)
+  t.assert(slen == 14, "str len == 14")
+  t.assert(test_save_memcmp(&sbuf[0], "Aria of Osmium", 15) == 0, "str content matches")
+
+  # Truncated buffer copies cap-1 and NUL-terminates
+  tbuf = StaticArray[U8, 5].zero()
+  tlen = osmium_save_get_str(s, "player_name", &tbuf[0], 5)
+  t.assert(tlen == 4, "truncated str copies 4")
+  t.assert(tbuf[4] == 0, "truncated str NUL-terminated")
+  t.assert(test_save_memcmp(&tbuf[0], "Aria", 5) == 0, "truncated str prefix matches")
+
+  # Empty string returns 0, missing returns -1
+  t.assert(osmium_save_get_str(s, "empty_str", &sbuf[0], 64) == 0, "empty str returns 0")
+  t.assert(osmium_save_get_str(s, "missing", &sbuf[0], 64) == -1, "missing str returns -1")
+  t.assert(osmium_save_get_str(s, "gold", &sbuf[0], 64) == -1, "wrong type str returns -1")
+
+  bbuf = StaticArray[U8, 16].zero()
+  blen = osmium_save_get_bytes(s, "inventory_blob", &bbuf[0], 16)
+  t.assert(blen == 6, "bytes len == 6")
+  t.assert(test_save_memcmp(&bbuf[0], &raw_in[0], 6) == 0, "bytes content matches including embedded NUL")
+  t.assert(osmium_save_get_bytes(s, "empty_blob", &bbuf[0], 16) == 0, "empty blob returns 0")
+  t.assert(osmium_save_get_bytes(s, "missing", &bbuf[0], 16) == -1, "missing bytes returns -1")
+
+  # Overwrite existing key (same type and cross-type)
+  t.assert_eq_u64(osmium_save_set_i64(s, "gold", 777).to_u64, 1, "overwrite i64")
+  t.assert_eq_u64(osmium_save_kv_count(s).to_u64, 8, "overwrite does not increment count")
+  t.assert_eq_u64(osmium_save_get_i64(s, "gold", &iv).to_u64, 1, "get overwritten i64")
+  t.assert(iv == 777, "overwritten i64 == 777")
+
+  t.assert_eq_u64(osmium_save_set_str(s, "gold", "converted_to_string").to_u64, 1, "overwrite i64 -> str")
+  t.assert_eq_u64(osmium_save_get_i64(s, "gold", &iv).to_u64, 0, "old type rejected after overwrite")
+  t.assert(osmium_save_get_str(s, "gold", &sbuf[0], 64) == 19, "new str value readable")
+
+  # Remove key
+  t.assert_eq_u64(osmium_save_has_key(s, "gold").to_u64, 1, "has_key before remove")
+  t.assert_eq_u64(osmium_save_remove_key(s, "gold").to_u64, 1, "remove existing key")
+  t.assert_eq_u64(osmium_save_remove_key(s, "gold").to_u64, 0, "remove already removed key returns 0")
+  t.assert_eq_u64(osmium_save_has_key(s, "gold").to_u64, 0, "has_key after remove == 0")
+  t.assert_eq_u64(osmium_save_kv_count(s).to_u64, 7, "kv_count decremented to 7")
+end
+
+def test_save_dynamic_growth_over_1024_keys() -> Void
+  s = osmium_save_create()
+  t.assert(s != nil, "store created for growth test")
+  defer osmium_save_destroy(s)
+
+  kbuf = StaticArray[U8, 32].zero()
+  i: U32 = 0
+  while i < 1100
+    kbuf[0] = 107 # 'k'
+    kbuf[1] = 95  # '_'
+    kbuf[2] = (48 + ((i / 1000) % 10)).to_u8
+    kbuf[3] = (48 + ((i / 100) % 10)).to_u8
+    kbuf[4] = (48 + ((i / 10) % 10)).to_u8
+    kbuf[5] = (48 + (i % 10)).to_u8
+    kbuf[6] = 0
+    t.assert_eq_u64(osmium_save_set_i64(s, &kbuf[0], (i.to_i64 * 17) - 500).to_u64, 1, "insert 1100 keys")
+    i += 1
+  end
+  t.assert_eq_u64(osmium_save_kv_count(s).to_u64, 1100, "kv_count == 1100")
+
+  out_v: I64 = 0
+  t.assert_eq_u64(osmium_save_get_i64(s, "k_0000", &out_v).to_u64, 1, "first key present")
+  t.assert(out_v == -500, "k_0000 == -500")
+  t.assert_eq_u64(osmium_save_get_i64(s, "k_1099", &out_v).to_u64, 1, "last key present")
+  t.assert(out_v == (1099 * 17) - 500, "k_1099 value matches")
+end
+
+def test_save_disk_roundtrip_entities_meta_and_crc_corruption() -> Void
+  path: Ptr[U8] = "/tmp/osmium_save_system_unit_test.osave"
+  _ = osmium_save_delete_file(path)
+
+  s = osmium_save_create()
+  t.assert(s != nil, "writer store created")
+  defer osmium_save_destroy(s)
+
+  t.assert_eq_u64(osmium_save_set_meta(s, "scenes/citadel_04.oscene", "Slot 1 - Citadel Gate", 1765432109).to_u64, 1, "set_meta ok")
+  t.assert_eq_u64(osmium_save_set_i64(s, "chapter", 4).to_u64, 1, "set chapter")
+  t.assert_eq_u64(osmium_save_set_f64(s, "world_time", 8412.25).to_u64, 1, "set world_time")
+  t.assert_eq_u64(osmium_save_set_bool(s, "boss_defeated", 1).to_u64, 1, "set boss_defeated")
+  t.assert_eq_u64(osmium_save_set_str(s, "weather", "thunderstorm").to_u64, 1, "set weather")
+
+  sig = StaticArray[U8, 4].zero()
+  sig[0] = 0x11
+  sig[1] = 0x22
+  sig[2] = 0x33
+  sig[3] = 0x44
+  t.assert_eq_u64(osmium_save_set_bytes(s, "fog_mask", &sig[0], 4).to_u64, 1, "set fog_mask")
+
+  # Add two entity snapshots with high-precision F64 coordinates and full transform/state
+  e0 = OsmiumSaveEntitySnapshot.zero()
+  e0.entity_id = 1001
+  _ = test_save_memcpy(&e0.name[0], "player_hero", 12)
+  e0.pos_x = 123456.789012345
+  e0.pos_y = -42.125
+  e0.pos_z = -987654.321098765
+  e0.rot_x = 0.0.to_f32
+  e0.rot_y = 0.70710677.to_f32
+  e0.rot_z = 0.0.to_f32
+  e0.rot_w = 0.70710677.to_f32
+  e0.scale_x = 1.0.to_f32
+  e0.scale_y = 1.05.to_f32
+  e0.scale_z = 1.0.to_f32
+  e0.vel_x = 3.5.to_f32
+  e0.vel_y = -0.25.to_f32
+  e0.vel_z = 1.75.to_f32
+  e0.health = 87.5.to_f32
+  e0.max_health = 100.0.to_f32
+  e0.flags = 0x00000015
+  e0.state_id = 7
+  e0.user_tag = 0xCAFEBABE12345678
+
+  e1 = OsmiumSaveEntitySnapshot.zero()
+  e1.entity_id = 2048
+  _ = test_save_memcpy(&e1.name[0], "citadel_golem", 14)
+  e1.pos_x = 123500.5
+  e1.pos_y = 0.0
+  e1.pos_z = -987600.25
+  e1.rot_x = 0.1.to_f32
+  e1.rot_y = 0.2.to_f32
+  e1.rot_z = 0.3.to_f32
+  e1.rot_w = 0.92736185.to_f32
+  e1.scale_x = 2.5.to_f32
+  e1.scale_y = 2.5.to_f32
+  e1.scale_z = 2.5.to_f32
+  e1.vel_x = 0.0.to_f32
+  e1.vel_y = 0.0.to_f32
+  e1.vel_z = -1.25.to_f32
+  e1.health = 450.0.to_f32
+  e1.max_health = 500.0.to_f32
+  e1.flags = 0x80000003
+  e1.state_id = 12
+  e1.user_tag = 999999999999
+
+  t.assert_eq_u64(osmium_save_add_entity(s, &e0).to_u64, 1, "add entity 0")
+  t.assert_eq_u64(osmium_save_add_entity(s, &e1).to_u64, 1, "add entity 1")
+  t.assert_eq_u64(osmium_save_entity_count(s).to_u64, 2, "entity_count == 2")
+
+  # Write file atomically (and overwrite it once to verify replace path)
+  t.assert_eq_u64(osmium_save_write_file(s, path).to_u64, 1, "first write_file ok")
+  t.assert_eq_u64(osmium_save_write_file(s, path).to_u64, 1, "overwrite write_file ok")
+
+  # Fast meta read directly from disk
+  disk_meta = OsmiumSaveSlotMeta.zero()
+  t.assert_eq_u64(osmium_save_read_meta_file(path, &disk_meta).to_u64, 1, "read_meta_file ok")
+  t.assert_eq_u64(disk_meta.version.to_u64, 1, "meta version == 1")
+  t.assert_eq_u64(disk_meta.kv_count.to_u64, 5, "meta kv_count == 5")
+  t.assert_eq_u64(disk_meta.entity_count.to_u64, 2, "meta entity_count == 2")
+  t.assert_eq_u64(disk_meta.valid.to_u64, 1, "meta valid == 1")
+  t.assert_eq_u64(disk_meta.timestamp_unix, 1765432109, "meta timestamp matches")
+  t.assert(test_save_memcmp(&disk_meta.scene_path[0], "scenes/citadel_04.oscene", 25) == 0, "meta scene_path matches")
+  t.assert(test_save_memcmp(&disk_meta.label[0], "Slot 1 - Citadel Gate", 22) == 0, "meta label matches")
+
+  # Full read into a fresh store
+  loaded = osmium_save_create()
+  t.assert(loaded != nil, "reader store created")
+  defer osmium_save_destroy(loaded)
+
+  t.assert_eq_u64(osmium_save_read_file(loaded, path).to_u64, 1, "read_file ok")
+
+  lmeta = OsmiumSaveSlotMeta.zero()
+  t.assert_eq_u64(osmium_save_get_meta(loaded, &lmeta).to_u64, 1, "get_meta on loaded ok")
+  t.assert_eq_u64(lmeta.timestamp_unix, 1765432109, "loaded timestamp matches")
+  t.assert_eq_u64(lmeta.kv_count.to_u64, 5, "loaded kv_count == 5")
+  t.assert_eq_u64(lmeta.entity_count.to_u64, 2, "loaded entity_count == 2")
+  t.assert(test_save_memcmp(&lmeta.scene_path[0], "scenes/citadel_04.oscene", 25) == 0, "loaded scene_path matches")
+
+  ch: I64 = 0
+  t.assert_eq_u64(osmium_save_get_i64(loaded, "chapter", &ch).to_u64, 1, "loaded chapter present")
+  t.assert(ch == 4, "loaded chapter == 4")
+  wt: F64 = 0.0
+  t.assert_eq_u64(osmium_save_get_f64(loaded, "world_time", &wt).to_u64, 1, "loaded world_time present")
+  t.assert(wt == 8412.25, "loaded world_time == 8412.25")
+  bd: I32 = 0
+  t.assert_eq_u64(osmium_save_get_bool(loaded, "boss_defeated", &bd).to_u64, 1, "loaded boss_defeated present")
+  t.assert_eq_u64(bd.to_u64, 1, "loaded boss_defeated == 1")
+  wbuf = StaticArray[U8, 32].zero()
+  t.assert(osmium_save_get_str(loaded, "weather", &wbuf[0], 32) == 12, "loaded weather len == 12")
+  t.assert(test_save_memcmp(&wbuf[0], "thunderstorm", 13) == 0, "loaded weather matches")
+  fbuf = StaticArray[U8, 8].zero()
+  t.assert(osmium_save_get_bytes(loaded, "fog_mask", &fbuf[0], 8) == 4, "loaded fog_mask len == 4")
+  t.assert(test_save_memcmp(&fbuf[0], &sig[0], 4) == 0, "loaded fog_mask matches")
+
+  # Verify entity round-trip bit-for-bit
+  r0 = OsmiumSaveEntitySnapshot.zero()
+  r1 = OsmiumSaveEntitySnapshot.zero()
+  t.assert_eq_u64(osmium_save_get_entity(loaded, 0, &r0).to_u64, 1, "get entity 0 ok")
+  t.assert_eq_u64(osmium_save_get_entity(loaded, 1, &r1).to_u64, 1, "get entity 1 ok")
+  t.assert_eq_u64(osmium_save_get_entity(loaded, 2, &r1).to_u64, 0, "out-of-range entity returns 0")
+
+  t.assert_eq_u64(r0.entity_id, 1001, "e0 id")
+  t.assert(test_save_memcmp(&r0.name[0], "player_hero", 12) == 0, "e0 name")
+  t.assert(r0.pos_x == 123456.789012345, "e0 pos_x exact F64")
+  t.assert(r0.pos_y == -42.125, "e0 pos_y exact F64")
+  t.assert(r0.pos_z == -987654.321098765, "e0 pos_z exact F64")
+  t.assert(r0.rot_y == 0.70710677.to_f32 and r0.rot_w == 0.70710677.to_f32, "e0 quat")
+  t.assert(r0.scale_y == 1.05.to_f32, "e0 scale_y")
+  t.assert(r0.vel_x == 3.5.to_f32 and r0.vel_y == -0.25.to_f32 and r0.vel_z == 1.75.to_f32, "e0 vel")
+  t.assert(r0.health == 87.5.to_f32 and r0.max_health == 100.0.to_f32, "e0 health")
+  t.assert_eq_u64(r0.flags.to_u64, 0x15, "e0 flags")
+  t.assert_eq_u64(r0.state_id.to_u64, 7, "e0 state_id")
+  t.assert_eq_u64(r0.user_tag, 0xCAFEBABE12345678, "e0 user_tag")
+
+  t.assert_eq_u64(r1.entity_id, 2048, "e1 id")
+  t.assert(test_save_memcmp(&r1.name[0], "citadel_golem", 14) == 0, "e1 name")
+  t.assert(r1.pos_x == 123500.5 and r1.pos_z == -987600.25, "e1 pos")
+  t.assert_eq_u64(r1.flags.to_u64, 0x80000003, "e1 flags")
+  t.assert_eq_u64(r1.state_id.to_u64, 12, "e1 state_id")
+  t.assert_eq_u64(r1.user_tag, 999999999999, "e1 user_tag")
+
+  # Corrupt a payload byte inside the .osave file and verify CRC32 rejects it cleanly
+  fp_opt = test_save_fopen(path, "rb")
+  t.assert(fp_opt != nil, "open save file for corruption test")
+  if fp_opt != nil
+    fp: Ptr[Void] = fp_opt
+    _ = test_save_fseek(fp, 0, 2)
+    flen = test_save_ftell(fp).to_usize
+    _ = test_save_fseek(fp, 0, 0)
+    t.assert(flen > 64, "save file > 64 bytes")
+    fraw_opt = test_save_malloc(flen)
+    t.assert(fraw_opt != nil, "alloc buffer for corruption test")
+    if fraw_opt != nil
+      fraw: Ptr[U8] = fraw_opt
+      _ = test_save_fread(fraw, 1, flen, fp)
+      _ = test_save_fclose(fp)
+
+      # Flip one bit in the payload
+      fraw[flen - 17] = fraw[flen - 17] ^ 0x04
+      wfp_opt = test_save_fopen(path, "wb")
+      t.assert(wfp_opt != nil, "reopen save file for write")
+      if wfp_opt != nil
+        wfp: Ptr[Void] = wfp_opt
+        _ = test_save_fwrite(fraw, 1, flen, wfp)
+        _ = test_save_fclose(wfp)
+      end
+      test_save_free(fraw_opt)
+    else
+      _ = test_save_fclose(fp)
+    end
+  end
+
+  # Corrupted file must fail both read_file and read_meta_file without clobbering loaded store
+  t.assert_eq_u64(osmium_save_read_file(loaded, path).to_u64, 0, "corrupted payload fails CRC check")
+  bad_meta = OsmiumSaveSlotMeta.zero()
+  t.assert_eq_u64(osmium_save_read_meta_file(path, &bad_meta).to_u64, 0, "corrupted payload fails meta CRC check")
+  t.assert_eq_u64(bad_meta.valid.to_u64, 0, "failed meta read leaves valid == 0")
+  # Verify loaded store remained intact after failed read
+  t.assert_eq_u64(osmium_save_kv_count(loaded).to_u64, 5, "failed read did not clobber existing store")
+  t.assert_eq_u64(osmium_save_entity_count(loaded).to_u64, 2, "failed read did not clobber entities")
+
+  # Delete file and confirm cleanup
+  t.assert_eq_u64(osmium_save_delete_file(path).to_u64, 1, "delete_file succeeds")
+  t.assert_eq_u64(osmium_save_delete_file(path).to_u64, 0, "second delete_file returns 0")
+  t.assert_eq_u64(osmium_save_read_file(loaded, path).to_u64, 0, "read deleted file fails")
+
+  # Clear entities & store
+  osmium_save_clear_entities(loaded)
+  t.assert_eq_u64(osmium_save_entity_count(loaded).to_u64, 0, "clear_entities resets count")
+  t.assert_eq_u64(osmium_save_kv_count(loaded).to_u64, 5, "clear_entities keeps KVs")
+  osmium_save_clear(loaded)
+  t.assert_eq_u64(osmium_save_kv_count(loaded).to_u64, 0, "clear resets KVs")
+end
+
+def test_save_truncated_wrong_magic_bad_version_and_empty_store() -> Void
+  path: Ptr[U8] = "/tmp/osmium_save_edge_cases_test.osave"
+  _ = osmium_save_delete_file(path)
+
+  s = osmium_save_create()
+  t.assert(s != nil, "empty store created")
+  defer osmium_save_destroy(s)
+
+  # Empty store round-trip (40-byte file)
+  t.assert_eq_u64(osmium_save_write_file(s, path).to_u64, 1, "write empty store ok")
+  r = osmium_save_create()
+  t.assert(r != nil, "reader store created")
+  defer osmium_save_destroy(r)
+  t.assert_eq_u64(osmium_save_read_file(r, path).to_u64, 1, "read empty store ok")
+  t.assert_eq_u64(osmium_save_kv_count(r).to_u64, 0, "empty store kv_count == 0")
+  t.assert_eq_u64(osmium_save_entity_count(r).to_u64, 0, "empty store entity_count == 0")
+
+  # Truncated file (< 40 bytes)
+  raw_trunc = StaticArray[U8, 16].zero()
+  fp_opt = test_save_fopen(path, "wb")
+  t.assert(fp_opt != nil, "open truncated file for write")
+  if fp_opt != nil
+    fp: Ptr[Void] = fp_opt
+    _ = test_save_fwrite(&raw_trunc[0], 1, 16, fp)
+    _ = test_save_fclose(fp)
+  end
+  t.assert_eq_u64(osmium_save_read_file(r, path).to_u64, 0, "truncated file rejected")
+  meta = OsmiumSaveSlotMeta.zero()
+  t.assert_eq_u64(osmium_save_read_meta_file(path, &meta).to_u64, 0, "truncated meta rejected")
+
+  # Wrong magic (40 bytes)
+  raw_hdr = StaticArray[U8, 40].zero()
+  raw_hdr[0] = 66 # 'B'
+  raw_hdr[1] = 65 # 'A'
+  raw_hdr[2] = 68 # 'D'
+  raw_hdr[3] = 33 # '!'
+  raw_hdr[4] = 1
+  fp_opt = test_save_fopen(path, "wb")
+  if fp_opt != nil
+    fp: Ptr[Void] = fp_opt
+    _ = test_save_fwrite(&raw_hdr[0], 1, 40, fp)
+    _ = test_save_fclose(fp)
+  end
+  t.assert_eq_u64(osmium_save_read_file(r, path).to_u64, 0, "wrong magic rejected")
+
+  # Unsupported version (valid magic "OSAV", version 99)
+  raw_hdr[0] = 79 # 'O'
+  raw_hdr[1] = 83 # 'S'
+  raw_hdr[2] = 65 # 'A'
+  raw_hdr[3] = 86 # 'V'
+  raw_hdr[4] = 99
+  fp_opt = test_save_fopen(path, "wb")
+  if fp_opt != nil
+    fp: Ptr[Void] = fp_opt
+    _ = test_save_fwrite(&raw_hdr[0], 1, 40, fp)
+    _ = test_save_fclose(fp)
+  end
+  t.assert_eq_u64(osmium_save_read_file(r, path).to_u64, 0, "unsupported version rejected")
+
+  # Nil safety checks
+  osmium_save_destroy(nil)
+  osmium_save_clear(nil)
+  osmium_save_clear_entities(nil)
+  t.assert_eq_u64(osmium_save_kv_count(nil).to_u64, 0, "nil kv_count == 0")
+  t.assert_eq_u64(osmium_save_entity_count(nil).to_u64, 0, "nil entity_count == 0")
+  t.assert_eq_u64(osmium_save_set_meta(nil, nil, nil, 0).to_u64, 0, "nil set_meta == 0")
+  t.assert_eq_u64(osmium_save_write_file(nil, path).to_u64, 0, "nil write_file == 0")
+  t.assert_eq_u64(osmium_save_read_file(nil, path).to_u64, 0, "nil read_file == 0")
+  t.assert_eq_u64(osmium_save_delete_file(nil).to_u64, 0, "nil delete_file == 0")
+
+  t.assert_eq_u64(osmium_save_delete_file(path).to_u64, 1, "cleanup edge case file")
+end

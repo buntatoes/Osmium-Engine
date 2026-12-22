@@ -1,0 +1,314 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - 3D ballistics penetration/ricochet, radial shockwave falloff,
+# HDR FP16 ACES filmic tonemapping to sRGB RGBA8, and 2D particle simulation
+# kernels in @[nogc] H (replaces CPU kernels in physics_3d.cpp, vk_context.cpp, engine.cpp).
+
+import "math_3d"
+
+extern "C" def osm_gk_powf(base: F32, exp: F32) -> F32 = "powf"
+
+# Matches ActiveParticle2D (44 bytes) in ecs_world.hpp
+@[repr(C)]
+struct OsmiumActiveParticle2D
+  x: F32
+  y: F32
+  vx: F32
+  vy: F32
+  age: F32
+  lifetime: F32
+  size_start: F32
+  size_end: F32
+  rotation_rad: F32
+  color_start: OsmiumColorRgba8
+  color_end: OsmiumColorRgba8
+end
+
+static_assert(sizeof[OsmiumActiveParticle2D]() == 44, "OsmiumActiveParticle2D must be 44 bytes")
+
+# ---------------------------------------------------------------------------
+# 1. 3D Ballistics Impact (Penetration / Ricochet / Momentum Transfer)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_ballistic_eval_impact")]
+def osmium_h_ballistic_eval_impact(
+  surface_type: U8,
+  cur_vel: F32,
+  mass_kg: F32,
+  is_dynamic: U8,
+  cur_dir_in: Ptr[OsmiumVec3]?,
+  normal_in: Ptr[OsmiumVec3]?,
+  out_vel_after: Ptr[F32]?,
+  out_impulse: Ptr[F32]?,
+  out_penetrated: Ptr[U8]?,
+  out_ricocheted: Ptr[U8]?,
+  out_next_dir: Ptr[OsmiumVec3]?
+) -> Void
+  if cur_dir_in == nil or normal_in == nil return end
+  cur_dir = cur_dir_in.*
+  normal = normal_in.*
+  ndot = osm_vec3_dot(cur_dir, normal)
+  grazing_sin = osm_fabsf(ndot)
+
+  penetrated: U8 = 0
+  ricocheted: U8 = 0
+  vel_after: F32 = 0.0.to_f32
+
+  if surface_type == 3 # WOOD
+    if cur_vel >= 110.0.to_f32
+      penetrated = 1
+      vel_after = cur_vel * 0.68.to_f32
+    end
+  elsif surface_type == 1 or surface_type == 2 # DIRT / GRASS
+    if cur_vel >= 140.0.to_f32
+      penetrated = 1
+      vel_after = cur_vel * 0.55.to_f32
+    end
+  elsif surface_type == 5 # WATER
+    if cur_vel >= 80.0.to_f32
+      penetrated = 1
+      vel_after = cur_vel * 0.48.to_f32
+    end
+  else
+    # Hard surface (METAL / ASPHALT): shallow-angle ricochet or armor punch-through
+    if grazing_sin < 0.425.to_f32 and cur_vel >= 130.0.to_f32
+      ricocheted = 1
+      vel_after = cur_vel * 0.72.to_f32
+    elsif cur_vel >= 680.0.to_f32 and is_dynamic != 0
+      penetrated = 1
+      vel_after = cur_vel * 0.35.to_f32
+    end
+  end
+
+  transferred = osm_f32_max(0.0.to_f32, cur_vel - vel_after)
+  impulse_mag = mass_kg * transferred * 2.5.to_f32
+
+  next_dir = cur_dir
+  if ricocheted != 0
+    k = 2.0.to_f32 * ndot
+    refl = OsmiumVec3 {
+      x: cur_dir.x - normal.x * k,
+      y: cur_dir.y - normal.y * k,
+      z: cur_dir.z - normal.z * k
+    }
+    next_dir = osm_vec3_normalize(refl, cur_dir)
+  end
+
+  if out_vel_after != nil out_vel_after.* = vel_after end
+  if out_impulse != nil out_impulse.* = impulse_mag end
+  if out_penetrated != nil out_penetrated.* = penetrated end
+  if out_ricocheted != nil out_ricocheted.* = ricocheted end
+  if out_next_dir != nil out_next_dir.* = next_dir end
+end
+
+@[nogc]
+@[export("osmium_h_explosion_body_impulse")]
+def osmium_h_explosion_body_impulse(
+  delta_in: Ptr[OsmiumVec3]?,
+  radius: F32,
+  peak_impulse: F32,
+  upward_lift: F32,
+  out_impulse: Ptr[OsmiumVec3]?
+) -> I32
+  if delta_in == nil or out_impulse == nil or radius <= 0.05.to_f32
+    return 0
+  end
+  d = delta_in.*
+  dist = osm_sqrtf(d.x * d.x + d.y * d.y + d.z * d.z)
+  if dist >= radius
+    return 0
+  end
+  norm_d = dist / radius
+  inv_sq = (1.0.to_f32 - norm_d) / (1.0.to_f32 + 4.0.to_f32 * norm_d * norm_d)
+  dir = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  if dist > 0.0001.to_f32
+    inv_dist = 1.0.to_f32 / dist
+    dir = OsmiumVec3 { x: d.x * inv_dist, y: d.y * inv_dist, z: d.z * inv_dist }
+  end
+  dir = osm_vec3_normalize(
+    OsmiumVec3 { x: dir.x, y: dir.y + upward_lift, z: dir.z },
+    OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  )
+  mag = peak_impulse * inv_sq
+  out_impulse.* = OsmiumVec3 { x: dir.x * mag, y: dir.y * mag, z: dir.z * mag }
+  1
+end
+
+# ---------------------------------------------------------------------------
+# 2. HDR FP16 -> ACES Filmic -> sRGB RGBA8 Readback & BGRA Swizzle
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_gk_fp16_to_fp32(h: U16) -> F32
+  hu = h.to_u32
+  sign = (hu & 0x8000) << 16
+  exp = (hu >> 10) & 0x1F
+  mant = hu & 0x03FF
+  bits: U32 = 0
+  if exp == 0
+    if mant != 0
+      exp = 1
+      while (mant & 0x0400) == 0
+        mant = mant << 1
+        exp = exp - 1
+      end
+      mant = mant & 0x03FF
+      bits = sign | ((exp + 112) << 23) | (mant << 13)
+    else
+      bits = sign
+    end
+  elsif exp == 31
+    bits = sign | 0x7F800000 | (mant << 13)
+  else
+    bits = sign | ((exp + 112) << 23) | (mant << 13)
+  end
+  bitcast[F32](bits)
+end
+
+@[nogc]
+def osm_gk_aces_filmic(x: F32) -> F32
+  v = osm_f32_max(0.0.to_f32, x)
+  num = v * (2.51.to_f32 * v + 0.03.to_f32)
+  den = v * (2.43.to_f32 * v + 0.59.to_f32) + 0.14.to_f32
+  osm_f32_clamp(num / den, 0.0.to_f32, 1.0.to_f32)
+end
+
+@[nogc]
+def osm_gk_linear_to_srgb_u8(c_in: F32) -> U8
+  c = osm_f32_clamp(c_in, 0.0.to_f32, 1.0.to_f32)
+  s: F32 = 0.0.to_f32
+  if c <= 0.0031308.to_f32
+    s = c * 12.92.to_f32
+  else
+    s = 1.055.to_f32 * osm_gk_powf(c, 1.0.to_f32 / 2.4.to_f32) - 0.055.to_f32
+  end
+  v = (s * 255.0.to_f32 + 0.5.to_f32).to_i32
+  if v < 0 v = 0 end
+  if v > 255 v = 255 end
+  v.to_u8
+end
+
+@[nogc]
+@[export("osmium_h_tonemap_fp16_rgba_to_srgb8")]
+def osmium_h_tonemap_fp16_rgba_to_srgb8(
+  src_fp16: Ptr[U16]?,
+  pixel_count: Usize,
+  exposure: F32,
+  dst_rgba8: Ptr[U8]?
+) -> Void
+  if src_fp16 == nil or dst_rgba8 == nil or pixel_count == 0 return end
+  src: Ptr[U16] = src_fp16
+  dst: Ptr[U8] = dst_rgba8
+  exp = osm_f32_max(0.1.to_f32, exposure)
+  i: Usize = 0
+  while i < pixel_count
+    base = i * 4
+    r = osm_gk_aces_filmic(osm_gk_fp16_to_fp32(src[base]) * exp)
+    g = osm_gk_aces_filmic(osm_gk_fp16_to_fp32(src[base + 1]) * exp)
+    b = osm_gk_aces_filmic(osm_gk_fp16_to_fp32(src[base + 2]) * exp)
+    dst[base]     = osm_gk_linear_to_srgb_u8(r)
+    dst[base + 1] = osm_gk_linear_to_srgb_u8(g)
+    dst[base + 2] = osm_gk_linear_to_srgb_u8(b)
+    dst[base + 3] = 255
+    i += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_swizzle_copy_rgba8")]
+def osmium_h_swizzle_copy_rgba8(
+  src: Ptr[U8]?,
+  pixel_count: Usize,
+  swap_rb: U8,
+  dst: Ptr[U8]?
+) -> Void
+  if src == nil or dst == nil or pixel_count == 0 return end
+  sp: Ptr[U8] = src
+  dp: Ptr[U8] = dst
+  i: Usize = 0
+  while i < pixel_count
+    b = i * 4
+    if swap_rb != 0
+      dp[b]     = sp[b + 2]
+      dp[b + 1] = sp[b + 1]
+      dp[b + 2] = sp[b]
+      dp[b + 3] = 255
+    else
+      dp[b]     = sp[b]
+      dp[b + 1] = sp[b + 1]
+      dp[b + 2] = sp[b + 2]
+      dp[b + 3] = 255
+    end
+    i += 1
+  end
+end
+
+# ---------------------------------------------------------------------------
+# 3. 2D Particle Simulation, Xorshift32 RNG & Ray-Ground-Plane Intersection
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_h_xorshift32_01")]
+def osmium_h_xorshift32_01(io_state: Ptr[U32]?) -> F32
+  if io_state == nil return 0.0.to_f32 end
+  x = io_state.*
+  if x == 0 x = 0x6D2B79F5 end
+  x = x ^ (x << 13)
+  x = x ^ (x >> 17)
+  x = x ^ (x << 5)
+  io_state.* = x
+  (x & 0x00FFFFFF).to_f32 / 16777216.0.to_f32
+end
+
+@[nogc]
+@[export("osmium_h_particles_step_2d")]
+def osmium_h_particles_step_2d(
+  particles: Ptr[OsmiumActiveParticle2D]?,
+  count: U32,
+  gravity_y: F32,
+  dt: F32
+) -> U32
+  if particles == nil or count == 0 return 0 end
+  ps: Ptr[OsmiumActiveParticle2D] = particles
+  alive = count
+  i: U32 = 0
+  while i < alive
+    iu = i.to_usize
+    ps[iu].age = ps[iu].age + dt
+    if ps[iu].age >= ps[iu].lifetime
+      alive -= 1
+      if i < alive
+        ps[iu] = ps[alive.to_usize]
+      end
+      next
+    end
+    ps[iu].vy = ps[iu].vy + gravity_y * dt
+    ps[iu].x = ps[iu].x + ps[iu].vx * dt
+    ps[iu].y = ps[iu].y + ps[iu].vy * dt
+    i += 1
+  end
+  alive
+end
+
+@[nogc]
+@[export("osmium_h_ray_to_ground_plane")]
+def osmium_h_ray_to_ground_plane(
+  origin: Ptr[OsmiumVec3d]?,
+  dir: Ptr[OsmiumVec3]?,
+  plane_y: F32,
+  out_world: Ptr[OsmiumVec3d]?
+) -> I32
+  if origin == nil or dir == nil or out_world == nil return 0 end
+  o = origin.*
+  d = dir.*
+  if osm_fabsf(d.y) < 0.000001.to_f32 return 0 end
+  t = (plane_y.to_f64 - o.y) / d.y.to_f64
+  if t < 0.0 or t > 10000.0 return 0 end
+  out_world.* = OsmiumVec3d {
+    x: o.x + d.x.to_f64 * t,
+    y: plane_y.to_f64,
+    z: o.z + d.z.to_f64 * t
+  }
+  1
+end

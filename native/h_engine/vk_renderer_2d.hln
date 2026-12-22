@@ -1,0 +1,937 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Vulkan 2D Sprite, Dynamic Lighting, Pixel-Art & Bloom Renderer
+# in @[nogc] H (replaces native/cpp_engine/vk_renderer_2d.cpp).
+
+import "vk_context"
+
+extern "C" def vkr2d_pack_lighting_2d(
+  ambient_r: U8,
+  ambient_g: U8,
+  ambient_b: U8,
+  ambient_intensity: F32,
+  lighting_enabled: U8,
+  lights: Ptr[Void]?,
+  light_count: U32,
+  out_ubo: Ptr[F32]?
+) -> Void = "osmium_h_pack_lighting_2d"
+extern "C" def vkr2d_count_sprite_batches(sprites: Ptr[VkR2dSortedDrawSprite]?, count: U32) -> U32 = "osmium_h_count_sprite_batches"
+extern "C" def vkr2d_copy_sprite_instances(sprites: Ptr[VkR2dSortedDrawSprite]?, count: U32, dst: Ptr[Void]?) -> Void = "osmium_h_copy_sprite_instances"
+extern "C" def vkr2d_snap_camera_2d_pixel_art(pos_x: Ptr[F32]?, pos_y: Ptr[F32]?, zoom: F32, virtual_height: U32) -> Void = "osmium_h_snap_camera_2d_pixel_art"
+extern "C" def vkr2d_compute_integer_viewport(
+  swap_w: U32,
+  swap_h: U32,
+  virt_w: U32,
+  virt_h: U32,
+  out_x: Ptr[I32]?,
+  out_y: Ptr[I32]?,
+  out_w: Ptr[U32]?,
+  out_h: Ptr[U32]?
+) -> Void = "osmium_h_compute_integer_viewport"
+extern "C" def vkr2d_build_ortho_2d(
+  cam_x: F32,
+  cam_y: F32,
+  cam_zoom: F32,
+  cam_rot: F32,
+  vp_w: U32,
+  vp_h: U32,
+  flip_y: U8,
+  out_m: Ptr[F32]
+) -> Void = "osmium_h_build_ortho_2d"
+extern "C" def vkr2d_build_ui_ortho(vp_w: U32, vp_h: U32, flip_y: U8, out_m: Ptr[F32]) -> Void = "osmium_h_build_ui_ortho"
+
+const vkr2d_max_frames: U32 = 2
+const vkr2d_max_sprites_per_frame: U32 = 16384
+const vkr2d_lighting_ubo_bytes: U64 = 1056
+const vkr2d_vk_success: I32 = 0
+const vkr2d_vk_stype_pipeline_shader_stage_ci: U32 = 18
+const vkr2d_vk_stype_pipeline_vi_ci: U32 = 19
+const vkr2d_vk_stype_pipeline_ia_ci: U32 = 20
+const vkr2d_vk_stype_pipeline_vp_ci: U32 = 22
+const vkr2d_vk_stype_pipeline_rs_ci: U32 = 23
+const vkr2d_vk_stype_pipeline_ms_ci: U32 = 24
+const vkr2d_vk_stype_pipeline_cb_ci: U32 = 26
+const vkr2d_vk_stype_pipeline_dyn_ci: U32 = 27
+const vkr2d_vk_stype_graphics_pipeline_ci: U32 = 28
+const vkr2d_vk_stype_pipeline_layout_ci: U32 = 30
+const vkr2d_vk_stype_desc_set_layout_ci: U32 = 32
+const vkr2d_vk_stype_desc_set_alloc_info: U32 = 34
+const vkr2d_vk_stype_write_desc_set: U32 = 35
+const vkr2d_vk_stype_render_pass_begin_info: U32 = 43
+const vkr2d_vk_image_layout_shader_read_only: U32 = 5
+const vkr2d_vk_desc_type_sampler: U32 = 1
+const vkr2d_vk_desc_type_ubo: U32 = 6
+const vkr2d_vk_desc_type_ssbo: U32 = 7
+const vkr2d_vk_stage_vertex: U32 = 1
+const vkr2d_vk_stage_fragment: U32 = 16
+const vkr2d_vk_buf_usage_ubo: U32 = 16
+const vkr2d_vk_buf_usage_ssbo: U32 = 32
+const vkr2d_vk_mem_host_vis_coh: U32 = 6
+const vkr2d_vk_topo_tri_list: U32 = 3
+const vkr2d_vk_poly_fill: U32 = 0
+const vkr2d_vk_cull_none: U32 = 0
+const vkr2d_vk_front_cw: U32 = 1
+const vkr2d_vk_sample_1: U32 = 1
+const vkr2d_vk_blend_one: U32 = 1
+const vkr2d_vk_blend_src_alpha: U32 = 6
+const vkr2d_vk_blend_one_minus_src_alpha: U32 = 7
+const vkr2d_vk_blend_op_add: U32 = 0
+const vkr2d_vk_color_rgba: U32 = 15
+const vkr2d_vk_dyn_viewport: U32 = 0
+const vkr2d_vk_dyn_scissor: U32 = 1
+
+@[repr(C)]
+struct VkR2dGpuCameraPush
+  view_proj: StaticArray[F32, 16]
+  flags: StaticArray[F32, 4]
+end
+static_assert(sizeof[VkR2dGpuCameraPush]() == 80, "VkR2dGpuCameraPush must be 80 bytes")
+
+@[repr(C)]
+struct VkR2dGpuSpriteInstance
+  pos_x: F32
+  pos_y: F32
+  size_w: F32
+  size_h: F32
+  pivot_x: F32
+  pivot_y: F32
+  rotation_rad: F32
+  z_depth: F32
+  uv_x: F32
+  uv_y: F32
+  uv_w: F32
+  uv_h: F32
+  r: F32
+  g: F32
+  b: F32
+  a: F32
+end
+static_assert(sizeof[VkR2dGpuSpriteInstance]() == 64, "VkR2dGpuSpriteInstance must be 64 bytes")
+
+@[repr(C)]
+struct VkR2dSortedDrawSprite
+  sort_order: I32
+  texture_id: U32
+  gpu: VkR2dGpuSpriteInstance
+end
+static_assert(sizeof[VkR2dSortedDrawSprite]() == 72, "VkR2dSortedDrawSprite must be 72 bytes")
+
+@[repr(C)]
+struct VkR2dBatchSummary
+  draw_calls: U32
+  sprite_instances: U32
+  using_vulkan: U8
+  using_d3d11: U8
+  validation_active: U8
+  pad: U8
+end
+static_assert(sizeof[VkR2dBatchSummary]() == 12, "VkR2dBatchSummary must be 12 bytes")
+
+@[repr(C)]
+struct VkR2dFrameParams
+  draw_list: Ptr[VkR2dSortedDrawSprite]?
+  overlay_list: Ptr[VkR2dSortedDrawSprite]?
+  ui_list: Ptr[VkR2dSortedDrawSprite]?
+  lights: Ptr[Void]?
+  draw_count: U32
+  overlay_count: U32
+  ui_count: U32
+  light_count: U32
+  cam_x: F32
+  cam_y: F32
+  cam_zoom: F32
+  cam_rot: F32
+  shake_x: F32
+  shake_y: F32
+  ambient_intensity: F32
+  bloom_threshold: F32
+  bloom_intensity: F32
+  pixel_art_virtual_width: U32
+  pixel_art_virtual_height: U32
+  pixel_art_crt_scanline_strength: F32
+  pixel_art_crt_curvature: F32
+  pixel_art_posterize_levels: F32
+  pixel_art_tint_preset: U32
+  clear_r: U8
+  clear_g: U8
+  clear_b: U8
+  clear_a: U8
+  ambient_r: U8
+  ambient_g: U8
+  ambient_b: U8
+  lighting_enabled: U8
+  bloom_enabled: U8
+  pixel_art_enabled: U8
+  pixel_art_integer_scaling: U8
+  pixel_art_snap: U8
+  pixel_art_crt_enabled: U8
+  pad0: StaticArray[U8, 3]
+end
+static_assert(sizeof[VkR2dFrameParams]() == 128, "VkR2dFrameParams must be 128 bytes")
+
+@[repr(C)]
+struct OsmiumVkRenderer2D
+  ctx: Ptr[OsmiumVkContext]?
+  owns_ctx: U8
+  pipelines_ready: U8
+  pad0: StaticArray[U8, 6]
+
+  desc_layout: U64
+  pipeline_layout: U64
+  pipeline: U64
+  pipeline_hdr: U64
+
+  ssbo_buffer: StaticArray[U64, 2]
+  ssbo_memory: StaticArray[U64, 2]
+  ssbo_mapped: StaticArray[Ptr[Void]?, 2]
+
+  light_ubo_buffer: StaticArray[U64, 2]
+  light_ubo_memory: StaticArray[U64, 2]
+  light_ubo_mapped: StaticArray[Ptr[Void]?, 2]
+
+  cached_tex_sets: StaticArray[Ptr[U64]?, 2]
+  cached_tex_set_cap: StaticArray[U32, 2]
+  cached_texture_gen: U64
+end
+
+@[nogc]
+def vkr2d_get_or_create_tex_set(r: Ptr[OsmiumVkRenderer2D], tex_id: U32, frame_idx: U32) -> U64
+  ctx_opt = r.ctx
+  if ctx_opt == nil return 0 end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  if ctx.vulkan_active == 0 or tex_id >= ctx.texture_count or r.desc_layout == 0
+    return 0
+  end
+  texs_opt = ctx.textures
+  if texs_opt == nil return 0 end
+  texs: Ptr[VkCtxTextureGpu] = texs_opt
+  fu = (frame_idx & 1).to_usize
+
+  if r.cached_texture_gen != ctx.texture_generation
+    vkctx_device_wait_idle(ctx)
+    fi: Usize = 0
+    while fi < 2
+      sets_opt = r.cached_tex_sets[fi]
+      if sets_opt != nil
+        sets: Ptr[U64] = sets_opt
+        lim = r.cached_tex_set_cap[fi]
+        if ctx.texture_count < lim lim = ctx.texture_count end
+        i: U32 = 0
+        while i < lim
+          if sets[i.to_usize] != 0 and texs[i.to_usize].view != 0
+            dii = VkDescriptorImageInfo {
+              sampler: vkctx_get_sampler_for_texture(ctx, i, 1),
+              image_view: texs[i.to_usize].view,
+              image_layout: vkr2d_vk_image_layout_shader_read_only,
+              pad0: 0
+            }
+            w = VkWriteDescriptorSet {
+              s_type: vkr2d_vk_stype_write_desc_set, pad0: 0, p_next: nil,
+              dst_set: sets[i.to_usize], dst_binding: 0, dst_array_element: 0,
+              descriptor_count: 1, descriptor_type: vkr2d_vk_desc_type_sampler,
+              p_image_info: &dii, p_buffer_info: nil, p_texel_buffer_view: nil
+            }
+            vkctx_update_desc_sets(ctx, 1, &w)
+          end
+          i = i + 1
+        end
+      end
+      fi = fi + 1
+    end
+    r.cached_texture_gen = ctx.texture_generation
+  end
+
+  if tex_id >= r.cached_tex_set_cap[fu] or r.cached_tex_sets[fu] == nil
+    new_cap = ctx.texture_count
+    if new_cap <= tex_id new_cap = tex_id + 1 end
+    if new_cap < 64 new_cap = 64 end
+    np_opt = vkctx_realloc(bitcast[Ptr[U8]?](r.cached_tex_sets[fu]), new_cap.to_usize * sizeof[U64]())
+    if np_opt == nil return 0 end
+    np = bitcast[Ptr[U64]](np_opt)
+    zi = r.cached_tex_set_cap[fu]
+    while zi < new_cap
+      np[zi.to_usize] = 0
+      zi = zi + 1
+    end
+    r.cached_tex_sets[fu] = bitcast[Ptr[U64]?](np)
+    r.cached_tex_set_cap[fu] = new_cap
+  end
+
+  sets2_opt = r.cached_tex_sets[fu]
+  if sets2_opt == nil return 0 end
+  sets2: Ptr[U64] = sets2_opt
+  if sets2[tex_id.to_usize] != 0
+    return sets2[tex_id.to_usize]
+  end
+
+  dsl_local: U64 = r.desc_layout
+  dsai = VkDescriptorSetAllocateInfo {
+    s_type: vkr2d_vk_stype_desc_set_alloc_info, pad0: 0, p_next: nil,
+    descriptor_pool: ctx.desc_pool, descriptor_set_count: 1, pad1: 0, p_set_layouts: &dsl_local
+  }
+  dset: U64 = 0
+  if vkctx_alloc_desc_sets(ctx, &dsai, &dset) != vkr2d_vk_success or dset == 0
+    return 0
+  end
+
+  dii = VkDescriptorImageInfo {
+    sampler: vkctx_get_sampler_for_texture(ctx, tex_id, 1),
+    image_view: texs[tex_id.to_usize].view,
+    image_layout: vkr2d_vk_image_layout_shader_read_only,
+    pad0: 0
+  }
+  dbi = VkDescriptorBufferInfo {
+    buffer: r.ssbo_buffer[fu],
+    offset: 0,
+    range: vkr2d_max_sprites_per_frame.to_u64 * sizeof[VkR2dGpuSpriteInstance]().to_u64
+  }
+  ubo_info = VkDescriptorBufferInfo {
+    buffer: r.light_ubo_buffer[fu],
+    offset: 0,
+    range: vkr2d_lighting_ubo_bytes
+  }
+  writes: StaticArray[VkWriteDescriptorSet, 3] = [
+    VkWriteDescriptorSet {
+      s_type: vkr2d_vk_stype_write_desc_set, pad0: 0, p_next: nil, dst_set: dset,
+      dst_binding: 0, dst_array_element: 0, descriptor_count: 1,
+      descriptor_type: vkr2d_vk_desc_type_sampler,
+      p_image_info: &dii, p_buffer_info: nil, p_texel_buffer_view: nil
+    },
+    VkWriteDescriptorSet {
+      s_type: vkr2d_vk_stype_write_desc_set, pad0: 0, p_next: nil, dst_set: dset,
+      dst_binding: 1, dst_array_element: 0, descriptor_count: 1,
+      descriptor_type: vkr2d_vk_desc_type_ssbo,
+      p_image_info: nil, p_buffer_info: &dbi, p_texel_buffer_view: nil
+    },
+    VkWriteDescriptorSet {
+      s_type: vkr2d_vk_stype_write_desc_set, pad0: 0, p_next: nil, dst_set: dset,
+      dst_binding: 2, dst_array_element: 0, descriptor_count: 1,
+      descriptor_type: vkr2d_vk_desc_type_ubo,
+      p_image_info: nil, p_buffer_info: &ubo_info, p_texel_buffer_view: nil
+    }
+  ]
+  vkctx_update_desc_sets(ctx, 3, &writes[0])
+  sets2[tex_id.to_usize] = dset
+  dset
+end
+
+@[nogc]
+def vkr2d_init_resources(r: Ptr[OsmiumVkRenderer2D], out_info: Ptr[U8]?, out_info_cap: Usize) -> Bool
+  ctx_opt = r.ctx
+  if ctx_opt == nil return true end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  if ctx.vulkan_active == 0 return true end
+  if r.pipelines_ready != 0 return true end
+
+  bindings: StaticArray[VkDescriptorSetLayoutBinding, 3] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vkr2d_vk_desc_type_sampler, descriptor_count: 1, stage_flags: vkr2d_vk_stage_fragment, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vkr2d_vk_desc_type_ssbo, descriptor_count: 1, stage_flags: vkr2d_vk_stage_vertex, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vkr2d_vk_desc_type_ubo, descriptor_count: 1, stage_flags: vkr2d_vk_stage_fragment, p_immutable_samplers: nil }
+  ]
+  dslci = VkDescriptorSetLayoutCreateInfo {
+    s_type: vkr2d_vk_stype_desc_set_layout_ci, pad0: 0, p_next: nil, flags: 0,
+    binding_count: 3, p_bindings: &bindings[0]
+  }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&dslci), &r.desc_layout) != vkr2d_vk_success
+    vkctx_copy_str(out_info, out_info_cap, "2D vkCreateDescriptorSetLayout failed")
+    return false
+  end
+
+  ssbo_bytes: U64 = vkr2d_max_sprites_per_frame.to_u64 * sizeof[VkR2dGpuSpriteInstance]().to_u64
+  fi: U32 = 0
+  while fi < vkr2d_max_frames
+    fu = fi.to_usize
+    if !vkctx_create_buffer(
+      ctx, ssbo_bytes, vkr2d_vk_buf_usage_ssbo,
+      vkr2d_vk_mem_host_vis_coh,
+      &r.ssbo_buffer[fu], &r.ssbo_memory[fu]
+    )
+      vkctx_copy_str(out_info, out_info_cap, "Failed to allocate sprite SSBO")
+      return false
+    end
+    _ = vkctx_map_memory(ctx, r.ssbo_memory[fu], 0, ssbo_bytes, &r.ssbo_mapped[fu])
+
+    if !vkctx_create_buffer(
+      ctx, vkr2d_lighting_ubo_bytes, vkr2d_vk_buf_usage_ubo,
+      vkr2d_vk_mem_host_vis_coh,
+      &r.light_ubo_buffer[fu], &r.light_ubo_memory[fu]
+    )
+      vkctx_copy_str(out_info, out_info_cap, "Failed to allocate lighting UBO")
+      return false
+    end
+    _ = vkctx_map_memory(ctx, r.light_ubo_memory[fu], 0, vkr2d_lighting_ubo_bytes, &r.light_ubo_mapped[fu])
+    lm_opt = r.light_ubo_mapped[fu]
+    if lm_opt != nil
+      lp: Ptr[Void] = lm_opt
+      _ = vkctx_memset(lp, 0, vkr2d_lighting_ubo_bytes.to_usize)
+    end
+    fi = fi + 1
+  end
+
+  target_rp: U64 = ctx.render_pass
+  if ctx.headless != 0 and ctx.capture_render_pass != 0
+    target_rp = ctx.capture_render_pass
+  end
+  if target_rp == 0
+    r.pipelines_ready = 1
+    return true
+  end
+
+  vert_mod = vkctx_create_shader_module(ctx, "sprite2d.vert.spv")
+  frag_mod = vkctx_create_shader_module(ctx, "sprite2d.frag.spv")
+  if vert_mod == 0 or frag_mod == 0
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, vert_mod)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, frag_mod)
+    if ctx.headless != 0
+      r.pipelines_ready = 1
+      return true
+    end
+    vkctx_copy_str(out_info, out_info_cap, "Missing compiled SPIR-V shaders (sprite2d.vert.spv / sprite2d.frag.spv) — run 'osmium build' with glslc/glslangValidator or launch in headless mode")
+    return false
+  end
+
+  stages: StaticArray[VkPipelineShaderStageCreateInfo, 2] = [
+    VkPipelineShaderStageCreateInfo {
+      s_type: vkr2d_vk_stype_pipeline_shader_stage_ci, pad0: 0, p_next: nil, flags: 0,
+      stage: vkr2d_vk_stage_vertex, module: vert_mod, p_name: "main", p_specialization_info: nil
+    },
+    VkPipelineShaderStageCreateInfo {
+      s_type: vkr2d_vk_stype_pipeline_shader_stage_ci, pad0: 0, p_next: nil, flags: 0,
+      stage: vkr2d_vk_stage_fragment, module: frag_mod, p_name: "main", p_specialization_info: nil
+    }
+  ]
+  pcr = VkPushConstantRange {
+    stage_flags: vkr2d_vk_stage_vertex | vkr2d_vk_stage_fragment, offset: 0, size: 80
+  }
+  dsl_local: U64 = r.desc_layout
+  plci = VkPipelineLayoutCreateInfo {
+    s_type: vkr2d_vk_stype_pipeline_layout_ci, pad0: 0, p_next: nil, flags: 0,
+    set_layout_count: 1, p_set_layouts: &dsl_local,
+    push_constant_range_count: 1, pad1: 0, p_push_constant_ranges: &pcr
+  }
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_pipeline_layout, bitcast[Ptr[Void]](&plci), &r.pipeline_layout)
+
+  vi = VkPipelineVertexInputStateCreateInfo {
+    s_type: vkr2d_vk_stype_pipeline_vi_ci, pad0: 0, p_next: nil, flags: 0,
+    vertex_binding_description_count: 0, p_vertex_binding_descriptions: nil,
+    vertex_attribute_description_count: 0, pad1: 0, p_vertex_attribute_descriptions: nil
+  }
+  ia = VkPipelineInputAssemblyStateCreateInfo {
+    s_type: vkr2d_vk_stype_pipeline_ia_ci, pad0: 0, p_next: nil, flags: 0,
+    topology: vkr2d_vk_topo_tri_list, primitive_restart_enable: 0, pad1: 0
+  }
+  vp = VkPipelineViewportStateCreateInfo {
+    s_type: vkr2d_vk_stype_pipeline_vp_ci, pad0: 0, p_next: nil, flags: 0,
+    viewport_count: 1, p_viewports: nil, scissor_count: 1, pad1: 0, p_scissors: nil
+  }
+  rs = VkPipelineRasterizationStateCreateInfo {
+    s_type: vkr2d_vk_stype_pipeline_rs_ci, pad0: 0, p_next: nil, flags: 0,
+    depth_clamp_enable: 0, rasterizer_discard_enable: 0,
+    polygon_mode: vkr2d_vk_poly_fill, cull_mode: vkr2d_vk_cull_none,
+    front_face: vkr2d_vk_front_cw, depth_bias_enable: 0,
+    depth_bias_constant_factor: 0.0, depth_bias_clamp: 0.0, depth_bias_slope_factor: 0.0,
+    line_width: 1.0, pad1: 0
+  }
+  ms = VkPipelineMultisampleStateCreateInfo {
+    s_type: vkr2d_vk_stype_pipeline_ms_ci, pad0: 0, p_next: nil, flags: 0,
+    rasterization_samples: vkr2d_vk_sample_1, sample_shading_enable: 0,
+    min_sample_shading: 0.0, p_sample_mask: nil, alpha_to_coverage_enable: 0, alpha_to_one_enable: 0
+  }
+  cba = VkPipelineColorBlendAttachmentState {
+    blend_enable: 1,
+    src_color_blend_factor: vkr2d_vk_blend_src_alpha,
+    dst_color_blend_factor: vkr2d_vk_blend_one_minus_src_alpha,
+    color_blend_op: vkr2d_vk_blend_op_add,
+    src_alpha_blend_factor: vkr2d_vk_blend_one,
+    dst_alpha_blend_factor: vkr2d_vk_blend_one_minus_src_alpha,
+    alpha_blend_op: vkr2d_vk_blend_op_add,
+    color_write_mask: vkr2d_vk_color_rgba
+  }
+  cb = VkPipelineColorBlendStateCreateInfo {
+    s_type: vkr2d_vk_stype_pipeline_cb_ci, pad0: 0, p_next: nil, flags: 0,
+    logic_op_enable: 0, logic_op: 0, attachment_count: 1, p_attachments: &cba,
+    blend_constants: [0.0, 0.0, 0.0, 0.0]
+  }
+  dyn_states: StaticArray[U32, 2] = [vkr2d_vk_dyn_viewport, vkr2d_vk_dyn_scissor]
+  dyn = VkPipelineDynamicStateCreateInfo {
+    s_type: vkr2d_vk_stype_pipeline_dyn_ci, pad0: 0, p_next: nil, flags: 0,
+    dynamic_state_count: 2, p_dynamic_states: &dyn_states[0]
+  }
+  gpci = VkGraphicsPipelineCreateInfo {
+    s_type: vkr2d_vk_stype_graphics_pipeline_ci, pad0: 0, p_next: nil, flags: 0,
+    stage_count: 2, p_stages: &stages[0],
+    p_vertex_input_state: &vi, p_input_assembly_state: &ia, p_tessellation_state: nil,
+    p_viewport_state: &vp, p_rasterization_state: &rs, p_multisample_state: &ms,
+    p_depth_stencil_state: nil, p_color_blend_state: &cb, p_dynamic_state: &dyn,
+    layout: r.pipeline_layout, render_pass: target_rp,
+    subpass: 0, pad1: 0, base_pipeline_handle: 0, base_pipeline_index: -1, pad2: 0
+  }
+  gp_res = vkctx_create_graphics_pipeline(ctx, &gpci, &r.pipeline)
+  gp_hdr_res: I32 = vkr2d_vk_success
+  if ctx.hdr_scene_pass != 0
+    gpci.render_pass = ctx.hdr_scene_pass
+    gp_hdr_res = vkctx_create_graphics_pipeline(ctx, &gpci, &r.pipeline_hdr)
+  end
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, vert_mod)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, frag_mod)
+  if gp_res != vkr2d_vk_success or gp_hdr_res != vkr2d_vk_success
+    vkctx_copy_str(out_info, out_info_cap, "2D vkCreateGraphicsPipelines failed")
+    return false
+  end
+  r.pipelines_ready = 1
+  vkctx_copy_str(out_info, out_info_cap, "Vulkan 2D renderer active")
+  true
+end
+
+@[nogc]
+def vkr2d_destroy_resources(r: Ptr[OsmiumVkRenderer2D]) -> Void
+  ctx_opt = r.ctx
+  if ctx_opt != nil
+    ctx: Ptr[OsmiumVkContext] = ctx_opt
+    if ctx.device != 0
+      vkctx_device_wait_idle(ctx)
+      fi: Usize = 0
+      while fi < 2
+        if r.light_ubo_buffer[fi] != 0
+          if r.light_ubo_mapped[fi] != nil vkctx_unmap_memory(ctx, r.light_ubo_memory[fi]) end
+          vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, r.light_ubo_buffer[fi])
+          vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.light_ubo_memory[fi])
+        end
+        if r.ssbo_buffer[fi] != 0
+          if r.ssbo_mapped[fi] != nil vkctx_unmap_memory(ctx, r.ssbo_memory[fi]) end
+          vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, r.ssbo_buffer[fi])
+          vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.ssbo_memory[fi])
+        end
+        fi = fi + 1
+      end
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, r.pipeline_hdr)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, r.pipeline)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, r.pipeline_layout)
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, r.desc_layout)
+    end
+  end
+  fi2: Usize = 0
+  while fi2 < 2
+    if r.cached_tex_sets[fi2] != nil
+      vkctx_free(bitcast[Ptr[U8]?](r.cached_tex_sets[fi2]))
+      r.cached_tex_sets[fi2] = nil
+    end
+    r.cached_tex_set_cap[fi2] = 0
+    r.light_ubo_buffer[fi2] = 0
+    r.light_ubo_memory[fi2] = 0
+    r.light_ubo_mapped[fi2] = nil
+    r.ssbo_buffer[fi2] = 0
+    r.ssbo_memory[fi2] = 0
+    r.ssbo_mapped[fi2] = nil
+    fi2 = fi2 + 1
+  end
+  r.pipeline_hdr = 0
+  r.pipeline = 0
+  r.pipeline_layout = 0
+  r.desc_layout = 0
+  r.pipelines_ready = 0
+  if r.owns_ctx != 0 and ctx_opt != nil
+    ctx2: Ptr[OsmiumVkContext] = ctx_opt
+    vkctx_shutdown_internal(ctx2)
+  end
+end
+
+@[nogc]
+def vkr2d_draw_sprite_range(
+  r: Ptr[OsmiumVkRenderer2D],
+  cmd: U64,
+  frame_idx: U32,
+  lst_opt: Ptr[VkR2dSortedDrawSprite]?,
+  base_idx: U32,
+  cnt: U32,
+  vp_mat: Ptr[F32],
+  unlit: F32,
+  io_draw_calls: Ptr[U32]
+) -> Void
+  if cnt == 0 or lst_opt == nil return end
+  ctx_opt = r.ctx
+  if ctx_opt == nil return end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  lst: Ptr[VkR2dSortedDrawSprite] = lst_opt
+
+  push = VkR2dGpuCameraPush {
+    view_proj: StaticArray[F32, 16].zero(),
+    flags: [unlit, 0.0, 0.0, 0.0]
+  }
+  _ = vkctx_memcpy(bitcast[Ptr[U8]](&push.view_proj[0]), bitcast[Ptr[U8]](vp_mat), 64)
+  vkctx_cmd_push_constants(
+    ctx, cmd, r.pipeline_layout,
+    vkr2d_vk_stage_vertex | vkr2d_vk_stage_fragment,
+    0, 80, bitcast[Ptr[Void]](&push)
+  )
+
+  i: U32 = 0
+  while i < cnt
+    first = i
+    tex_id = lst[i.to_usize].texture_id
+    while i < cnt and lst[i.to_usize].texture_id == tex_id
+      i = i + 1
+    end
+    batch_cnt = i - first
+    dset = vkr2d_get_or_create_tex_set(r, tex_id, frame_idx)
+    if dset != 0
+      ds_local: U64 = dset
+      vkctx_cmd_bind_desc_sets(ctx, cmd, r.pipeline_layout, 0, 1, &ds_local)
+      vkctx_cmd_draw(ctx, cmd, 6, batch_cnt, 0, base_idx + first)
+      io_draw_calls[0] = io_draw_calls[0] + 1
+    end
+  end
+end
+
+@[nogc]
+def vkr2d_draw_ui_overlay_in_pass_raw(
+  r: Ptr[OsmiumVkRenderer2D],
+  cmd: U64,
+  ui_list_opt: Ptr[VkR2dSortedDrawSprite]?,
+  ui_count_in: U32,
+  io_draw_calls: Ptr[U32],
+  io_sprites: Ptr[U32]
+) -> Void
+  ctx_opt = r.ctx
+  if ctx_opt == nil return end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  frame_idx: U32 = ctx.current_frame & 1
+  fu = frame_idx.to_usize
+  if ctx.vulkan_active == 0 or r.pipeline == 0 or r.ssbo_mapped[fu] == nil or ui_list_opt == nil or ui_count_in == 0
+    return
+  end
+  ui_cnt = ui_count_in
+  if ui_cnt > vkr2d_max_sprites_per_frame ui_cnt = vkr2d_max_sprites_per_frame end
+  vkr2d_copy_sprite_instances(ui_list_opt, ui_cnt, r.ssbo_mapped[fu])
+
+  vp_w = ctx.swapchain_extent.width
+  vp_h = ctx.swapchain_extent.height
+  ui_vp = StaticArray[F32, 16].zero()
+  vkr2d_build_ui_ortho(vp_w, vp_h, 1, &ui_vp[0])
+  vkctx_cmd_bind_pipeline(ctx, cmd, r.pipeline)
+  vkctx_set_viewport_scissor(ctx, cmd, vp_w, vp_h)
+  vkr2d_draw_sprite_range(r, cmd, frame_idx, ui_list_opt, 0, ui_cnt, &ui_vp[0], 1.0, io_draw_calls)
+  io_sprites[0] = io_sprites[0] + ui_cnt
+end
+
+# ── Exported C-ABI Functions (osmium_h_vkr2d_*) ────────────────────────────────
+@[export("osmium_h_vkr2d_create")]
+@[nogc]
+def osmium_h_vkr2d_create(ctx_opt: Ptr[OsmiumVkContext]?, owns_ctx: U8) -> Ptr[OsmiumVkRenderer2D]?
+  mem_opt = vkctx_calloc(1, sizeof[OsmiumVkRenderer2D]())
+  if mem_opt == nil return nil end
+  r = bitcast[Ptr[OsmiumVkRenderer2D]](mem_opt)
+  r.ctx = ctx_opt
+  r.owns_ctx = owns_ctx
+  bitcast[Ptr[OsmiumVkRenderer2D]?](r)
+end
+
+@[export("osmium_h_vkr2d_destroy")]
+@[nogc]
+def osmium_h_vkr2d_destroy(r_opt: Ptr[OsmiumVkRenderer2D]?) -> Void
+  if r_opt == nil return end
+  r: Ptr[OsmiumVkRenderer2D] = r_opt
+  vkr2d_destroy_resources(r)
+  vkctx_free(bitcast[Ptr[U8]?](r))
+end
+
+@[export("osmium_h_vkr2d_init")]
+@[nogc]
+def osmium_h_vkr2d_init(
+  r_opt: Ptr[OsmiumVkRenderer2D]?,
+  native_hwnd: Ptr[Void]?,
+  native_hinstance: Ptr[Void]?,
+  width: U32,
+  height: U32,
+  enable_validation: U8,
+  headless: U8,
+  out_info: Ptr[U8]?,
+  out_info_cap: Usize
+) -> I32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumVkRenderer2D] = r_opt
+  ctx_opt = r.ctx
+  if ctx_opt == nil return 0 end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  if ctx.initialized == 0
+    if osmium_h_vkctx_init(ctx_opt, native_hwnd, native_hinstance, width, height, enable_validation, headless, out_info, out_info_cap) == 0
+      return 0
+    end
+  end
+  if !vkr2d_init_resources(r, out_info, out_info_cap)
+    vkr2d_destroy_resources(r)
+    return 0
+  end
+  1
+end
+
+@[export("osmium_h_vkr2d_shutdown")]
+@[nogc]
+def osmium_h_vkr2d_shutdown(r_opt: Ptr[OsmiumVkRenderer2D]?) -> Void
+  if r_opt == nil return end
+  r: Ptr[OsmiumVkRenderer2D] = r_opt
+  vkr2d_destroy_resources(r)
+end
+
+@[export("osmium_h_vkr2d_prepare_frame")]
+@[nogc]
+def osmium_h_vkr2d_prepare_frame(
+  r_opt: Ptr[OsmiumVkRenderer2D]?,
+  out_vp_w: Ptr[U32]?,
+  out_vp_h: Ptr[U32]?,
+  out_tex_count: Ptr[U32]?,
+  out_font_tex_id: Ptr[U32]?
+) -> I32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumVkRenderer2D] = r_opt
+  ctx_opt = r.ctx
+  if ctx_opt == nil return 0 end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  vp_w = ctx.width
+  vp_h = ctx.height
+  if ctx.vulkan_active != 0 and ctx.headless == 0 and ctx.swapchain != 0
+    vp_w = ctx.swapchain_extent.width
+    vp_h = ctx.swapchain_extent.height
+  end
+  if out_vp_w != nil
+    p: Ptr[U32] = out_vp_w
+    p[0] = vp_w
+  end
+  if out_vp_h != nil
+    p: Ptr[U32] = out_vp_h
+    p[0] = vp_h
+  end
+  if out_tex_count != nil
+    p: Ptr[U32] = out_tex_count
+    p[0] = ctx.texture_count
+  end
+  if out_font_tex_id != nil
+    p: Ptr[U32] = out_font_tex_id
+    p[0] = ctx.font_texture_id
+  end
+  1
+end
+
+@[export("osmium_h_vkr2d_draw_ui_overlay_in_pass")]
+@[nogc]
+def osmium_h_vkr2d_draw_ui_overlay_in_pass(
+  r_opt: Ptr[OsmiumVkRenderer2D]?,
+  cmd: U64,
+  ui_list_opt: Ptr[VkR2dSortedDrawSprite]?,
+  ui_count: U32,
+  io_draw_calls_opt: Ptr[U32]?,
+  io_sprites_opt: Ptr[U32]?
+) -> Void
+  if r_opt == nil or cmd == 0 or io_draw_calls_opt == nil or io_sprites_opt == nil return end
+  r: Ptr[OsmiumVkRenderer2D] = r_opt
+  io_dc: Ptr[U32] = io_draw_calls_opt
+  io_sp: Ptr[U32] = io_sprites_opt
+  vkr2d_draw_ui_overlay_in_pass_raw(r, cmd, ui_list_opt, ui_count, io_dc, io_sp)
+end
+
+@[export("osmium_h_vkr2d_render_world")]
+@[nogc]
+def osmium_h_vkr2d_render_world(
+  r_opt: Ptr[OsmiumVkRenderer2D]?,
+  params_opt: Ptr[VkR2dFrameParams]?,
+  out_sum_opt: Ptr[VkR2dBatchSummary]?
+) -> Void
+  if out_sum_opt == nil return end
+  sum: Ptr[VkR2dBatchSummary] = out_sum_opt
+  sum.draw_calls = 0
+  sum.sprite_instances = 0
+  sum.using_vulkan = 0
+  sum.using_d3d11 = 0
+  sum.validation_active = 0
+  sum.pad = 0
+  if r_opt == nil or params_opt == nil return end
+  r: Ptr[OsmiumVkRenderer2D] = r_opt
+  ctx_opt = r.ctx
+  if ctx_opt == nil return end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  p: Ptr[VkR2dFrameParams] = params_opt
+
+  sum.using_vulkan = ctx.vulkan_active
+  sum.using_d3d11 = 0
+  sum.validation_active = ctx.validation_active
+
+  world_count = p.draw_count
+  if world_count > vkr2d_max_sprites_per_frame world_count = vkr2d_max_sprites_per_frame end
+  overlay_cap = vkr2d_max_sprites_per_frame - world_count
+  overlay_count = p.overlay_count
+  if overlay_count > overlay_cap overlay_count = overlay_cap end
+  ui_cap = vkr2d_max_sprites_per_frame - world_count - overlay_count
+  ui_count = p.ui_count
+  if ui_count > ui_cap ui_count = ui_cap end
+  total = world_count + overlay_count + ui_count
+  sum.sprite_instances = total
+
+  if ctx.vulkan_active == 0 or ctx.headless != 0 or ctx.swapchain == 0
+    dc: U32 = 0
+    dc = dc + vkr2d_count_sprite_batches(p.draw_list, world_count)
+    dc = dc + vkr2d_count_sprite_batches(p.overlay_list, overlay_count)
+    dc = dc + vkr2d_count_sprite_batches(p.ui_list, ui_count)
+    sum.draw_calls = dc
+    return
+  end
+
+  frame: U32 = 0
+  img_idx: U32 = 0
+  cmd: U64 = 0
+  if !vkctx_begin_frame(ctx, &frame, &img_idx, &cmd)
+    return
+  end
+
+  fu = (frame & 1).to_usize
+  if total > 0 and r.ssbo_mapped[fu] != nil
+    dst = bitcast[Ptr[VkR2dGpuSpriteInstance]](r.ssbo_mapped[fu])
+    if world_count > 0
+      vkr2d_copy_sprite_instances(p.draw_list, world_count, bitcast[Ptr[Void]?](dst))
+    end
+    if overlay_count > 0
+      vkr2d_copy_sprite_instances(p.overlay_list, overlay_count, bitcast[Ptr[Void]?](&dst[world_count.to_usize]))
+    end
+    if ui_count > 0
+      vkr2d_copy_sprite_instances(p.ui_list, ui_count, bitcast[Ptr[Void]?](&dst[(world_count + overlay_count).to_usize]))
+    end
+  end
+
+  if r.light_ubo_mapped[fu] != nil
+    vkr2d_pack_lighting_2d(
+      p.ambient_r, p.ambient_g, p.ambient_b, p.ambient_intensity,
+      p.lighting_enabled, p.lights, p.light_count,
+      bitcast[Ptr[F32]?](r.light_ubo_mapped[fu])
+    )
+  end
+
+  clear_val = VkClearValue {
+    f0: p.clear_r.to_f32 / 255.0,
+    f1: p.clear_g.to_f32 / 255.0,
+    f2: p.clear_b.to_f32 / 255.0,
+    f3: p.clear_a.to_f32 / 255.0
+  }
+
+  cam_x = p.cam_x + p.shake_x
+  cam_y = p.cam_y + p.shake_y
+  pixel_art_on = false
+  if p.pixel_art_enabled != 0 and p.pixel_art_virtual_width >= 32 and p.pixel_art_virtual_height >= 32
+    pixel_art_on = true
+  end
+  if pixel_art_on and p.pixel_art_snap != 0
+    vkr2d_snap_camera_2d_pixel_art(&cam_x, &cam_y, p.cam_zoom, p.pixel_art_virtual_height)
+  end
+
+  ortho_w = ctx.swapchain_extent.width
+  ortho_h = ctx.swapchain_extent.height
+  if pixel_art_on
+    ortho_w = p.pixel_art_virtual_width
+    ortho_h = p.pixel_art_virtual_height
+  end
+  ortho_vp = StaticArray[F32, 16].zero()
+  vkr2d_build_ortho_2d(cam_x, cam_y, p.cam_zoom, p.cam_rot, ortho_w, ortho_h, 1, &ortho_vp[0])
+  ui_vp = StaticArray[F32, 16].zero()
+  vkr2d_build_ui_ortho(ctx.swapchain_extent.width, ctx.swapchain_extent.height, 1, &ui_vp[0])
+
+  use_post = false
+  if (p.bloom_enabled != 0 or pixel_art_on) and ctx.bloom_post_pipeline != 0 and ctx.bloom_comp_pipeline != 0 and r.pipeline_hdr != 0 and ctx.rt_scene.fb != 0 and ctx.rt_bloom_a.fb != 0 and ctx.rt_bloom_b.fb != 0
+    use_post = true
+  end
+
+  draw_calls: U32 = 0
+  if use_post
+    srp = VkRenderPassBeginInfo {
+      s_type: vkr2d_vk_stype_render_pass_begin_info, pad0: 0, p_next: nil,
+      render_pass: ctx.hdr_scene_pass, framebuffer: ctx.rt_scene.fb,
+      render_area: VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: ctx.swapchain_extent },
+      clear_value_count: 1, pad1: 0, p_clear_values: &clear_val
+    }
+    vkctx_cmd_begin_render_pass(ctx, cmd, &srp)
+    vkctx_cmd_bind_pipeline(ctx, cmd, r.pipeline_hdr)
+    vkctx_set_viewport_scissor(ctx, cmd, ctx.swapchain_extent.width, ctx.swapchain_extent.height)
+    vkr2d_draw_sprite_range(r, cmd, frame, p.draw_list, 0, world_count, &ortho_vp[0], 0.0, &draw_calls)
+    vkctx_cmd_end_render_pass(ctx, cmd)
+
+    if p.bloom_enabled != 0
+      vkctx_run_bloom_passes(ctx, cmd, p.bloom_threshold, p.bloom_intensity, &draw_calls)
+    end
+
+    rpbi = VkRenderPassBeginInfo {
+      s_type: vkr2d_vk_stype_render_pass_begin_info, pad0: 0, p_next: nil,
+      render_pass: ctx.render_pass, framebuffer: ctx.framebuffers[img_idx.to_usize],
+      render_area: VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: ctx.swapchain_extent },
+      clear_value_count: 1, pad1: 0, p_clear_values: &clear_val
+    }
+    vkctx_cmd_begin_render_pass(ctx, cmd, &rpbi)
+
+    if pixel_art_on and p.pixel_art_integer_scaling != 0
+      off_x: I32 = 0
+      off_y: I32 = 0
+      dst_w: U32 = ctx.swapchain_extent.width
+      dst_h: U32 = ctx.swapchain_extent.height
+      vkr2d_compute_integer_viewport(
+        ctx.swapchain_extent.width, ctx.swapchain_extent.height,
+        p.pixel_art_virtual_width, p.pixel_art_virtual_height,
+        &off_x, &off_y, &dst_w, &dst_h
+      )
+      vp = VkViewport { x: off_x.to_f32, y: off_y.to_f32, width: dst_w.to_f32, height: dst_h.to_f32, min_depth: 0.0, max_depth: 1.0 }
+      sc = VkRect2D { offset: VkOffset2D { x: off_x, y: off_y }, extent: VkExtent2D { width: dst_w, height: dst_h } }
+      vkctx_cmd_set_viewport(ctx, cmd, &vp)
+      vkctx_cmd_set_scissor(ctx, cmd, &sc)
+    else
+      vkctx_set_viewport_scissor(ctx, cmd, ctx.swapchain_extent.width, ctx.swapchain_extent.height)
+    end
+
+    vkctx_cmd_bind_pipeline(ctx, cmd, ctx.bloom_comp_pipeline)
+    bloom_int: F32 = 0.0
+    if p.bloom_enabled != 0 bloom_int = p.bloom_intensity end
+    post_lvl: F32 = 0.0
+    p1_0: F32 = 0.0
+    p1_1: F32 = 0.0
+    p1_2: F32 = 0.0
+    p1_3: F32 = 0.0
+    if pixel_art_on
+      post_lvl = p.pixel_art_posterize_levels
+      p1_0 = p.pixel_art_virtual_width.to_f32
+      p1_1 = p.pixel_art_virtual_height.to_f32
+      if p.pixel_art_crt_enabled != 0
+        p1_2 = p.pixel_art_crt_scanline_strength
+        curv = vkctx_clampf(p.pixel_art_crt_curvature, 0.0, 0.35)
+        p1_3 = curv + p.pixel_art_tint_preset.to_f32 * 10.0
+      else
+        p1_3 = p.pixel_art_tint_preset.to_f32 * 10.0
+      end
+    end
+    comp_push = VkCtxBloomPush {
+      params0: [2.0, p.bloom_threshold, bloom_int, post_lvl],
+      params1: [p1_0, p1_1, p1_2, p1_3]
+    }
+    vkctx_cmd_push_constants(ctx, cmd, ctx.bloom_pipeline_layout, vkr2d_vk_stage_fragment, 0, 32, bitcast[Ptr[Void]](&comp_push))
+    comp_ds: U64 = ctx.bloom_set_comp
+    vkctx_cmd_bind_desc_sets(ctx, cmd, ctx.bloom_pipeline_layout, 0, 1, &comp_ds)
+    vkctx_cmd_draw(ctx, cmd, 3, 1, 0, 0)
+    draw_calls = draw_calls + 1
+
+    vkctx_set_viewport_scissor(ctx, cmd, ctx.swapchain_extent.width, ctx.swapchain_extent.height)
+    vkctx_cmd_bind_pipeline(ctx, cmd, r.pipeline)
+    vkr2d_draw_sprite_range(r, cmd, frame, p.overlay_list, world_count, overlay_count, &ortho_vp[0], 1.0, &draw_calls)
+    vkr2d_draw_sprite_range(r, cmd, frame, p.ui_list, world_count + overlay_count, ui_count, &ui_vp[0], 1.0, &draw_calls)
+    vkctx_cmd_end_render_pass(ctx, cmd)
+  else
+    rpbi = VkRenderPassBeginInfo {
+      s_type: vkr2d_vk_stype_render_pass_begin_info, pad0: 0, p_next: nil,
+      render_pass: ctx.render_pass, framebuffer: ctx.framebuffers[img_idx.to_usize],
+      render_area: VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: ctx.swapchain_extent },
+      clear_value_count: 1, pad1: 0, p_clear_values: &clear_val
+    }
+    vkctx_cmd_begin_render_pass(ctx, cmd, &rpbi)
+    vkctx_cmd_bind_pipeline(ctx, cmd, r.pipeline)
+    vkctx_set_viewport_scissor(ctx, cmd, ctx.swapchain_extent.width, ctx.swapchain_extent.height)
+    vkr2d_draw_sprite_range(r, cmd, frame, p.draw_list, 0, world_count, &ortho_vp[0], 0.0, &draw_calls)
+    vkr2d_draw_sprite_range(r, cmd, frame, p.overlay_list, world_count, overlay_count, &ortho_vp[0], 1.0, &draw_calls)
+    vkr2d_draw_sprite_range(r, cmd, frame, p.ui_list, world_count + overlay_count, ui_count, &ui_vp[0], 1.0, &draw_calls)
+    vkctx_cmd_end_render_pass(ctx, cmd)
+  end
+
+  sum.draw_calls = draw_calls
+  vkctx_end_frame_and_present(ctx, frame, img_idx, cmd)
+end

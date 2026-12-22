@@ -1,0 +1,793 @@
+import env
+import fs
+import json
+import math
+import path
+import result
+import str
+
+# Binary serialization helper producing little/big-endian byte arrays.
+class ByteWriter
+  buf: Array[U8]
+
+  def initialize()
+    @buf = Array[U8].new()
+  end
+
+  def len() -> Usize
+    @buf.len
+  end
+
+  def as_slice() -> Slice[U8]
+    @buf.as_slice
+  end
+
+  def write_u8(v: U8) -> Void
+    @buf.push(v)
+  end
+
+  def write_bool_u8(v: Bool) -> Void
+    if v
+      @buf.push(1.to_u8)
+    else
+      @buf.push(0.to_u8)
+    end
+  end
+
+  def write_u16_le(v: U16) -> Void
+    u = v.to_u32
+    @buf.push((u & 0xFF).to_u8)
+    @buf.push(((u >> 8) & 0xFF).to_u8)
+  end
+
+  def write_u32_le(v: U32) -> Void
+    @buf.push((v & 0xFF).to_u8)
+    @buf.push(((v >> 8) & 0xFF).to_u8)
+    @buf.push(((v >> 16) & 0xFF).to_u8)
+    @buf.push(((v >> 24) & 0xFF).to_u8)
+  end
+
+  def write_i32_le(v: I32) -> Void
+    self.write_u32_le(bitcast[U32](v))
+  end
+
+  def write_u32_be(v: U32) -> Void
+    @buf.push(((v >> 24) & 0xFF).to_u8)
+    @buf.push(((v >> 16) & 0xFF).to_u8)
+    @buf.push(((v >> 8) & 0xFF).to_u8)
+    @buf.push((v & 0xFF).to_u8)
+  end
+
+  def write_u64_le(v: U64) -> Void
+    lo = (v & 0xFFFFFFFF).to_u32
+    hi = ((v >> 32) & 0xFFFFFFFF).to_u32
+    self.write_u32_le(lo)
+    self.write_u32_le(hi)
+  end
+
+  def write_f32_le(v: F32) -> Void
+    self.write_u32_le(bitcast[U32](v))
+  end
+
+  def write_f64_le(v: F64) -> Void
+    self.write_u64_le(bitcast[U64](v))
+  end
+
+  def write_ascii(s: String) -> Void
+    i: Usize = 0
+    while i < s.len
+      @buf.push(s[i])
+      i += 1
+    end
+  end
+
+  def write_bytes(data: Slice[U8]) -> Void
+    i: Usize = 0
+    while i < data.len
+      @buf.push(data[i])
+      i += 1
+    end
+  end
+
+  def write_zeros(count: Usize) -> Void
+    i: Usize = 0
+    while i < count
+      @buf.push(0)
+      i += 1
+    end
+  end
+
+  def write_str32_le(s: String) -> Void
+    self.write_u32_le(s.len.to_u32)
+    self.write_ascii(s)
+  end
+
+  def write_str16_le(s: String) -> Void
+    self.write_u16_le(s.len.to_u16)
+    self.write_ascii(s)
+  end
+
+  def write_rgba8(c: Array[I64]) -> Void
+    r: U32 = 255
+    if c.len > 0 r = (c[0] & 0xFF).to_u32 end
+    g: U32 = 255
+    if c.len > 1 g = (c[1] & 0xFF).to_u32 end
+    b: U32 = 255
+    if c.len > 2 b = (c[2] & 0xFF).to_u32 end
+    a: U32 = 255
+    if c.len > 3 a = (c[3] & 0xFF).to_u32 end
+    packed = r | (g << 8) | (b << 16) | (a << 24)
+    self.write_u32_le(packed)
+  end
+end
+
+# Bounds-checked binary reader with contextual offset error reporting.
+class ByteReader
+  data: Slice[U8]
+  pos: Usize
+  ctx: String
+
+  def initialize(@data: Slice[U8], @ctx: String)
+    @pos = 0
+  end
+
+  def remaining() -> Usize
+    if @pos >= @data.len return 0 end
+    @data.len - @pos
+  end
+
+  def ensure_bytes(n: Usize, what: String) -> Result[Bool, String]
+    if @pos > @data.len or (@data.len - @pos) < n
+      return Result[Bool, String].err("#{@ctx}: unexpected end of file reading #{what} at offset #{@pos} (need #{n} byte(s), #{self.remaining()} available)")
+    end
+    Result[Bool, String].ok(true)
+  end
+
+  def read_u8_at(off: Usize, what: String) -> Result[U8, String]
+    if off >= @data.len
+      return Result[U8, String].err("#{@ctx}: out-of-bounds u8 read for #{what} at offset #{off} (size=#{@data.len})")
+    end
+    Result[U8, String].ok(@data[off])
+  end
+
+  def read_u16_le_at(off: Usize, what: String) -> Result[U16, String]
+    if off > @data.len or (@data.len - off) < 2
+      return Result[U16, String].err("#{@ctx}: truncated u16 for #{what} at offset #{off} (size=#{@data.len})")
+    end
+    lo = @data[off].to_u32
+    hi = @data[off + 1].to_u32
+    Result[U16, String].ok((lo | (hi << 8)).to_u16)
+  end
+
+  def read_u32_le_at(off: Usize, what: String) -> Result[U32, String]
+    if off > @data.len or (@data.len - off) < 4
+      return Result[U32, String].err("#{@ctx}: truncated u32 for #{what} at offset #{off} (size=#{@data.len})")
+    end
+    b0 = @data[off].to_u32
+    b1 = @data[off + 1].to_u32
+    b2 = @data[off + 2].to_u32
+    b3 = @data[off + 3].to_u32
+    Result[U32, String].ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+  end
+
+  def read_u32_be_at(off: Usize, what: String) -> Result[U32, String]
+    if off > @data.len or (@data.len - off) < 4
+      return Result[U32, String].err("#{@ctx}: truncated big-endian u32 for #{what} at offset #{off} (size=#{@data.len})")
+    end
+    b0 = @data[off].to_u32
+    b1 = @data[off + 1].to_u32
+    b2 = @data[off + 2].to_u32
+    b3 = @data[off + 3].to_u32
+    Result[U32, String].ok((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+  end
+
+  def read_f32_le_at(off: Usize, what: String) -> Result[F32, String]
+    u = self.read_u32_le_at(off, what)?
+    Result[F32, String].ok(bitcast[F32](u))
+  end
+
+  def read_u8(what: String) -> Result[U8, String]
+    v = self.read_u8_at(@pos, what)?
+    @pos += 1
+    Result[U8, String].ok(v)
+  end
+
+  def read_u16_le(what: String) -> Result[U16, String]
+    v = self.read_u16_le_at(@pos, what)?
+    @pos += 2
+    Result[U16, String].ok(v)
+  end
+
+  def read_u32_le(what: String) -> Result[U32, String]
+    v = self.read_u32_le_at(@pos, what)?
+    @pos += 4
+    Result[U32, String].ok(v)
+  end
+
+  def read_u32_be(what: String) -> Result[U32, String]
+    v = self.read_u32_be_at(@pos, what)?
+    @pos += 4
+    Result[U32, String].ok(v)
+  end
+
+  def read_f32_le(what: String) -> Result[F32, String]
+    v = self.read_f32_le_at(@pos, what)?
+    @pos += 4
+    Result[F32, String].ok(v)
+  end
+
+  def read_str32_le(what: String) -> Result[String, String]
+    n = self.read_u32_le("#{what}.length")?.to_usize
+    _ = self.ensure_bytes(n, what)?
+    out = String.from_bytes(&@data[@pos], n)
+    @pos += n
+    Result[String, String].ok(out)
+  end
+
+  def read_bytes(n: Usize, what: String) -> Result[Slice[U8], String]
+    _ = self.ensure_bytes(n, what)?
+    sl = @data.slice(@pos, @pos + n)
+    @pos += n
+    Result[Slice[U8], String].ok(sl)
+  end
+end
+
+# Path and filesystem utilities.
+def norm_slashes(p: String) -> String
+  str.replace_all(p, "\\", "/")
+end
+
+def mkdir_p(dir_path: String) -> Result[Bool, String]
+  np = norm_slashes(dir_path)
+  if np == "" or np == "."
+    return Result[Bool, String].ok(true)
+  end
+  if fs.is_dir(np)
+    return Result[Bool, String].ok(true)
+  end
+  if fs.exists(np) and !fs.is_dir(np)
+    return Result[Bool, String].err("cannot create directory '#{np}': a regular file exists at that path")
+  end
+
+  parts = str.split(np, '/')
+  cur = ""
+  is_abs = str.starts_with(np, "/")
+  if is_abs cur = "/" end
+
+  i: Usize = 0
+  while i < parts.len
+    seg = parts[i]
+    if seg != "" and seg != "."
+      if cur == ""
+        cur = seg
+      elsif cur == "/"
+        cur = "/#{seg}"
+      else
+        cur = "#{cur}/#{seg}"
+      end
+      # Skip bare Windows drive letter segment like "C:"
+      is_drive = cur.len == 2 and cur[1] == ':'
+      if !is_drive and !fs.is_dir(cur)
+        if !fs.mkdir(cur)
+          if !fs.is_dir(cur)
+            return Result[Bool, String].err("failed to create directory '#{cur}' while preparing '#{np}'")
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  Result[Bool, String].ok(true)
+end
+
+def write_bytes_checked(file_path: String, data: Slice[U8]) -> Result[Bool, String]
+  dir = path.dirname(file_path)
+  if dir != "" and dir != "."
+    _ = mkdir_p(dir)?
+  end
+  if !fs.write_bytes(file_path, data)
+    return Result[Bool, String].err("failed to write #{data.len} byte(s) to '#{file_path}'; check directory permissions and disk space")
+  end
+  Result[Bool, String].ok(true)
+end
+
+def write_text_checked(file_path: String, content: String) -> Result[Bool, String]
+  dir = path.dirname(file_path)
+  if dir != "" and dir != "."
+    _ = mkdir_p(dir)?
+  end
+  if !fs.write_file(file_path, content)
+    return Result[Bool, String].err("failed to write text file '#{file_path}'; check directory permissions")
+  end
+  Result[Bool, String].ok(true)
+end
+
+def read_bytes_checked(file_path: String, hint: String = "") -> Result[Array[U8], String]
+  if !fs.exists(file_path)
+    msg = "file not found: '#{file_path}'"
+    if hint != "" msg = "#{msg}\nhint: #{hint}" end
+    return Result[Array[U8], String].err(msg)
+  end
+  if fs.is_dir(file_path)
+    return Result[Array[U8], String].err("expected a file at '#{file_path}', found a directory")
+  end
+  fs.read_bytes(file_path)
+end
+
+def read_text_checked(file_path: String, hint: String = "") -> Result[String, String]
+  if !fs.exists(file_path)
+    msg = "file not found: '#{file_path}'"
+    if hint != "" msg = "#{msg}\nhint: #{hint}" end
+    return Result[String, String].err(msg)
+  end
+  txt_opt = fs.read_file(file_path)
+  if txt_opt == nil
+    return Result[String, String].err("failed to read UTF-8 text file '#{file_path}'")
+  end
+  txt: String = txt_opt
+  Result[String, String].ok(txt)
+end
+
+def copy_file_checked(src: String, dst: String) -> Result[Bool, String]
+  bytes = read_bytes_checked(src)?
+  write_bytes_checked(dst, bytes.as_slice)
+end
+
+def copy_dir_recursive(src_dir: String, dst_dir: String) -> Result[Bool, String]
+  if !fs.is_dir(src_dir)
+    return Result[Bool, String].err("cannot copy directory '#{src_dir}': directory does not exist")
+  end
+  _ = mkdir_p(dst_dir)?
+  entries = fs.list_dir(src_dir)?
+  i: Usize = 0
+  while i < entries.len
+    ent = entries[i]
+    if ent.name != "." and ent.name != ".."
+      sp = path.join(src_dir, ent.name)
+      dp = path.join(dst_dir, ent.name)
+      match ent.kind
+      when .dir
+        _ = copy_dir_recursive(sp, dp)?
+      else
+        _ = copy_file_checked(sp, dp)?
+      end
+    end
+    i += 1
+  end
+  Result[Bool, String].ok(true)
+end
+
+def resolve_rel_path(base_dir: String, p: String) -> String
+  if p == "" or path.is_abs_path(p) return norm_slashes(p) end
+  norm_slashes(path.join(base_dir, p))
+end
+
+def find_repo_root() -> Result[String, String]
+  cur = env.cwd()
+  steps = 0
+  while steps < 16
+    has_native = fs.is_dir(path.join(cur, "native/h_engine"))
+    has_samples = fs.is_dir(path.join(cur, "samples"))
+    if has_native and has_samples
+      return Result[String, String].ok(cur)
+    end
+    parent = path.dirname(cur)
+    if parent == cur or parent == "" break end
+    cur = parent
+    steps += 1
+  end
+  # Also try climbing from executable location
+  exe = std_process_exe()
+  if exe != ""
+    cur2 = path.dirname(exe)
+    steps2 = 0
+    while steps2 < 16
+      if fs.is_dir(path.join(cur2, "native/h_engine")) and fs.is_dir(path.join(cur2, "samples"))
+        return Result[String, String].ok(cur2)
+      end
+      p2 = path.dirname(cur2)
+      if p2 == cur2 or p2 == "" break end
+      cur2 = p2
+      steps2 += 1
+    end
+  end
+  Result[String, String].err("could not locate Osmium repository root (expected directories 'native/h_engine' and 'samples' from '#{env.cwd()}')\nhint: run 'osmium' from inside the repository or pass an explicit project/file path")
+end
+
+def std_process_exe() -> String
+  env.get_or("OSMIUM_EXE_PATH", "")
+end
+
+def find_on_path(bin_names: Array[String]) -> String?
+  path_env = env.get_or("PATH", "")
+  sep: U8 = ':'.to_u8
+  if env.os_name() == "windows" sep = ';'.to_u8 end
+  dirs = str.split(path_env, sep)
+  di: Usize = 0
+  while di < dirs.len
+    d = str.trim(dirs[di])
+    if d != ""
+      ni: Usize = 0
+      while ni < bin_names.len
+        cand = path.join(d, bin_names[ni])
+        if fs.is_file(cand)
+          return cand
+        end
+        ni += 1
+      end
+    end
+    di += 1
+  end
+  nil
+end
+
+# Contextual JSON parser and typed validators.
+def format_offset_diagnostic(src: String, off: Usize, raw_err: String, file_path: String) -> String
+  safe_off = off
+  if off > src.len safe_off = src.len end
+  line: I64 = 1
+  col: I64 = 1
+  line_start: Usize = 0
+  i: Usize = 0
+  while i < safe_off
+    if src[i] == '\n'
+      line += 1
+      col = 1
+      line_start = i + 1
+    else
+      col += 1
+    end
+    i += 1
+  end
+  line_end = line_start
+  while line_end < src.len and src[line_end] != '\n' and src[line_end] != '\r'
+    line_end += 1
+  end
+  snippet = src.slice(line_start, line_end).to_string
+  spaces = Array[U8].new()
+  ci: I64 = 1
+  while ci < col and ci < 120
+    ch: U8 = ' '.to_u8
+    if (line_start + (ci - 1).to_usize) < src.len
+      ch = src[line_start + (ci - 1).to_usize]
+    end
+    if ch == '\t'
+      spaces.push('\t'.to_u8)
+    else
+      spaces.push(' '.to_u8)
+    end
+    ci += 1
+  end
+  spaces.push('^')
+  caret = spaces.as_slice.to_string
+  "JSON syntax error in '#{file_path}' at line #{line}, column #{col}: #{raw_err}\n  #{line} | #{snippet}\n      #{caret}"
+end
+
+def json_parse_text_with_context(src: String, file_path: String) -> Result[JsonValue, String]
+  match json.parse(src)
+  when .ok(v)
+    return Result[JsonValue, String].ok(v)
+  when .err(msg)
+    marker = "at offset "
+    pos_opt = str.index_of(msg, marker)
+    if pos_opt != nil
+      p: Usize = pos_opt
+      num_s = str.trim(src_after(msg, p + marker.len))
+      off_opt = str.parse_u64(num_s)
+      if off_opt != nil
+        off: U64 = off_opt
+        return Result[JsonValue, String].err(format_offset_diagnostic(src, off.to_usize, msg, file_path))
+      end
+    end
+    return Result[JsonValue, String].err("JSON syntax error in '#{file_path}': #{msg}")
+  end
+end
+
+def src_after(s: String, start: Usize) -> String
+  if start >= s.len return "" end
+  s.slice(start, s.len).to_string
+end
+
+def json_parse_file(file_path: String, hint: String = "") -> Result[JsonValue, String]
+  txt = read_text_checked(file_path, hint)?
+  json_parse_text_with_context(txt, file_path)
+end
+
+def json_kind_name(v: JsonValue) -> String
+  match v
+  when .jnull "null"
+  when .jbool(_) "boolean"
+  when .jnum(_) "number"
+  when .jstr(_) "string"
+  when .jarr(_) "array"
+  when .jobj(_) "object"
+  end
+end
+
+def json_req_obj(v: JsonValue, ctx: String) -> Result[Array[JsonField], String]
+  match v
+  when .jobj(fs) Result[Array[JsonField], String].ok(fs)
+  else Result[Array[JsonField], String].err("#{ctx}: expected JSON object, got #{json_kind_name(v)}")
+  end
+end
+
+def json_get(v: JsonValue, key: String) -> JsonValue?
+  json.obj_get(v, key)
+end
+
+def json_opt_str(v: JsonValue, key: String, fallback: String, ctx: String) -> Result[String, String]
+  f_opt = json.obj_get(v, key)
+  if f_opt == nil return Result[String, String].ok(fallback) end
+  fv: JsonValue = f_opt
+  match fv
+  when .jnull Result[String, String].ok(fallback)
+  when .jstr(s) Result[String, String].ok(s)
+  else Result[String, String].err("#{ctx}.#{key}: expected string or null, got #{json_kind_name(fv)}")
+  end
+end
+
+def json_req_str(v: JsonValue, key: String, ctx: String) -> Result[String, String]
+  f_opt = json.obj_get(v, key)
+  if f_opt == nil
+    return Result[String, String].err("#{ctx}: missing required string field '#{key}'")
+  end
+  fv: JsonValue = f_opt
+  match fv
+  when .jstr(s) Result[String, String].ok(s)
+  else Result[String, String].err("#{ctx}.#{key}: expected string, got #{json_kind_name(fv)}")
+  end
+end
+
+def json_opt_f64(v: JsonValue, key: String, fallback: F64, ctx: String) -> Result[F64, String]
+  f_opt = json.obj_get(v, key)
+  if f_opt == nil return Result[F64, String].ok(fallback) end
+  fv: JsonValue = f_opt
+  match fv
+  when .jnull Result[F64, String].ok(fallback)
+  when .jnum(n) Result[F64, String].ok(n)
+  else Result[F64, String].err("#{ctx}.#{key}: expected number, got #{json_kind_name(fv)}")
+  end
+end
+
+def json_opt_i64(v: JsonValue, key: String, fallback: I64, ctx: String) -> Result[I64, String]
+  f_opt = json.obj_get(v, key)
+  if f_opt == nil return Result[I64, String].ok(fallback) end
+  fv: JsonValue = f_opt
+  match fv
+  when .jnull Result[I64, String].ok(fallback)
+  when .jnum(n) Result[I64, String].ok(n.to_i64)
+  else Result[I64, String].err("#{ctx}.#{key}: expected integer number, got #{json_kind_name(fv)}")
+  end
+end
+
+def json_opt_bool(v: JsonValue, key: String, fallback: Bool, ctx: String) -> Result[Bool, String]
+  f_opt = json.obj_get(v, key)
+  if f_opt == nil return Result[Bool, String].ok(fallback) end
+  fv: JsonValue = f_opt
+  match fv
+  when .jnull Result[Bool, String].ok(fallback)
+  when .jbool(b) Result[Bool, String].ok(b)
+  else Result[Bool, String].err("#{ctx}.#{key}: expected boolean (true/false), got #{json_kind_name(fv)}")
+  end
+end
+
+def json_opt_obj(v: JsonValue, key: String, ctx: String) -> Result[JsonValue?, String]
+  f_opt = json.obj_get(v, key)
+  if f_opt == nil return Result[JsonValue?, String].ok(nil) end
+  fv: JsonValue = f_opt
+  match fv
+  when .jnull Result[JsonValue?, String].ok(nil)
+  when .jobj(_) Result[JsonValue?, String].ok(fv)
+  else Result[JsonValue?, String].err("#{ctx}.#{key}: expected JSON object, got #{json_kind_name(fv)}")
+  end
+end
+
+def json_opt_arr(v: JsonValue, key: String, ctx: String) -> Result[Array[JsonValue]?, String]
+  f_opt = json.obj_get(v, key)
+  if f_opt == nil return Result[Array[JsonValue]?, String].ok(nil) end
+  fv: JsonValue = f_opt
+  match fv
+  when .jnull Result[Array[JsonValue]?, String].ok(nil)
+  when .jarr(xs) Result[Array[JsonValue]?, String].ok(xs)
+  else Result[Array[JsonValue]?, String].err("#{ctx}.#{key}: expected JSON array, got #{json_kind_name(fv)}")
+  end
+end
+
+def json_opt_f64_arr(v: JsonValue, key: String, expected_len: Usize, fallback: Array[F64], ctx: String) -> Result[Array[F64], String]
+  arr_opt = json_opt_arr(v, key, ctx)?
+  if arr_opt == nil return Result[Array[F64], String].ok(fallback) end
+  xs: Array[JsonValue] = arr_opt
+  if expected_len > 0 and xs.len < expected_len
+    return Result[Array[F64], String].err("#{ctx}.#{key}: expected at least #{expected_len} number(s), got #{xs.len}")
+  end
+  out = Array[F64].new()
+  i: Usize = 0
+  while i < xs.len
+    match xs[i]
+    when .jnum(n)
+      out.push(n)
+    else
+      return Result[Array[F64], String].err("#{ctx}.#{key}[#{i}]: expected number, got #{json_kind_name(xs[i])}")
+    end
+    i += 1
+  end
+  Result[Array[F64], String].ok(out)
+end
+
+def json_opt_rgba8(v: JsonValue, key: String, fallback: Array[I64], ctx: String) -> Result[Array[I64], String]
+  arr_opt = json_opt_arr(v, key, ctx)?
+  if arr_opt == nil return Result[Array[I64], String].ok(fallback) end
+  xs: Array[JsonValue] = arr_opt
+  if xs.len != 3 and xs.len != 4
+    return Result[Array[I64], String].err("#{ctx}.#{key}: expected [r, g, b] or [r, g, b, a] color array, got #{xs.len} element(s)")
+  end
+  out = Array[I64].new()
+  i: Usize = 0
+  while i < xs.len
+    match xs[i]
+    when .jnum(n)
+      iv = n.to_i64
+      if iv < 0 or iv > 255
+        return Result[Array[I64], String].err("#{ctx}.#{key}[#{i}]: color channel #{iv} out of range 0..255")
+      end
+      out.push(iv)
+    else
+      return Result[Array[I64], String].err("#{ctx}.#{key}[#{i}]: expected integer 0..255, got #{json_kind_name(xs[i])}")
+    end
+    i += 1
+  end
+  if out.len == 3 out.push(255) end
+  Result[Array[I64], String].ok(out)
+end
+
+def jf(k: String, v: JsonValue) -> JsonField
+  JsonField.new(k, v)
+end
+
+def json_pretty_into(v: JsonValue, buf: Array[U8], depth: I32) -> Void
+  match v
+  when .jnull
+    json.push_str_bytes(buf, "null")
+  when .jbool(b)
+    if b
+      json.push_str_bytes(buf, "true")
+    else
+      json.push_str_bytes(buf, "false")
+    end
+  when .jnum(n)
+    json.stringify_into(v, buf, depth)
+  when .jstr(s)
+    json.push_str_bytes(buf, json.escape_json_str(s))
+  when .jarr(xs)
+    if xs.len == 0
+      json.push_str_bytes(buf, "[]")
+      return
+    end
+    # Keep short primitive arrays on one line for readability.
+    all_prim = xs.len <= 16
+    if all_prim
+      pi: Usize = 0
+      while pi < xs.len
+        match xs[pi]
+        when .jarr(_)
+          all_prim = false
+        when .jobj(_)
+          all_prim = false
+        else
+        end
+        pi += 1
+      end
+    end
+    if all_prim
+      buf.push('[')
+      i: Usize = 0
+      while i < xs.len
+        if i > 0 json.push_str_bytes(buf, ", ") end
+        json_pretty_into(xs[i], buf, depth + 1)
+        i += 1
+      end
+      buf.push(']')
+      return
+    end
+    buf.push('[')
+    buf.push('\n')
+    i: Usize = 0
+    while i < xs.len
+      push_indent(buf, depth + 1)
+      json_pretty_into(xs[i], buf, depth + 1)
+      if i + 1 < xs.len buf.push(',') end
+      buf.push('\n')
+      i += 1
+    end
+    push_indent(buf, depth)
+    buf.push(']')
+  when .jobj(fields)
+    if fields.len == 0
+      json.push_str_bytes(buf, "{}")
+      return
+    end
+    buf.push('{')
+    buf.push('\n')
+    i: Usize = 0
+    while i < fields.len
+      f = fields[i]
+      push_indent(buf, depth + 1)
+      json.push_str_bytes(buf, json.escape_json_str(f.key))
+      json.push_str_bytes(buf, ": ")
+      json_pretty_into(f.val, buf, depth + 1)
+      if i + 1 < fields.len buf.push(',') end
+      buf.push('\n')
+      i += 1
+    end
+    push_indent(buf, depth)
+    buf.push('}')
+  end
+end
+
+def push_indent(buf: Array[U8], depth: I32) -> Void
+  i: I32 = 0
+  while i < depth
+    buf.push(' ')
+    buf.push(' ')
+    i += 1
+  end
+end
+
+def json_pretty(v: JsonValue) -> String
+  buf = Array[U8].new()
+  json_pretty_into(v, buf, 0)
+  buf.push('\n')
+  buf.as_slice.to_string
+end
+
+def edit_distance(a: String, b: String) -> I64
+  la = a.len
+  lb = b.len
+  if la == 0 return lb.to_i64 end
+  if lb == 0 return la.to_i64 end
+  prev = Array[I64].new()
+  curr = Array[I64].new()
+  j: Usize = 0
+  while j <= lb
+    prev.push(j.to_i64)
+    curr.push(0)
+    j += 1
+  end
+  i: Usize = 1
+  while i <= la
+    curr[0] = i.to_i64
+    j = 1
+    while j <= lb
+      cost: I64 = 1
+      if a[i - 1] == b[j - 1] cost = 0 end
+      del_v = prev[j] + 1
+      ins_v = curr[j - 1] + 1
+      sub_v = prev[j - 1] + cost
+      best = ins_v
+      if del_v < ins_v best = del_v end
+      if sub_v < best best = sub_v end
+      curr[j] = best
+      j += 1
+    end
+    j = 0
+    while j <= lb
+      prev[j] = curr[j]
+      j += 1
+    end
+    i += 1
+  end
+  prev[lb]
+end
+
+def str_less(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n n = b.len end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] < b[i]
+    end
+    i += 1
+  end
+  a.len < b.len
+end

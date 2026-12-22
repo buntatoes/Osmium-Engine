@@ -1,0 +1,455 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Automated ABI v13 Parity Verifier (Engine Core <-> Pure-H SDK).
+
+import fs
+import json
+import path
+import process
+import result
+import str
+
+import bytes_io
+
+class AbiFieldItem
+  name: String
+  type_name: String
+  array_count: Usize
+  offset: Usize
+  size: Usize
+  align: Usize
+  is_padding: Bool
+
+  def initialize(@name: String, @type_name: String, @array_count: Usize, @is_padding: Bool)
+    @offset = 0
+    @size = 0
+    @align = 1
+  end
+end
+
+class AbiStructDef
+  name: String
+  fields: Array[AbiFieldItem]
+  has_static_assert: Bool
+  asserted_size: Usize
+  computed: Bool
+  computing: Bool
+  byte_size: Usize
+  align: Usize
+  scalar_count: Usize
+  semantic_count: Usize
+
+  def initialize(@name: String)
+    @fields = Array[AbiFieldItem].new()
+    @has_static_assert = false
+    @asserted_size = 0
+    @computed = false
+    @computing = false
+    @byte_size = 0
+    @align = 1
+    @scalar_count = 0
+    @semantic_count = 0
+  end
+end
+
+def norm_ident(s: String) -> String
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < s.len
+    ch = s[i]
+    if ch >= 'A'.to_u8 and ch <= 'Z'.to_u8
+      buf.push(ch + 32.to_u8)
+    elsif (ch >= 'a'.to_u8 and ch <= 'z'.to_u8) or (ch >= '0'.to_u8 and ch <= '9'.to_u8)
+      buf.push(ch)
+    end
+    i += 1
+  end
+  buf.as_slice.to_string
+end
+
+def is_padding_field_name(name: String) -> Bool
+  low = str.to_lower(str.trim(name))
+  str.starts_with(low, "reserved") or \
+    str.starts_with(low, "_r") or \
+    str.starts_with(low, "pad") or \
+    str.starts_with(low, "_pad")
+end
+
+def align_up(offset: Usize, align: Usize) -> Usize
+  if align <= 1 return offset end
+  rem = offset % align
+  if rem == 0 return offset end
+  offset + (align - rem)
+end
+
+def strip_line_comment(line: String, marker: String) -> String
+  pos_opt = str.index_of(line, marker)
+  if pos_opt != nil
+    p: Usize = pos_opt
+    return line.slice(0, p).to_string
+  end
+  line
+end
+
+def find_struct_by_name(list: Array[AbiStructDef], target: String) -> AbiStructDef?
+  i: Usize = 0
+  while i < list.len
+    if list[i].name == target return list[i] end
+    i += 1
+  end
+  nil
+end
+
+def is_ident_byte(ch: U8) -> Bool
+  (ch >= 'A'.to_u8 and ch <= 'Z'.to_u8) or \
+    (ch >= 'a'.to_u8 and ch <= 'z'.to_u8) or \
+    (ch >= '0'.to_u8 and ch <= '9'.to_u8) or \
+    ch == '_'.to_u8
+end
+
+def first_ident_after(s: String, prefix: String) -> String
+  if !str.starts_with(s, prefix) return "" end
+  rest = str.trim(s.slice(prefix.len, s.len).to_string)
+  end_i: Usize = 0
+  while end_i < rest.len and is_ident_byte(rest[end_i])
+    end_i += 1
+  end
+  rest.slice(0, end_i).to_string
+end
+
+def parse_h_static_assert(line: String, structs: Array[AbiStructDef]) -> Void
+  pfx = "static_assert(sizeof["
+  if !str.starts_with(line, pfx) return end
+  rest = line.slice(pfx.len, line.len).to_string
+  rb_opt = str.index_of(rest, "]")
+  if rb_opt == nil return end
+  rb: Usize = rb_opt
+  sname = str.trim(rest.slice(0, rb).to_string)
+  after_rb = rest.slice(rb + 1, rest.len).to_string
+  eq_opt = str.index_of(after_rb, "==")
+  if eq_opt == nil return end
+  eq_i: Usize = eq_opt
+  after_eq = str.trim(after_rb.slice(eq_i + 2, after_rb.len).to_string)
+  num_end: Usize = 0
+  while num_end < after_eq.len and after_eq[num_end] >= '0'.to_u8 and after_eq[num_end] <= '9'.to_u8
+    num_end += 1
+  end
+  if num_end == 0 return end
+  sz_opt = str.parse_u64(after_eq.slice(0, num_end).to_string)
+  if sz_opt == nil return end
+  sz_u64: U64 = sz_opt
+  st_opt = find_struct_by_name(structs, sname)
+  if st_opt != nil
+    st: AbiStructDef = st_opt
+    st.has_static_assert = true
+    st.asserted_size = sz_u64.to_usize
+  end
+end
+
+def parse_h_abi_structs(h_src: String) -> Result[Array[AbiStructDef], String]
+  out = Array[AbiStructDef].new()
+  lines = str.split(h_src, '\n'.to_u8)
+  cur_opt: AbiStructDef? = nil
+  i: Usize = 0
+  while i < lines.len
+    clean = str.trim(strip_line_comment(lines[i], "#"))
+    if clean != ""
+      if cur_opt == nil
+        if str.starts_with(clean, "struct ")
+          sname = first_ident_after(clean, "struct ")
+          if str.starts_with(sname, "Osmium")
+            st = AbiStructDef.new(sname)
+            out.push(st)
+            cur_opt = st
+          end
+        elsif str.starts_with(clean, "static_assert(sizeof[")
+          parse_h_static_assert(clean, out)
+        end
+      else
+        cur: AbiStructDef = cur_opt
+        if clean == "end"
+          cur_opt = nil
+        else
+          colon_opt = str.index_of(clean, ":")
+          if colon_opt != nil
+            ci: Usize = colon_opt
+            fname = str.trim(clean.slice(0, ci).to_string)
+            ftype = str.trim(clean.slice(ci + 1, clean.len).to_string)
+            arr_n: Usize = 1
+            elem_t = ftype
+            if str.starts_with(ftype, "StaticArray[") and str.ends_with(ftype, "]")
+              inner = ftype.slice(12, ftype.len - 1).to_string
+              cm_opt = str.index_of(inner, ",")
+              if cm_opt == nil
+                return Result[Array[AbiStructDef], String].err("invalid StaticArray field '#{clean}' in #{cur.name}")
+              end
+              cm: Usize = cm_opt
+              elem_t = str.trim(inner.slice(0, cm).to_string)
+              cnt_s = str.trim(inner.slice(cm + 1, inner.len).to_string)
+              cnt_opt = str.parse_u64(cnt_s)
+              if cnt_opt == nil
+                return Result[Array[AbiStructDef], String].err("invalid StaticArray count '#{cnt_s}' in #{cur.name}.#{fname}")
+              end
+              cu: U64 = cnt_opt
+              arr_n = cu.to_usize
+            end
+            cur.fields.push(AbiFieldItem.new(fname, elem_t, arr_n, is_padding_field_name(fname)))
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  Result[Array[AbiStructDef], String].ok(out)
+end
+
+def h_prim_size_align(tname: String) -> Array[Usize]?
+  t = str.trim(tname)
+  if str.ends_with(t, "?")
+    base = str.trim(t.slice(0, t.len - 1).to_string)
+    if str.starts_with(base, "Ptr[") or str.starts_with(base, "(@[nogc] Fn") or str.starts_with(base, "(Fn") or str.starts_with(base, "Fn(")
+      return [8.to_usize, 8.to_usize]
+    end
+  end
+  if str.starts_with(t, "Ptr[") or str.starts_with(t, "(@[nogc] Fn") or str.starts_with(t, "@[nogc] Fn") or str.starts_with(t, "Fn(")
+    return [8.to_usize, 8.to_usize]
+  end
+  if t == "U8" or t == "I8" or t == "Bool"
+    return [1.to_usize, 1.to_usize]
+  elsif t == "U16" or t == "I16"
+    return [2.to_usize, 2.to_usize]
+  elsif t == "U32" or t == "I32" or t == "F32"
+    return [4.to_usize, 4.to_usize]
+  elsif t == "U64" or t == "I64" or t == "F64" or t == "Usize" or t == "Isize"
+    return [8.to_usize, 8.to_usize]
+  end
+  nil
+end
+
+def compute_h_struct_layout(st: AbiStructDef, all_h: Array[AbiStructDef]) -> Result[Bool, String]
+  if st.computed return Result[Bool, String].ok(true) end
+  if st.computing
+    return Result[Bool, String].err("recursive struct layout dependency involving '#{st.name}'")
+  end
+  st.computing = true
+
+  off: Usize = 0
+  max_al: Usize = 1
+  scalars: Usize = 0
+  sem: Usize = 0
+
+  fi: Usize = 0
+  while fi < st.fields.len
+    fld = st.fields[fi]
+    esz: Usize = 0
+    eal: Usize = 1
+    prim_opt = h_prim_size_align(fld.type_name)
+    if prim_opt != nil
+      pr: Array[Usize] = prim_opt
+      esz = pr[0]
+      eal = pr[1]
+    else
+      sub_opt = find_struct_by_name(all_h, fld.type_name)
+      if sub_opt == nil
+        return Result[Bool, String].err("unknown H field type '#{fld.type_name}' in #{st.name}.#{fld.name}")
+      end
+      sub: AbiStructDef = sub_opt
+      _ = compute_h_struct_layout(sub, all_h)?
+      esz = sub.byte_size
+      eal = sub.align
+    end
+
+    off = align_up(off, eal)
+    fld.offset = off
+    fld.size = esz * fld.array_count
+    fld.align = eal
+    off += fld.size
+    if eal > max_al max_al = eal end
+    scalars += fld.array_count
+    if !fld.is_padding sem += 1 end
+    fi += 1
+  end
+
+  st.byte_size = align_up(off, max_al)
+  st.align = max_al
+  st.scalar_count = scalars
+  st.semantic_count = sem
+  st.computing = false
+  st.computed = true
+  Result[Bool, String].ok(true)
+end
+
+def verify_abi_sources(
+  eng_src: String,
+  sdk_src: String,
+  eng_label: String = "native/h_engine/engine.hln",
+  sdk_label: String = "native/h_sdk/osmium_sdk.hln"
+) -> Result[JsonValue, String]
+  eng_structs = parse_h_abi_structs(eng_src)?
+  sdk_structs = parse_h_abi_structs(sdk_src)?
+
+  hi: Usize = 0
+  while hi < eng_structs.len
+    hst = eng_structs[hi]
+    if hst.has_static_assert or hst.name == "OsmiumEngineApi"
+      _ = compute_h_struct_layout(hst, eng_structs)?
+      if hst.has_static_assert and hst.byte_size != hst.asserted_size
+        return Result[JsonValue, String].err(
+          "ABI layout mismatch in #{eng_label}: struct #{hst.name} computed #{hst.byte_size} bytes (align #{hst.align}), but static_assert expects #{hst.asserted_size} bytes"
+        )
+      end
+    end
+    hi += 1
+  end
+
+  si_idx: Usize = 0
+  while si_idx < sdk_structs.len
+    sst = sdk_structs[si_idx]
+    if sst.has_static_assert or sst.name == "OsmiumEngineApi"
+      _ = compute_h_struct_layout(sst, sdk_structs)?
+      if sst.has_static_assert and sst.byte_size != sst.asserted_size
+        return Result[JsonValue, String].err(
+          "ABI layout mismatch in #{sdk_label}: struct #{sst.name} computed #{sst.byte_size} bytes (align #{sst.align}), but static_assert expects #{sst.asserted_size} bytes"
+        )
+      end
+    end
+    si_idx += 1
+  end
+
+  # 1. Vtable Parity (engine OsmiumEngineApi vs SDK OsmiumEngineApi)
+  h_api_opt = find_struct_by_name(eng_structs, "OsmiumEngineApi")
+  if h_api_opt == nil
+    return Result[JsonValue, String].err("ABI verification failed: missing 'struct OsmiumEngineApi' in #{eng_label}")
+  end
+  s_api_opt = find_struct_by_name(sdk_structs, "OsmiumEngineApi")
+  if s_api_opt == nil
+    return Result[JsonValue, String].err("ABI verification failed: missing 'struct OsmiumEngineApi' in #{sdk_label}")
+  end
+  h_api: AbiStructDef = h_api_opt
+  s_api: AbiStructDef = s_api_opt
+
+  min_len = h_api.fields.len
+  if s_api.fields.len < min_len min_len = s_api.fields.len end
+
+  si: Usize = 0
+  while si < min_len
+    hf = h_api.fields[si]
+    sf = s_api.fields[si]
+    if norm_ident(hf.name) != norm_ident(sf.name) or hf.offset != sf.offset or hf.size != sf.size
+      word_idx = hf.offset / 8
+      return Result[JsonValue, String].err(
+        "ABI vtable drift at slot #{si} (8-byte word #{word_idx}, byte offset +#{hf.offset}): engine OsmiumEngineApi.#{hf.name} (#{hf.size}B @ +#{hf.offset}) != SDK OsmiumEngineApi.#{sf.name} (#{sf.size}B @ +#{sf.offset})"
+      )
+    end
+    si += 1
+  end
+
+  if h_api.fields.len != s_api.fields.len
+    extra_off = h_api.byte_size
+    extra_h = "<end>"
+    extra_s = "<end>"
+    if min_len < h_api.fields.len
+      extra_off = h_api.fields[min_len].offset
+      extra_h = h_api.fields[min_len].name
+    end
+    if min_len < s_api.fields.len
+      extra_off = s_api.fields[min_len].offset
+      extra_s = s_api.fields[min_len].name
+    end
+    return Result[JsonValue, String].err(
+      "ABI vtable field count mismatch at slot #{min_len} (byte offset +#{extra_off}): engine OsmiumEngineApi has #{h_api.fields.len} fields (#{h_api.byte_size} bytes, next='#{extra_h}') vs SDK OsmiumEngineApi #{s_api.fields.len} fields (#{s_api.byte_size} bytes, next='#{extra_s}')"
+    )
+  end
+
+  if !h_api.has_static_assert
+    return Result[JsonValue, String].err("ABI verification failed: missing static_assert(sizeof[OsmiumEngineApi]() == ...) in #{eng_label}")
+  end
+  if h_api.byte_size != s_api.byte_size or h_api.byte_size != h_api.asserted_size
+    return Result[JsonValue, String].err(
+      "ABI vtable byte size mismatch: engine=#{h_api.byte_size} bytes (static_assert=#{h_api.asserted_size}) vs SDK=#{s_api.byte_size} bytes"
+    )
+  end
+
+  # 2. Shared ABI Value-Struct Parity
+  matched_structs: Usize = 0
+  hi = 0
+  while hi < eng_structs.len
+    hst = eng_structs[hi]
+    if hst.has_static_assert and hst.name != "OsmiumEngineApi"
+      sst_opt = find_struct_by_name(sdk_structs, hst.name)
+      if sst_opt == nil
+        return Result[JsonValue, String].err(
+          "ABI struct missing in SDK: engine struct '#{hst.name}' (#{hst.byte_size} bytes) in #{eng_label} has no counterpart in #{sdk_label}"
+        )
+      end
+      sst: AbiStructDef = sst_opt
+      _ = compute_h_struct_layout(sst, sdk_structs)?
+      if hst.byte_size != sst.byte_size or hst.align != sst.align
+        return Result[JsonValue, String].err(
+          "ABI struct byte layout mismatch for #{hst.name}: engine=#{hst.byte_size} bytes (align #{hst.align}) vs SDK=#{sst.byte_size} bytes (align #{sst.align})"
+        )
+      end
+      if hst.scalar_count != sst.scalar_count or hst.semantic_count != sst.semantic_count
+        return Result[JsonValue, String].err(
+          "ABI struct field count mismatch for #{hst.name}: engine=(semantic=#{hst.semantic_count}, elements=#{hst.scalar_count}) vs SDK=(semantic=#{sst.semantic_count}, elements=#{sst.scalar_count})"
+        )
+      end
+      k: Usize = 0
+      while k < hst.fields.len and k < sst.fields.len
+        hf = hst.fields[k]
+        sf = sst.fields[k]
+        if norm_ident(hf.name) != norm_ident(sf.name) or hf.offset != sf.offset or hf.size != sf.size
+          return Result[JsonValue, String].err(
+            "ABI struct field drift in #{hst.name} at field #{k}: engine '#{hf.name}' (#{hf.size}B @ +#{hf.offset}) != SDK '#{sf.name}' (#{sf.size}B @ +#{sf.offset})"
+          )
+        end
+        k += 1
+      end
+      matched_structs += 1
+    end
+    hi += 1
+  end
+
+  fn_slots: Usize = 0
+  if h_api.fields.len >= 2 fn_slots = h_api.fields.len - 2 end
+  words_64 = h_api.byte_size / 8
+
+  rf = Array[json.JsonField].new()
+  rf.push(bytes_io.jf("ok", json.j_bool(true)))
+  rf.push(bytes_io.jf("abi_version", json.j_int(13)))
+  rf.push(bytes_io.jf("vtable_bytes", json.j_int(h_api.byte_size.to_i64)))
+  rf.push(bytes_io.jf("vtable_words_64", json.j_int(words_64.to_i64)))
+  rf.push(bytes_io.jf("vtable_fields", json.j_int(h_api.fields.len.to_i64)))
+  rf.push(bytes_io.jf("vtable_fn_slots", json.j_int(fn_slots.to_i64)))
+  rf.push(bytes_io.jf("shared_structs", json.j_int(matched_structs.to_i64)))
+  Result[JsonValue, String].ok(json.j_obj(rf))
+end
+
+def verify_abi_json(repo_root: String) -> Result[JsonValue, String]
+  eng_path = path.join(repo_root, "native/h_engine/engine.hln")
+  sdk_path = path.join(repo_root, "native/h_sdk/osmium_sdk.hln")
+  eng_src = bytes_io.read_text_checked(eng_path, "run 'osmium verify-abi' from an Osmium repository checkout")?
+  sdk_src = bytes_io.read_text_checked(sdk_path, "ensure native/h_sdk/osmium_sdk.hln is present")?
+  verify_abi_sources(eng_src, sdk_src, eng_path, sdk_path)
+end
+
+def verify_abi_cmd(repo_root: String, emit_json: Bool) -> Result[Bool, String]
+  rep = verify_abi_json(repo_root)?
+  if emit_json
+    process.print(bytes_io.json_pretty(rep))
+  else
+    vt_bytes = json.obj_get_i64(rep, "vtable_bytes") ?? 0
+    vt_words = json.obj_get_i64(rep, "vtable_words_64") ?? 0
+    vt_fields = json.obj_get_i64(rep, "vtable_fields") ?? 0
+    vt_fns = json.obj_get_i64(rep, "vtable_fn_slots") ?? 0
+    sh_cnt = json.obj_get_i64(rep, "shared_structs") ?? 0
+    process.print(
+      "ABI v13 parity verified: #{vt_words} 64-bit vtable slots (#{vt_fields} fields: 2 header U32s + #{vt_fns} fn ptrs = #{vt_bytes} bytes) and #{sh_cnt} shared pure-H SDK structs match 100%\n"
+    )
+  end
+  Result[Bool, String].ok(true)
+end
+
+def verify_abi(repo_root: String) -> Result[Bool, String]
+  verify_abi_cmd(repo_root, false)
+end

@@ -1,0 +1,271 @@
+name: Build Osmium Engine Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.0.14)"
+        required: true
+        default: "0.0.14"
+      windows_only:
+        description: "Only run Windows x64 build (reusing existing staging Linux/FreeBSD assets)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-staging:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Ensure staging prerelease exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="staging-v${{ inputs.version }}"
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "${{ github.repository }}" \
+              --prerelease --title "Staging v${{ inputs.version }}" \
+              --notes "Automated staging build artifacts for v${{ inputs.version }}."
+          fi
+
+  build-linux-x86_64:
+    needs: prepare-staging
+    if: ${{ !inputs.windows_only }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout sibling hllibs v0.5.0
+        run: |
+          rm -rf ../hllibs
+          git clone --depth 1 --branch v0.5.0 https://github.com/hlangdev/hllibs.git ../hllibs
+
+      - name: Install toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc clang glslang-tools git curl ca-certificates binutils \
+            libvulkan1 mesa-vulkan-drivers
+
+      - name: Install H compiler
+        run: |
+          curl -fsSL https://h-lang.dev/install.sh -o /tmp/install-h.sh
+          sh /tmp/install-h.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/hlc" --version
+
+      - name: Bootstrap Pure-H Osmium CLI and verify ABI v13 parity
+        run: |
+          mkdir -p build/bin
+          hlc build -O2 -I tools/osmium_cli tools/osmium_cli/main.hln -o build/bin/osmium
+          ./build/bin/osmium verify-abi
+
+      - name: Build Pure-H engine, editor, shaders, and sample scripts
+        run: |
+          ./build/bin/osmium build --require-shaders
+
+      - name: Run H unit, native engine, and editor test suites
+        run: |
+          ./build/bin/osmium test
+
+      - name: Generate starter assets, package Linux x86_64 archive, and run release hygiene gate
+        run: |
+          VER="${{ inputs.version }}"
+          mkdir -p dist/starter_assets
+          ./build/bin/osmium gen-starter-assets dist/starter_assets
+          ./build/bin/osmium release-unix "$VER" linux-x86_64 --skip-build --starter-assets dist/starter_assets
+          ./build/bin/osmium verify-release "dist/OsmiumEngine-v${VER}-linux-x86_64.tar.gz"
+
+          mkdir -p shared_bundle/s2d_scenes shared_bundle/s3d_scenes
+          cp samples/sandbox_2d/scenes/*.oscene shared_bundle/s2d_scenes/
+          cp samples/open_world_sandbox/scenes/*.oscene shared_bundle/s3d_scenes/
+          cp -r dist/starter_assets shared_bundle/starter_assets
+          tar -czf dist/osmium-shared-bundle.tar.gz shared_bundle
+
+      - name: Upload Linux release package and shared bundle to staging draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="${{ inputs.version }}"
+          TAG="staging-v${VER}"
+          gh release upload "$TAG" \
+            "dist/OsmiumEngine-v${VER}-linux-x86_64.tar.gz" \
+            "dist/osmium-shared-bundle.tar.gz" \
+            --repo "${{ github.repository }}" --clobber
+
+  build-windows-x64:
+    needs: prepare-staging
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout sibling hllibs v0.5.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "..\hllibs") { Remove-Item -Recurse -Force "..\hllibs" }
+          git clone --depth 1 --branch v0.5.0 https://github.com/hlangdev/hllibs.git ..\hllibs
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install H compiler and Khronos glslang
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\hlang" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\hlang_dl" | Out-Null
+          $zipPath = "$env:RUNNER_TEMP\hlang.zip"
+          $downloaded = $false
+          try {
+            gh release download --repo hlangdev/h-lang --pattern "*-windows-x86_64.zip" --dir "$env:RUNNER_TEMP\hlang_dl" --clobber
+            $dlZip = Get-ChildItem -Path "$env:RUNNER_TEMP\hlang_dl" -Filter "*-windows-x86_64.zip" | Select-Object -First 1
+            if ($dlZip) {
+              Copy-Item $dlZip.FullName $zipPath -Force
+              $downloaded = $true
+            }
+          } catch {
+            Write-Host "Falling back to direct release URL download for H compiler..."
+          }
+          if (-not $downloaded) {
+            try {
+              Invoke-WebRequest -Uri "https://github.com/hlangdev/h-lang/releases/download/v0.5.0/h-0.5.0-windows-x86_64.zip" -OutFile $zipPath
+            } catch {
+              Invoke-WebRequest -Uri "https://github.com/hlangdev/h-lang/releases/download/v0.4.2/h-0.4.2-windows-x86_64.zip" -OutFile $zipPath
+            }
+          }
+          Expand-Archive -Path $zipPath -DestinationPath "$env:RUNNER_TEMP\hlang" -Force
+          $hlc = Get-ChildItem -Path "$env:RUNNER_TEMP\hlang" -Filter "hlc.exe" -Recurse | Select-Object -First 1
+          if (-not $hlc) { throw "hlc.exe not found in archive" }
+          $hlc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $hlc.FullName --version
+
+          New-Item -ItemType Directory -Force -Path "build\tools\glslang" | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip" -OutFile "$env:RUNNER_TEMP\glslang.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\glslang.zip" -DestinationPath "build\tools\glslang" -Force
+          $gl = Get-ChildItem -Path "build\tools\glslang" -Filter "glslang*.exe" -Recurse | Select-Object -First 1
+          if (-not $gl) { throw "glslang executable not found" }
+          $gl.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Using SPIR-V tool: $($gl.FullName)"
+
+      - name: Bootstrap Pure-H Osmium CLI, build, test, package, and verify Windows x64 installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Remove-Item Env:Platform -ErrorAction SilentlyContinue
+          $env:PATH = "$env:VCToolsInstallDir\bin\Hostx64\x64;$env:PATH"
+          $ver = "${{ inputs.version }}"
+
+          New-Item -ItemType Directory -Force -Path "build\bin" | Out-Null
+          hlc build -O2 -I tools/osmium_cli tools/osmium_cli/main.hln -o build\bin\osmium.exe
+
+          .\build\bin\osmium.exe verify-abi
+          .\build\bin\osmium.exe build --require-shaders
+          .\build\bin\osmium.exe test
+
+          New-Item -ItemType Directory -Force -Path "dist\starter_assets" | Out-Null
+          .\build\bin\osmium.exe gen-starter-assets dist\starter_assets
+
+          .\build\bin\osmium.exe release-win64 $ver --skip-build --starter-assets dist\starter_assets
+          Get-Item "dist\OsmiumEngine-Setup-v$ver-win64.exe"
+          .\build\bin\osmium.exe verify-release "dist\OsmiumEngine-v$ver-win64"
+          .\build\bin\osmium.exe verify-release "dist\OsmiumEngine-Setup-v$ver-win64.exe"
+
+      - name: Upload Windows x64 installer to staging draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ inputs.version }}"
+          $tag = "staging-v$ver"
+          gh release upload $tag "dist\OsmiumEngine-Setup-v$ver-win64.exe" --repo "${{ github.repository }}" --clobber
+
+  build-freebsd-x86_64:
+    needs: build-linux-x86_64
+    if: ${{ !inputs.windows_only }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download shared managed & starter-asset bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="staging-v${{ inputs.version }}"
+          gh release download "$TAG" --repo "${{ github.repository }}" -p "osmium-shared-bundle.tar.gz"
+          tar -xzf osmium-shared-bundle.tar.gz
+          rm -f osmium-shared-bundle.tar.gz
+
+      - name: Build, test, package, and verify Osmium Engine in FreeBSD 14.2 VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.2"
+          mem: 6G
+          cpu: 4
+          prepare: |
+            pkg install -y git-lite curl ca_root_nss glslang
+          run: |
+            set -eu
+            curl -fsSL https://h-lang.dev/install.sh -o /tmp/install-h.sh
+            sh /tmp/install-h.sh
+            export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+            hlc --version
+
+            rm -rf ../hllibs
+            git clone --depth 1 --branch v0.5.0 https://github.com/hlangdev/hllibs.git ../hllibs
+
+            mkdir -p build/bin
+            hlc build -O2 -I tools/osmium_cli tools/osmium_cli/main.hln -o build/bin/osmium
+
+            ./build/bin/osmium verify-abi
+            ./build/bin/osmium build --require-shaders
+            ./build/bin/osmium test
+
+            file build/bin/libosmium_core.so build/bin/osmium_player build/bin/osmium_agent_runner build/bin/osmium_editor
+            readelf -d build/bin/osmium_player | grep -E 'NEEDED|RUNPATH|RPATH'
+
+            cp shared_bundle/s2d_scenes/*.oscene samples/sandbox_2d/scenes/
+            cp shared_bundle/s3d_scenes/*.oscene samples/open_world_sandbox/scenes/
+
+            VER="${{ inputs.version }}"
+            ./build/bin/osmium release-unix "$VER" freebsd-x86_64 --skip-build --starter-assets shared_bundle/starter_assets
+            ./build/bin/osmium verify-release "dist/OsmiumEngine-v${VER}-freebsd-x86_64.tar.gz"
+            ls -lh "dist/OsmiumEngine-v${VER}-freebsd-x86_64.tar.gz"
+
+      - name: Upload FreeBSD release archive to staging draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="${{ inputs.version }}"
+          TAG="staging-v${VER}"
+          gh release upload "$TAG" \
+            "dist/OsmiumEngine-v${VER}-freebsd-x86_64.tar.gz" \
+            --repo "${{ github.repository }}" --clobber
+
+  collect-checksums:
+    needs: [build-linux-x86_64, build-windows-x64, build-freebsd-x86_64]
+    if: ${{ !inputs.windows_only && needs.build-linux-x86_64.result == 'success' && needs.build-windows-x64.result == 'success' && needs.build-freebsd-x86_64.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Compute and upload SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="${{ inputs.version }}"
+          TAG="staging-v${VER}"
+          mkdir -p release-assets
+          gh release download "$TAG" --repo "${{ github.repository }}" -D release-assets \
+            -p "OsmiumEngine-Setup-v${VER}-win64.exe" \
+            -p "OsmiumEngine-v${VER}-linux-x86_64.tar.gz" \
+            -p "OsmiumEngine-v${VER}-freebsd-x86_64.tar.gz"
+          cd release-assets
+          sha256sum OsmiumEngine-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --repo "${{ github.repository }}" --clobber

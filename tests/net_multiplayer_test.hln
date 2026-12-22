@@ -1,0 +1,377 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Integration and unit tests for Osmium pure-H UDP multiplayer and entity replication transport.
+
+import "std/test" as t
+import "net_multiplayer"
+
+@[cfg(not(windows))]
+extern "C" def test_usleep(usec: U32) -> I32 = "usleep"
+
+@[cfg(windows)]
+extern "C" def test_sleep_ms(ms: U32) -> Void = "Sleep"
+
+@[cfg(not(windows))]
+def helper_tiny_yield() -> Void
+  _ = test_usleep(1000)
+end
+
+@[cfg(windows)]
+def helper_tiny_yield() -> Void
+  test_sleep_ms(1)
+end
+
+def test_net_abi_and_guards() -> Void
+  t.assert_eq_u64(sizeof[OsmiumNetStats]().to_u64, 56, "OsmiumNetStats == 56 bytes")
+  t.assert_eq_u64(sizeof[OsmiumNetEntityState]().to_u64, 88, "OsmiumNetEntityState == 88 bytes")
+  t.assert_eq_u64(sizeof[OsmNetSockAddrIn]().to_u64, 16, "OsmNetSockAddrIn == 16 bytes")
+
+  # Nil safety across exported entry points
+  t.assert_eq_u64(osmium_net_host(nil, 0, 8).to_u64, 0, "host rejects nil session")
+  t.assert_eq_u64(osmium_net_connect(nil, "127.0.0.1", 9000).to_u64, 0, "connect rejects nil session")
+  t.assert_eq_u64(osmium_net_poll(nil, 1.0).to_u64, 0, "poll rejects nil session")
+  t.assert_eq_u64(osmium_net_local_port(nil).to_u64, 0, "local_port rejects nil session")
+  t.assert_eq_u64(osmium_net_peer_count(nil).to_u64, 0, "peer_count rejects nil session")
+  t.assert(osmium_net_recv(nil, nil, nil, nil, 0) == -1, "recv returns -1 on nil session")
+
+  s = osmium_net_create()
+  t.assert(s != nil, "osmium_net_create succeeds")
+  defer osmium_net_destroy(s)
+
+  # Invalid IPv4 strings and port 0 must be rejected by connect
+  t.assert_eq_u64(osmium_net_connect(s, nil, 7777).to_u64, 0, "connect rejects nil ip")
+  t.assert_eq_u64(osmium_net_connect(s, "", 7777).to_u64, 0, "connect rejects empty ip")
+  t.assert_eq_u64(osmium_net_connect(s, "127.0.0.1", 0).to_u64, 0, "connect rejects port 0")
+  t.assert_eq_u64(osmium_net_connect(s, "999.0.0.1", 7777).to_u64, 0, "connect rejects octet > 255")
+  t.assert_eq_u64(osmium_net_connect(s, "127.0.1", 7777).to_u64, 0, "connect rejects 3 octets")
+  t.assert_eq_u64(osmium_net_connect(s, "127.0.0.1.5", 7777).to_u64, 0, "connect rejects 5 octets")
+  t.assert_eq_u64(osmium_net_connect(s, "127.0.0.a", 7777).to_u64, 0, "connect rejects non-digits")
+end
+
+def test_net_loopback_multiplayer_and_entity_replication() -> Void
+  host = osmium_net_create()
+  c1 = osmium_net_create()
+  c2 = osmium_net_create()
+  t.assert(host != nil and c1 != nil and c2 != nil, "created host and 2 client sessions")
+  defer osmium_net_destroy(host)
+  defer osmium_net_destroy(c1)
+  defer osmium_net_destroy(c2)
+
+  # 1. Host on ephemeral port 0
+  t.assert_eq_u64(osmium_net_host(host, 0, 8).to_u64, 1, "host bound to ephemeral port 0")
+  host_port = osmium_net_local_port(host)
+  t.assert(host_port > 0, "host obtained non-zero ephemeral UDP port")
+
+  hstats = OsmiumNetStats.zero()
+  t.assert_eq_u64(osmium_net_get_stats(host, &hstats).to_u64, 1, "host get_stats ok")
+  t.assert_eq_u64(hstats.role.to_u64, 1, "host role == 1")
+  t.assert_eq_u64(hstats.connected.to_u64, 1, "host connected == 1")
+  t.assert_eq_u64(hstats.peer_count.to_u64, 0, "host starts with 0 peers")
+  t.assert_eq_u64(hstats.local_port.to_u64, host_port.to_u64, "host stats local_port matches")
+
+  # 2. Connect 2 clients over loopback 127.0.0.1
+  t.assert_eq_u64(osmium_net_connect(c1, "127.0.0.1", host_port).to_u64, 1, "client 1 connect started")
+  t.assert_eq_u64(osmium_net_connect(c2, "127.0.0.1", host_port).to_u64, 1, "client 2 connect started")
+  t.assert(osmium_net_local_port(c1) > 0, "client 1 has ephemeral port")
+  t.assert(osmium_net_local_port(c2) > 0, "client 2 has ephemeral port")
+
+  now: F64 = 1.0
+  step: U32 = 0
+  c1_stats = OsmiumNetStats.zero()
+  c2_stats = OsmiumNetStats.zero()
+  while step < 40
+    _ = osmium_net_poll(host, now)
+    _ = osmium_net_poll(c1, now)
+    _ = osmium_net_poll(c2, now)
+    _ = osmium_net_get_stats(c1, &c1_stats)
+    _ = osmium_net_get_stats(c2, &c2_stats)
+    if osmium_net_peer_count(host) == 2 and c1_stats.connected == 1 and c2_stats.connected == 1
+      break
+    end
+    helper_tiny_yield()
+    now += 0.02
+    step += 1
+  end
+
+  t.assert_eq_u64(osmium_net_peer_count(host).to_u64, 2, "host has 2 connected peers after handshake")
+  t.assert_eq_u64(c1_stats.connected.to_u64, 1, "client 1 connected == 1")
+  t.assert_eq_u64(c2_stats.connected.to_u64, 1, "client 2 connected == 1")
+  t.assert_eq_u64(c1_stats.role.to_u64, 2, "client 1 role == 2")
+  t.assert_eq_u64(osmium_net_peer_count(c1).to_u64, 1, "client 1 peer_count == 1 (server)")
+  t.assert_eq_u64(osmium_net_peer_count(c2).to_u64, 1, "client 2 peer_count == 1 (server)")
+
+  # 3. Reliable Client 1 -> Host with forced resend + deduplication verification
+  # Send at t=now, then advance c1 by +0.15s BEFORE polling host so c1 retransmits the
+  # exact same reliable sequence onto loopback; host drains both datagrams and MUST deliver once.
+  c1_msg = "player1:fire_rifle:ammo=29"
+  c1_msg_len: U32 = 26
+  t.assert_eq_u64(osmium_net_send(c1, 1, 3, 1, c1_msg.cstr, c1_msg_len).to_u64, 1, "c1 reliable send ok")
+
+  now += 0.15
+  _ = osmium_net_poll(c1, now)
+  helper_tiny_yield()
+  now += 0.01
+  queued_host = osmium_net_poll(host, now)
+  t.assert_eq_u64(queued_host.to_u64, 1, "host deduplicated resent reliable packet to exactly 1 message")
+
+  rx_buf = StaticArray[U8, 256].zero()
+  rx_peer: U32 = 0
+  rx_chan: U8 = 0
+  got = osmium_net_recv(host, &rx_peer, &rx_chan, &rx_buf[0], 256)
+  t.assert_eq_u64(got.to_u64, c1_msg_len.to_u64, "host received exact reliable byte length")
+  t.assert(rx_peer == 1 or rx_peer == 2, "host received valid peer_id")
+  t.assert_eq_u64(rx_chan.to_u64, 3, "host received exact channel 3")
+  bi: U32 = 0
+  c1_src: Ptr[U8] = c1_msg.cstr
+  while bi < c1_msg_len
+    t.assert_eq_u64(rx_buf[bi.to_usize].to_u64, c1_src[bi.to_usize].to_u64, "c1->host payload byte matches")
+    bi += 1
+  end
+
+  # Second recv MUST be empty (zero duplicate delivery)
+  got_dup = osmium_net_recv(host, &rx_peer, &rx_chan, &rx_buf[0], 256)
+  t.assert_eq_u64(got_dup.to_u64, 0, "no duplicate delivery on second recv")
+
+  # Let client 1 process the host's reliable ACK and record RTT
+  helper_tiny_yield()
+  now += 0.02
+  _ = osmium_net_poll(c1, now)
+  _ = osmium_net_get_stats(c1, &c1_stats)
+  t.assert(c1_stats.packet_loss > 0.0.to_f32, "forced resend recorded in packet_loss ratio")
+
+  # 4. Broadcast reliable message from Host -> both Clients
+  bc_msg = "match:round_start:map=arena_01"
+  bc_len: U32 = 30
+  bc_sent = osmium_net_broadcast(host, 5, 1, bc_msg.cstr, bc_len)
+  t.assert_eq_u64(bc_sent.to_u64, 2, "host broadcast sent to 2 peers")
+
+  got_c1: I32 = 0
+  got_c2: I32 = 0
+  c1_buf = StaticArray[U8, 256].zero()
+  c2_buf = StaticArray[U8, 256].zero()
+  c1_peer: U32 = 0
+  c2_peer: U32 = 0
+  c1_chan: U8 = 0
+  c2_chan: U8 = 0
+
+  step = 0
+  while step < 30 and (got_c1 == 0 or got_c2 == 0)
+    now += 0.01
+    _ = osmium_net_poll(c1, now)
+    _ = osmium_net_poll(c2, now)
+    _ = osmium_net_poll(host, now)
+    if got_c1 == 0
+      n1 = osmium_net_recv(c1, &c1_peer, &c1_chan, &c1_buf[0], 256)
+      if n1 > 0
+        got_c1 = n1
+      end
+    end
+    if got_c2 == 0
+      n2 = osmium_net_recv(c2, &c2_peer, &c2_chan, &c2_buf[0], 256)
+      if n2 > 0
+        got_c2 = n2
+      end
+    end
+    if got_c1 == 0 or got_c2 == 0
+      helper_tiny_yield()
+    end
+    step += 1
+  end
+
+  t.assert_eq_u64(got_c1.to_u64, bc_len.to_u64, "client 1 received broadcast payload")
+  t.assert_eq_u64(got_c2.to_u64, bc_len.to_u64, "client 2 received broadcast payload")
+  t.assert_eq_u64(c1_peer.to_u64, 1, "client 1 sees server peer_id == 1")
+  t.assert_eq_u64(c2_peer.to_u64, 1, "client 2 sees server peer_id == 1")
+  t.assert_eq_u64(c1_chan.to_u64, 5, "client 1 received channel 5")
+  t.assert_eq_u64(c2_chan.to_u64, 5, "client 2 received channel 5")
+  bc_src: Ptr[U8] = bc_msg.cstr
+  bi = 0
+  while bi < bc_len
+    t.assert_eq_u64(c1_buf[bi.to_usize].to_u64, bc_src[bi.to_usize].to_u64, "c1 broadcast byte matches")
+    t.assert_eq_u64(c2_buf[bi.to_usize].to_u64, bc_src[bi.to_usize].to_u64, "c2 broadcast byte matches")
+    bi += 1
+  end
+
+  # 5. Entity state replication: FPS player broadcast + ragdoll enemy hit impulse unicast
+  player_st = OsmiumNetEntityState.zero()
+  player_st.net_id = 1001
+  player_st.owner_peer = 1
+  player_st.state_flags = 0x00000005
+  player_st.pos_x = 142.375
+  player_st.pos_y = 18.5
+  player_st.pos_z = -904.125
+  player_st.rot_x = 0.0.to_f32
+  player_st.rot_y = 0.70710677.to_f32
+  player_st.rot_z = 0.0.to_f32
+  player_st.rot_w = 0.70710677.to_f32
+  player_st.vel_x = 4.25.to_f32
+  player_st.vel_y = 0.5.to_f32
+  player_st.vel_z = -2.75.to_f32
+  player_st.health = 92.5.to_f32
+  player_st.anim_state = 4
+  player_st.weapon_id = 7
+  player_st.timestamp_ms = 987654321
+
+  # Broadcast FPS player state (peer_id == 0 -> all connected peers)
+  ent_sent = osmium_net_send_entity_state(host, 0, &player_st)
+  t.assert_eq_u64(ent_sent.to_u64, 2, "entity state broadcast sent to 2 peers")
+
+  # Unicast ragdoll enemy hit impulse to peer 2 only
+  ragdoll_st = OsmiumNetEntityState.zero()
+  ragdoll_st.net_id = 2042
+  ragdoll_st.owner_peer = 0
+  ragdoll_st.state_flags = 0x00000080
+  ragdoll_st.pos_x = 156.125
+  ragdoll_st.pos_y = 19.25
+  ragdoll_st.pos_z = -899.75
+  ragdoll_st.rot_x = 0.25.to_f32
+  ragdoll_st.rot_y = -0.5.to_f32
+  ragdoll_st.rot_z = 0.25.to_f32
+  ragdoll_st.rot_w = 0.7905694.to_f32
+  ragdoll_st.vel_x = 14.25.to_f32
+  ragdoll_st.vel_y = 6.75.to_f32
+  ragdoll_st.vel_z = -19.5.to_f32
+  ragdoll_st.health = 0.0.to_f32
+  ragdoll_st.anim_state = 99
+  ragdoll_st.weapon_id = 0
+  ragdoll_st.timestamp_ms = 987654400
+
+  t.assert_eq_u64(osmium_net_send_entity_state(host, 2, &ragdoll_st).to_u64, 1, "ragdoll entity state sent to peer 2")
+
+  got_e1: I32 = 0
+  got_e2_player: I32 = 0
+  got_e2_ragdoll: I32 = 0
+  e1_rx = OsmiumNetEntityState.zero()
+  e2_player_rx = OsmiumNetEntityState.zero()
+  e2_ragdoll_rx = OsmiumNetEntityState.zero()
+
+  step = 0
+  while step < 30 and (got_e1 == 0 or got_e2_player == 0 or got_e2_ragdoll == 0)
+    now += 0.01
+    _ = osmium_net_poll(c1, now)
+    _ = osmium_net_poll(c2, now)
+    e_peer: U32 = 0
+    tmp = OsmiumNetEntityState.zero()
+    while osmium_net_poll_entity_state(c1, &e_peer, &tmp) != 0
+      t.assert_eq_u64(e_peer.to_u64, 1, "c1 entity sender peer == 1")
+      if tmp.net_id == 1001
+        e1_rx = tmp
+        got_e1 = 1
+      elsif tmp.net_id == 2042
+        e2_ragdoll_rx = tmp
+        got_e2_ragdoll = 1
+      end
+    end
+    while osmium_net_poll_entity_state(c2, &e_peer, &tmp) != 0
+      t.assert_eq_u64(e_peer.to_u64, 1, "c2 entity sender peer == 1")
+      if tmp.net_id == 1001
+        e2_player_rx = tmp
+        got_e2_player = 1
+      elsif tmp.net_id == 2042
+        e2_ragdoll_rx = tmp
+        got_e2_ragdoll = 1
+      end
+    end
+    if got_e1 == 0 or got_e2_player == 0 or got_e2_ragdoll == 0
+      helper_tiny_yield()
+    end
+    step += 1
+  end
+
+  t.assert_eq_u64(got_e1.to_u64, 1, "client 1 received FPS player entity state")
+  t.assert_eq_u64(got_e2_player.to_u64, 1, "client 2 received FPS player entity state")
+  t.assert_eq_u64(got_e2_ragdoll.to_u64, 1, "unicast ragdoll hit impulse entity state received")
+
+  # Verify bit-exact round-trip of FPS player entity state
+  t.assert_eq_u64(e1_rx.net_id, player_st.net_id, "player net_id exact")
+  t.assert_eq_u64(e1_rx.owner_peer.to_u64, player_st.owner_peer.to_u64, "player owner_peer exact")
+  t.assert_eq_u64(e1_rx.state_flags.to_u64, player_st.state_flags.to_u64, "player state_flags exact")
+  t.assert(e1_rx.pos_x == player_st.pos_x, "player pos_x exact")
+  t.assert(e1_rx.pos_y == player_st.pos_y, "player pos_y exact")
+  t.assert(e1_rx.pos_z == player_st.pos_z, "player pos_z exact")
+  t.assert(e1_rx.rot_x == player_st.rot_x and e1_rx.rot_y == player_st.rot_y and e1_rx.rot_z == player_st.rot_z and e1_rx.rot_w == player_st.rot_w, "player rot exact")
+  t.assert(e1_rx.vel_x == player_st.vel_x and e1_rx.vel_y == player_st.vel_y and e1_rx.vel_z == player_st.vel_z, "player vel exact")
+  t.assert(e1_rx.health == player_st.health, "player health exact")
+  t.assert_eq_u64(e1_rx.anim_state.to_u64, player_st.anim_state.to_u64, "player anim_state exact")
+  t.assert_eq_u64(e1_rx.weapon_id.to_u64, player_st.weapon_id.to_u64, "player weapon_id exact")
+  t.assert_eq_u64(e1_rx.timestamp_ms, player_st.timestamp_ms, "player timestamp_ms exact")
+
+  # Verify bit-exact round-trip of ragdoll enemy hit impulse state
+  t.assert_eq_u64(e2_ragdoll_rx.net_id, ragdoll_st.net_id, "ragdoll net_id exact")
+  t.assert_eq_u64(e2_ragdoll_rx.state_flags.to_u64, ragdoll_st.state_flags.to_u64, "ragdoll state_flags exact")
+  t.assert(e2_ragdoll_rx.pos_x == ragdoll_st.pos_x and e2_ragdoll_rx.pos_y == ragdoll_st.pos_y and e2_ragdoll_rx.pos_z == ragdoll_st.pos_z, "ragdoll pos exact")
+  t.assert(e2_ragdoll_rx.vel_x == ragdoll_st.vel_x and e2_ragdoll_rx.vel_y == ragdoll_st.vel_y and e2_ragdoll_rx.vel_z == ragdoll_st.vel_z, "ragdoll hit impulse vel exact")
+  t.assert(e2_ragdoll_rx.health == ragdoll_st.health, "ragdoll health == 0.0")
+  t.assert_eq_u64(e2_ragdoll_rx.anim_state.to_u64, ragdoll_st.anim_state.to_u64, "ragdoll anim_state exact")
+  t.assert_eq_u64(e2_ragdoll_rx.weapon_id.to_u64, ragdoll_st.weapon_id.to_u64, "ragdoll weapon_id exact")
+  t.assert_eq_u64(e2_ragdoll_rx.timestamp_ms, ragdoll_st.timestamp_ms, "ragdoll timestamp_ms exact")
+
+  # 6. Trigger heartbeat ping/pong exchange and check transport counters
+  now += 0.6
+  _ = osmium_net_poll(c1, now)
+  helper_tiny_yield()
+  now += 0.01
+  _ = osmium_net_poll(host, now)
+  helper_tiny_yield()
+  now += 0.01
+  _ = osmium_net_poll(c1, now)
+
+  _ = osmium_net_get_stats(host, &hstats)
+  t.assert(hstats.packets_sent > 0 and hstats.packets_recv > 0, "host packet counters incremented")
+  t.assert(hstats.bytes_sent > 0 and hstats.bytes_recv > 0, "host byte counters incremented")
+
+  # 7. Clean disconnects update host peer_count
+  osmium_net_disconnect(c1)
+  step = 0
+  while step < 20 and osmium_net_peer_count(host) > 1
+    now += 0.01
+    _ = osmium_net_poll(host, now)
+    if osmium_net_peer_count(host) > 1
+      helper_tiny_yield()
+    end
+    step += 1
+  end
+  t.assert_eq_u64(osmium_net_peer_count(host).to_u64, 1, "host peer_count dropped to 1 after c1 disconnect")
+
+  osmium_net_disconnect(c2)
+  step = 0
+  while step < 20 and osmium_net_peer_count(host) > 0
+    now += 0.01
+    _ = osmium_net_poll(host, now)
+    if osmium_net_peer_count(host) > 0
+      helper_tiny_yield()
+    end
+    step += 1
+  end
+  t.assert_eq_u64(osmium_net_peer_count(host).to_u64, 0, "host peer_count dropped to 0 after c2 disconnect")
+end
+
+def test_net_peer_timeout() -> Void
+  host = osmium_net_create()
+  client = osmium_net_create()
+  t.assert(host != nil and client != nil, "created sessions for timeout test")
+  defer osmium_net_destroy(host)
+  defer osmium_net_destroy(client)
+
+  t.assert_eq_u64(osmium_net_host(host, 0, 4).to_u64, 1, "host bound for timeout test")
+  port = osmium_net_local_port(host)
+  t.assert_eq_u64(osmium_net_connect(client, "localhost", port).to_u64, 1, "client connected via localhost")
+
+  now: F64 = 10.0
+  step: U32 = 0
+  while step < 30 and osmium_net_peer_count(host) < 1
+    _ = osmium_net_poll(host, now)
+    _ = osmium_net_poll(client, now)
+    if osmium_net_peer_count(host) < 1
+      helper_tiny_yield()
+    end
+    now += 0.02
+    step += 1
+  end
+  t.assert_eq_u64(osmium_net_peer_count(host).to_u64, 1, "client connected to host")
+
+  # Advance host clock past 5.0s default timeout without polling client
+  now += 5.5
+  _ = osmium_net_poll(host, now)
+  t.assert_eq_u64(osmium_net_peer_count(host).to_u64, 0, "silent peer evicted after timeout")
+end

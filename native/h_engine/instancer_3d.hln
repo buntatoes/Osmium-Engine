@@ -1,0 +1,635 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - 3-tier multi-LOD frustum culling & GPU instance packing in @[nogc] H
+# (replaces hot culling/LOD/packing kernel of native/cpp_engine/instancer_3d.cpp).
+
+import "math_3d"
+
+const osm_pi_f32: F32 = 3.141592653589793.to_f32
+
+@[nogc]
+def osm_pack_instance_obj(
+  inst: Ptr[OsmiumInstanceTransform3D],
+  rel: OsmiumVec3,
+  obj: Ptr[OsmiumGpuObject3D]
+) -> Void
+  model = OsmiumMat4.zero()
+  osm_mat4_trs(rel, inst.rotation, inst.scale, &model)
+  k: Usize = 0
+  while k < 16
+    obj.model[k] = model.m[k]
+    k += 1
+  end
+  obj.base_color[0] = inst.color.r.to_f32 / 255.0.to_f32
+  obj.base_color[1] = inst.color.g.to_f32 / 255.0.to_f32
+  obj.base_color[2] = inst.color.b.to_f32 / 255.0.to_f32
+  obj.base_color[3] = inst.color.a.to_f32 / 255.0.to_f32
+  obj.emissive_color[0] = 0.0.to_f32
+  obj.emissive_color[1] = 0.0.to_f32
+  obj.emissive_color[2] = 0.0.to_f32
+  obj.emissive_color[3] = 0.0.to_f32
+  obj.pbr_params[0] = osm_f32_clamp(inst.metallic, 0.0.to_f32, 1.0.to_f32)
+  obj.pbr_params[1] = osm_f32_clamp(inst.roughness, 0.04.to_f32, 1.0.to_f32)
+  obj.pbr_params[2] = 1.0.to_f32
+  obj.pbr_params[3] = 1.0.to_f32
+  obj.extra_params[0] = 0.5.to_f32
+  obj.extra_params[1] = 0.0.to_f32
+  obj.extra_params[2] = 0.0.to_f32
+  obj.extra_params[3] = 0.0.to_f32
+end
+
+@[nogc]
+@[export("osmium_h_instancer_camera_cone")]
+def osmium_h_instancer_camera_cone(
+  cam: Ptr[OsmiumCamera3D]?,
+  out_fwd: Ptr[OsmiumVec3]?,
+  out_min_cos: Ptr[F32]?
+) -> Void
+  if cam == nil or out_fwd == nil or out_min_cos == nil
+    return
+  end
+  c: Ptr[OsmiumCamera3D] = cam
+  of: Ptr[OsmiumVec3] = out_fwd
+  oc: Ptr[F32] = out_min_cos
+  of.* = osm_camera3d_forward(c.yaw_rad, c.pitch_rad)
+  fov_rad = osm_f32_clamp(c.fov_y_deg, 15.0.to_f32, 120.0.to_f32) * (osm_pi_f32 / 180.0.to_f32)
+  cone = osm_f32_min(fov_rad * 0.92.to_f32 + 0.35.to_f32, 1.52.to_f32)
+  oc.* = osm_cosf(cone)
+end
+
+# Thread-safe range kernel: evaluates instances[beg..end), writing out_tags[i]
+# (0=culled, 1=LOD0, 2=LOD1, 3=LOD2) and packed out_objs[i] for visible entries.
+@[nogc]
+@[export("osmium_h_instancer_cull_range")]
+def osmium_h_instancer_cull_range(
+  instances: Ptr[OsmiumInstanceTransform3D]?,
+  beg: U32,
+  end_idx: U32,
+  cam_pos: Ptr[OsmiumVec3d]?,
+  cam_fwd: Ptr[OsmiumVec3]?,
+  min_cos: F32,
+  max_d2: F64,
+  lod1_d2: F64,
+  lod2_d2: F64,
+  frustum_cull: U8,
+  has_lod1: U8,
+  has_lod2: U8,
+  out_objs: Ptr[OsmiumGpuObject3D]?,
+  out_tags: Ptr[U8]?
+) -> Void
+  if instances == nil or cam_pos == nil or cam_fwd == nil or out_objs == nil or out_tags == nil
+    return
+  end
+  insts: Ptr[OsmiumInstanceTransform3D] = instances
+  cp: Ptr[OsmiumVec3d] = cam_pos
+  cf: Ptr[OsmiumVec3] = cam_fwd
+  objs: Ptr[OsmiumGpuObject3D] = out_objs
+  tags: Ptr[U8] = out_tags
+
+  i = beg
+  while i < end_idx
+    idx = i.to_usize
+    inst = &insts[idx]
+    dx = inst.position.x - cp.x
+    dy = inst.position.y - cp.y
+    dz = inst.position.z - cp.z
+    d2 = dx * dx + dy * dy + dz * dz
+    if d2 > max_d2
+      tags[idx] = 0
+      i += 1
+      next
+    end
+    if frustum_cull != 0 and d2 > 64.0
+      inv_d = 1.0 / osm_sqrt(d2)
+      dot = ((dx * inv_d) * cf.x.to_f64 + (dy * inv_d) * cf.y.to_f64 + (dz * inv_d) * cf.z.to_f64).to_f32
+      if dot < min_cos
+        tags[idx] = 0
+        i += 1
+        next
+      end
+    end
+
+    rel = OsmiumVec3 { x: dx.to_f32, y: dy.to_f32, z: dz.to_f32 }
+    osm_pack_instance_obj(inst, rel, &objs[idx])
+    if has_lod2 != 0 and d2 >= lod2_d2
+      tags[idx] = 3
+    elsif has_lod1 != 0 and d2 >= lod1_d2
+      tags[idx] = 2
+    else
+      tags[idx] = 1
+    end
+    i += 1
+  end
+end
+
+# ── Stateful MeshInstancer3D Handle (replaces native/cpp_engine/instancer_3d.cpp) ─
+extern "C" def osm_inst_calloc(nmemb: Usize, sz: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_inst_realloc(p: Ptr[U8]?, sz: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def osm_inst_free(p: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_inst_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def osm_inst_jobs_pfor(js: Ptr[Void]?, count: U32, grain: U32, cb: Ptr[Void]?, user: Ptr[Void]?) -> Void = "osmium_h_jobs_parallel_for"
+
+@[repr(C)]
+struct OsmiumInstancerGroupDesc
+  mesh_id: U32
+  lod1_mesh_id: U32
+  lod1_distance: F32
+  max_draw_distance: F32
+  cast_shadows: U8
+  double_sided: U8
+  frustum_cull: U8
+  reserved: StaticArray[U8, 5]
+end
+
+static_assert(sizeof[OsmiumInstancerGroupDesc]() == 24, "OsmiumInstancerGroupDesc must be 24 bytes")
+
+@[repr(C)]
+struct OsmiumInstancerStats
+  group_count: U32
+  total_instances: U32
+  visible_instances: U32
+  draw_batches: U32
+end
+
+static_assert(sizeof[OsmiumInstancerStats]() == 16, "OsmiumInstancerStats must be 16 bytes")
+
+@[repr(C)]
+struct OsmiumInstancedBatch3D
+  mesh_id: U32
+  first_instance: U32
+  instance_count: U32
+  albedo_tex: U32
+  cast_shadows: U8
+  double_sided: U8
+  pad: StaticArray[U8, 2]
+end
+
+static_assert(sizeof[OsmiumInstancedBatch3D]() == 20, "OsmiumInstancedBatch3D must be 20 bytes")
+
+struct OsmInstGroup
+  id: U32
+  desc: OsmiumInstancerGroupDesc
+  lod2_mesh_id: U32
+  lod2_distance: F32
+  lod_hysteresis: F32
+  albedo_tex: U32
+  instances: Ptr[OsmiumInstanceTransform3D]?
+  inst_count: U32
+  inst_cap: U32
+end
+
+struct OsmiumInstancer3D
+  groups: Ptr[OsmInstGroup]?
+  group_count: Usize
+  group_cap: Usize
+  next_group_id: U32
+  last_visible_instances: U32
+  last_draw_batches: U32
+  out_objs: Ptr[OsmiumGpuObject3D]?
+  out_objs_len: U32
+  out_objs_cap: U32
+  out_batches: Ptr[OsmiumInstancedBatch3D]?
+  out_batches_len: U32
+  out_batches_cap: U32
+  scratch_objs: Ptr[OsmiumGpuObject3D]?
+  scratch_tags: Ptr[U8]?
+  scratch_cap: U32
+end
+
+struct OsmInstCullCtx
+  instances: Ptr[OsmiumInstanceTransform3D]
+  cam_pos: Ptr[OsmiumVec3d]
+  cam_fwd: Ptr[OsmiumVec3]
+  min_cos: F32
+  max_d2: F64
+  lod1_d2: F64
+  lod2_d2: F64
+  frustum_cull: U8
+  has_lod1: U8
+  has_lod2: U8
+  out_objs: Ptr[OsmiumGpuObject3D]
+  out_tags: Ptr[U8]
+end
+
+@[nogc]
+def osm_inst_cull_job(user: Ptr[Void]?, beg: U32, end_idx: U32) -> Void
+  if user == nil return end
+  ctx = bitcast[Ptr[OsmInstCullCtx]](user)
+  osmium_h_instancer_cull_range(
+    ctx.instances, beg, end_idx, ctx.cam_pos, ctx.cam_fwd, ctx.min_cos,
+    ctx.max_d2, ctx.lod1_d2, ctx.lod2_d2, ctx.frustum_cull,
+    ctx.has_lod1, ctx.has_lod2, ctx.out_objs, ctx.out_tags
+  )
+end
+
+@[nogc]
+def osm_inst_find_group(m: Ptr[OsmiumInstancer3D], gid: U32) -> I64
+  gs_opt = m.groups
+  if gs_opt == nil return -1 end
+  gs: Ptr[OsmInstGroup] = gs_opt
+  i: Usize = 0
+  while i < m.group_count
+    if gs[i].id == gid return i.to_i64 end
+    i += 1
+  end
+  -1
+end
+
+@[export("osmium_h_instancer_create")]
+@[nogc]
+def osmium_h_instancer_create() -> Ptr[OsmiumInstancer3D]?
+  raw = osm_inst_calloc(1, sizeof[OsmiumInstancer3D]())
+  if raw == nil return nil end
+  m = bitcast[Ptr[OsmiumInstancer3D]](raw)
+  m.next_group_id = 1
+  m
+end
+
+@[export("osmium_h_instancer_destroy")]
+@[nogc]
+def osmium_h_instancer_destroy(m_opt: Ptr[OsmiumInstancer3D]?) -> Void
+  if m_opt == nil return end
+  m: Ptr[OsmiumInstancer3D] = m_opt
+  gs_opt = m.groups
+  if gs_opt != nil
+    gs: Ptr[OsmInstGroup] = gs_opt
+    i: Usize = 0
+    while i < m.group_count
+      if gs[i].instances != nil osm_inst_free(bitcast[Ptr[U8]?](gs[i].instances)) end
+      i += 1
+    end
+    osm_inst_free(bitcast[Ptr[U8]?](gs))
+  end
+  if m.out_objs != nil osm_inst_free(bitcast[Ptr[U8]?](m.out_objs)) end
+  if m.out_batches != nil osm_inst_free(bitcast[Ptr[U8]?](m.out_batches)) end
+  if m.scratch_objs != nil osm_inst_free(bitcast[Ptr[U8]?](m.scratch_objs)) end
+  if m.scratch_tags != nil osm_inst_free(m.scratch_tags) end
+  osm_inst_free(bitcast[Ptr[U8]?](m))
+end
+
+@[export("osmium_h_instancer_create_group")]
+@[nogc]
+def osmium_h_instancer_create_group(m_opt: Ptr[OsmiumInstancer3D]?, desc_opt: Ptr[OsmiumInstancerGroupDesc]?) -> U32
+  if m_opt == nil or desc_opt == nil return 0 end
+  m: Ptr[OsmiumInstancer3D] = m_opt
+  if m.group_count == m.group_cap
+    nc: Usize = 16
+    if m.group_cap > 0 nc = m.group_cap * 2 end
+    np = osm_inst_realloc(bitcast[Ptr[U8]?](m.groups), nc * sizeof[OsmInstGroup]())
+    if np == nil return 0 end
+    m.groups = bitcast[Ptr[OsmInstGroup]?](np)
+    m.group_cap = nc
+  end
+  gs_opt = m.groups
+  if gs_opt == nil return 0 end
+  gs: Ptr[OsmInstGroup] = gs_opt
+  d = desc_opt.*
+  if d.max_draw_distance <= 0.0.to_f32 d.max_draw_distance = 1200.0.to_f32 end
+  gid = m.next_group_id
+  m.next_group_id += 1
+  gs[m.group_count] = OsmInstGroup {
+    id: gid, desc: d, lod2_mesh_id: 0, lod2_distance: 0.0.to_f32, lod_hysteresis: 3.0.to_f32,
+    albedo_tex: 0, instances: nil, inst_count: 0, inst_cap: 0
+  }
+  m.group_count += 1
+  gid
+end
+
+@[export("osmium_h_instancer_destroy_group")]
+@[nogc]
+def osmium_h_instancer_destroy_group(m_opt: Ptr[OsmiumInstancer3D]?, gid: U32) -> Void
+  if m_opt == nil return end
+  m: Ptr[OsmiumInstancer3D] = m_opt
+  idx = osm_inst_find_group(m, gid)
+  if idx < 0 return end
+  gs_opt = m.groups
+  if gs_opt == nil return end
+  gs: Ptr[OsmInstGroup] = gs_opt
+  iu = idx.to_usize
+  if gs[iu].instances != nil osm_inst_free(bitcast[Ptr[U8]?](gs[iu].instances)) end
+  last = m.group_count - 1
+  if iu != last
+    gs[iu] = gs[last]
+  end
+  m.group_count = last
+end
+
+@[export("osmium_h_instancer_set_instances")]
+@[nogc]
+def osmium_h_instancer_set_instances(m_opt: Ptr[OsmiumInstancer3D]?, gid: U32, insts_opt: Ptr[OsmiumInstanceTransform3D]?, count: U32) -> I32
+  if m_opt == nil return 0 end
+  m: Ptr[OsmiumInstancer3D] = m_opt
+  idx = osm_inst_find_group(m, gid)
+  if idx < 0 return 0 end
+  gs_opt = m.groups
+  if gs_opt == nil return 0 end
+  gs: Ptr[OsmInstGroup] = gs_opt
+  g = &gs[idx.to_usize]
+  if insts_opt == nil or count == 0
+    g.inst_count = 0
+    return 1
+  end
+  clamped = count
+  if clamped > 200000 clamped = 200000 end
+  if clamped > g.inst_cap
+    np = osm_inst_realloc(bitcast[Ptr[U8]?](g.instances), clamped.to_usize * sizeof[OsmiumInstanceTransform3D]())
+    if np == nil return 0 end
+    g.instances = bitcast[Ptr[OsmiumInstanceTransform3D]?](np)
+    g.inst_cap = clamped
+  end
+  dst_opt = g.instances
+  if dst_opt == nil return 0 end
+  _ = osm_inst_memcpy(bitcast[Ptr[U8]](dst_opt), bitcast[Ptr[U8]](insts_opt), clamped.to_usize * sizeof[OsmiumInstanceTransform3D]())
+  g.inst_count = clamped
+  1
+end
+
+@[export("osmium_h_instancer_set_lod2")]
+@[nogc]
+def osmium_h_instancer_set_lod2(m_opt: Ptr[OsmiumInstancer3D]?, gid: U32, lod2_mesh_id: U32, lod2_dist: F32, hyst: F32) -> I32
+  if m_opt == nil return 0 end
+  m: Ptr[OsmiumInstancer3D] = m_opt
+  idx = osm_inst_find_group(m, gid)
+  if idx < 0 return 0 end
+  gs_opt = m.groups
+  if gs_opt == nil return 0 end
+  gs: Ptr[OsmInstGroup] = gs_opt
+  g = &gs[idx.to_usize]
+  g.lod2_mesh_id = lod2_mesh_id
+  d = lod2_dist
+  if d < 0.0.to_f32 d = 0.0.to_f32 end
+  g.lod2_distance = d
+  h = hyst
+  if h < 0.0.to_f32 h = 0.0.to_f32 end
+  if h > 32.0.to_f32 h = 32.0.to_f32 end
+  g.lod_hysteresis = h
+  1
+end
+
+@[export("osmium_h_instancer_set_albedo_tex")]
+@[nogc]
+def osmium_h_instancer_set_albedo_tex(m_opt: Ptr[OsmiumInstancer3D]?, gid: U32, albedo_tex: U32) -> I32
+  if m_opt == nil return 0 end
+  m: Ptr[OsmiumInstancer3D] = m_opt
+  idx = osm_inst_find_group(m, gid)
+  if idx < 0 return 0 end
+  gs_opt = m.groups
+  if gs_opt == nil return 0 end
+  gs: Ptr[OsmInstGroup] = gs_opt
+  gs[idx.to_usize].albedo_tex = albedo_tex
+  1
+end
+
+@[export("osmium_h_instancer_clear_group")]
+@[nogc]
+def osmium_h_instancer_clear_group(m_opt: Ptr[OsmiumInstancer3D]?, gid: U32) -> Void
+  if m_opt == nil return end
+  m: Ptr[OsmiumInstancer3D] = m_opt
+  idx = osm_inst_find_group(m, gid)
+  if idx < 0 return end
+  gs_opt = m.groups
+  if gs_opt == nil return end
+  gs: Ptr[OsmInstGroup] = gs_opt
+  gs[idx.to_usize].inst_count = 0
+end
+
+@[export("osmium_h_instancer_clear_all")]
+@[nogc]
+def osmium_h_instancer_clear_all(m_opt: Ptr[OsmiumInstancer3D]?) -> Void
+  if m_opt == nil return end
+  m: Ptr[OsmiumInstancer3D] = m_opt
+  gs_opt = m.groups
+  if gs_opt != nil
+    gs: Ptr[OsmInstGroup] = gs_opt
+    i: Usize = 0
+    while i < m.group_count
+      if gs[i].instances != nil osm_inst_free(bitcast[Ptr[U8]?](gs[i].instances)) end
+      i += 1
+    end
+  end
+  m.group_count = 0
+  m.last_visible_instances = 0
+  m.last_draw_batches = 0
+end
+
+@[export("osmium_h_instancer_has_instances")]
+@[nogc]
+def osmium_h_instancer_has_instances(m_opt: Ptr[OsmiumInstancer3D]?) -> I32
+  if m_opt == nil return 0 end
+  m: Ptr[OsmiumInstancer3D] = m_opt
+  gs_opt = m.groups
+  if gs_opt == nil return 0 end
+  gs: Ptr[OsmInstGroup] = gs_opt
+  i: Usize = 0
+  while i < m.group_count
+    if gs[i].inst_count > 0 return 1 end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+def osm_inst_ensure_out_objs(m: Ptr[OsmiumInstancer3D], need: U32) -> Bool
+  if need <= m.out_objs_cap return true end
+  nc: U32 = 256
+  if m.out_objs_cap > 0 nc = m.out_objs_cap end
+  while nc < need nc = nc * 2 end
+  np = osm_inst_realloc(bitcast[Ptr[U8]?](m.out_objs), nc.to_usize * sizeof[OsmiumGpuObject3D]())
+  if np == nil return false end
+  m.out_objs = bitcast[Ptr[OsmiumGpuObject3D]?](np)
+  m.out_objs_cap = nc
+  true
+end
+
+@[nogc]
+def osm_inst_push_batch(m: Ptr[OsmiumInstancer3D], b: OsmiumInstancedBatch3D) -> Void
+  if m.out_batches_len == m.out_batches_cap
+    nc: U32 = 16
+    if m.out_batches_cap > 0 nc = m.out_batches_cap * 2 end
+    np = osm_inst_realloc(bitcast[Ptr[U8]?](m.out_batches), nc.to_usize * sizeof[OsmiumInstancedBatch3D]())
+    if np == nil return end
+    m.out_batches = bitcast[Ptr[OsmiumInstancedBatch3D]?](np)
+    m.out_batches_cap = nc
+  end
+  bs_opt = m.out_batches
+  if bs_opt == nil return end
+  bs: Ptr[OsmiumInstancedBatch3D] = bs_opt
+  bs[m.out_batches_len.to_usize] = b
+  m.out_batches_len += 1
+end
+
+@[nogc]
+def osm_inst_emit_lod(
+  m: Ptr[OsmiumInstancer3D],
+  base_obj_offset: U32,
+  mesh_id: U32,
+  albedo_tex: U32,
+  tag_val: U8,
+  inst_count: U32,
+  cast_shadows: U8,
+  double_sided: U8
+) -> Void
+  so_opt = m.scratch_objs
+  st_opt = m.scratch_tags
+  if so_opt == nil or st_opt == nil return end
+  so: Ptr[OsmiumGpuObject3D] = so_opt
+  st: Ptr[U8] = st_opt
+  cnt: U32 = 0
+  i: U32 = 0
+  while i < inst_count
+    if st[i.to_usize] == tag_val cnt += 1 end
+    i += 1
+  end
+  if cnt == 0 return end
+  if !osm_inst_ensure_out_objs(m, m.out_objs_len + cnt) return end
+  oo_opt = m.out_objs
+  if oo_opt == nil return end
+  oo: Ptr[OsmiumGpuObject3D] = oo_opt
+  first = base_obj_offset + m.out_objs_len
+  k: U32 = 0
+  while k < inst_count
+    if st[k.to_usize] == tag_val
+      oo[m.out_objs_len.to_usize] = so[k.to_usize]
+      m.out_objs_len += 1
+    end
+    k += 1
+  end
+  osm_inst_push_batch(m, OsmiumInstancedBatch3D {
+    mesh_id: mesh_id,
+    first_instance: first,
+    instance_count: cnt,
+    albedo_tex: albedo_tex,
+    cast_shadows: cast_shadows,
+    double_sided: double_sided,
+    pad: StaticArray[U8, 2].zero()
+  })
+  m.last_visible_instances += cnt
+  m.last_draw_batches += 1
+end
+
+@[export("osmium_h_instancer_build_batches")]
+@[nogc]
+def osmium_h_instancer_build_batches(
+  m_opt: Ptr[OsmiumInstancer3D]?,
+  cam_opt: Ptr[OsmiumCamera3D]?,
+  jobs_opt: Ptr[Void]?,
+  base_obj_offset: U32,
+  out_objs_ptr: Ptr[Ptr[OsmiumGpuObject3D]?]?,
+  out_obj_count: Ptr[U32]?,
+  out_batches_ptr: Ptr[Ptr[OsmiumInstancedBatch3D]?]?,
+  out_batch_count: Ptr[U32]?
+) -> Void
+  if out_objs_ptr != nil out_objs_ptr.* = nil end
+  if out_obj_count != nil out_obj_count.* = 0 end
+  if out_batches_ptr != nil out_batches_ptr.* = nil end
+  if out_batch_count != nil out_batch_count.* = 0 end
+  if m_opt == nil or cam_opt == nil return end
+  m: Ptr[OsmiumInstancer3D] = m_opt
+  cam: Ptr[OsmiumCamera3D] = cam_opt
+  m.last_visible_instances = 0
+  m.last_draw_batches = 0
+  m.out_objs_len = 0
+  m.out_batches_len = 0
+  if m.group_count == 0 return end
+  gs_opt = m.groups
+  if gs_opt == nil return end
+  gs: Ptr[OsmInstGroup] = gs_opt
+
+  cam_fwd = OsmiumVec3.zero()
+  min_cos: F32 = 0.0.to_f32
+  osmium_h_instancer_camera_cone(cam, &cam_fwd, &min_cos)
+
+  gi: Usize = 0
+  while gi < m.group_count
+    g = &gs[gi]
+    cnt = g.inst_count
+    insts_opt = g.instances
+    if cnt > 0 and insts_opt != nil
+      insts: Ptr[OsmiumInstanceTransform3D] = insts_opt
+      if cnt > m.scratch_cap
+        no = osm_inst_realloc(bitcast[Ptr[U8]?](m.scratch_objs), cnt.to_usize * sizeof[OsmiumGpuObject3D]())
+        nt = osm_inst_realloc(m.scratch_tags, cnt.to_usize)
+        if no == nil or nt == nil
+          gi += 1
+          next
+        end
+        m.scratch_objs = bitcast[Ptr[OsmiumGpuObject3D]?](no)
+        m.scratch_tags = nt
+        m.scratch_cap = cnt
+      end
+      so_opt = m.scratch_objs
+      st_opt = m.scratch_tags
+      if so_opt != nil and st_opt != nil
+        so: Ptr[OsmiumGpuObject3D] = so_opt
+        st: Ptr[U8] = st_opt
+        max_d = g.desc.max_draw_distance.to_f64
+        max_d2 = max_d * max_d
+        has_lod1: U8 = 0
+        if g.desc.lod1_distance > 0.0.to_f32 and g.desc.lod1_mesh_id != g.desc.mesh_id has_lod1 = 1 end
+        lod1_d = g.desc.lod1_distance.to_f64
+        lod1_d2 = lod1_d * lod1_d
+        has_lod2: U8 = 0
+        if g.lod2_distance > 0.0.to_f32 and g.lod2_mesh_id != g.desc.mesh_id and g.lod2_mesh_id != g.desc.lod1_mesh_id has_lod2 = 1 end
+        lod2_f = g.lod2_distance
+        if g.desc.lod1_distance + g.lod_hysteresis > lod2_f lod2_f = g.desc.lod1_distance + g.lod_hysteresis end
+        lod2_d2 = lod2_f.to_f64 * lod2_f.to_f64
+
+        if jobs_opt != nil and cnt >= 512
+          ctx = OsmInstCullCtx {
+            instances: insts, cam_pos: &cam.position, cam_fwd: &cam_fwd, min_cos: min_cos,
+            max_d2: max_d2, lod1_d2: lod1_d2, lod2_d2: lod2_d2,
+            frustum_cull: g.desc.frustum_cull, has_lod1: has_lod1, has_lod2: has_lod2,
+            out_objs: so, out_tags: st
+          }
+          osm_inst_jobs_pfor(jobs_opt, cnt, 256, bitcast[Ptr[Void]?](&osm_inst_cull_job), bitcast[Ptr[Void]?](&ctx))
+        else
+          osmium_h_instancer_cull_range(
+            insts, 0, cnt, &cam.position, &cam_fwd, min_cos,
+            max_d2, lod1_d2, lod2_d2, g.desc.frustum_cull,
+            has_lod1, has_lod2, so, st
+          )
+        end
+
+        sh: U8 = 0
+        if g.desc.cast_shadows != 0 sh = 1 end
+        ds: U8 = 0
+        if g.desc.double_sided != 0 ds = 1 end
+        osm_inst_emit_lod(m, base_obj_offset, g.desc.mesh_id, g.albedo_tex, 1, cnt, sh, ds)
+        if has_lod1 != 0
+          osm_inst_emit_lod(m, base_obj_offset, g.desc.lod1_mesh_id, g.albedo_tex, 2, cnt, 0, ds)
+        end
+        if has_lod2 != 0
+          osm_inst_emit_lod(m, base_obj_offset, g.lod2_mesh_id, g.albedo_tex, 3, cnt, 0, ds)
+        end
+      end
+    end
+    gi += 1
+  end
+
+  if out_objs_ptr != nil out_objs_ptr.* = m.out_objs end
+  if out_obj_count != nil out_obj_count.* = m.out_objs_len end
+  if out_batches_ptr != nil out_batches_ptr.* = m.out_batches end
+  if out_batch_count != nil out_batch_count.* = m.out_batches_len end
+end
+
+@[export("osmium_h_instancer_get_stats")]
+@[nogc]
+def osmium_h_instancer_get_stats(m_opt: Ptr[OsmiumInstancer3D]?, out_stats_opt: Ptr[OsmiumInstancerStats]?) -> Void
+  if out_stats_opt == nil return end
+  st: Ptr[OsmiumInstancerStats] = out_stats_opt
+  st[0] = OsmiumInstancerStats { group_count: 0, total_instances: 0, visible_instances: 0, draw_batches: 0 }
+  if m_opt == nil return end
+  m: Ptr[OsmiumInstancer3D] = m_opt
+  st.group_count = m.group_count.to_u32
+  gs_opt = m.groups
+  if gs_opt != nil
+    gs: Ptr[OsmInstGroup] = gs_opt
+    i: Usize = 0
+    while i < m.group_count
+      st.total_instances += gs[i].inst_count
+      i += 1
+    end
+  end
+  st.visible_instances = m.last_visible_instances
+  st.draw_batches = m.last_draw_batches
+end

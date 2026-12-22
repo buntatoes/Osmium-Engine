@@ -1,0 +1,1206 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Dedicated Pure-H @[nogc] 3D Particle Engine.
+# Features:
+#   - 16,384-particle Structure-of-Arrays (SoA) pool with 64-bit world positions
+#   - 256 persistent world/entity-attached emitters (Point, Sphere, Cone, Box, Ring)
+#   - 32 dynamic 3D force fields (Wind, Point Attractor/Repulsor, Vortex, Curl Turbulence)
+#   - Sub-emitters on death & floor collision, plus decal-spawning hit event feedback
+#   - 8 built-in VFX presets (Fire, Smoke, Sparks, BloodMist, Rain, MagicAura, Explosion, Dust)
+#   - 2-pass Alpha + Additive HDR std430 SSBO packing for single-draw GPU instancing
+
+import "math_3d"
+
+extern "C" def osm_p3d_part_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_p3d_part_free(ptr: Ptr[U8]?) -> Void = "free"
+
+const osm_max_particles_3d: Usize = 16384
+const osm_max_particle_emitters_3d: Usize = 256
+const osm_max_particle_forces_3d: Usize = 32
+const osm_max_particle_hits_3d: Usize = 64
+
+# Particle kind constants
+const osm_pk_soft_glow: U8 = 0
+const osm_pk_smoke_cloud: U8 = 1
+const osm_pk_flame: U8 = 2
+const osm_pk_spark_streak: U8 = 3
+const osm_pk_blood_droplet: U8 = 4
+const osm_pk_ring_wave: U8 = 5
+const osm_pk_dust_mote: U8 = 6
+const osm_pk_debris_chunk: U8 = 7
+
+# Blend mode constants
+const osm_pblend_alpha: U8 = 0
+const osm_pblend_additive: U8 = 1
+
+# Emitter shape constants
+const osm_pshape_point: U8 = 0
+const osm_pshape_sphere: U8 = 1
+const osm_pshape_cone: U8 = 2
+const osm_pshape_box: U8 = 3
+const osm_pshape_ring: U8 = 4
+
+# Force field kind constants
+const osm_pforce_wind: U8 = 0
+const osm_pforce_attractor: U8 = 1
+const osm_pforce_vortex: U8 = 2
+const osm_pforce_curl: U8 = 3
+
+# Particle behavior flag bits
+const osm_pflag_floor_collide: U8 = 1
+const osm_pflag_vel_stretch: U8 = 2
+const osm_pflag_horiz_ring: U8 = 4
+const osm_pflag_decal_on_hit: U8 = 8
+const osm_pflag_subemit_death: U8 = 16
+const osm_pflag_subemit_hit: U8 = 32
+
+# Built-in preset constants
+const osm_ppreset_fire: U32 = 0
+const osm_ppreset_smoke: U32 = 1
+const osm_ppreset_sparks: U32 = 2
+const osm_ppreset_blood_mist: U32 = 3
+const osm_ppreset_rain: U32 = 4
+const osm_ppreset_magic_aura: U32 = 5
+const osm_ppreset_explosion: U32 = 6
+const osm_ppreset_dust: U32 = 7
+
+@[repr(C)]
+struct OsmiumParticleHitEvent3D
+  world_position: OsmiumVec3d
+  normal: OsmiumVec3
+  color: OsmiumColorRgba8
+  kind: U8
+  pad: StaticArray[U8, 3]
+  size: F32
+end
+
+@[repr(C)]
+struct OsmiumParticleEmitterSlot
+  desc: OsmiumParticleEmitter3DDesc
+  resolved_pos: OsmiumVec3d
+  emit_accum: F32
+  elapsed_sec: F32
+  active_spawned: U32
+  active: U8
+  pad: StaticArray[U8, 3]
+end
+
+@[repr(C)]
+struct OsmiumParticleForceSlot
+  desc: OsmiumParticleForceField3D
+  active: U8
+  pad: StaticArray[U8, 7]
+end
+
+@[repr(C)]
+struct OsmiumParticleEngineH
+  # SoA particle arrays (16,384 slots)
+  pos_x: StaticArray[F64, 16384]
+  pos_y: StaticArray[F64, 16384]
+  pos_z: StaticArray[F64, 16384]
+  vel_x: StaticArray[F32, 16384]
+  vel_y: StaticArray[F32, 16384]
+  vel_z: StaticArray[F32, 16384]
+  age: StaticArray[F32, 16384]
+  lifetime: StaticArray[F32, 16384]
+  size_start: StaticArray[F32, 16384]
+  size_end: StaticArray[F32, 16384]
+  rot_rad: StaticArray[F32, 16384]
+  spin_rad: StaticArray[F32, 16384]
+  gravity: StaticArray[F32, 16384]
+  drag: StaticArray[F32, 16384]
+  emissive_boost: StaticArray[F32, 16384]
+  stretch: StaticArray[F32, 16384]
+  softness: StaticArray[F32, 16384]
+  bounce: StaticArray[F32, 16384]
+  floor_y: StaticArray[F32, 16384]
+  color_start: StaticArray[OsmiumColorRgba8, 16384]
+  color_end: StaticArray[OsmiumColorRgba8, 16384]
+  kind: StaticArray[U8, 16384]
+  blend_mode: StaticArray[U8, 16384]
+  flags: StaticArray[U8, 16384]
+  sub_emitter_kind: StaticArray[U8, 16384]
+
+  emitters: StaticArray[OsmiumParticleEmitterSlot, 256]
+  forces: StaticArray[OsmiumParticleForceSlot, 32]
+  hit_events: StaticArray[OsmiumParticleHitEvent3D, 64]
+
+  active_count: U32
+  emitter_count: U32
+  force_count: U32
+  hit_event_count: U32
+  rng_state: U64
+  sim_time: F32
+  pad0: U32
+end
+
+# ── Deterministic xorshift64 PRNG ──────────────────────────────────────────────
+@[nogc]
+def osm_p3d_rand_u32(eng: Ptr[OsmiumParticleEngineH]) -> U32
+  x = eng.rng_state
+  if x == 0 x = 0x9E3779B97F4A7C15 end
+  x = x ^ (x << 13)
+  x = x ^ (x >> 7)
+  x = x ^ (x << 17)
+  eng.rng_state = x
+  (x >> 32).to_u32
+end
+
+@[nogc]
+def osm_p3d_rand_f01(eng: Ptr[OsmiumParticleEngineH]) -> F32
+  (osm_p3d_rand_u32(eng) & 0x00FFFFFF).to_f32 / 16777216.0.to_f32
+end
+
+@[nogc]
+def osm_p3d_rand_range(eng: Ptr[OsmiumParticleEngineH], lo: F32, hi: F32) -> F32
+  if hi <= lo return lo end
+  lo + (hi - lo) * osm_p3d_rand_f01(eng)
+end
+
+@[nogc]
+def osm_p3d_unit_sphere(eng: Ptr[OsmiumParticleEngineH]) -> OsmiumVec3
+  z = osm_p3d_rand_range(eng, -1.0.to_f32, 1.0.to_f32)
+  a = osm_p3d_rand_range(eng, 0.0.to_f32, 6.2831853.to_f32)
+  r = osm_sqrtf(osm_f32_max(0.0.to_f32, 1.0.to_f32 - z * z))
+  OsmiumVec3 { x: r * osm_cosf(a), y: z, z: r * osm_sinf(a) }
+end
+
+@[nogc]
+def osm_p3d_cone_dir(eng: Ptr[OsmiumParticleEngineH], axis_in: OsmiumVec3, spread_deg: F32) -> OsmiumVec3
+  up = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  axis = osm_vec3_normalize(axis_in, up)
+  if spread_deg <= 0.1.to_f32 return axis end
+  if spread_deg >= 179.0.to_f32 return osm_p3d_unit_sphere(eng) end
+
+  ref_v = OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  if osm_fabsf(axis.x) > 0.9.to_f32
+    ref_v = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 1.0.to_f32 }
+  end
+  tang = osm_vec3_normalize(osm_vec3_cross(axis, ref_v), ref_v)
+  bitang = osm_vec3_cross(axis, tang)
+
+  max_rad = osm_f32_clamp(spread_deg, 0.0.to_f32, 180.0.to_f32) * 0.0174532925.to_f32
+  cos_max = osm_cosf(max_rad)
+  cos_th = cos_max + (1.0.to_f32 - cos_max) * osm_p3d_rand_f01(eng)
+  sin_th = osm_sqrtf(osm_f32_max(0.0.to_f32, 1.0.to_f32 - cos_th * cos_th))
+  phi = osm_p3d_rand_range(eng, 0.0.to_f32, 6.2831853.to_f32)
+  cp = osm_cosf(phi)
+  sp = osm_sinf(phi)
+
+  OsmiumVec3 {
+    x: axis.x * cos_th + (tang.x * cp + bitang.x * sp) * sin_th,
+    y: axis.y * cos_th + (tang.y * cp + bitang.y * sp) * sin_th,
+    z: axis.z * cos_th + (tang.z * cp + bitang.z * sp) * sin_th
+  }
+end
+
+# Smooth divergence-free 3D curl field for organic smoke/fire/magic turbulence
+@[nogc]
+def osm_p3d_curl_accel(px: F32, py: F32, pz: F32, freq: F32, t: F32) -> OsmiumVec3
+  f = osm_f32_max(freq, 0.1.to_f32)
+  x = px * f + t * 0.65.to_f32
+  y = py * f - t * 0.42.to_f32
+  z = pz * f + t * 0.51.to_f32
+  # Analytical curl of psi = (sin(y)*cos(z), sin(z)*cos(x), sin(x)*cos(y))
+  cx = -osm_sinf(x) * osm_sinf(y) - osm_cosf(z) * osm_cosf(x)
+  cy = -osm_sinf(y) * osm_sinf(z) - osm_cosf(x) * osm_cosf(y)
+  cz = -osm_sinf(z) * osm_sinf(x) - osm_cosf(y) * osm_cosf(z)
+  OsmiumVec3 { x: cx, y: cy, z: cz }
+end
+
+@[nogc]
+def osm_p3d_swap_remove(eng: Ptr[OsmiumParticleEngineH], idx: Usize) -> Void
+  last = eng.active_count.to_usize - 1
+  if idx != last
+    eng.pos_x[idx] = eng.pos_x[last]
+    eng.pos_y[idx] = eng.pos_y[last]
+    eng.pos_z[idx] = eng.pos_z[last]
+    eng.vel_x[idx] = eng.vel_x[last]
+    eng.vel_y[idx] = eng.vel_y[last]
+    eng.vel_z[idx] = eng.vel_z[last]
+    eng.age[idx] = eng.age[last]
+    eng.lifetime[idx] = eng.lifetime[last]
+    eng.size_start[idx] = eng.size_start[last]
+    eng.size_end[idx] = eng.size_end[last]
+    eng.rot_rad[idx] = eng.rot_rad[last]
+    eng.spin_rad[idx] = eng.spin_rad[last]
+    eng.gravity[idx] = eng.gravity[last]
+    eng.drag[idx] = eng.drag[last]
+    eng.emissive_boost[idx] = eng.emissive_boost[last]
+    eng.stretch[idx] = eng.stretch[last]
+    eng.softness[idx] = eng.softness[last]
+    eng.bounce[idx] = eng.bounce[last]
+    eng.floor_y[idx] = eng.floor_y[last]
+    eng.color_start[idx] = eng.color_start[last]
+    eng.color_end[idx] = eng.color_end[last]
+    eng.kind[idx] = eng.kind[last]
+    eng.blend_mode[idx] = eng.blend_mode[last]
+    eng.flags[idx] = eng.flags[last]
+    eng.sub_emitter_kind[idx] = eng.sub_emitter_kind[last]
+  end
+  eng.active_count = eng.active_count - 1
+end
+
+# ── Lifecycle ──────────────────────────────────────────────────────────────────
+@[nogc]
+@[export("osmium_h_particles_create")]
+def osmium_h_particles_create() -> Ptr[OsmiumParticleEngineH]?
+  raw_opt = osm_p3d_part_calloc(1, sizeof[OsmiumParticleEngineH]())
+  if raw_opt == nil return nil end
+  eng = bitcast[Ptr[OsmiumParticleEngineH]](raw_opt)
+  eng.rng_state = 0x517CC1B727220A95
+  eng
+end
+
+@[nogc]
+@[export("osmium_h_particles_destroy")]
+def osmium_h_particles_destroy(eng_opt: Ptr[OsmiumParticleEngineH]?) -> Void
+  if eng_opt == nil return end
+  osm_p3d_part_free(bitcast[Ptr[U8]?](eng_opt))
+end
+
+@[nogc]
+@[export("osmium_h_particles_clear")]
+def osmium_h_particles_clear(eng_opt: Ptr[OsmiumParticleEngineH]?) -> Void
+  if eng_opt == nil return end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  eng.active_count = 0
+  eng.hit_event_count = 0
+  i: Usize = 0
+  while i < osm_max_particle_emitters_3d
+    eng.emitters[i].active = 0
+    i += 1
+  end
+  eng.emitter_count = 0
+  j: Usize = 0
+  while j < osm_max_particle_forces_3d
+    eng.forces[j].active = 0
+    j += 1
+  end
+  eng.force_count = 0
+end
+
+@[nogc]
+@[export("osmium_h_particles_active_count")]
+def osmium_h_particles_active_count(eng_opt: Ptr[OsmiumParticleEngineH]?) -> U32
+  if eng_opt == nil return 0 end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  eng.active_count
+end
+
+@[nogc]
+@[export("osmium_h_particles_emitter_count")]
+def osmium_h_particles_emitter_count(eng_opt: Ptr[OsmiumParticleEngineH]?) -> U32
+  if eng_opt == nil return 0 end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  eng.emitter_count
+end
+
+# ── Direct Single Particle Emit ────────────────────────────────────────────────
+@[nogc]
+def osm_p3d_emit_internal(eng: Ptr[OsmiumParticleEngineH], desc: Ptr[OsmiumParticleEmit3D], floor_y_val: F32) -> I32
+  idx: Usize = 0
+  if eng.active_count.to_usize < osm_max_particles_3d
+    idx = eng.active_count.to_usize
+    eng.active_count = eng.active_count + 1
+  else
+    # Pool full: overwrite oldest-ish pseudo-random slot so new bursts stay responsive
+    idx = (osm_p3d_rand_u32(eng) % osm_max_particles_3d.to_u32).to_usize
+  end
+  eng.pos_x[idx] = desc.world_position.x
+  eng.pos_y[idx] = desc.world_position.y
+  eng.pos_z[idx] = desc.world_position.z
+  eng.vel_x[idx] = desc.velocity.x
+  eng.vel_y[idx] = desc.velocity.y
+  eng.vel_z[idx] = desc.velocity.z
+  eng.age[idx] = 0.0.to_f32
+  eng.lifetime[idx] = osm_f32_max(desc.lifetime, 0.04.to_f32)
+  eng.size_start[idx] = osm_f32_max(desc.size_start, 0.005.to_f32)
+  eng.size_end[idx] = osm_f32_max(desc.size_end, 0.0.to_f32)
+  eng.rot_rad[idx] = desc.rotation_rad
+  eng.spin_rad[idx] = desc.spin_rad
+  eng.gravity[idx] = desc.gravity
+  eng.drag[idx] = osm_f32_max(desc.drag, 0.0.to_f32)
+  eng.emissive_boost[idx] = osm_f32_max(desc.emissive_boost, 0.0.to_f32)
+  eng.stretch[idx] = osm_f32_max(desc.stretch, 0.0.to_f32)
+  eng.softness[idx] = osm_f32_clamp(desc.softness, 0.0.to_f32, 4.0.to_f32)
+  eng.bounce[idx] = osm_f32_clamp(desc.bounce, 0.0.to_f32, 0.95.to_f32)
+  eng.floor_y[idx] = floor_y_val
+  eng.color_start[idx] = desc.color_start
+  eng.color_end[idx] = desc.color_end
+  eng.kind[idx] = desc.kind
+  eng.blend_mode[idx] = desc.blend_mode
+  eng.flags[idx] = desc.flags
+  eng.sub_emitter_kind[idx] = desc.sub_emitter_kind
+  1
+end
+
+@[nogc]
+@[export("osmium_h_particles_emit_one")]
+def osmium_h_particles_emit_one(eng_opt: Ptr[OsmiumParticleEngineH]?, desc_opt: Ptr[OsmiumParticleEmit3D]?) -> I32
+  if eng_opt == nil or desc_opt == nil return 0 end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  desc: Ptr[OsmiumParticleEmit3D] = desc_opt
+  osm_p3d_emit_internal(eng, desc, 0.02.to_f32)
+end
+
+# ── Built-in Production VFX Presets ────────────────────────────────────────────
+@[nogc]
+@[export("osmium_h_particles_fill_preset")]
+def osmium_h_particles_fill_preset(preset: U32, pos_opt: Ptr[OsmiumVec3d]?, out_opt: Ptr[OsmiumParticleEmitter3DDesc]?) -> Void
+  if out_opt == nil return end
+  d: Ptr[OsmiumParticleEmitter3DDesc] = out_opt
+  d.* = OsmiumParticleEmitter3DDesc.zero()
+  if pos_opt != nil
+    p: Ptr[OsmiumVec3d] = pos_opt
+    d.world_position = p.*
+  end
+  d.direction = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+  d.enabled = 1
+  d.looping = 1
+  d.floor_y = 0.02.to_f32
+
+  if preset == osm_ppreset_fire
+    d.shape = osm_pshape_sphere
+    d.shape_extents = OsmiumVec3 { x: 0.28.to_f32, y: 0.12.to_f32, z: 0.28.to_f32 }
+    d.rate_per_sec = 42.0.to_f32
+    d.spread_deg = 24.0.to_f32
+    d.speed_min = 1.4.to_f32
+    d.speed_max = 3.2.to_f32
+    d.life_min = 0.45.to_f32
+    d.life_max = 0.95.to_f32
+    d.size_start = 0.42.to_f32
+    d.size_end = 0.85.to_f32
+    d.gravity = -1.6.to_f32
+    d.drag = 0.65.to_f32
+    d.spin_min = -1.8.to_f32
+    d.spin_max = 1.8.to_f32
+    d.emissive_boost = 3.2.to_f32
+    d.softness = 0.45.to_f32
+    d.color_start = OsmiumColorRgba8 { r: 255, g: 224, b: 112, a: 235 }
+    d.color_end = OsmiumColorRgba8 { r: 220, g: 48, b: 12, a: 0 }
+    d.kind = osm_pk_flame
+    d.blend_mode = osm_pblend_additive
+    d.flags = osm_pflag_subemit_death
+    d.sub_emitter_kind = osm_pk_smoke_cloud
+  elsif preset == osm_ppreset_smoke
+    d.shape = osm_pshape_sphere
+    d.shape_extents = OsmiumVec3 { x: 0.35.to_f32, y: 0.18.to_f32, z: 0.35.to_f32 }
+    d.rate_per_sec = 18.0.to_f32
+    d.spread_deg = 32.0.to_f32
+    d.speed_min = 0.8.to_f32
+    d.speed_max = 1.9.to_f32
+    d.life_min = 1.8.to_f32
+    d.life_max = 3.2.to_f32
+    d.size_start = 0.55.to_f32
+    d.size_end = 2.1.to_f32
+    d.gravity = -0.35.to_f32
+    d.drag = 0.55.to_f32
+    d.spin_min = -0.75.to_f32
+    d.spin_max = 0.75.to_f32
+    d.emissive_boost = 0.0.to_f32
+    d.softness = 0.85.to_f32
+    d.color_start = OsmiumColorRgba8 { r: 88, g: 92, b: 102, a: 175 }
+    d.color_end = OsmiumColorRgba8 { r: 48, g: 50, b: 56, a: 0 }
+    d.kind = osm_pk_smoke_cloud
+    d.blend_mode = osm_pblend_alpha
+  elsif preset == osm_ppreset_sparks
+    d.shape = osm_pshape_cone
+    d.shape_extents = OsmiumVec3 { x: 0.08.to_f32, y: 0.08.to_f32, z: 0.08.to_f32 }
+    d.rate_per_sec = 0.0.to_f32
+    d.burst_count = 32
+    d.spread_deg = 48.0.to_f32
+    d.speed_min = 5.5.to_f32
+    d.speed_max = 13.5.to_f32
+    d.life_min = 0.28.to_f32
+    d.life_max = 0.72.to_f32
+    d.size_start = 0.14.to_f32
+    d.size_end = 0.04.to_f32
+    d.gravity = 15.5.to_f32
+    d.drag = 0.45.to_f32
+    d.emissive_boost = 4.5.to_f32
+    d.stretch = 0.095.to_f32
+    d.softness = 0.08.to_f32
+    d.bounce = 0.48.to_f32
+    d.color_start = OsmiumColorRgba8 { r: 255, g: 244, b: 185, a: 255 }
+    d.color_end = OsmiumColorRgba8 { r: 255, g: 96, b: 18, a: 0 }
+    d.kind = osm_pk_spark_streak
+    d.blend_mode = osm_pblend_additive
+    d.flags = osm_pflag_floor_collide | osm_pflag_vel_stretch
+    d.looping = 0
+  elsif preset == osm_ppreset_blood_mist
+    d.shape = osm_pshape_sphere
+    d.shape_extents = OsmiumVec3 { x: 0.14.to_f32, y: 0.14.to_f32, z: 0.14.to_f32 }
+    d.rate_per_sec = 0.0.to_f32
+    d.burst_count = 28
+    d.spread_deg = 62.0.to_f32
+    d.speed_min = 2.8.to_f32
+    d.speed_max = 8.4.to_f32
+    d.life_min = 0.32.to_f32
+    d.life_max = 0.82.to_f32
+    d.size_start = 0.16.to_f32
+    d.size_end = 0.34.to_f32
+    d.gravity = 16.5.to_f32
+    d.drag = 1.1.to_f32
+    d.spin_min = -4.0.to_f32
+    d.spin_max = 4.0.to_f32
+    d.emissive_boost = 0.0.to_f32
+    d.stretch = 0.045.to_f32
+    d.softness = 0.18.to_f32
+    d.bounce = 0.16.to_f32
+    d.color_start = OsmiumColorRgba8 { r: 196, g: 16, b: 22, a: 238 }
+    d.color_end = OsmiumColorRgba8 { r: 92, g: 6, b: 10, a: 0 }
+    d.kind = osm_pk_blood_droplet
+    d.blend_mode = osm_pblend_alpha
+    d.flags = osm_pflag_floor_collide | osm_pflag_vel_stretch | osm_pflag_decal_on_hit
+    d.looping = 0
+  elsif preset == osm_ppreset_rain
+    d.shape = osm_pshape_box
+    d.shape_extents = OsmiumVec3 { x: 14.0.to_f32, y: 0.5.to_f32, z: 14.0.to_f32 }
+    d.direction = OsmiumVec3 { x: 0.08.to_f32, y: -1.0.to_f32, z: 0.04.to_f32 }
+    d.rate_per_sec = 320.0.to_f32
+    d.spread_deg = 4.0.to_f32
+    d.speed_min = 14.0.to_f32
+    d.speed_max = 19.0.to_f32
+    d.life_min = 0.75.to_f32
+    d.life_max = 1.25.to_f32
+    d.size_start = 0.06.to_f32
+    d.size_end = 0.06.to_f32
+    d.gravity = 6.0.to_f32
+    d.drag = 0.05.to_f32
+    d.stretch = 0.11.to_f32
+    d.softness = 0.10.to_f32
+    d.color_start = OsmiumColorRgba8 { r: 185, g: 214, b: 245, a: 145 }
+    d.color_end = OsmiumColorRgba8 { r: 160, g: 195, b: 230, a: 30 }
+    d.kind = osm_pk_spark_streak
+    d.blend_mode = osm_pblend_alpha
+    d.flags = osm_pflag_floor_collide | osm_pflag_vel_stretch | osm_pflag_subemit_hit
+    d.sub_emitter_kind = osm_pk_ring_wave
+  elsif preset == osm_ppreset_magic_aura
+    d.shape = osm_pshape_ring
+    d.shape_extents = OsmiumVec3 { x: 1.15.to_f32, y: 0.10.to_f32, z: 1.15.to_f32 }
+    d.rate_per_sec = 48.0.to_f32
+    d.spread_deg = 18.0.to_f32
+    d.speed_min = 0.6.to_f32
+    d.speed_max = 1.8.to_f32
+    d.life_min = 1.0.to_f32
+    d.life_max = 2.0.to_f32
+    d.size_start = 0.18.to_f32
+    d.size_end = 0.04.to_f32
+    d.gravity = -0.45.to_f32
+    d.drag = 0.35.to_f32
+    d.spin_min = -3.0.to_f32
+    d.spin_max = 3.0.to_f32
+    d.emissive_boost = 3.8.to_f32
+    d.softness = 0.35.to_f32
+    d.color_start = OsmiumColorRgba8 { r: 92, g: 224, b: 255, a: 235 }
+    d.color_end = OsmiumColorRgba8 { r: 178, g: 82, b: 255, a: 0 }
+    d.kind = osm_pk_soft_glow
+    d.blend_mode = osm_pblend_additive
+  elsif preset == osm_ppreset_explosion
+    d.shape = osm_pshape_sphere
+    d.shape_extents = OsmiumVec3 { x: 0.35.to_f32, y: 0.35.to_f32, z: 0.35.to_f32 }
+    d.rate_per_sec = 0.0.to_f32
+    d.burst_count = 48
+    d.spread_deg = 180.0.to_f32
+    d.speed_min = 3.5.to_f32
+    d.speed_max = 12.5.to_f32
+    d.life_min = 0.38.to_f32
+    d.life_max = 0.92.to_f32
+    d.size_start = 0.65.to_f32
+    d.size_end = 1.95.to_f32
+    d.gravity = -1.2.to_f32
+    d.drag = 2.4.to_f32
+    d.spin_min = -3.5.to_f32
+    d.spin_max = 3.5.to_f32
+    d.emissive_boost = 4.2.to_f32
+    d.softness = 0.65.to_f32
+    d.color_start = OsmiumColorRgba8 { r: 255, g: 238, b: 155, a: 250 }
+    d.color_end = OsmiumColorRgba8 { r: 210, g: 44, b: 14, a: 0 }
+    d.kind = osm_pk_flame
+    d.blend_mode = osm_pblend_additive
+    d.flags = osm_pflag_subemit_death
+    d.sub_emitter_kind = osm_pk_smoke_cloud
+    d.looping = 0
+  else
+    # Dust motes (default / preset 7)
+    d.shape = osm_pshape_box
+    d.shape_extents = OsmiumVec3 { x: 4.5.to_f32, y: 2.2.to_f32, z: 4.5.to_f32 }
+    d.rate_per_sec = 22.0.to_f32
+    d.spread_deg = 180.0.to_f32
+    d.speed_min = 0.08.to_f32
+    d.speed_max = 0.28.to_f32
+    d.life_min = 3.0.to_f32
+    d.life_max = 5.5.to_f32
+    d.size_start = 0.06.to_f32
+    d.size_end = 0.04.to_f32
+    d.gravity = 0.0.to_f32
+    d.drag = 0.2.to_f32
+    d.softness = 0.25.to_f32
+    d.color_start = OsmiumColorRgba8 { r: 235, g: 224, b: 204, a: 110 }
+    d.color_end = OsmiumColorRgba8 { r: 215, g: 204, b: 185, a: 0 }
+    d.kind = osm_pk_dust_mote
+    d.blend_mode = osm_pblend_alpha
+  end
+end
+
+@[nogc]
+def osm_p3d_spawn_from_emitter(eng: Ptr[OsmiumParticleEngineH], slot: Ptr[OsmiumParticleEmitterSlot], count: U32) -> U32
+  spawned: U32 = 0
+  d = &slot.desc
+  origin = slot.resolved_pos
+  i: U32 = 0
+  while i < count
+    off = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+    if d.shape == osm_pshape_sphere
+      u = osm_p3d_unit_sphere(eng)
+      rad = osm_powf(osm_p3d_rand_f01(eng), 0.3333.to_f32)
+      off = OsmiumVec3 { x: u.x * d.shape_extents.x * rad, y: u.y * d.shape_extents.y * rad, z: u.z * d.shape_extents.z * rad }
+    elsif d.shape == osm_pshape_box
+      off = OsmiumVec3 {
+        x: osm_p3d_rand_range(eng, -d.shape_extents.x, d.shape_extents.x),
+        y: osm_p3d_rand_range(eng, -d.shape_extents.y, d.shape_extents.y),
+        z: osm_p3d_rand_range(eng, -d.shape_extents.z, d.shape_extents.z)
+      }
+    elsif d.shape == osm_pshape_ring
+      a = osm_p3d_rand_range(eng, 0.0.to_f32, 6.2831853.to_f32)
+      off = OsmiumVec3 {
+        x: osm_cosf(a) * d.shape_extents.x,
+        y: osm_p3d_rand_range(eng, -d.shape_extents.y, d.shape_extents.y),
+        z: osm_sinf(a) * d.shape_extents.z
+      }
+    elsif d.shape == osm_pshape_cone
+      a = osm_p3d_rand_range(eng, 0.0.to_f32, 6.2831853.to_f32)
+      r = osm_sqrtf(osm_p3d_rand_f01(eng))
+      off = OsmiumVec3 { x: osm_cosf(a) * d.shape_extents.x * r, y: 0.0.to_f32, z: osm_sinf(a) * d.shape_extents.z * r }
+    end
+
+    dir = osm_p3d_cone_dir(eng, d.direction, d.spread_deg)
+    spd = osm_p3d_rand_range(eng, d.speed_min, d.speed_max)
+    life = osm_p3d_rand_range(eng, osm_f32_max(d.life_min, 0.05.to_f32), osm_f32_max(d.life_max, 0.06.to_f32))
+    spin = osm_p3d_rand_range(eng, d.spin_min, d.spin_max)
+
+    pe = OsmiumParticleEmit3D {
+      world_position: OsmiumVec3d { x: origin.x + off.x.to_f64, y: origin.y + off.y.to_f64, z: origin.z + off.z.to_f64 },
+      velocity: OsmiumVec3 { x: dir.x * spd, y: dir.y * spd, z: dir.z * spd },
+      lifetime: life,
+      size_start: d.size_start,
+      size_end: d.size_end,
+      gravity: d.gravity,
+      drag: d.drag,
+      rotation_rad: osm_p3d_rand_range(eng, 0.0.to_f32, 6.2831853.to_f32),
+      spin_rad: spin,
+      emissive_boost: d.emissive_boost,
+      stretch: d.stretch,
+      softness: d.softness,
+      bounce: d.bounce,
+      color_start: d.color_start,
+      color_end: d.color_end,
+      kind: d.kind,
+      blend_mode: d.blend_mode,
+      flags: d.flags,
+      sub_emitter_kind: d.sub_emitter_kind,
+      pad0: 0
+    }
+    if osm_p3d_emit_internal(eng, &pe, d.floor_y) != 0
+      spawned += 1
+    end
+    i += 1
+  end
+  spawned
+end
+
+# ── Persistent Emitter Management ──────────────────────────────────────────────
+@[nogc]
+@[export("osmium_h_particles_create_emitter")]
+def osmium_h_particles_create_emitter(eng_opt: Ptr[OsmiumParticleEngineH]?, desc_opt: Ptr[OsmiumParticleEmitter3DDesc]?) -> U32
+  if eng_opt == nil or desc_opt == nil return 0 end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  desc: Ptr[OsmiumParticleEmitter3DDesc] = desc_opt
+
+  i: Usize = 0
+  while i < osm_max_particle_emitters_3d
+    if eng.emitters[i].active == 0
+      eng.emitters[i] = OsmiumParticleEmitterSlot.zero()
+      eng.emitters[i].desc = desc.*
+      eng.emitters[i].resolved_pos = desc.world_position
+      eng.emitters[i].active = 1
+      eng.emitter_count = eng.emitter_count + 1
+      if desc.burst_count > 0 and desc.enabled != 0
+        _ = osm_p3d_spawn_from_emitter(eng, &eng.emitters[i], desc.burst_count)
+      end
+      return (i + 1).to_u32
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+@[export("osmium_h_particles_update_emitter")]
+def osmium_h_particles_update_emitter(eng_opt: Ptr[OsmiumParticleEngineH]?, emitter_id: U32, desc_opt: Ptr[OsmiumParticleEmitter3DDesc]?) -> I32
+  if eng_opt == nil or desc_opt == nil or emitter_id == 0 or emitter_id > osm_max_particle_emitters_3d.to_u32
+    return 0
+  end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  slot = (emitter_id - 1).to_usize
+  if eng.emitters[slot].active == 0 return 0 end
+  desc: Ptr[OsmiumParticleEmitter3DDesc] = desc_opt
+  eng.emitters[slot].desc = desc.*
+  if desc.attach_entity == 0
+    eng.emitters[slot].resolved_pos = desc.world_position
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_h_particles_set_emitter_pos")]
+def osmium_h_particles_set_emitter_pos(eng_opt: Ptr[OsmiumParticleEngineH]?, emitter_id: U32, pos_opt: Ptr[OsmiumVec3d]?) -> Void
+  if eng_opt == nil or pos_opt == nil or emitter_id == 0 or emitter_id > osm_max_particle_emitters_3d.to_u32
+    return
+  end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  slot = (emitter_id - 1).to_usize
+  if eng.emitters[slot].active == 0 return end
+  p: Ptr[OsmiumVec3d] = pos_opt
+  eng.emitters[slot].resolved_pos = p.*
+end
+
+@[nogc]
+@[export("osmium_h_particles_get_emitter_attach")]
+def osmium_h_particles_get_emitter_attach(eng_opt: Ptr[OsmiumParticleEngineH]?, slot_idx: U32, out_offset: Ptr[OsmiumVec3d]?) -> U64
+  if eng_opt == nil or slot_idx >= osm_max_particle_emitters_3d.to_u32 return 0 end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  s = &eng.emitters[slot_idx.to_usize]
+  if s.active == 0 return 0 end
+  if out_offset != nil
+    oo: Ptr[OsmiumVec3d] = out_offset
+    oo.* = s.desc.world_position
+  end
+  s.desc.attach_entity
+end
+
+@[nogc]
+@[export("osmium_h_particles_destroy_emitter")]
+def osmium_h_particles_destroy_emitter(eng_opt: Ptr[OsmiumParticleEngineH]?, emitter_id: U32) -> Void
+  if eng_opt == nil or emitter_id == 0 or emitter_id > osm_max_particle_emitters_3d.to_u32
+    return
+  end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  slot = (emitter_id - 1).to_usize
+  if eng.emitters[slot].active != 0
+    eng.emitters[slot].active = 0
+    if eng.emitter_count > 0 eng.emitter_count = eng.emitter_count - 1 end
+  end
+end
+
+@[nogc]
+@[export("osmium_h_particles_burst")]
+def osmium_h_particles_burst(eng_opt: Ptr[OsmiumParticleEngineH]?, emitter_id: U32, count: U32) -> U32
+  if eng_opt == nil or count == 0 or emitter_id == 0 or emitter_id > osm_max_particle_emitters_3d.to_u32
+    return 0
+  end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  slot = (emitter_id - 1).to_usize
+  if eng.emitters[slot].active == 0 return 0 end
+  osm_p3d_spawn_from_emitter(eng, &eng.emitters[slot], count)
+end
+
+@[nogc]
+@[export("osmium_h_particles_spawn_preset")]
+def osmium_h_particles_spawn_preset(eng_opt: Ptr[OsmiumParticleEngineH]?, preset: U32, pos_opt: Ptr[OsmiumVec3d]?, count: U32) -> U32
+  if eng_opt == nil or pos_opt == nil return 0 end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  tmp = OsmiumParticleEmitterSlot.zero()
+  osmium_h_particles_fill_preset(preset, pos_opt, &tmp.desc)
+  p: Ptr[OsmiumVec3d] = pos_opt
+  tmp.resolved_pos = p.*
+  n = count
+  if n == 0
+    n = tmp.desc.burst_count
+    if n == 0 n = 24 end
+  end
+  spawned = osm_p3d_spawn_from_emitter(eng, &tmp, n)
+  # Explosions also emit a crisp expanding shockwave ring + flying sparks!
+  if preset == osm_ppreset_explosion
+    ring = OsmiumParticleEmit3D {
+      world_position: OsmiumVec3d { x: p.x, y: p.y + 0.12, z: p.z },
+      velocity: OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 },
+      lifetime: 0.42.to_f32,
+      size_start: 0.6.to_f32,
+      size_end: 6.5.to_f32,
+      gravity: 0.0.to_f32,
+      drag: 0.0.to_f32,
+      rotation_rad: 0.0.to_f32,
+      spin_rad: 0.0.to_f32,
+      emissive_boost: 3.6.to_f32,
+      stretch: 0.0.to_f32,
+      softness: 0.25.to_f32,
+      bounce: 0.0.to_f32,
+      color_start: OsmiumColorRgba8 { r: 255, g: 215, b: 112, a: 235 },
+      color_end: OsmiumColorRgba8 { r: 255, g: 92, b: 28, a: 0 },
+      kind: osm_pk_ring_wave,
+      blend_mode: osm_pblend_additive,
+      flags: osm_pflag_horiz_ring,
+      sub_emitter_kind: 0,
+      pad0: 0
+    }
+    _ = osm_p3d_emit_internal(eng, &ring, 0.02.to_f32)
+    spawned += 1
+  end
+  spawned
+end
+
+# ── Force Fields ───────────────────────────────────────────────────────────────
+@[nogc]
+@[export("osmium_h_particles_add_force_field")]
+def osmium_h_particles_add_force_field(eng_opt: Ptr[OsmiumParticleEngineH]?, desc_opt: Ptr[OsmiumParticleForceField3D]?) -> U32
+  if eng_opt == nil or desc_opt == nil return 0 end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  desc: Ptr[OsmiumParticleForceField3D] = desc_opt
+  i: Usize = 0
+  while i < osm_max_particle_forces_3d
+    if eng.forces[i].active == 0
+      eng.forces[i].desc = desc.*
+      eng.forces[i].active = 1
+      eng.force_count = eng.force_count + 1
+      return (i + 1).to_u32
+    end
+    i += 1
+  end
+  0
+end
+
+@[nogc]
+@[export("osmium_h_particles_clear_force_fields")]
+def osmium_h_particles_clear_force_fields(eng_opt: Ptr[OsmiumParticleEngineH]?) -> Void
+  if eng_opt == nil return end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  i: Usize = 0
+  while i < osm_max_particle_forces_3d
+    eng.forces[i].active = 0
+    i += 1
+  end
+  eng.force_count = 0
+end
+
+# ── Sub-Emitter Helper ─────────────────────────────────────────────────────────
+@[nogc]
+def osm_p3d_spawn_sub_particle(eng: Ptr[OsmiumParticleEngineH], px: F64, py: F64, pz: F64, sub_kind: U8, floor_y_val: F32) -> Void
+  if sub_kind == osm_pk_smoke_cloud
+    pe = OsmiumParticleEmit3D {
+      world_position: OsmiumVec3d { x: px, y: py, z: pz },
+      velocity: OsmiumVec3 {
+        x: osm_p3d_rand_range(eng, -0.45.to_f32, 0.45.to_f32),
+        y: osm_p3d_rand_range(eng, 0.75.to_f32, 1.55.to_f32),
+        z: osm_p3d_rand_range(eng, -0.45.to_f32, 0.45.to_f32)
+      },
+      lifetime: osm_p3d_rand_range(eng, 0.9.to_f32, 1.6.to_f32),
+      size_start: 0.48.to_f32,
+      size_end: 1.55.to_f32,
+      gravity: -0.35.to_f32,
+      drag: 0.75.to_f32,
+      rotation_rad: osm_p3d_rand_range(eng, 0.0.to_f32, 6.2831853.to_f32),
+      spin_rad: osm_p3d_rand_range(eng, -0.8.to_f32, 0.8.to_f32),
+      emissive_boost: 0.0.to_f32,
+      stretch: 0.0.to_f32,
+      softness: 0.65.to_f32,
+      bounce: 0.0.to_f32,
+      color_start: OsmiumColorRgba8 { r: 78, g: 82, b: 92, a: 120 },
+      color_end: OsmiumColorRgba8 { r: 38, g: 40, b: 46, a: 0 },
+      kind: osm_pk_smoke_cloud,
+      blend_mode: osm_pblend_alpha,
+      flags: 0,
+      sub_emitter_kind: 0,
+      pad0: 0
+    }
+    _ = osm_p3d_emit_internal(eng, &pe, floor_y_val)
+  elsif sub_kind == osm_pk_ring_wave
+    pe = OsmiumParticleEmit3D {
+      world_position: OsmiumVec3d { x: px, y: floor_y_val.to_f64 + 0.02, z: pz },
+      velocity: OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 },
+      lifetime: 0.28.to_f32,
+      size_start: 0.08.to_f32,
+      size_end: 0.52.to_f32,
+      gravity: 0.0.to_f32,
+      drag: 0.0.to_f32,
+      rotation_rad: 0.0.to_f32,
+      spin_rad: 0.0.to_f32,
+      emissive_boost: 0.2.to_f32,
+      stretch: 0.0.to_f32,
+      softness: 0.08.to_f32,
+      bounce: 0.0.to_f32,
+      color_start: OsmiumColorRgba8 { r: 190, g: 222, b: 250, a: 145 },
+      color_end: OsmiumColorRgba8 { r: 165, g: 205, b: 245, a: 0 },
+      kind: osm_pk_ring_wave,
+      blend_mode: osm_pblend_alpha,
+      flags: osm_pflag_horiz_ring,
+      sub_emitter_kind: 0,
+      pad0: 0
+    }
+    _ = osm_p3d_emit_internal(eng, &pe, floor_y_val)
+  else
+    # Small spark/droplet sub-burst
+    k: U32 = 0
+    while k < 2
+      u = osm_p3d_unit_sphere(eng)
+      pe = OsmiumParticleEmit3D {
+        world_position: OsmiumVec3d { x: px, y: py, z: pz },
+        velocity: OsmiumVec3 { x: u.x * 2.8.to_f32, y: osm_fabsf(u.y) * 3.2.to_f32 + 0.8.to_f32, z: u.z * 2.8.to_f32 },
+        lifetime: 0.26.to_f32,
+        size_start: 0.09.to_f32,
+        size_end: 0.02.to_f32,
+        gravity: 14.0.to_f32,
+        drag: 0.7.to_f32,
+        rotation_rad: 0.0.to_f32,
+        spin_rad: 0.0.to_f32,
+        emissive_boost: 2.2.to_f32,
+        stretch: 0.05.to_f32,
+        softness: 0.06.to_f32,
+        bounce: 0.2.to_f32,
+        color_start: OsmiumColorRgba8 { r: 255, g: 224, b: 120, a: 230 },
+        color_end: OsmiumColorRgba8 { r: 255, g: 92, b: 20, a: 0 },
+        kind: sub_kind,
+        blend_mode: osm_pblend_additive,
+        flags: osm_pflag_vel_stretch,
+        sub_emitter_kind: 0,
+        pad0: 0
+      }
+      _ = osm_p3d_emit_internal(eng, &pe, floor_y_val)
+      k += 1
+    end
+  end
+end
+
+# ── Fixed/Variable Simulation Step ─────────────────────────────────────────────
+@[nogc]
+@[export("osmium_h_particles_step")]
+def osmium_h_particles_step(eng_opt: Ptr[OsmiumParticleEngineH]?, dt_in: F32) -> Void
+  if eng_opt == nil or dt_in <= 0.0.to_f32 return end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  dt = osm_f32_min(dt_in, 0.05.to_f32)
+  eng.sim_time = eng.sim_time + dt
+  eng.hit_event_count = 0
+
+  # 1. Step continuous emitters
+  if eng.emitter_count > 0
+    ei: Usize = 0
+    while ei < osm_max_particle_emitters_3d
+      slot = &eng.emitters[ei]
+      if slot.active != 0 and slot.desc.enabled != 0
+        slot.elapsed_sec = slot.elapsed_sec + dt
+        still_emitting = true
+        if slot.desc.looping == 0 and slot.desc.duration_sec > 0.0.to_f32 and slot.elapsed_sec >= slot.desc.duration_sec
+          still_emitting = false
+        end
+        if still_emitting and slot.desc.rate_per_sec > 0.0.to_f32
+          slot.emit_accum = slot.emit_accum + slot.desc.rate_per_sec * dt
+          to_emit = slot.emit_accum.to_u32
+          if to_emit > 0
+            if to_emit > 128 to_emit = 128 end
+            slot.emit_accum = slot.emit_accum - to_emit.to_f32
+            _ = osm_p3d_spawn_from_emitter(eng, slot, to_emit)
+          end
+        end
+      end
+      ei += 1
+    end
+  end
+
+  if eng.active_count == 0 return end
+
+  # 2. Integrate active particles (iterate up to initial count so newly sub-emitted particles wait 1 tick)
+  has_forces = eng.force_count > 0
+  sim_t = eng.sim_time
+  i: Usize = 0
+  while i < eng.active_count.to_usize
+    n_age = eng.age[i] + dt
+    life = eng.lifetime[i]
+    if n_age >= life
+      fl = eng.flags[i]
+      if (fl & osm_pflag_subemit_death) != 0
+        px = eng.pos_x[i]
+        py = eng.pos_y[i]
+        pz = eng.pos_z[i]
+        sk = eng.sub_emitter_kind[i]
+        fy = eng.floor_y[i]
+        osm_p3d_swap_remove(eng, i)
+        osm_p3d_spawn_sub_particle(eng, px, py, pz, sk, fy)
+      else
+        osm_p3d_swap_remove(eng, i)
+      end
+      next
+    end
+    eng.age[i] = n_age
+
+    px = eng.pos_x[i]
+    py = eng.pos_y[i]
+    pz = eng.pos_z[i]
+    vx = eng.vel_x[i]
+    vy = eng.vel_y[i] - eng.gravity[i] * dt
+    vz = eng.vel_z[i]
+
+    # Apply active 3D force fields
+    if has_forces
+      fi: Usize = 0
+      while fi < osm_max_particle_forces_3d
+        if eng.forces[fi].active != 0 and eng.forces[fi].desc.enabled != 0
+          f = &eng.forces[fi].desc
+          atten: F32 = 1.0.to_f32
+          dx = (f.world_position.x - px).to_f32
+          dy = (f.world_position.y - py).to_f32
+          dz = (f.world_position.z - pz).to_f32
+          d2 = dx * dx + dy * dy + dz * dz
+          in_range = true
+          if f.radius > 0.0.to_f32
+            r2 = f.radius * f.radius
+            if d2 >= r2
+              in_range = false
+            else
+              d = osm_sqrtf(d2)
+              u = osm_f32_clamp(1.0.to_f32 - d / f.radius, 0.0.to_f32, 1.0.to_f32)
+              atten = u
+              if f.falloff > 1.01.to_f32
+                atten = osm_powf(u, f.falloff)
+              end
+            end
+          end
+
+          if in_range
+            s = f.strength * atten * dt
+            if f.kind == osm_pforce_wind
+              vx += f.direction.x * s
+              vy += f.direction.y * s
+              vz += f.direction.z * s
+            elsif f.kind == osm_pforce_attractor
+              inv_d = 1.0.to_f32 / osm_sqrtf(d2 + 0.08.to_f32)
+              vx += dx * inv_d * s
+              vy += dy * inv_d * s
+              vz += dz * inv_d * s
+            elsif f.kind == osm_pforce_vortex
+              # Cross product of vortex axis with radial vector (from center to particle)
+              rx = -dx
+              ry = -dy
+              rz = -dz
+              ax = f.direction.x
+              ay = f.direction.y
+              az = f.direction.z
+              tx = ay * rz - az * ry
+              ty = az * rx - ax * rz
+              tz = ax * ry - ay * rx
+              inv_t = 1.0.to_f32 / osm_sqrtf(tx * tx + ty * ty + tz * tz + 0.05.to_f32)
+              vx += tx * inv_t * s
+              vy += ty * inv_t * s
+              vz += tz * inv_t * s
+            elsif f.kind == osm_pforce_curl
+              ca = osm_p3d_curl_accel(px.to_f32, py.to_f32, pz.to_f32, f.frequency, sim_t)
+              vx += ca.x * s
+              vy += ca.y * s
+              vz += ca.z * s
+            end
+          end
+        end
+        fi += 1
+      end
+    end
+
+    # Exponential air drag
+    dr = eng.drag[i]
+    if dr > 0.0001.to_f32
+      damp = 1.0.to_f32 / (1.0.to_f32 + dr * dt)
+      vx = vx * damp
+      vy = vy * damp
+      vz = vz * damp
+    end
+
+    px = px + (vx * dt).to_f64
+    py = py + (vy * dt).to_f64
+    pz = pz + (vz * dt).to_f64
+
+    # Floor collision + bounce + optional decal/sub-emitter feedback
+    fl = eng.flags[i]
+    if (fl & osm_pflag_floor_collide) != 0
+      fy = eng.floor_y[i].to_f64
+      if py < fy
+        py = fy
+        impact_vy = osm_fabsf(vy)
+        if vy < 0.0.to_f32
+          if impact_vy > 1.2.to_f32
+            if (fl & osm_pflag_decal_on_hit) != 0 and eng.hit_event_count.to_usize < osm_max_particle_hits_3d
+              hi = eng.hit_event_count.to_usize
+              eng.hit_events[hi] = OsmiumParticleHitEvent3D {
+                world_position: OsmiumVec3d { x: px, y: fy + 0.012, z: pz },
+                normal: OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 },
+                color: eng.color_start[i],
+                kind: eng.kind[i],
+                pad: [0, 0, 0],
+                size: osm_f32_max(eng.size_start[i] * 2.2.to_f32, 0.24.to_f32)
+              }
+              eng.hit_event_count = eng.hit_event_count + 1
+              # Clear decal flag so one droplet doesn't spam decals on micro-bounces
+              eng.flags[i] = fl & (0xFF - osm_pflag_decal_on_hit)
+            end
+            if (fl & osm_pflag_subemit_hit) != 0
+              osm_p3d_spawn_sub_particle(eng, px, fy, pz, eng.sub_emitter_kind[i], eng.floor_y[i])
+              eng.flags[i] = eng.flags[i] & (0xFF - osm_pflag_subemit_hit)
+            end
+          end
+          b = eng.bounce[i]
+          vy = impact_vy * b
+          vx = vx * 0.68.to_f32
+          vz = vz * 0.68.to_f32
+        end
+      end
+    end
+
+    eng.pos_x[i] = px
+    eng.pos_y[i] = py
+    eng.pos_z[i] = pz
+    eng.vel_x[i] = vx
+    eng.vel_y[i] = vy
+    eng.vel_z[i] = vz
+    eng.rot_rad[i] = eng.rot_rad[i] + eng.spin_rad[i] * dt
+    i += 1
+  end
+end
+
+@[nogc]
+@[export("osmium_h_particles_hit_event_count")]
+def osmium_h_particles_hit_event_count(eng_opt: Ptr[OsmiumParticleEngineH]?) -> U32
+  if eng_opt == nil return 0 end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  eng.hit_event_count
+end
+
+@[nogc]
+@[export("osmium_h_particles_hit_event_get")]
+def osmium_h_particles_hit_event_get(eng_opt: Ptr[OsmiumParticleEngineH]?, idx: U32, out_opt: Ptr[OsmiumParticleHitEvent3D]?) -> I32
+  if eng_opt == nil or out_opt == nil return 0 end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  if idx >= eng.hit_event_count return 0 end
+  o: Ptr[OsmiumParticleHitEvent3D] = out_opt
+  o.* = eng.hit_events[idx.to_usize]
+  1
+end
+
+# ── GPU SSBO Packing (Pass 0: Alpha particles, Pass 1: Additive HDR particles) ─
+@[nogc]
+def osm_p3d_pack_one(eng: Ptr[OsmiumParticleEngineH], idx: Usize, cam_pos: OsmiumVec3d, out_p: Ptr[OsmiumGpuParticle3D]) -> Void
+  t = osm_f32_clamp(eng.age[idx] / osm_f32_max(eng.lifetime[idx], 0.001.to_f32), 0.0.to_f32, 1.0.to_f32)
+  sz = eng.size_start[idx] + (eng.size_end[idx] - eng.size_start[idx]) * t
+
+  cs = eng.color_start[idx]
+  ce = eng.color_end[idx]
+  sr = (cs.r.to_f32 + (ce.r.to_f32 - cs.r.to_f32) * t) / 255.0.to_f32
+  sg = (cs.g.to_f32 + (ce.g.to_f32 - cs.g.to_f32) * t) / 255.0.to_f32
+  sb = (cs.b.to_f32 + (ce.b.to_f32 - cs.b.to_f32) * t) / 255.0.to_f32
+  sa = (cs.a.to_f32 + (ce.a.to_f32 - cs.a.to_f32) * t) / 255.0.to_f32
+
+  # Convert sRGB -> linear and apply HDR emissive multiplier (feeds directly into Bloom!)
+  hdr = 1.0.to_f32 + eng.emissive_boost[idx]
+  lr = osm_powf(osm_f32_clamp(sr, 0.0.to_f32, 1.0.to_f32), 2.2.to_f32) * hdr
+  lg = osm_powf(osm_f32_clamp(sg, 0.0.to_f32, 1.0.to_f32), 2.2.to_f32) * hdr
+  lb = osm_powf(osm_f32_clamp(sb, 0.0.to_f32, 1.0.to_f32), 2.2.to_f32) * hdr
+
+  fl = eng.flags[idx]
+  stretch_val: F32 = 0.0.to_f32
+  if (fl & osm_pflag_horiz_ring) != 0
+    stretch_val = -1.0.to_f32
+  elsif (fl & osm_pflag_vel_stretch) != 0
+    stretch_val = eng.stretch[idx]
+  end
+
+  out_p.pos_size[0] = (eng.pos_x[idx] - cam_pos.x).to_f32
+  out_p.pos_size[1] = (eng.pos_y[idx] - cam_pos.y).to_f32
+  out_p.pos_size[2] = (eng.pos_z[idx] - cam_pos.z).to_f32
+  out_p.pos_size[3] = sz
+  out_p.vel_rot[0] = eng.vel_x[idx]
+  out_p.vel_rot[1] = eng.vel_y[idx]
+  out_p.vel_rot[2] = eng.vel_z[idx]
+  out_p.vel_rot[3] = eng.rot_rad[idx]
+  out_p.color[0] = lr
+  out_p.color[1] = lg
+  out_p.color[2] = lb
+  out_p.color[3] = osm_f32_clamp(sa, 0.0.to_f32, 1.0.to_f32)
+  out_p.params[0] = eng.kind[idx].to_f32
+  out_p.params[1] = t
+  out_p.params[2] = stretch_val
+  out_p.params[3] = eng.softness[idx]
+end
+
+@[nogc]
+@[export("osmium_h_particles_build_gpu")]
+def osmium_h_particles_build_gpu(
+  eng_opt: Ptr[OsmiumParticleEngineH]?,
+  cam_opt: Ptr[OsmiumCamera3D]?,
+  out_buf_opt: Ptr[OsmiumGpuParticle3D]?,
+  max_out: U32,
+  out_alpha_cnt: Ptr[U32]?,
+  out_add_cnt: Ptr[U32]?
+) -> U32
+  if out_alpha_cnt != nil
+    ac: Ptr[U32] = out_alpha_cnt
+    ac.* = 0
+  end
+  if out_add_cnt != nil
+    ad: Ptr[U32] = out_add_cnt
+    ad.* = 0
+  end
+  if eng_opt == nil or cam_opt == nil or out_buf_opt == nil or max_out == 0
+    return 0
+  end
+  eng: Ptr[OsmiumParticleEngineH] = eng_opt
+  if eng.active_count == 0 return 0 end
+  cam: Ptr[OsmiumCamera3D] = cam_opt
+  ob: Ptr[OsmiumGpuParticle3D] = out_buf_opt
+  cpos = cam.position
+  max_d = osm_f32_min(osm_f32_max(cam.far_z, 120.0.to_f32), 320.0.to_f32)
+  max_d2 = max_d * max_d
+
+  written: U32 = 0
+  alpha_cnt: U32 = 0
+  add_cnt: U32 = 0
+  cnt = eng.active_count.to_usize
+
+  # Pass 1: Alpha-blended particles [0 .. alpha_cnt)
+  i: Usize = 0
+  while i < cnt and written < max_out
+    if eng.blend_mode[i] == osm_pblend_alpha
+      rx = (eng.pos_x[i] - cpos.x).to_f32
+      ry = (eng.pos_y[i] - cpos.y).to_f32
+      rz = (eng.pos_z[i] - cpos.z).to_f32
+      if rx * rx + ry * ry + rz * rz <= max_d2
+        osm_p3d_pack_one(eng, i, cpos, &ob[written.to_usize])
+        written += 1
+        alpha_cnt += 1
+      end
+    end
+    i += 1
+  end
+
+  # Pass 2: Additive HDR particles [alpha_cnt .. alpha_cnt + add_cnt)
+  j: Usize = 0
+  while j < cnt and written < max_out
+    if eng.blend_mode[j] != osm_pblend_alpha
+      rx = (eng.pos_x[j] - cpos.x).to_f32
+      ry = (eng.pos_y[j] - cpos.y).to_f32
+      rz = (eng.pos_z[j] - cpos.z).to_f32
+      if rx * rx + ry * ry + rz * rz <= max_d2
+        osm_p3d_pack_one(eng, j, cpos, &ob[written.to_usize])
+        written += 1
+        add_cnt += 1
+      end
+    end
+    j += 1
+  end
+
+  if out_alpha_cnt != nil
+    ac: Ptr[U32] = out_alpha_cnt
+    ac.* = alpha_cnt
+  end
+  if out_add_cnt != nil
+    ad: Ptr[U32] = out_add_cnt
+    ad.* = add_cnt
+  end
+  written
+end

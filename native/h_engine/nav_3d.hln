@@ -1,0 +1,1571 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - 3D grid navigation clearance dilation, binary-heap A* pathfinding
+# with Bresenham LOS string-pulling, and Dijkstra flow-field builder in @[nogc] H
+# (replaces core algorithms of native/cpp_engine/nav_3d.cpp).
+
+import "math_3d"
+import "physics_2d"
+
+extern "C" def osm_nav_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_nav_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_nav_realloc(ptr: Ptr[U8]?, size: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def osm_nav_free(ptr: Ptr[U8]?) -> Void = "free"
+
+# Matches NavSystem3D::NavCell (8 bytes)
+@[repr(C)]
+struct OsmiumNavCell
+  height: F32
+  walkable: U8
+  blocked_by_clearance: U8
+  pad: StaticArray[U8, 2]
+end
+
+struct OsmHeapNode
+  key: F32
+  idx: U32
+end
+
+struct OsmMinHeap
+  data: Ptr[OsmHeapNode]?
+  len: Usize
+  cap: Usize
+end
+
+@[nogc]
+def osm_heap_push(h: Ptr[OsmMinHeap], key: F32, idx: U32) -> Bool
+  if h.len >= h.cap
+    ncap = h.cap * 2
+    if ncap < 256 ncap = 256 end
+    np = osm_nav_realloc(bitcast[Ptr[U8]?](h.data), ncap * sizeof[OsmHeapNode]())
+    if np == nil
+      return false
+    end
+    h.data = bitcast[Ptr[OsmHeapNode]](np)
+    h.cap = ncap
+  end
+  d_opt = h.data
+  if d_opt == nil return false end
+  d: Ptr[OsmHeapNode] = d_opt
+  pos = h.len
+  h.len = h.len + 1
+  d[pos] = OsmHeapNode { key: key, idx: idx }
+  while pos > 0
+    parent = (pos - 1) >> 1
+    if d[parent].key <= d[pos].key
+      break
+    end
+    tmp = d[parent]
+    d[parent] = d[pos]
+    d[pos] = tmp
+    pos = parent
+  end
+  true
+end
+
+@[nogc]
+def osm_heap_pop(h: Ptr[OsmMinHeap], out_node: Ptr[OsmHeapNode]) -> Bool
+  if h.len == 0 or h.data == nil
+    return false
+  end
+  d_opt = h.data
+  if d_opt == nil return false end
+  d: Ptr[OsmHeapNode] = d_opt
+  out_node.* = d[0]
+  h.len = h.len - 1
+  if h.len > 0
+    d[0] = d[h.len]
+    pos: Usize = 0
+    while true
+      l = pos * 2 + 1
+      r = l + 1
+      sm = pos
+      if l < h.len and d[l].key < d[sm].key
+        sm = l
+      end
+      if r < h.len and d[r].key < d[sm].key
+        sm = r
+      end
+      if sm == pos
+        break
+      end
+      tmp = d[pos]
+      d[pos] = d[sm]
+      d[sm] = tmp
+      pos = sm
+    end
+  end
+  true
+end
+
+@[nogc]
+def osm_heap_free(h: Ptr[OsmMinHeap]) -> Void
+  if h.data != nil
+    osm_nav_free(bitcast[Ptr[U8]?](h.data))
+    h.data = nil
+  end
+  h.len = 0
+  h.cap = 0
+end
+
+@[nogc]
+def osm_nav_can_step(
+  cells: Ptr[OsmiumNavCell], cols: U32, rows: U32, max_step: F32,
+  ax: I32, az: I32, bx: I32, bz: I32
+) -> Bool
+  ci = cols.to_i32
+  ri = rows.to_i32
+  if ax < 0 or az < 0 or ax >= ci or az >= ri return false end
+  if bx < 0 or bz < 0 or bx >= ci or bz >= ri return false end
+  ca = cells[(az.to_u32 * cols + ax.to_u32).to_usize]
+  cb = cells[(bz.to_u32 * cols + bx.to_u32).to_usize]
+  if ca.walkable == 0 or cb.walkable == 0 return false end
+  if osm_fabsf(cb.height - ca.height) > max_step return false end
+  if ax != bx and az != bz
+    c1 = cells[(az.to_u32 * cols + bx.to_u32).to_usize]
+    c2 = cells[(bz.to_u32 * cols + ax.to_u32).to_usize]
+    if c1.walkable == 0 or c2.walkable == 0 return false end
+    if osm_fabsf(c1.height - ca.height) > max_step or osm_fabsf(c2.height - ca.height) > max_step
+      return false
+    end
+  end
+  true
+end
+
+@[nogc]
+def osm_nav_has_los(
+  cells: Ptr[OsmiumNavCell], cols: U32, rows: U32, max_step: F32,
+  ax: I32, az: I32, bx: I32, bz: I32
+) -> Bool
+  x0 = ax
+  z0 = az
+  dx = bx - ax
+  if dx < 0 dx = -dx end
+  dz = bz - az
+  if dz < 0 dz = -dz end
+  sx: I32 = -1
+  if ax < bx sx = 1 end
+  sz: I32 = -1
+  if az < bz sz = 1 end
+  err = dx - dz
+  px = x0
+  pz = z0
+  while x0 != bx or z0 != bz
+    e2 = 2 * err
+    nx = x0
+    nz = z0
+    if e2 > -dz
+      err -= dz
+      nx += sx
+    end
+    if e2 < dx
+      err += dx
+      nz += sz
+    end
+    if !osm_nav_can_step(cells, cols, rows, max_step, px, pz, nx, nz)
+      return false
+    end
+    px = nx
+    pz = nz
+    x0 = nx
+    z0 = nz
+  end
+  true
+end
+
+@[nogc]
+def osm_nav_heur(x: I32, z: I32, gx: I32, gz: I32) -> F32
+  dx = (x - gx)
+  if dx < 0 dx = -dx end
+  dz = (z - gz)
+  if dz < 0 dz = -dz end
+  dfx = dx.to_f32
+  dfz = dz.to_f32
+  mn = osm_f32_min(dfx, dfz)
+  mx = osm_f32_max(dfx, dfz)
+  (mx - mn) + mn * 1.41421356.to_f32
+end
+
+@[nogc]
+@[export("osmium_h_nav_dilate_and_count")]
+def osmium_h_nav_dilate_and_count(
+  cells: Ptr[OsmiumNavCell]?,
+  cols: U32,
+  rows: U32,
+  dilate_r: I32,
+  out_walkable: Ptr[U32]?,
+  out_blocked: Ptr[U32]?
+) -> Void
+  if cells == nil or cols == 0 or rows == 0
+    return
+  end
+  cs: Ptr[OsmiumNavCell] = cells
+  total = (cols * rows).to_usize
+  if dilate_r >= 1
+    mask_opt = osm_nav_calloc(total, 1)
+    if mask_opt != nil
+      mask: Ptr[U8] = mask_opt
+      i: Usize = 0
+      while i < total
+        if cs[i].walkable == 0
+          mask[i] = 1
+        end
+        i += 1
+      end
+      ci = cols.to_i32
+      ri = rows.to_i32
+      z: I32 = 0
+      while z < ri
+        x: I32 = 0
+        while x < ci
+          if mask[(z * ci + x).to_usize] != 0
+            dz = -dilate_r
+            while dz <= dilate_r
+              dx = -dilate_r
+              while dx <= dilate_r
+                nx = x + dx
+                nz = z + dz
+                if nx >= 0 and nz >= 0 and nx < ci and nz < ri
+                  cs[(nz * ci + nx).to_usize].blocked_by_clearance = 1
+                end
+                dx += 1
+              end
+              dz += 1
+            end
+          end
+          x += 1
+        end
+        z += 1
+      end
+      osm_nav_free(mask_opt)
+    end
+  end
+
+  wk: U32 = 0
+  bl: U32 = 0
+  i: Usize = 0
+  while i < total
+    if cs[i].walkable != 0 and cs[i].blocked_by_clearance == 0
+      wk += 1
+    else
+      cs[i].walkable = 0
+      bl += 1
+    end
+    i += 1
+  end
+  if out_walkable != nil out_walkable.* = wk end
+  if out_blocked != nil out_blocked.* = bl end
+end
+
+@[nogc]
+@[export("osmium_h_nav_find_path")]
+def osmium_h_nav_find_path(
+  cells: Ptr[OsmiumNavCell]?,
+  cols: U32,
+  rows: U32,
+  max_step_height: F32,
+  origin_x: F64,
+  origin_z: F64,
+  cell_size: F32,
+  sx: I32,
+  sz: I32,
+  gx: I32,
+  gz: I32,
+  out_points: Ptr[OsmiumVec3d]?,
+  max_points: U32
+) -> U32
+  if cells == nil or out_points == nil or max_points == 0 or cols == 0 or rows == 0
+    return 0
+  end
+  if sx < 0 or sz < 0 or gx < 0 or gz < 0 or sx >= cols.to_i32 or sz >= rows.to_i32 or gx >= cols.to_i32 or gz >= rows.to_i32
+    return 0
+  end
+  cs: Ptr[OsmiumNavCell] = cells
+  op: Ptr[OsmiumVec3d] = out_points
+  total = (cols * rows).to_usize
+  s_idx = sz.to_u32 * cols + sx.to_u32
+  g_idx = gz.to_u32 * cols + gx.to_u32
+  if cs[s_idx.to_usize].walkable == 0 or cs[g_idx.to_usize].walkable == 0
+    return 0
+  end
+  cs_f64 = cell_size.to_f64
+  if s_idx == g_idx
+    op[0] = OsmiumVec3d {
+      x: origin_x + (gx.to_f64 + 0.5) * cs_f64,
+      y: cs[g_idx.to_usize].height.to_f64,
+      z: origin_z + (gz.to_f64 + 0.5) * cs_f64
+    }
+    return 1
+  end
+
+  g_raw = osm_nav_malloc(total * 4)
+  cf_raw = osm_nav_malloc(total * 4)
+  cl_raw = osm_nav_calloc(total, 1)
+  if g_raw == nil or cf_raw == nil or cl_raw == nil
+    if g_raw != nil osm_nav_free(g_raw) end
+    if cf_raw != nil osm_nav_free(cf_raw) end
+    if cl_raw != nil osm_nav_free(cl_raw) end
+    return 0
+  end
+  g_score = bitcast[Ptr[F32]](g_raw)
+  came_from = bitcast[Ptr[I32]](cf_raw)
+  closed: Ptr[U8] = cl_raw
+
+  big_inf: F32 = 1000000000000000000000000000000.0.to_f32
+  i: Usize = 0
+  while i < total
+    g_score[i] = big_inf
+    came_from[i] = -1
+    i += 1
+  end
+
+  open = OsmMinHeap.zero()
+  g_score[s_idx.to_usize] = 0.0.to_f32
+  _ = osm_heap_push(&open, osm_nav_heur(sx, sz, gx, gz), s_idx)
+
+  dx_tbl: StaticArray[I32, 8] = [1, -1, 0, 0, 1, 1, -1, -1]
+  dz_tbl: StaticArray[I32, 8] = [0, 0, 1, -1, 1, -1, 1, -1]
+  cost_tbl: StaticArray[F32, 8] = [
+    1.0.to_f32, 1.0.to_f32, 1.0.to_f32, 1.0.to_f32,
+    1.41421356.to_f32, 1.41421356.to_f32, 1.41421356.to_f32, 1.41421356.to_f32
+  ]
+
+  found = false
+  top = OsmHeapNode { key: 0.0.to_f32, idx: 0 }
+  while osm_heap_pop(&open, &top)
+    cur = top.idx
+    cu = cur.to_usize
+    if closed[cu] != 0
+      next
+    end
+    closed[cu] = 1
+    if cur == g_idx
+      found = true
+      break
+    end
+    cx = (cur % cols).to_i32
+    cz = (cur / cols).to_i32
+    d: Usize = 0
+    while d < 8
+      nx = cx + dx_tbl[d]
+      nz = cz + dz_tbl[d]
+      if osm_nav_can_step(cs, cols, rows, max_step_height, cx, cz, nx, nz)
+        n_idx = nz.to_u32 * cols + nx.to_u32
+        nu = n_idx.to_usize
+        if closed[nu] == 0
+          step_h = osm_fabsf(cs[nu].height - cs[cu].height)
+          ng = g_score[cu] + cost_tbl[d] + step_h * 0.25.to_f32
+          if ng < g_score[nu]
+            g_score[nu] = ng
+            came_from[nu] = cur.to_i32
+            _ = osm_heap_push(&open, ng + osm_nav_heur(nx, nz, gx, gz), n_idx)
+          end
+        end
+      end
+      d += 1
+    end
+  end
+
+  osm_heap_free(&open)
+  osm_nav_free(g_raw)
+  osm_nav_free(cl_raw)
+  if !found
+    osm_nav_free(cf_raw)
+    return 0
+  end
+
+  # Reconstruct path into temporary arrays (max total nodes)
+  raw_x_opt = osm_nav_malloc(total * 4)
+  raw_z_opt = osm_nav_malloc(total * 4)
+  if raw_x_opt == nil or raw_z_opt == nil
+    if raw_x_opt != nil osm_nav_free(raw_x_opt) end
+    if raw_z_opt != nil osm_nav_free(raw_z_opt) end
+    osm_nav_free(cf_raw)
+    return 0
+  end
+  rx = bitcast[Ptr[I32]](raw_x_opt)
+  rz = bitcast[Ptr[I32]](raw_z_opt)
+
+  raw_len: Usize = 0
+  cur_i: I32 = g_idx.to_i32
+  while cur_i >= 0 and raw_len < total
+    rx[raw_len] = (cur_i.to_u32 % cols).to_i32
+    rz[raw_len] = (cur_i.to_u32 / cols).to_i32
+    raw_len += 1
+    if cur_i == s_idx.to_i32
+      break
+    end
+    cur_i = came_from[cur_i.to_usize]
+  end
+  osm_nav_free(cf_raw)
+
+  # Reverse in place
+  lo: Usize = 0
+  hi = raw_len - 1
+  while lo < hi
+    tx = rx[lo]; rx[lo] = rx[hi]; rx[hi] = tx
+    tz = rz[lo]; rz[lo] = rz[hi]; rz[hi] = tz
+    lo += 1
+    hi -= 1
+  end
+
+  # LOS string-pulling directly into out_points
+  written: U32 = 0
+  if raw_len > 0 and written < max_points
+    px0 = rx[0]; pz0 = rz[0]
+    op[0] = OsmiumVec3d {
+      x: origin_x + (px0.to_f64 + 0.5) * cs_f64,
+      y: cs[(pz0.to_u32 * cols + px0.to_u32).to_usize].height.to_f64,
+      z: origin_z + (pz0.to_f64 + 0.5) * cs_f64
+    }
+    written = 1
+  end
+
+  anchor: Usize = 0
+  while anchor + 1 < raw_len and written < max_points
+    furthest = anchor + 1
+    probe = raw_len - 1
+    while probe > anchor + 1
+      if osm_nav_has_los(cs, cols, rows, max_step_height, rx[anchor], rz[anchor], rx[probe], rz[probe])
+        furthest = probe
+        break
+      end
+      probe -= 1
+    end
+    fx = rx[furthest]
+    fz = rz[furthest]
+    op[written.to_usize] = OsmiumVec3d {
+      x: origin_x + (fx.to_f64 + 0.5) * cs_f64,
+      y: cs[(fz.to_u32 * cols + fx.to_u32).to_usize].height.to_f64,
+      z: origin_z + (fz.to_f64 + 0.5) * cs_f64
+    }
+    written += 1
+    anchor = furthest
+  end
+
+  osm_nav_free(raw_x_opt)
+  osm_nav_free(raw_z_opt)
+  written
+end
+
+@[nogc]
+@[export("osmium_h_nav_build_flow_field")]
+def osmium_h_nav_build_flow_field(
+  cells: Ptr[OsmiumNavCell]?,
+  cols: U32,
+  rows: U32,
+  max_step_height: F32,
+  gx: I32,
+  gz: I32,
+  out_dirs: Ptr[OsmiumVec2]?
+) -> I32
+  if cells == nil or out_dirs == nil or cols == 0 or rows == 0
+    return 0
+  end
+  if gx < 0 or gz < 0 or gx >= cols.to_i32 or gz >= rows.to_i32
+    return 0
+  end
+  cs: Ptr[OsmiumNavCell] = cells
+  od: Ptr[OsmiumVec2] = out_dirs
+  total = (cols * rows).to_usize
+  g_idx = gz.to_u32 * cols + gx.to_u32
+  if cs[g_idx.to_usize].walkable == 0
+    return 0
+  end
+
+  dist_raw = osm_nav_malloc(total * 4)
+  if dist_raw == nil
+    return 0
+  end
+  dist = bitcast[Ptr[F32]](dist_raw)
+  big_inf: F32 = 1000000000000000000000000000000.0.to_f32
+  i: Usize = 0
+  while i < total
+    dist[i] = big_inf
+    od[i] = OsmiumVec2 { x: 0.0.to_f32, y: 0.0.to_f32 }
+    i += 1
+  end
+
+  dx_tbl: StaticArray[I32, 8] = [1, -1, 0, 0, 1, 1, -1, -1]
+  dz_tbl: StaticArray[I32, 8] = [0, 0, 1, -1, 1, -1, 1, -1]
+  cost_tbl: StaticArray[F32, 8] = [
+    1.0.to_f32, 1.0.to_f32, 1.0.to_f32, 1.0.to_f32,
+    1.41421356.to_f32, 1.41421356.to_f32, 1.41421356.to_f32, 1.41421356.to_f32
+  ]
+
+  pq = OsmMinHeap.zero()
+  dist[g_idx.to_usize] = 0.0.to_f32
+  _ = osm_heap_push(&pq, 0.0.to_f32, g_idx)
+
+  top = OsmHeapNode { key: 0.0.to_f32, idx: 0 }
+  while osm_heap_pop(&pq, &top)
+    cur = top.idx
+    cu = cur.to_usize
+    if top.key > dist[cu]
+      next
+    end
+    cx = (cur % cols).to_i32
+    cz = (cur / cols).to_i32
+    d: Usize = 0
+    while d < 8
+      nx = cx + dx_tbl[d]
+      nz = cz + dz_tbl[d]
+      if osm_nav_can_step(cs, cols, rows, max_step_height, nx, nz, cx, cz)
+        n_idx = nz.to_u32 * cols + nx.to_u32
+        nu = n_idx.to_usize
+        nd = top.key + cost_tbl[d]
+        if nd < dist[nu]
+          dist[nu] = nd
+          _ = osm_heap_push(&pq, nd, n_idx)
+        end
+      end
+      d += 1
+    end
+  end
+  osm_heap_free(&pq)
+
+  half_inf = big_inf * 0.5.to_f32
+  z: U32 = 0
+  while z < rows
+    x: U32 = 0
+    while x < cols
+      idx = (z * cols + x).to_usize
+      if cs[idx].walkable != 0 and dist[idx] < half_inf
+        best_d = dist[idx]
+        best_dx: F32 = 0.0.to_f32
+        best_dz: F32 = 0.0.to_f32
+        d: Usize = 0
+        while d < 8
+          nx = x.to_i32 + dx_tbl[d]
+          nz = z.to_i32 + dz_tbl[d]
+          if osm_nav_can_step(cs, cols, rows, max_step_height, x.to_i32, z.to_i32, nx, nz)
+            n_idx = (nz.to_u32 * cols + nx.to_u32).to_usize
+            if dist[n_idx] < best_d
+              best_d = dist[n_idx]
+              best_dx = dx_tbl[d].to_f32
+              best_dz = dz_tbl[d].to_f32
+            end
+          end
+          d += 1
+        end
+        len = osm_sqrtf(best_dx * best_dx + best_dz * best_dz)
+        if len > 0.0001.to_f32
+          od[idx] = OsmiumVec2 { x: best_dx / len, y: best_dz / len }
+        end
+      end
+      x += 1
+    end
+    z += 1
+  end
+
+  osm_nav_free(dist_raw)
+  1
+end
+
+# ── Stateful NavSystem3D Handle (replaces native/cpp_engine/nav_3d.cpp) ────────
+extern "C" def osm_nav_clock_now() -> F64 = "osmium_clock_now_seconds"
+extern "C" def osm_nav_jobs_pfor(js: Ptr[Void]?, count: U32, grain: U32, cb: Ptr[Void]?, user: Ptr[Void]?) -> Void = "osmium_h_jobs_parallel_for"
+extern "C" def osm_nav_floor(x: F64) -> F64 = "floor"
+extern "C" def osm_nav_ceilf(x: F32) -> F32 = "ceilf"
+extern "C" def osm_nav_floorf(x: F32) -> F32 = "floorf"
+extern "C" def osm_nav_cosf(x: F32) -> F32 = "cosf"
+
+@[repr(C)]
+struct OsmiumNavConfig3D
+  min_x: F32
+  min_z: F32
+  max_x: F32
+  max_z: F32
+  cell_size: F32
+  agent_radius: F32
+  agent_height: F32
+  max_step_height: F32
+  max_slope_deg: F32
+  include_voxels: U8
+  include_physics: U8
+  reserved: StaticArray[U8, 2]
+end
+
+static_assert(sizeof[OsmiumNavConfig3D]() == 40, "OsmiumNavConfig3D must be 40 bytes")
+
+@[repr(C)]
+struct OsmiumNavStats3D
+  cols: U32
+  rows: U32
+  walkable_cells: U32
+  blocked_cells: U32
+  active_flow_fields: U32
+  last_bake_ms: F32
+end
+
+static_assert(sizeof[OsmiumNavStats3D]() == 24, "OsmiumNavStats3D must be 24 bytes")
+
+type NavSampleGroundFn = @[nogc] Fn(Ptr[Void]?, F64, F64, Ptr[F32], Ptr[F32]) -> U8
+
+struct OsmiumNav3D
+  cfg: OsmiumNavConfig3D
+  cols: U32
+  rows: U32
+  cells: Ptr[OsmiumNavCell]?
+  flow_dirs: Ptr[OsmiumVec2]?
+  has_flow_field: U8
+  pad: StaticArray[U8, 3]
+  walkable_count: U32
+  blocked_count: U32
+  last_bake_ms: F32
+  ml_cols: U32
+  ml_rows: U32
+  ml_layers: U32
+  ml_origin_x: F32
+  ml_origin_z: F32
+  ml_cell_size: F32
+  ml_max_step: F32
+  ml_cells: Ptr[OsmNavLayerCell]?
+  ml_links: Ptr[OsmNavPortalLink]?
+  ml_link_count: U32
+  ml_link_cap: U32
+end
+
+@[repr(C)]
+struct OsmNavLayerCell
+  height: F32
+  headroom: F32
+  surface_id: U16
+  walkable: U8
+  link_mask: U8
+  flags: U32
+end
+
+static_assert(sizeof[OsmNavLayerCell]() == 16, "OsmNavLayerCell must be 16 bytes")
+
+@[repr(C)]
+struct OsmNavPortalLink
+  ax: I32
+  az: I32
+  alayer: U8
+  blayer: U8
+  bidirectional: U8
+  reserved: U8
+  bx: I32
+  bz: I32
+  cost: F32
+  flags: U32
+  tag: U32
+end
+
+static_assert(sizeof[OsmNavPortalLink]() == 32, "OsmNavPortalLink must be 32 bytes")
+
+struct OsmNavBakeCtx
+  nav: Ptr[OsmiumNav3D]
+  cells: Ptr[OsmiumNavCell]
+  min_ny: F32
+  open_ground_fallback: U8
+  sample_fn: NavSampleGroundFn
+  sample_user: Ptr[Void]?
+end
+
+@[nogc]
+def osm_nav_clampf(v: F32, lo: F32, hi: F32) -> F32
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def osm_nav_default_sample(user: Ptr[Void]?, wx: F64, wz: F64, out_y: Ptr[F32], out_ny: Ptr[F32]) -> U8
+  _ = user
+  _ = wx
+  _ = wz
+  out_y.* = 0.0.to_f32
+  out_ny.* = 1.0.to_f32
+  0
+end
+
+@[nogc]
+def osm_nav_bake_job(user: Ptr[Void]?, beg: U32, end_idx: U32) -> Void
+  if user == nil return end
+  ctx = bitcast[Ptr[OsmNavBakeCtx]](user)
+  nav = ctx.nav
+  cols = nav.cols
+  cs = nav.cfg.cell_size.to_f64
+  min_x = nav.cfg.min_x.to_f64
+  min_z = nav.cfg.min_z.to_f64
+  idx = beg
+  while idx < end_idx
+    cx = idx % cols
+    cz = idx / cols
+    wx = min_x + (cx.to_f64 + 0.5) * cs
+    wz = min_z + (cz.to_f64 + 0.5) * cs
+    best_y: F32 = -1000000000.0.to_f32
+    best_ny: F32 = 1.0.to_f32
+    found = ctx.sample_fn(ctx.sample_user, wx, wz, &best_y, &best_ny)
+    cell = OsmiumNavCell { height: 0.0.to_f32, walkable: 0, blocked_by_clearance: 0, pad: [0, 0] }
+    if found != 0
+      cell.height = best_y
+      if best_ny >= ctx.min_ny cell.walkable = 1 end
+    else
+      cell.height = 0.0.to_f32
+      cell.walkable = ctx.open_ground_fallback
+    end
+    ctx.cells[idx.to_usize] = cell
+    idx += 1
+  end
+end
+
+@[nogc]
+def osm_nav_world_to_cell(nav: Ptr[OsmiumNav3D], wx: F64, wz: F64, out_cx: Ptr[I32], out_cz: Ptr[I32]) -> Bool
+  if nav.cols == 0 or nav.rows == 0 return false end
+  fx = (wx - nav.cfg.min_x.to_f64) / nav.cfg.cell_size.to_f64
+  fz = (wz - nav.cfg.min_z.to_f64) / nav.cfg.cell_size.to_f64
+  cx = osm_nav_floor(fx).to_i32
+  cz = osm_nav_floor(fz).to_i32
+  if cx < 0 or cz < 0 or cx >= nav.cols.to_i32 or cz >= nav.rows.to_i32 return false end
+  out_cx.* = cx
+  out_cz.* = cz
+  true
+end
+
+@[export("osmium_h_nav_create")]
+@[nogc]
+def osmium_h_nav_create() -> Ptr[OsmiumNav3D]?
+  raw = osm_nav_calloc(1, sizeof[OsmiumNav3D]())
+  if raw == nil return nil end
+  nav = bitcast[Ptr[OsmiumNav3D]](raw)
+  nav.cfg = OsmiumNavConfig3D {
+    min_x: -64.0.to_f32, min_z: -64.0.to_f32, max_x: 64.0.to_f32, max_z: 64.0.to_f32,
+    cell_size: 1.0.to_f32, agent_radius: 0.4.to_f32, agent_height: 1.8.to_f32,
+    max_step_height: 1.15.to_f32, max_slope_deg: 48.0.to_f32,
+    include_voxels: 1, include_physics: 1, reserved: [0, 0]
+  }
+  nav
+end
+
+@[export("osmium_h_nav_destroy")]
+@[nogc]
+def osmium_h_nav_destroy(nav_opt: Ptr[OsmiumNav3D]?) -> Void
+  if nav_opt == nil return end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  osmium_h_nav3d_clear_multilayer(nav)
+  if nav.cells != nil osm_nav_free(bitcast[Ptr[U8]?](nav.cells)) end
+  if nav.flow_dirs != nil osm_nav_free(bitcast[Ptr[U8]?](nav.flow_dirs)) end
+  osm_nav_free(bitcast[Ptr[U8]?](nav))
+end
+
+@[export("osmium_h_nav_configure")]
+@[nogc]
+def osmium_h_nav_configure(nav_opt: Ptr[OsmiumNav3D]?, cfg_opt: Ptr[OsmiumNavConfig3D]?) -> I32
+  if nav_opt == nil or cfg_opt == nil return 0 end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  c = cfg_opt.*
+  if c.max_x <= c.min_x or c.max_z <= c.min_z return 0 end
+  cs: F32 = 1.0.to_f32
+  if c.cell_size > 0.0.to_f32 cs = c.cell_size end
+  ar: F32 = 0.4.to_f32
+  if c.agent_radius > 0.0.to_f32 ar = c.agent_radius end
+  ah: F32 = 1.8.to_f32
+  if c.agent_height > 0.0.to_f32 ah = c.agent_height end
+  ms: F32 = 1.15.to_f32
+  if c.max_step_height > 0.0.to_f32 ms = c.max_step_height end
+  sl: F32 = 48.0.to_f32
+  if c.max_slope_deg > 0.0.to_f32 sl = c.max_slope_deg end
+  c.cell_size = osm_nav_clampf(cs, 0.25.to_f32, 8.0.to_f32)
+  c.agent_radius = osm_nav_clampf(ar, 0.1.to_f32, 4.0.to_f32)
+  c.agent_height = osm_nav_clampf(ah, 0.5.to_f32, 8.0.to_f32)
+  c.max_step_height = osm_nav_clampf(ms, 0.1.to_f32, 4.0.to_f32)
+  c.max_slope_deg = osm_nav_clampf(sl, 5.0.to_f32, 85.0.to_f32)
+  nav.cfg = c
+  1
+end
+
+@[export("osmium_h_nav_get_config")]
+@[nogc]
+def osmium_h_nav_get_config(nav_opt: Ptr[OsmiumNav3D]?) -> Ptr[OsmiumNavConfig3D]?
+  if nav_opt == nil return nil end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  &nav.cfg
+end
+
+@[export("osmium_h_nav_clear")]
+@[nogc]
+def osmium_h_nav_clear(nav_opt: Ptr[OsmiumNav3D]?) -> Void
+  if nav_opt == nil return end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  nav.cols = 0
+  nav.rows = 0
+  if nav.cells != nil
+    osm_nav_free(bitcast[Ptr[U8]?](nav.cells))
+    nav.cells = nil
+  end
+  if nav.flow_dirs != nil
+    osm_nav_free(bitcast[Ptr[U8]?](nav.flow_dirs))
+    nav.flow_dirs = nil
+  end
+  nav.has_flow_field = 0
+  nav.walkable_count = 0
+  nav.blocked_count = 0
+  nav.last_bake_ms = 0.0.to_f32
+end
+
+@[export("osmium_h_nav_bake")]
+@[nogc]
+def osmium_h_nav_bake(
+  nav_opt: Ptr[OsmiumNav3D]?,
+  jobs_opt: Ptr[Void]?,
+  sample_fn_opt: Ptr[Void]?,
+  sample_user: Ptr[Void]?,
+  open_ground_fallback: U8
+) -> I32
+  if nav_opt == nil return 0 end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  t0 = osm_nav_clock_now()
+
+  cf = osm_nav_ceilf((nav.cfg.max_x - nav.cfg.min_x) / nav.cfg.cell_size)
+  rf = osm_nav_ceilf((nav.cfg.max_z - nav.cfg.min_z) / nav.cfg.cell_size)
+  c: U32 = cf.to_u32
+  if c < 1 c = 1 end
+  if c > 512 c = 512 end
+  r: U32 = rf.to_u32
+  if r < 1 r = 1 end
+  if r > 512 r = 512 end
+
+  osmium_h_nav_clear(nav)
+  nav.cols = c
+  nav.rows = r
+  total = c * r
+  raw = osm_nav_calloc(total.to_usize, sizeof[OsmiumNavCell]())
+  if raw == nil return 0 end
+  cells = bitcast[Ptr[OsmiumNavCell]](raw)
+  nav.cells = cells
+
+  min_ny = osm_nav_cosf(nav.cfg.max_slope_deg * (3.14159265359.to_f32 / 180.0.to_f32))
+  sfn: NavSampleGroundFn = &osm_nav_default_sample
+  if sample_fn_opt != nil
+    sfn = bitcast[NavSampleGroundFn](sample_fn_opt)
+  end
+
+  ctx = OsmNavBakeCtx {
+    nav: nav, cells: cells, min_ny: min_ny,
+    open_ground_fallback: open_ground_fallback,
+    sample_fn: sfn, sample_user: sample_user
+  }
+  if jobs_opt != nil and total >= 256
+    osm_nav_jobs_pfor(jobs_opt, total, 128, bitcast[Ptr[Void]?](&osm_nav_bake_job), bitcast[Ptr[Void]?](&ctx))
+  else
+    osm_nav_bake_job(bitcast[Ptr[Void]?](&ctx), 0, total)
+  end
+
+  dilate_r = osm_nav_floorf(nav.cfg.agent_radius / nav.cfg.cell_size).to_i32
+  osmium_h_nav_dilate_and_count(cells, nav.cols, nav.rows, dilate_r, &nav.walkable_count, &nav.blocked_count)
+
+  t1 = osm_nav_clock_now()
+  nav.last_bake_ms = ((t1 - t0) * 1000.0).to_f32
+  1
+end
+
+@[export("osmium_h_nav_query_path")]
+@[nogc]
+def osmium_h_nav_query_path(
+  nav_opt: Ptr[OsmiumNav3D]?,
+  start_opt: Ptr[OsmiumVec3d]?,
+  goal_opt: Ptr[OsmiumVec3d]?,
+  out_points: Ptr[OsmiumVec3d]?,
+  max_points: U32
+) -> U32
+  if nav_opt == nil or start_opt == nil or goal_opt == nil or out_points == nil or max_points == 0 return 0 end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  if nav.cells == nil return 0 end
+  sx: I32 = 0
+  sz: I32 = 0
+  gx: I32 = 0
+  gz: I32 = 0
+  if !osm_nav_world_to_cell(nav, start_opt.x, start_opt.z, &sx, &sz) return 0 end
+  if !osm_nav_world_to_cell(nav, goal_opt.x, goal_opt.z, &gx, &gz) return 0 end
+  osmium_h_nav_find_path(
+    nav.cells, nav.cols, nav.rows, nav.cfg.max_step_height,
+    nav.cfg.min_x.to_f64, nav.cfg.min_z.to_f64, nav.cfg.cell_size,
+    sx, sz, gx, gz, out_points, max_points
+  )
+end
+
+@[export("osmium_h_nav_build_flow")]
+@[nogc]
+def osmium_h_nav_build_flow(nav_opt: Ptr[OsmiumNav3D]?, goal_x: F32, goal_z: F32) -> I32
+  if nav_opt == nil return 0 end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  if nav.cells == nil return 0 end
+  gx: I32 = 0
+  gz: I32 = 0
+  if !osm_nav_world_to_cell(nav, goal_x.to_f64, goal_z.to_f64, &gx, &gz) return 0 end
+  if nav.flow_dirs != nil
+    osm_nav_free(bitcast[Ptr[U8]?](nav.flow_dirs))
+    nav.flow_dirs = nil
+  end
+  total = nav.cols.to_usize * nav.rows.to_usize
+  raw = osm_nav_calloc(total, sizeof[OsmiumVec2]())
+  if raw == nil return 0 end
+  fdirs = bitcast[Ptr[OsmiumVec2]](raw)
+  if osmium_h_nav_build_flow_field(nav.cells, nav.cols, nav.rows, nav.cfg.max_step_height, gx, gz, fdirs) == 0
+    osm_nav_free(raw)
+    return 0
+  end
+  nav.flow_dirs = fdirs
+  nav.has_flow_field = 1
+  1
+end
+
+@[export("osmium_h_nav_sample_flow")]
+@[nogc]
+def osmium_h_nav_sample_flow(nav_opt: Ptr[OsmiumNav3D]?, world_x: F32, world_z: F32, out_dir_opt: Ptr[OsmiumVec2]?) -> I32
+  if out_dir_opt == nil return 0 end
+  od: Ptr[OsmiumVec2] = out_dir_opt
+  od[0] = OsmiumVec2 { x: 0.0.to_f32, y: 0.0.to_f32 }
+  if nav_opt == nil return 0 end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  if nav.has_flow_field == 0 return 0 end
+  fd_opt = nav.flow_dirs
+  if fd_opt == nil return 0 end
+  cx: I32 = 0
+  cz: I32 = 0
+  if !osm_nav_world_to_cell(nav, world_x.to_f64, world_z.to_f64, &cx, &cz) return 0 end
+  fdirs: Ptr[OsmiumVec2] = fd_opt
+  d = fdirs[(cz.to_u32 * nav.cols + cx.to_u32).to_usize]
+  od[0] = d
+  if d.x != 0.0.to_f32 or d.y != 0.0.to_f32 return 1 end
+  0
+end
+
+@[export("osmium_h_nav_has_flow")]
+@[nogc]
+def osmium_h_nav_has_flow(nav_opt: Ptr[OsmiumNav3D]?) -> I32
+  if nav_opt == nil return 0 end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  nav.has_flow_field.to_i32
+end
+
+@[export("osmium_h_nav_get_stats")]
+@[nogc]
+def osmium_h_nav_get_stats(nav_opt: Ptr[OsmiumNav3D]?, out_stats_opt: Ptr[OsmiumNavStats3D]?) -> Void
+  if out_stats_opt == nil return end
+  st: Ptr[OsmiumNavStats3D] = out_stats_opt
+  st[0] = OsmiumNavStats3D { cols: 0, rows: 0, walkable_cells: 0, blocked_cells: 0, active_flow_fields: 0, last_bake_ms: 0.0.to_f32 }
+  if nav_opt == nil return end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  st.cols = nav.cols
+  st.rows = nav.rows
+  st.walkable_cells = nav.walkable_count
+  st.blocked_cells = nav.blocked_count
+  st.active_flow_fields = nav.has_flow_field.to_u32
+  st.last_bake_ms = nav.last_bake_ms
+end
+
+@[export("osmium_h_nav_has_line_of_sight")]
+@[nogc]
+def osmium_h_nav_has_line_of_sight(
+  cells: Ptr[OsmiumNavCell]?,
+  cols: U32,
+  rows: U32,
+  max_step_height: F32,
+  ax: I32,
+  az: I32,
+  bx: I32,
+  bz: I32
+) -> I32
+  if cells == nil or cols == 0 or rows == 0 return 0 end
+  ci = cols.to_i32
+  ri = rows.to_i32
+  if ax < 0 or az < 0 or bx < 0 or bz < 0 or ax >= ci or az >= ri or bx >= ci or bz >= ri
+    return 0
+  end
+  cs: Ptr[OsmiumNavCell] = cells
+  if ax == bx and az == bz
+    if cs[(az.to_u32 * cols + ax.to_u32).to_usize].walkable != 0 return 1 end
+    return 0
+  end
+  if osm_nav_has_los(cs, cols, rows, max_step_height, ax, az, bx, bz)
+    return 1
+  end
+  0
+end
+
+# Searches expanding Chebyshev rings around (sx, sz) for the closest walkable cell by Euclidean distance.
+@[export("osmium_h_nav_find_nearest_walkable")]
+@[nogc]
+def osmium_h_nav_find_nearest_walkable(
+  cells: Ptr[OsmiumNavCell]?,
+  cols: U32,
+  rows: U32,
+  sx: I32,
+  sz: I32,
+  max_radius: I32,
+  out_x: Ptr[I32]?,
+  out_z: Ptr[I32]?
+) -> I32
+  if cells == nil or cols == 0 or rows == 0 or max_radius < 0 return 0 end
+  cs: Ptr[OsmiumNavCell] = cells
+  ci = cols.to_i32
+  ri = rows.to_i32
+  if sx >= 0 and sz >= 0 and sx < ci and sz < ri
+    if cs[(sz.to_u32 * cols + sx.to_u32).to_usize].walkable != 0
+      if out_x != nil out_x.* = sx end
+      if out_z != nil out_z.* = sz end
+      return 1
+    end
+  end
+
+  best_found = false
+  best_d2: I64 = 0x7FFFFFFFFFFFFFFF
+  best_x: I32 = 0
+  best_z: I32 = 0
+  r: I32 = 1
+  while r <= max_radius
+    if best_found and (r.to_i64 * r.to_i64) > best_d2
+      break
+    end
+    dz = -r
+    while dz <= r
+      nz = sz + dz
+      if nz >= 0 and nz < ri
+        dx = -r
+        while dx <= r
+          if dx == -r or dx == r or dz == -r or dz == r
+            nx = sx + dx
+            if nx >= 0 and nx < ci
+              if cs[(nz.to_u32 * cols + nx.to_u32).to_usize].walkable != 0
+                d2 = dx.to_i64 * dx.to_i64 + dz.to_i64 * dz.to_i64
+                if d2 < best_d2
+                  best_d2 = d2
+                  best_x = nx
+                  best_z = nz
+                  best_found = true
+                end
+              end
+            end
+          end
+          dx += 1
+        end
+      end
+      dz += 1
+    end
+    r += 1
+  end
+  if !best_found return 0 end
+  if out_x != nil out_x.* = best_x end
+  if out_z != nil out_z.* = best_z end
+  1
+end
+
+@[export("osmium_h_nav_sample_cell")]
+@[nogc]
+def osmium_h_nav_sample_cell(
+  nav_opt: Ptr[OsmiumNav3D]?,
+  world_x: F64,
+  world_z: F64,
+  out_height: Ptr[F32]?,
+  out_walkable: Ptr[U8]?
+) -> I32
+  if nav_opt == nil return 0 end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  cs_opt = nav.cells
+  if cs_opt == nil return 0 end
+  cx: I32 = 0
+  cz: I32 = 0
+  if !osm_nav_world_to_cell(nav, world_x, world_z, &cx, &cz) return 0 end
+  cs: Ptr[OsmiumNavCell] = cs_opt
+  cell = cs[(cz.to_u32 * nav.cols + cx.to_u32).to_usize]
+  if out_height != nil out_height.* = cell.height end
+  if out_walkable != nil out_walkable.* = cell.walkable end
+  1
+end
+
+# Dynamically updates a single cell's walkability and invalidates cached flow directions on change.
+@[export("osmium_h_nav_set_cell_walkable")]
+@[nogc]
+def osmium_h_nav_set_cell_walkable(
+  nav_opt: Ptr[OsmiumNav3D]?,
+  world_x: F64,
+  world_z: F64,
+  walkable: U8
+) -> I32
+  if nav_opt == nil return 0 end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  cs_opt = nav.cells
+  if cs_opt == nil return 0 end
+  cx: I32 = 0
+  cz: I32 = 0
+  if !osm_nav_world_to_cell(nav, world_x, world_z, &cx, &cz) return 0 end
+  cs: Ptr[OsmiumNavCell] = cs_opt
+  idx = (cz.to_u32 * nav.cols + cx.to_u32).to_usize
+  new_w: U8 = 0
+  if walkable != 0 new_w = 1 end
+  old_w = cs[idx].walkable
+  if old_w != new_w
+    cs[idx].walkable = new_w
+    if new_w != 0
+      cs[idx].blocked_by_clearance = 0
+      nav.walkable_count += 1
+      if nav.blocked_count > 0 nav.blocked_count -= 1 end
+    else
+      if nav.walkable_count > 0 nav.walkable_count -= 1 end
+      nav.blocked_count += 1
+    end
+    nav.has_flow_field = 0
+  end
+  1
+end
+
+@[export("osmium_h_nav_snap_to_walkable")]
+@[nogc]
+def osmium_h_nav_snap_to_walkable(
+  nav_opt: Ptr[OsmiumNav3D]?,
+  world_pos: Ptr[OsmiumVec3d]?,
+  max_radius_cells: I32,
+  out_world_pos: Ptr[OsmiumVec3d]?
+) -> I32
+  if nav_opt == nil or world_pos == nil or out_world_pos == nil return 0 end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  cs_opt = nav.cells
+  if cs_opt == nil return 0 end
+  sx: I32 = 0
+  sz: I32 = 0
+  if !osm_nav_world_to_cell(nav, world_pos.x, world_pos.z, &sx, &sz)
+    cs_f = nav.cfg.cell_size.to_f64
+    sx = osm_nav_floor((world_pos.x - nav.cfg.min_x.to_f64) / cs_f).to_i32
+    sz = osm_nav_floor((world_pos.z - nav.cfg.min_z.to_f64) / cs_f).to_i32
+  end
+  ox: I32 = 0
+  oz: I32 = 0
+  if osmium_h_nav_find_nearest_walkable(cs_opt, nav.cols, nav.rows, sx, sz, max_radius_cells, &ox, &oz) == 0
+    return 0
+  end
+  cs: Ptr[OsmiumNavCell] = cs_opt
+  cell = cs[(oz.to_u32 * nav.cols + ox.to_u32).to_usize]
+  cs_f64 = nav.cfg.cell_size.to_f64
+  out_world_pos.* = OsmiumVec3d {
+    x: nav.cfg.min_x.to_f64 + (ox.to_f64 + 0.5) * cs_f64,
+    y: cell.height.to_f64,
+    z: nav.cfg.min_z.to_f64 + (oz.to_f64 + 0.5) * cs_f64
+  }
+  1
+end
+
+# ── Multi-Layer Overhang Stack & Portal-Link 3D A* ────────────────────────────
+
+@[nogc]
+def osm_ml_index(nav: Ptr[OsmiumNav3D], x: I32, z: I32, layer: U32) -> Usize
+  stride = (nav.ml_cols * nav.ml_rows).to_usize
+  layer.to_usize * stride + (z.to_u32 * nav.ml_cols + x.to_u32).to_usize
+end
+
+@[nogc]
+def osm_ml_in_bounds(nav: Ptr[OsmiumNav3D], x: I32, z: I32, layer: U32) -> Bool
+  if x < 0 or z < 0 or layer >= nav.ml_layers return false end
+  x < nav.ml_cols.to_i32 and z < nav.ml_rows.to_i32
+end
+
+@[nogc]
+def osm_ml_world_to_cell(nav: Ptr[OsmiumNav3D], wx: F64, wz: F64, out_x: Ptr[I32], out_z: Ptr[I32]) -> Bool
+  if nav.ml_cols == 0 or nav.ml_rows == 0 or nav.ml_cell_size <= 0.0.to_f32 return false end
+  cs = nav.ml_cell_size.to_f64
+  cx = osm_nav_floor((wx - nav.ml_origin_x.to_f64) / cs).to_i32
+  cz = osm_nav_floor((wz - nav.ml_origin_z.to_f64) / cs).to_i32
+  if cx < 0 or cz < 0 or cx >= nav.ml_cols.to_i32 or cz >= nav.ml_rows.to_i32 return false end
+  out_x.* = cx
+  out_z.* = cz
+  true
+end
+
+@[nogc]
+def osm_ml_pick_layer(nav: Ptr[OsmiumNav3D], cells: Ptr[OsmNavLayerCell], cx: I32, cz: I32, world_y: F64, req_layer: I32) -> I32
+  if req_layer >= 0
+    if req_layer.to_u32 < nav.ml_layers
+      idx = osm_ml_index(nav, cx, cz, req_layer.to_u32)
+      if cells[idx].walkable != 0 return req_layer end
+    end
+    return -1
+  end
+  best_l: I32 = -1
+  best_dy: F32 = 1000000000.0.to_f32
+  wy = world_y.to_f32
+  l: U32 = 0
+  while l < nav.ml_layers
+    idx = osm_ml_index(nav, cx, cz, l)
+    if cells[idx].walkable != 0
+      dy = osm_fabsf(cells[idx].height - wy)
+      if dy < best_dy
+        best_dy = dy
+        best_l = l.to_i32
+      end
+    end
+    l += 1
+  end
+  best_l
+end
+
+@[nogc]
+def osm_ml_can_step(nav: Ptr[OsmiumNav3D], cells: Ptr[OsmNavLayerCell], ax: I32, az: I32, bx: I32, bz: I32, layer: U32) -> Bool
+  if !osm_ml_in_bounds(nav, ax, az, layer) or !osm_ml_in_bounds(nav, bx, bz, layer) return false end
+  ca = cells[osm_ml_index(nav, ax, az, layer)]
+  cb = cells[osm_ml_index(nav, bx, bz, layer)]
+  if ca.walkable == 0 or cb.walkable == 0 return false end
+  if osm_fabsf(cb.height - ca.height) > nav.ml_max_step return false end
+  if ax != bx and az != bz
+    c1 = cells[osm_ml_index(nav, bx, az, layer)]
+    c2 = cells[osm_ml_index(nav, ax, bz, layer)]
+    if c1.walkable == 0 or c2.walkable == 0 return false end
+    if osm_fabsf(c1.height - ca.height) > nav.ml_max_step or osm_fabsf(c2.height - ca.height) > nav.ml_max_step
+      return false
+    end
+  end
+  true
+end
+
+@[nogc]
+def osm_ml_heur(ax: I32, az: I32, al: U32, bx: I32, bz: I32, bl: U32) -> F32
+  base = osm_nav_heur(ax, az, bx, bz)
+  if al != bl
+    return base + 2.0.to_f32
+  end
+  base
+end
+
+@[export("osmium_h_nav3d_clear_multilayer")]
+@[nogc]
+def osmium_h_nav3d_clear_multilayer(nav_opt: Ptr[OsmiumNav3D]?) -> Void
+  if nav_opt == nil return end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  if nav.ml_cells != nil
+    osm_nav_free(bitcast[Ptr[U8]?](nav.ml_cells))
+    nav.ml_cells = nil
+  end
+  if nav.ml_links != nil
+    osm_nav_free(bitcast[Ptr[U8]?](nav.ml_links))
+    nav.ml_links = nil
+  end
+  nav.ml_cols = 0
+  nav.ml_rows = 0
+  nav.ml_layers = 0
+  nav.ml_origin_x = 0.0.to_f32
+  nav.ml_origin_z = 0.0.to_f32
+  nav.ml_cell_size = 0.0.to_f32
+  nav.ml_max_step = 0.0.to_f32
+  nav.ml_link_count = 0
+  nav.ml_link_cap = 0
+end
+
+@[export("osmium_h_nav3d_configure_multilayer")]
+@[nogc]
+def osmium_h_nav3d_configure_multilayer(
+  nav_opt: Ptr[OsmiumNav3D]?,
+  cols: U32,
+  rows: U32,
+  layers: U32,
+  origin_x: F32,
+  origin_z: F32,
+  cell_size: F32,
+  max_step_height: F32
+) -> I32
+  if nav_opt == nil or cols == 0 or rows == 0 or cell_size <= 0.0.to_f32 return 0 end
+  if cols > 512 or rows > 512 return 0 end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  osmium_h_nav3d_clear_multilayer(nav)
+
+  clamped_layers = layers
+  if clamped_layers < 1 clamped_layers = 1 end
+  if clamped_layers > 4 clamped_layers = 4 end
+
+  total = cols.to_usize * rows.to_usize * clamped_layers.to_usize
+  raw = osm_nav_calloc(total, sizeof[OsmNavLayerCell]())
+  if raw == nil return 0 end
+
+  nav.ml_cells = bitcast[Ptr[OsmNavLayerCell]](raw)
+  nav.ml_cols = cols
+  nav.ml_rows = rows
+  nav.ml_layers = clamped_layers
+  nav.ml_origin_x = origin_x
+  nav.ml_origin_z = origin_z
+  nav.ml_cell_size = osm_nav_clampf(cell_size, 0.1.to_f32, 16.0.to_f32)
+  ms: F32 = 0.5.to_f32
+  if max_step_height > 0.0.to_f32 ms = max_step_height end
+  nav.ml_max_step = osm_nav_clampf(ms, 0.05.to_f32, 8.0.to_f32)
+  1
+end
+
+@[export("osmium_h_nav3d_set_layer_cell")]
+@[nogc]
+def osmium_h_nav3d_set_layer_cell(
+  nav_opt: Ptr[OsmiumNav3D]?,
+  x: I32,
+  z: I32,
+  layer: U32,
+  cell_opt: Ptr[OsmNavLayerCell]?
+) -> I32
+  if nav_opt == nil or cell_opt == nil return 0 end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  cells_opt = nav.ml_cells
+  if cells_opt == nil or !osm_ml_in_bounds(nav, x, z, layer) return 0 end
+  cells: Ptr[OsmNavLayerCell] = cells_opt
+  idx = osm_ml_index(nav, x, z, layer)
+  prev_mask = cells[idx].link_mask
+  in_cell = cell_opt.*
+  in_cell.link_mask = in_cell.link_mask | prev_mask
+  if in_cell.walkable != 0 in_cell.walkable = 1 end
+  cells[idx] = in_cell
+  1
+end
+
+@[export("osmium_h_nav3d_add_link")]
+@[nogc]
+def osmium_h_nav3d_add_link(
+  nav_opt: Ptr[OsmiumNav3D]?,
+  link_opt: Ptr[OsmNavPortalLink]?
+) -> I32
+  if nav_opt == nil or link_opt == nil return 0 end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  cells_opt = nav.ml_cells
+  if cells_opt == nil return 0 end
+  lk = link_opt.*
+  if !osm_ml_in_bounds(nav, lk.ax, lk.az, lk.alayer.to_u32) return 0 end
+  if !osm_ml_in_bounds(nav, lk.bx, lk.bz, lk.blayer.to_u32) return 0 end
+
+  if nav.ml_link_count >= nav.ml_link_cap
+    ncap = nav.ml_link_cap * 2
+    if ncap < 32 ncap = 32 end
+    np = osm_nav_realloc(bitcast[Ptr[U8]?](nav.ml_links), ncap.to_usize * sizeof[OsmNavPortalLink]())
+    if np == nil return 0 end
+    nav.ml_links = bitcast[Ptr[OsmNavPortalLink]](np)
+    nav.ml_link_cap = ncap
+  end
+  links_opt = nav.ml_links
+  if links_opt == nil return 0 end
+  links: Ptr[OsmNavPortalLink] = links_opt
+  if lk.cost < 0.0.to_f32 lk.cost = 0.0.to_f32 end
+  links[nav.ml_link_count.to_usize] = lk
+  nav.ml_link_count += 1
+
+  cells: Ptr[OsmNavLayerCell] = cells_opt
+  ia = osm_ml_index(nav, lk.ax, lk.az, lk.alayer.to_u32)
+  cells[ia].link_mask = cells[ia].link_mask | 1
+  if lk.bidirectional != 0
+    ib = osm_ml_index(nav, lk.bx, lk.bz, lk.blayer.to_u32)
+    cells[ib].link_mask = cells[ib].link_mask | 1
+  end
+  1
+end
+
+@[export("osmium_h_nav3d_find_path_3d")]
+@[nogc]
+def osmium_h_nav3d_find_path_3d(
+  nav_opt: Ptr[OsmiumNav3D]?,
+  start_pos: Ptr[OsmiumVec3d]?,
+  start_layer: I32,
+  goal_pos: Ptr[OsmiumVec3d]?,
+  goal_layer: I32,
+  out_points: Ptr[OsmiumVec3d]?,
+  max_points: U32
+) -> U32
+  if nav_opt == nil or start_pos == nil or goal_pos == nil or out_points == nil or max_points == 0
+    return 0
+  end
+  nav: Ptr[OsmiumNav3D] = nav_opt
+  cells_opt = nav.ml_cells
+  if cells_opt == nil or nav.ml_cols == 0 or nav.ml_rows == 0 or nav.ml_layers == 0
+    return 0
+  end
+  cells: Ptr[OsmNavLayerCell] = cells_opt
+  op: Ptr[OsmiumVec3d] = out_points
+
+  sx: I32 = 0
+  sz: I32 = 0
+  gx: I32 = 0
+  gz: I32 = 0
+  if !osm_ml_world_to_cell(nav, start_pos.x, start_pos.z, &sx, &sz) return 0 end
+  if !osm_ml_world_to_cell(nav, goal_pos.x, goal_pos.z, &gx, &gz) return 0 end
+
+  sl_i = osm_ml_pick_layer(nav, cells, sx, sz, start_pos.y, start_layer)
+  gl_i = osm_ml_pick_layer(nav, cells, gx, gz, goal_pos.y, goal_layer)
+  if sl_i < 0 or gl_i < 0 return 0 end
+  sl = sl_i.to_u32
+  gl = gl_i.to_u32
+
+  stride = nav.ml_cols * nav.ml_rows
+  total = stride.to_usize * nav.ml_layers.to_usize
+  s_idx = (osm_ml_index(nav, sx, sz, sl)).to_u32
+  g_idx = (osm_ml_index(nav, gx, gz, gl)).to_u32
+  cs_f64 = nav.ml_cell_size.to_f64
+  ox_f64 = nav.ml_origin_x.to_f64
+  oz_f64 = nav.ml_origin_z.to_f64
+
+  if s_idx == g_idx
+    op[0] = OsmiumVec3d {
+      x: ox_f64 + (gx.to_f64 + 0.5) * cs_f64,
+      y: cells[g_idx.to_usize].height.to_f64,
+      z: oz_f64 + (gz.to_f64 + 0.5) * cs_f64
+    }
+    return 1
+  end
+
+  g_raw = osm_nav_malloc(total * 4)
+  cf_raw = osm_nav_malloc(total * 4)
+  cl_raw = osm_nav_calloc(total, 1)
+  if g_raw == nil or cf_raw == nil or cl_raw == nil
+    if g_raw != nil osm_nav_free(g_raw) end
+    if cf_raw != nil osm_nav_free(cf_raw) end
+    if cl_raw != nil osm_nav_free(cl_raw) end
+    return 0
+  end
+  g_score = bitcast[Ptr[F32]](g_raw)
+  came_from = bitcast[Ptr[I32]](cf_raw)
+  closed: Ptr[U8] = cl_raw
+
+  big_inf: F32 = 1000000000000000000000000000000.0.to_f32
+  i: Usize = 0
+  while i < total
+    g_score[i] = big_inf
+    came_from[i] = -1
+    i += 1
+  end
+
+  open = OsmMinHeap.zero()
+  g_score[s_idx.to_usize] = 0.0.to_f32
+  _ = osm_heap_push(&open, osm_ml_heur(sx, sz, sl, gx, gz, gl), s_idx)
+
+  dx_tbl: StaticArray[I32, 8] = [1, -1, 0, 0, 1, 1, -1, -1]
+  dz_tbl: StaticArray[I32, 8] = [0, 0, 1, -1, 1, -1, 1, -1]
+  cost_tbl: StaticArray[F32, 8] = [
+    1.0.to_f32, 1.0.to_f32, 1.0.to_f32, 1.0.to_f32,
+    1.41421356.to_f32, 1.41421356.to_f32, 1.41421356.to_f32, 1.41421356.to_f32
+  ]
+
+  found = false
+  top = OsmHeapNode { key: 0.0.to_f32, idx: 0 }
+  while osm_heap_pop(&open, &top)
+    cur = top.idx
+    cu = cur.to_usize
+    if closed[cu] != 0
+      next
+    end
+    closed[cu] = 1
+    if cur == g_idx
+      found = true
+      break
+    end
+    cl = cur / stride
+    rem = cur % stride
+    cx = (rem % nav.ml_cols).to_i32
+    cz = (rem / nav.ml_cols).to_i32
+
+    d: Usize = 0
+    while d < 8
+      nx = cx + dx_tbl[d]
+      nz = cz + dz_tbl[d]
+      if osm_ml_can_step(nav, cells, cx, cz, nx, nz, cl)
+        nu = osm_ml_index(nav, nx, nz, cl)
+        if closed[nu] == 0
+          step_h = osm_fabsf(cells[nu].height - cells[cu].height)
+          ng = g_score[cu] + cost_tbl[d] + step_h * 0.25.to_f32
+          if ng < g_score[nu]
+            g_score[nu] = ng
+            came_from[nu] = cur.to_i32
+            _ = osm_heap_push(&open, ng + osm_ml_heur(nx, nz, cl, gx, gz, gl), nu.to_u32)
+          end
+        end
+      end
+      d += 1
+    end
+
+    if cells[cu].link_mask != 0
+      lks_opt = nav.ml_links
+      if lks_opt != nil
+        lks: Ptr[OsmNavPortalLink] = lks_opt
+        li: U32 = 0
+        while li < nav.ml_link_count
+          lk = lks[li.to_usize]
+          if lk.ax == cx and lk.az == cz and lk.alayer.to_u32 == cl
+            nu = osm_ml_index(nav, lk.bx, lk.bz, lk.blayer.to_u32)
+            if cells[nu].walkable != 0 and closed[nu] == 0
+              ng = g_score[cu] + lk.cost
+              if ng < g_score[nu]
+                g_score[nu] = ng
+                came_from[nu] = cur.to_i32
+                _ = osm_heap_push(&open, ng + osm_ml_heur(lk.bx, lk.bz, lk.blayer.to_u32, gx, gz, gl), nu.to_u32)
+              end
+            end
+          elsif lk.bidirectional != 0 and lk.bx == cx and lk.bz == cz and lk.blayer.to_u32 == cl
+            nu = osm_ml_index(nav, lk.ax, lk.az, lk.alayer.to_u32)
+            if cells[nu].walkable != 0 and closed[nu] == 0
+              ng = g_score[cu] + lk.cost
+              if ng < g_score[nu]
+                g_score[nu] = ng
+                came_from[nu] = cur.to_i32
+                _ = osm_heap_push(&open, ng + osm_ml_heur(lk.ax, lk.az, lk.alayer.to_u32, gx, gz, gl), nu.to_u32)
+              end
+            end
+          end
+          li += 1
+        end
+      end
+    end
+  end
+
+  osm_heap_free(&open)
+  osm_nav_free(g_raw)
+  osm_nav_free(cl_raw)
+  if !found
+    osm_nav_free(cf_raw)
+    return 0
+  end
+
+  raw_nodes_opt = osm_nav_malloc(total * 4)
+  if raw_nodes_opt == nil
+    osm_nav_free(cf_raw)
+    return 0
+  end
+  rn = bitcast[Ptr[U32]](raw_nodes_opt)
+  raw_len: Usize = 0
+  cur_i: I32 = g_idx.to_i32
+  while cur_i >= 0 and raw_len < total
+    rn[raw_len] = cur_i.to_u32
+    raw_len += 1
+    if cur_i == s_idx.to_i32 break end
+    cur_i = came_from[cur_i.to_usize]
+  end
+  osm_nav_free(cf_raw)
+
+  # Downsample uniformly if raw path exceeds max_points while preserving endpoints.
+  written: U32 = 0
+  if raw_len <= max_points.to_usize
+    k = raw_len
+    while k > 0
+      k -= 1
+      nid = rn[k]
+      rem = nid % stride
+      wx_i = (rem % nav.ml_cols).to_i32
+      wz_i = (rem / nav.ml_cols).to_i32
+      op[written.to_usize] = OsmiumVec3d {
+        x: ox_f64 + (wx_i.to_f64 + 0.5) * cs_f64,
+        y: cells[nid.to_usize].height.to_f64,
+        z: oz_f64 + (wz_i.to_f64 + 0.5) * cs_f64
+      }
+      written += 1
+    end
+  else
+    out_i: U32 = 0
+    while out_i < max_points
+      rev_pos = (out_i.to_usize * (raw_len - 1)) / (max_points - 1).to_usize
+      nid = rn[raw_len - 1 - rev_pos]
+      rem = nid % stride
+      wx_i = (rem % nav.ml_cols).to_i32
+      wz_i = (rem / nav.ml_cols).to_i32
+      op[out_i.to_usize] = OsmiumVec3d {
+        x: ox_f64 + (wx_i.to_f64 + 0.5) * cs_f64,
+        y: cells[nid.to_usize].height.to_f64,
+        z: oz_f64 + (wz_i.to_f64 + 0.5) * cs_f64
+      }
+      out_i += 1
+    end
+    written = max_points
+  end
+
+  osm_nav_free(raw_nodes_opt)
+  written
+end

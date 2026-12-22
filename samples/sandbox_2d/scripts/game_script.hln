@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - 2D Sandbox Pure-H Gameplay Script
+
+import "osmium_sdk" as osm
+
+extern "C" def s2d_strstr(hay: Ptr[U8], needle: Ptr[U8]) -> Ptr[U8]? = "strstr"
+extern "C" def s2d_fabsf(x: F32) -> F32 = "fabsf"
+
+struct Sandbox2DState
+  player_id: U64
+  gem_id: U64
+  jump_clip: U32
+  land_clip: U32
+  grounded: I32
+  collectibles: I32
+  portal_cooldown: F32
+  elapsed: F32
+end
+
+g_s2d: Sandbox2DState = Sandbox2DState.zero()
+
+@[export("osmium_script_init")]
+@[nogc]
+def osmium_script_init(eng: Ptr[Void], api: Ptr[osm.OsmiumEngineApi]) -> I32
+  g_s2d = Sandbox2DState.zero()
+  g_s2d.player_id = osm.sdk_find_entity(eng, api, "Player".cstr)
+  g_s2d.gem_id = osm.sdk_find_entity(eng, api, "FloatingGem".cstr)
+  if g_s2d.gem_id == 0
+    g_s2d.gem_id = osm.sdk_find_entity(eng, api, "GemNative".cstr)
+  end
+  g_s2d.portal_cooldown = 0.6.to_f32
+  osm.sdk_log(eng, api, 0, "Sandbox2D pure-H script initialized".cstr)
+
+  set_bus_opt = api.set_audio_bus
+  if set_bus_opt != nil
+    set_bus = bitcast[@[nogc] Fn(Ptr[Void]?, U32, F32, I32) -> I32](set_bus_opt)
+    _ = set_bus(eng, osm.audio_bus_master(), 1.0.to_f32, 0)
+    _ = set_bus(eng, osm.audio_bus_sfx(), 0.9.to_f32, 0)
+    _ = set_bus(eng, osm.audio_bus_ui(), 0.85.to_f32, 0)
+  end
+
+  g_s2d.jump_clip = osm.sdk_load_wav(eng, api, "assets/cc0/audio/jump.hlav".cstr)
+  if g_s2d.jump_clip == 0
+    g_s2d.jump_clip = osm.sdk_load_wav(eng, api, "assets/cc0/audio/jump.wav".cstr)
+  end
+  if g_s2d.jump_clip == 0
+    g_s2d.jump_clip = osm.sdk_load_wav(eng, api, "assets/bounce.hlav".cstr)
+  end
+  if g_s2d.jump_clip == 0
+    g_s2d.jump_clip = osm.sdk_load_wav(eng, api, "assets/bounce.wav".cstr)
+  end
+  g_s2d.land_clip = osm.sdk_load_wav(eng, api, "assets/cc0/audio/land.hlav".cstr)
+  if g_s2d.land_clip == 0
+    g_s2d.land_clip = osm.sdk_load_wav(eng, api, "assets/cc0/audio/land.wav".cstr)
+  end
+  if g_s2d.land_clip == 0
+    g_s2d.land_clip = g_s2d.jump_clip
+  end
+
+  if g_s2d.player_id != 0
+    gf_opt = api.get_camera_follow
+    sf_opt = api.set_camera_follow
+    if gf_opt != nil and sf_opt != nil
+      gf = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[osm.OsmiumCameraFollow2D]?) -> I32](gf_opt)
+      sf = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[osm.OsmiumCameraFollow2D]?) -> I32](sf_opt)
+      cf = osm.OsmiumCameraFollow2D.zero()
+      if gf(eng, &cf) == 0
+        cf.target = g_s2d.player_id
+        cf.smooth_speed = 6.0.to_f32
+        cf.offset = osm.OsmiumVec2 { x: 0.0.to_f32, y: 0.25.to_f32 }
+        _ = sf(eng, &cf)
+      end
+    end
+  end
+  1
+end
+
+@[export("osmium_script_update")]
+@[nogc]
+def osmium_script_update(eng: Ptr[Void], api: Ptr[osm.OsmiumEngineApi], dt: F32) -> Void
+  g_s2d.elapsed += dt
+  if g_s2d.portal_cooldown > 0.0.to_f32
+    g_s2d.portal_cooldown -= dt
+  end
+
+  # Re-acquire player or gem after scene switches
+  if g_s2d.player_id == 0
+    g_s2d.player_id = osm.sdk_find_entity(eng, api, "Player".cstr)
+  end
+  if g_s2d.gem_id == 0
+    g_s2d.gem_id = osm.sdk_find_entity(eng, api, "FloatingGem".cstr)
+    if g_s2d.gem_id == 0
+      g_s2d.gem_id = osm.sdk_find_entity(eng, api, "GemNative".cstr)
+    end
+  end
+
+  # Rotate floating gem
+  if g_s2d.gem_id != 0
+    gtx = osm.OsmiumTransform2D.zero()
+    if osm.sdk_get_transform2d(eng, api, g_s2d.gem_id, &gtx)
+      gtx.rotation_rad = g_s2d.elapsed * 1.8.to_f32
+      _ = osm.sdk_set_transform2d(eng, api, g_s2d.gem_id, &gtx)
+    end
+  end
+
+  if g_s2d.player_id == 0 return end
+
+  rb = osm.OsmiumRigidBody2D.zero()
+  tx = osm.OsmiumTransform2D.zero()
+  if !osm.sdk_get_rigidbody2d(eng, api, g_s2d.player_id, &rb) or !osm.sdk_get_transform2d(eng, api, g_s2d.player_id, &tx)
+    return
+  end
+
+  move_axis: F32 = 0.0.to_f32
+  if osm.sdk_is_key_down(eng, api, osm.key_a()) or osm.sdk_is_key_down(eng, api, osm.key_left())
+    move_axis -= 1.0.to_f32
+  end
+  if osm.sdk_is_key_down(eng, api, osm.key_d()) or osm.sdk_is_key_down(eng, api, osm.key_right())
+    move_axis += 1.0.to_f32
+  end
+
+  pad = osm.OsmiumGamepadState.zero()
+  pad_jump = false
+  if osm.sdk_get_gamepad(eng, api, 0, &pad) and pad.connected != 0
+    if s2d_fabsf(pad.left_x) > 0.18.to_f32
+      move_axis += pad.left_x
+    end
+    if (pad.buttons & osm.pad_dpad_left()) != 0 move_axis -= 1.0.to_f32 end
+    if (pad.buttons & osm.pad_dpad_right()) != 0 move_axis += 1.0.to_f32 end
+    pad_jump = (pad.buttons & osm.pad_a()) != 0
+  end
+  if move_axis < -1.0.to_f32 move_axis = -1.0.to_f32 end
+  if move_axis > 1.0.to_f32 move_axis = 1.0.to_f32 end
+
+  rb.velocity.x = move_axis * 5.5.to_f32
+
+  grounded = false
+  if rb.velocity.y <= 0.25.to_f32
+    half_h = rb.half_extents.y * s2d_fabsf(tx.scale.y)
+    feet_y = tx.position.y - half_h - 0.015.to_f32
+    hit = osm.OsmiumRaycastHit2D.zero()
+    down = osm.OsmiumVec2 { x: 0.0.to_f32, y: -1.0.to_f32 }
+    grounded = osm.sdk_raycast2d(eng, api, osm.OsmiumVec2 { x: tx.position.x, y: feet_y }, down, 0.16.to_f32, 0xFFFFFFFF, &hit)
+  end
+  if grounded
+    g_s2d.grounded = 1
+  else
+    g_s2d.grounded = 0
+  end
+
+  want_jump = osm.sdk_is_key_down(eng, api, osm.key_w()) or osm.sdk_is_key_down(eng, api, osm.key_space()) or osm.sdk_is_key_down(eng, api, osm.key_up()) or pad_jump
+  if want_jump and grounded
+    rb.velocity.y = 8.2.to_f32
+    osm.sdk_burst_particles(eng, api, g_s2d.player_id, 12)
+    osm.sdk_add_camera_shake(eng, api, 0.08.to_f32, 4.5.to_f32)
+    if g_s2d.jump_clip != 0
+      _ = osm.sdk_play_sound_at(eng, api, g_s2d.jump_clip, tx.position.x, tx.position.y, 0.55.to_f32, 16.0.to_f32, 0, osm.audio_bus_sfx())
+    end
+  end
+  _ = osm.sdk_attach_rigidbody2d(eng, api, g_s2d.player_id, &rb)
+
+  # Minimal 2D HUD overlay
+  osm.sdk_ui_rect(eng, api, 14.0.to_f32, 14.0.to_f32, 290.0.to_f32, 74.0.to_f32, osm.OsmiumColorRgba8 { r: 16, g: 20, b: 30, a: 210 })
+  osm.sdk_ui_rect(eng, api, 14.0.to_f32, 14.0.to_f32, 290.0.to_f32, 3.0.to_f32, osm.OsmiumColorRgba8 { r: 255, g: 130, b: 60, a: 240 })
+  osm.sdk_ui_text(eng, api, 24.0.to_f32, 24.0.to_f32, 2.0.to_f32, osm.OsmiumColorRgba8 { r: 255, g: 220, b: 150, a: 255 }, "OSMIUM 2D PURE-H".cstr)
+  fill01: F32 = 0.45.to_f32
+  if grounded fill01 = 1.0.to_f32 end
+  osm.sdk_ui_bar(eng, api, 24.0.to_f32, 54.0.to_f32, 266.0.to_f32, 14.0.to_f32, fill01,
+    osm.OsmiumColorRgba8 { r: 90, g: 220, b: 140, a: 255 },
+    osm.OsmiumColorRgba8 { r: 36, g: 44, b: 62, a: 230 })
+end
+
+@[export("osmium_script_on_collision2d")]
+@[nogc]
+def osmium_script_on_collision2d(eng: Ptr[Void], api: Ptr[osm.OsmiumEngineApi], evt: Ptr[osm.OsmiumCollisionEvent2D]) -> Void
+  if evt.entity_a != g_s2d.player_id and evt.entity_b != g_s2d.player_id
+    return
+  end
+  if evt.is_trigger != 0 and g_s2d.portal_cooldown <= 0.0.to_f32
+    portal_id = osm.sdk_find_entity(eng, api, "Portal".cstr)
+    if portal_id != 0 and (evt.entity_a == portal_id or evt.entity_b == portal_id)
+      g_s2d.portal_cooldown = 2.0.to_f32
+      cur = StaticArray[U8, 512].zero()
+      gc_opt = api.get_current_scene
+      if gc_opt != nil
+        gc = bitcast[@[nogc] Fn(Ptr[Void]?, Ptr[U8]?, U32) -> U32](gc_opt)
+        _ = gc(eng, &cur[0], 512)
+        if s2d_strstr(&cur[0], "cavern".cstr) != nil
+          _ = osm.sdk_load_scene(eng, api, "scenes/arena.oscene".cstr)
+        else
+          _ = osm.sdk_load_scene(eng, api, "scenes/cavern.oscene".cstr)
+        end
+      end
+      return
+    end
+  end
+  if evt.is_trigger == 0
+    osm.sdk_log(eng, api, 0, "Sandbox2D OnCollisionEnter2D".cstr)
+    osm.sdk_burst_particles(eng, api, g_s2d.player_id, 14)
+    osm.sdk_add_camera_shake(eng, api, 0.10.to_f32, 5.0.to_f32)
+  end
+end
+
+@[export("osmium_script_shutdown")]
+@[nogc]
+def osmium_script_shutdown(eng: Ptr[Void], api: Ptr[osm.OsmiumEngineApi]) -> Void
+  _ = eng
+  _ = api
+end

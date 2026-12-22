@@ -1,0 +1,2372 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Direct3D 11 2D Sprite, Lighting & Bloom Renderer in @[nogc] H
+# (replaces native/cpp_engine/d3d11_renderer_2d.cpp; full Win64 COM backend +
+# cross-platform headless simulation fallback).
+
+extern "C" def d3dr2d_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def d3dr2d_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def d3dr2d_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def d3dr2d_memset(dst: Ptr[Void], v: I32, n: Usize) -> Ptr[Void] = "memset"
+extern "C" def d3dr2d_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def d3dr2d_strlen(s: Ptr[U8]) -> Usize = "strlen"
+extern "C" def d3dr2d_strcmp(a: Ptr[U8], b: Ptr[U8]) -> I32 = "strcmp"
+
+# Cross-module pure-H engine kernels (defined in hal_dynlib, png_codec, render_2d)
+extern "C" def d3dr2d_dynlib_open(path_utf8: Ptr[U8]?) -> Ptr[Void]? = "osmium_dynlib_open"
+extern "C" def d3dr2d_dynlib_close(lib: Ptr[Void]?) -> Void = "osmium_dynlib_close"
+extern "C" def d3dr2d_dynlib_symbol(lib: Ptr[Void]?, sym: Ptr[U8]?) -> Ptr[Void]? = "osmium_dynlib_symbol"
+
+extern "C" def d3dr2d_read_file_bytes(path_utf8: Ptr[U8]?, out_buf: Ptr[Ptr[U8]?]?, out_len: Ptr[Usize]?) -> I32 = "osmium_h_read_file_bytes"
+extern "C" def d3dr2d_png_free(ptr: Ptr[U8]?) -> Void = "osmium_h_png_free"
+extern "C" def d3dr2d_oatlas_parse_header(data: Ptr[U8]?, size: Usize, out_w: Ptr[U32]?, out_h: Ptr[U32]?, out_rcnt: Ptr[U32]?, out_off: Ptr[Usize]?) -> I32 = "osmium_h_oatlas_parse_header"
+extern "C" def d3dr2d_oatlas_read_region(
+  data: Ptr[U8]?,
+  size: Usize,
+  io_cursor: Ptr[Usize]?,
+  out_name_ptr: Ptr[Ptr[U8]?]?,
+  out_name_len: Ptr[U32]?,
+  out_u: Ptr[F32]?,
+  out_v: Ptr[F32]?,
+  out_w: Ptr[F32]?,
+  out_h: Ptr[F32]?,
+  out_px_w: Ptr[U32]?,
+  out_px_h: Ptr[U32]?
+) -> I32 = "osmium_h_oatlas_read_region"
+
+extern "C" def d3dr2d_pack_lighting_2d(
+  ambient_r: U8,
+  ambient_g: U8,
+  ambient_b: U8,
+  ambient_intensity: F32,
+  lighting_enabled: U8,
+  lights: Ptr[Void]?,
+  light_count: U32,
+  out_ubo: Ptr[F32]?
+) -> Void = "osmium_h_pack_lighting_2d"
+extern "C" def d3dr2d_count_sprite_batches(sprites: Ptr[D3dR2dSortedDrawSprite]?, count: U32) -> U32 = "osmium_h_count_sprite_batches"
+extern "C" def d3dr2d_copy_sprite_instances(sprites: Ptr[D3dR2dSortedDrawSprite]?, count: U32, dst: Ptr[Void]?) -> Void = "osmium_h_copy_sprite_instances"
+extern "C" def d3dr2d_snap_camera_2d_pixel_art(pos_x: Ptr[F32]?, pos_y: Ptr[F32]?, zoom: F32, virtual_height: U32) -> Void = "osmium_h_snap_camera_2d_pixel_art"
+extern "C" def d3dr2d_build_ortho_2d(cam_x: F32, cam_y: F32, cam_zoom: F32, cam_rot: F32, vp_w: U32, vp_h: U32, flip_y: U8, out_m: Ptr[F32]) -> Void = "osmium_h_build_ortho_2d"
+extern "C" def d3dr2d_build_ui_ortho(vp_w: U32, vp_h: U32, flip_y: U8, out_m: Ptr[F32]) -> Void = "osmium_h_build_ui_ortho"
+extern "C" def d3dr2d_build_builtin_font_rgba8(out_rgba: Ptr[U8]?) -> Void = "osmium_h_build_builtin_font_rgba8"
+extern "C" def d3dr2d_find_shader_file(filename: Ptr[U8]?, out_path: Ptr[U8]?, out_cap: Usize) -> I32 = "osmium_h_find_shader_file"
+
+const d3dr2d_max_sprites_per_frame: U32 = 16384
+const d3dr2d_max_textures: U32 = 256
+
+# ── Shared ABI structs (matching renderer_2d.hpp / tilemap_2d.hpp) ─────────────
+@[repr(C)]
+struct D3dR2dRect
+  x: F32
+  y: F32
+  w: F32
+  h: F32
+end
+
+static_assert(sizeof[D3dR2dRect]() == 16, "D3dR2dRect must be 16 bytes")
+
+@[repr(C)]
+struct D3dR2dGpuSpriteInstance
+  pos_x: F32
+  pos_y: F32
+  size_w: F32
+  size_h: F32
+  pivot_x: F32
+  pivot_y: F32
+  rotation_rad: F32
+  z_depth: F32
+  uv_x: F32
+  uv_y: F32
+  uv_w: F32
+  uv_h: F32
+  r: F32
+  g: F32
+  b: F32
+  a: F32
+end
+
+static_assert(sizeof[D3dR2dGpuSpriteInstance]() == 64, "D3dR2dGpuSpriteInstance must be 64 bytes")
+
+@[repr(C)]
+struct D3dR2dSortedDrawSprite
+  sort_order: I32
+  texture_id: U32
+  gpu: D3dR2dGpuSpriteInstance
+end
+
+static_assert(sizeof[D3dR2dSortedDrawSprite]() == 72, "D3dR2dSortedDrawSprite must be 72 bytes")
+
+@[repr(C)]
+struct D3dR2dBatchSummary
+  draw_calls: U32
+  sprite_instances: U32
+  using_vulkan: U8
+  using_d3d11: U8
+  validation_active: U8
+  pad: U8
+end
+
+static_assert(sizeof[D3dR2dBatchSummary]() == 12, "D3dR2dBatchSummary must be 12 bytes")
+
+@[repr(C)]
+struct D3dR2dFrameParams
+  draw_list: Ptr[D3dR2dSortedDrawSprite]?
+  overlay_list: Ptr[D3dR2dSortedDrawSprite]?
+  ui_list: Ptr[D3dR2dSortedDrawSprite]?
+  lights: Ptr[Void]?
+  draw_count: U32
+  overlay_count: U32
+  ui_count: U32
+  light_count: U32
+  cam_x: F32
+  cam_y: F32
+  cam_zoom: F32
+  cam_rot: F32
+  shake_x: F32
+  shake_y: F32
+  ambient_intensity: F32
+  bloom_threshold: F32
+  bloom_intensity: F32
+  pixel_art_virtual_height: U32
+  clear_r: U8
+  clear_g: U8
+  clear_b: U8
+  clear_a: U8
+  ambient_r: U8
+  ambient_g: U8
+  ambient_b: U8
+  lighting_enabled: U8
+  bloom_enabled: U8
+  pixel_art_enabled: U8
+  pixel_art_snap: U8
+  pad0: U8
+end
+
+static_assert(sizeof[D3dR2dFrameParams]() == 104, "D3dR2dFrameParams must be 104 bytes")
+
+@[repr(C)]
+struct D3dR2dAtlasRegion
+  name: Ptr[U8]?
+  u: F32
+  v: F32
+  w: F32
+  h: F32
+  px_w: U32
+  px_h: U32
+end
+
+@[repr(C)]
+struct D3dR2dTexture
+  texture: Ptr[Void]?
+  srv: Ptr[Void]?
+  regions: Ptr[D3dR2dAtlasRegion]?
+  width: U32
+  height: U32
+  region_count: U32
+  pad: U32
+end
+
+# ── Direct3D 11 / DXGI / D3DCompiler Win64 ABI definitions ─────────────────────
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dGuid
+  data1: U32
+  data2: U16
+  data3: U16
+  data4: StaticArray[U8, 8]
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dGuid]() == 16, "D3dR2dGuid must be 16 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dGpuCameraCBuffer
+  view_proj: StaticArray[F32, 16]
+  instance_offset: U32
+  unlit_mode: U32
+  pad0: U32
+  pad1: U32
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dGpuCameraCBuffer]() == 80, "D3dR2dGpuCameraCBuffer must be 80 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dGpuBloomCBuffer
+  params0: StaticArray[F32, 4]
+  params1: StaticArray[F32, 4]
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dGpuBloomCBuffer]() == 32, "D3dR2dGpuBloomCBuffer must be 32 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dTexture2DDesc
+  width: U32
+  height: U32
+  mip_levels: U32
+  array_size: U32
+  format: U32
+  sample_count: U32
+  sample_quality: U32
+  usage: U32
+  bind_flags: U32
+  cpu_access_flags: U32
+  misc_flags: U32
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dTexture2DDesc]() == 44, "D3D11_TEXTURE2D_DESC must be 44 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dSubresourceData
+  p_sys_mem: Ptr[Void]?
+  sys_mem_pitch: U32
+  sys_mem_slice_pitch: U32
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dSubresourceData]() == 16, "D3D11_SUBRESOURCE_DATA must be 16 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dSrvDesc
+  format: U32
+  view_dimension: U32
+  u0: U32
+  u1: U32
+  u2: U32
+  u3: U32
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dSrvDesc]() == 24, "D3D11_SHADER_RESOURCE_VIEW_DESC must be 24 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dBufferDesc
+  byte_width: U32
+  usage: U32
+  bind_flags: U32
+  cpu_access_flags: U32
+  misc_flags: U32
+  structure_byte_stride: U32
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dBufferDesc]() == 24, "D3D11_BUFFER_DESC must be 24 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dSamplerDesc
+  filter: U32
+  address_u: U32
+  address_v: U32
+  address_w: U32
+  mip_lod_bias: F32
+  max_anisotropy: U32
+  comparison_func: U32
+  border_color: StaticArray[F32, 4]
+  min_lod: F32
+  max_lod: F32
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dSamplerDesc]() == 52, "D3D11_SAMPLER_DESC must be 52 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dRtBlendDesc
+  blend_enable: I32
+  src_blend: U32
+  dest_blend: U32
+  blend_op: U32
+  src_blend_alpha: U32
+  dest_blend_alpha: U32
+  blend_op_alpha: U32
+  render_target_write_mask: U8
+  pad0: U8
+  pad1: U8
+  pad2: U8
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dRtBlendDesc]() == 32, "D3D11_RENDER_TARGET_BLEND_DESC must be 32 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dBlendDesc
+  alpha_to_coverage_enable: I32
+  independent_blend_enable: I32
+  render_target: StaticArray[D3dR2dRtBlendDesc, 8]
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dBlendDesc]() == 264, "D3D11_BLEND_DESC must be 264 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dRasterizerDesc
+  fill_mode: U32
+  cull_mode: U32
+  front_counter_clockwise: I32
+  depth_bias: I32
+  depth_bias_clamp: F32
+  slope_scaled_depth_bias: F32
+  depth_clip_enable: I32
+  scissor_enable: I32
+  multisample_enable: I32
+  antialiased_line_enable: I32
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dRasterizerDesc]() == 40, "D3D11_RASTERIZER_DESC must be 40 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dDepthStencilOpDesc
+  stencil_fail_op: U32
+  stencil_depth_fail_op: U32
+  stencil_pass_op: U32
+  stencil_func: U32
+end
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dDepthStencilDesc
+  depth_enable: I32
+  depth_write_mask: U32
+  depth_func: U32
+  stencil_enable: I32
+  stencil_read_mask: U8
+  stencil_write_mask: U8
+  pad0: U8
+  pad1: U8
+  front_face: D3dR2dDepthStencilOpDesc
+  back_face: D3dR2dDepthStencilOpDesc
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dDepthStencilDesc]() == 52, "D3D11_DEPTH_STENCIL_DESC must be 52 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dDxgiSwapChainDesc
+  width: U32
+  height: U32
+  refresh_num: U32
+  refresh_den: U32
+  format: U32
+  scanline_ordering: U32
+  scaling: U32
+  sample_count: U32
+  sample_quality: U32
+  buffer_usage: U32
+  buffer_count: U32
+  pad_hwnd: U32
+  output_window: Ptr[Void]?
+  windowed: I32
+  swap_effect: U32
+  flags: U32
+  pad_tail: U32
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dDxgiSwapChainDesc]() == 72, "DXGI_SWAP_CHAIN_DESC must be 72 bytes on Win64")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dMappedSubresource
+  p_data: Ptr[Void]?
+  row_pitch: U32
+  depth_pitch: U32
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dMappedSubresource]() == 16, "D3D11_MAPPED_SUBRESOURCE must be 16 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dViewport
+  top_left_x: F32
+  top_left_y: F32
+  width: F32
+  height: F32
+  min_depth: F32
+  max_depth: F32
+end
+
+@[cfg(windows)]
+static_assert(sizeof[D3dR2dViewport]() == 24, "D3D11_VIEWPORT must be 24 bytes")
+
+@[cfg(windows)]
+@[repr(C)]
+struct D3dR2dOffscreenRT
+  texture: Ptr[Void]?
+  rtv: Ptr[Void]?
+  srv: Ptr[Void]?
+  width: U32
+  height: U32
+end
+
+# D3D11 / DXGI / D3DCompiler Win64 function pointer types
+@[cfg(windows)]
+type D3dR2dCreateDeviceFn = @[nogc] @[callconv("winapi")] Fn(
+  Ptr[Void]?, U32, Ptr[Void]?, U32, Ptr[U32]?, U32, U32,
+  Ptr[Ptr[Void]?], Ptr[U32]?, Ptr[Ptr[Void]?]
+) -> I32
+
+@[cfg(windows)]
+type D3dR2dCreateDxgiFactory1Fn = @[nogc] @[callconv("winapi")] Fn(Ptr[D3dR2dGuid], Ptr[Ptr[Void]?]) -> I32
+
+@[cfg(windows)]
+type D3dR2dCompileFn = @[nogc] @[callconv("winapi")] Fn(
+  Ptr[Void], Usize, Ptr[U8]?, Ptr[Void]?, Ptr[Void]?,
+  Ptr[U8], Ptr[U8], U32, U32,
+  Ptr[Ptr[Void]?], Ptr[Ptr[Void]?]
+) -> I32
+
+# COM vtable method signatures (Win64 winapi)
+@[cfg(windows)]
+type D3dComQueryInterfaceFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3dR2dGuid], Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type D3dComReleaseFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> U32
+@[cfg(windows)]
+type D3dBlobGetPtrFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> Ptr[Void]?
+@[cfg(windows)]
+type D3dBlobGetSizeFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> Usize
+
+@[cfg(windows)]
+type DxgiGetParentFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3dR2dGuid], Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type DxgiMakeWindowAssocFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, U32) -> I32
+@[cfg(windows)]
+type DxgiCreateSwapChainFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void], Ptr[D3dR2dDxgiSwapChainDesc], Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type DxgiPresentFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32) -> I32
+@[cfg(windows)]
+type DxgiGetBufferFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[D3dR2dGuid], Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type DxgiResizeBuffersFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, U32, U32, U32) -> I32
+
+@[cfg(windows)]
+type D3dDevCreateBufferFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3dR2dBufferDesc], Ptr[D3dR2dSubresourceData]?, Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type D3dDevCreateTex2DFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3dR2dTexture2DDesc], Ptr[D3dR2dSubresourceData]?, Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type D3dDevCreateSrvFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void], Ptr[D3dR2dSrvDesc]?, Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type D3dDevCreateRtvFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type D3dDevCreateShaderFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void], Usize, Ptr[Void]?, Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type D3dDevCreateBlendFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3dR2dBlendDesc], Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type D3dDevCreateDepthFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3dR2dDepthStencilDesc], Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type D3dDevCreateRasterFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3dR2dRasterizerDesc], Ptr[Ptr[Void]?]) -> I32
+@[cfg(windows)]
+type D3dDevCreateSamplerFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[D3dR2dSamplerDesc], Ptr[Ptr[Void]?]) -> I32
+
+@[cfg(windows)]
+type D3dCtxSetResFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, Ptr[Ptr[Void]?]?) -> Void
+@[cfg(windows)]
+type D3dCtxSetShaderFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[Ptr[Void]?]?, U32) -> Void
+@[cfg(windows)]
+type D3dCtxDrawFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32) -> Void
+@[cfg(windows)]
+type D3dCtxMapFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void], U32, U32, U32, Ptr[D3dR2dMappedSubresource]) -> I32
+@[cfg(windows)]
+type D3dCtxUnmapFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void], U32) -> Void
+@[cfg(windows)]
+type D3dCtxSetPtrFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?) -> Void
+@[cfg(windows)]
+type D3dCtxDrawInstFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, U32, U32, U32) -> Void
+@[cfg(windows)]
+type D3dCtxSetU32Fn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32) -> Void
+@[cfg(windows)]
+type D3dCtxOmSetRtvsFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[Ptr[Void]?]?, Ptr[Void]?) -> Void
+@[cfg(windows)]
+type D3dCtxOmSetBlendFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, Ptr[F32]?, U32) -> Void
+@[cfg(windows)]
+type D3dCtxOmSetDepthFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void]?, U32) -> Void
+@[cfg(windows)]
+type D3dCtxRsSetVpFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], U32, Ptr[D3dR2dViewport]) -> Void
+@[cfg(windows)]
+type D3dCtxClearRtvFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void], Ptr[Void], Ptr[F32]) -> Void
+@[cfg(windows)]
+type D3dCtxVoidFn = @[nogc] @[callconv("winapi")] Fn(Ptr[Void]) -> Void
+
+# D3D11 / DXGI constants
+@[cfg(windows)]
+const d3d11_sdk_version: U32 = 7
+@[cfg(windows)]
+const d3d_driver_type_hardware: U32 = 1
+@[cfg(windows)]
+const d3d_driver_type_warp: U32 = 5
+@[cfg(windows)]
+const d3d_fl_10_0: U32 = 0xA000
+@[cfg(windows)]
+const d3d_fl_11_0: U32 = 0xB000
+@[cfg(windows)]
+const d3d_fl_11_1: U32 = 0xB100
+@[cfg(windows)]
+const d3d11_create_device_debug: U32 = 0x2
+@[cfg(windows)]
+const d3d11_create_device_bgra_support: U32 = 0x20
+@[cfg(windows)]
+const dxgi_format_unknown: U32 = 0
+@[cfg(windows)]
+const dxgi_format_r16g16b16a16_float: U32 = 10
+@[cfg(windows)]
+const dxgi_format_r8g8b8a8_unorm: U32 = 28
+@[cfg(windows)]
+const dxgi_format_b8g8r8a8_unorm: U32 = 87
+@[cfg(windows)]
+const d3d11_usage_default: U32 = 0
+@[cfg(windows)]
+const d3d11_usage_immutable: U32 = 1
+@[cfg(windows)]
+const d3d11_usage_dynamic: U32 = 2
+@[cfg(windows)]
+const d3d11_bind_constant_buffer: U32 = 0x4
+@[cfg(windows)]
+const d3d11_bind_shader_resource: U32 = 0x8
+@[cfg(windows)]
+const d3d11_bind_render_target: U32 = 0x20
+@[cfg(windows)]
+const d3d11_cpu_access_write: U32 = 0x10000
+@[cfg(windows)]
+const d3d11_misc_buffer_structured: U32 = 0x40
+@[cfg(windows)]
+const d3d11_srv_dim_buffer: U32 = 1
+@[cfg(windows)]
+const d3d11_srv_dim_texture2d: U32 = 4
+@[cfg(windows)]
+const d3d11_filter_point: U32 = 0
+@[cfg(windows)]
+const d3d11_filter_linear: U32 = 0x15
+@[cfg(windows)]
+const d3d11_addr_clamp: U32 = 3
+@[cfg(windows)]
+const d3d11_comp_never: U32 = 1
+@[cfg(windows)]
+const d3d11_comp_always: U32 = 8
+@[cfg(windows)]
+const d3d11_blend_one: U32 = 2
+@[cfg(windows)]
+const d3d11_blend_src_alpha: U32 = 5
+@[cfg(windows)]
+const d3d11_blend_inv_src_alpha: U32 = 6
+@[cfg(windows)]
+const d3d11_blend_op_add: U32 = 1
+@[cfg(windows)]
+const d3d11_color_write_all: U8 = 0x0F
+@[cfg(windows)]
+const d3d11_fill_solid: U32 = 3
+@[cfg(windows)]
+const d3d11_cull_none: U32 = 1
+@[cfg(windows)]
+const d3d11_depth_write_zero: U32 = 0
+@[cfg(windows)]
+const dxgi_usage_rt_output: U32 = 0x20
+@[cfg(windows)]
+const dxgi_swap_effect_discard: U32 = 0
+@[cfg(windows)]
+const dxgi_mwa_no_alt_enter: U32 = 2
+@[cfg(windows)]
+const d3d11_map_write_discard: U32 = 4
+@[cfg(windows)]
+const d3d11_topo_trianglelist: U32 = 4
+
+# ── Renderer State Struct ──────────────────────────────────────────────────────
+@[cfg(windows)]
+@[repr(C)]
+struct OsmiumD3D11Renderer2D
+  hwnd: Ptr[Void]?
+  hinstance: Ptr[Void]?
+  width: U32
+  height: U32
+  headless: U8
+  d3d11_active: U8
+  validation_active: U8
+  needs_swapchain_resize: U8
+  font_texture_id: U32
+  texture_count: U32
+  textures: StaticArray[D3dR2dTexture, 256]
+
+  d3d11_dll: Ptr[Void]?
+  dxgi_dll: Ptr[Void]?
+  d3dcompiler_dll: Ptr[Void]?
+  pfn_create_device: Ptr[Void]?
+  pfn_create_dxgi_factory1: Ptr[Void]?
+  pfn_d3d_compile: Ptr[Void]?
+
+  device: Ptr[Void]?
+  context: Ptr[Void]?
+  swap_chain: Ptr[Void]?
+  rtv: Ptr[Void]?
+
+  vertex_shader: Ptr[Void]?
+  pixel_shader: Ptr[Void]?
+  bloom_vs: Ptr[Void]?
+  bloom_ps: Ptr[Void]?
+  camera_cb: Ptr[Void]?
+  lighting_cb: Ptr[Void]?
+  bloom_cb: Ptr[Void]?
+  sprite_buffer: Ptr[Void]?
+  sprite_srv: Ptr[Void]?
+  sampler: Ptr[Void]?
+  linear_sampler: Ptr[Void]?
+  blend_state: Ptr[Void]?
+  opaque_blend_state: Ptr[Void]?
+  raster_state: Ptr[Void]?
+  depth_state: Ptr[Void]?
+
+  rt_scene: D3dR2dOffscreenRT
+  rt_bloom_a: D3dR2dOffscreenRT
+  rt_bloom_b: D3dR2dOffscreenRT
+
+  swapchain_width: U32
+  swapchain_height: U32
+  feature_level: U32
+  pad_fl: U32
+end
+
+@[cfg(not(windows))]
+@[repr(C)]
+struct OsmiumD3D11Renderer2D
+  hwnd: Ptr[Void]?
+  hinstance: Ptr[Void]?
+  width: U32
+  height: U32
+  headless: U8
+  d3d11_active: U8
+  validation_active: U8
+  needs_swapchain_resize: U8
+  font_texture_id: U32
+  texture_count: U32
+  textures: StaticArray[D3dR2dTexture, 256]
+end
+
+# ── String buffer helpers ──────────────────────────────────────────────────────
+@[nogc]
+def d3dr2d_copy_str(dst_opt: Ptr[U8]?, cap: Usize, src: Ptr[U8]) -> Void
+  if dst_opt == nil or cap == 0 return end
+  dst: Ptr[U8] = dst_opt
+  n = d3dr2d_strlen(src)
+  if n >= cap
+    n = cap - 1
+  end
+  if n > 0
+    _ = d3dr2d_memcpy(dst, src, n)
+  end
+  dst[n] = 0
+end
+
+@[nogc]
+def d3dr2d_append_str(dst_opt: Ptr[U8]?, cap: Usize, src: Ptr[U8]) -> Void
+  if dst_opt == nil or cap == 0 return end
+  dst: Ptr[U8] = dst_opt
+  cur = d3dr2d_strlen(dst)
+  if cur + 1 >= cap return end
+  avail = cap - 1 - cur
+  n = d3dr2d_strlen(src)
+  if n > avail n = avail end
+  if n > 0
+    _ = d3dr2d_memcpy(&dst[cur], src, n)
+  end
+  dst[cur + n] = 0
+end
+
+@[nogc]
+def d3dr2d_append_n(dst_opt: Ptr[U8]?, cap: Usize, src: Ptr[U8], src_len: Usize) -> Void
+  if dst_opt == nil or cap == 0 or src_len == 0 return end
+  dst: Ptr[U8] = dst_opt
+  cur = d3dr2d_strlen(dst)
+  if cur + 1 >= cap return end
+  avail = cap - 1 - cur
+  n = src_len
+  if n > avail n = avail end
+  if n > 0
+    _ = d3dr2d_memcpy(&dst[cur], src, n)
+  end
+  dst[cur + n] = 0
+end
+
+# ── COM vtable helpers (Windows) ───────────────────────────────────────────────
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_vtbl_slot(obj: Ptr[Void], idx: Usize) -> Ptr[Void]
+  vtbl_ptr = bitcast[Ptr[Ptr[Ptr[Void]]]](obj)
+  vtbl = vtbl_ptr[0]
+  vtbl[idx]
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_com_release(pp: Ptr[Ptr[Void]?]) -> Void
+  p_opt = pp[0]
+  if p_opt != nil
+    p: Ptr[Void] = p_opt
+    fn_rel = bitcast[D3dComReleaseFn](d3dr2d_vtbl_slot(p, 2))
+    _ = fn_rel(p)
+    pp[0] = nil
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_rt_reset(rt: Ptr[D3dR2dOffscreenRT]) -> Void
+  d3dr2d_com_release(&rt.srv)
+  d3dr2d_com_release(&rt.rtv)
+  d3dr2d_com_release(&rt.texture)
+  rt.width = 0
+  rt.height = 0
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_make_guid(d1: U32, d2: U16, d3: U16, b0: U8, b1: U8, b2: U8, b3: U8, b4: U8, b5: U8, b6: U8, b7: U8) -> D3dR2dGuid
+  D3dR2dGuid {
+    data1: d1,
+    data2: d2,
+    data3: d3,
+    data4: [b0, b1, b2, b3, b4, b5, b6, b7]
+  }
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_float32_max() -> F32
+  bits: U32 = 0x7F7FFFFF
+  p = bitcast[Ptr[F32]](&bits)
+  p[0]
+end
+
+# ── Texture region cleanup ─────────────────────────────────────────────────────
+@[nogc]
+def d3dr2d_free_regions(regions_opt: Ptr[D3dR2dAtlasRegion]?, count: U32) -> Void
+  if regions_opt == nil return end
+  regs: Ptr[D3dR2dAtlasRegion] = regions_opt
+  i: U32 = 0
+  while i < count
+    n_opt = regs[i.to_usize].name
+    if n_opt != nil
+      d3dr2d_free(n_opt)
+    end
+    i = i + 1
+  end
+  d3dr2d_free(bitcast[Ptr[U8]?](regs))
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_clear_textures(r: Ptr[OsmiumD3D11Renderer2D]) -> Void
+  i: U32 = 0
+  while i < r.texture_count
+    d3dr2d_free_regions(r.textures[i.to_usize].regions, r.textures[i.to_usize].region_count)
+    r.textures[i.to_usize].regions = nil
+    r.textures[i.to_usize].region_count = 0
+    d3dr2d_com_release(&r.textures[i.to_usize].srv)
+    d3dr2d_com_release(&r.textures[i.to_usize].texture)
+    r.textures[i.to_usize].width = 0
+    r.textures[i.to_usize].height = 0
+    i = i + 1
+  end
+  r.texture_count = 0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def d3dr2d_clear_textures(r: Ptr[OsmiumD3D11Renderer2D]) -> Void
+  i: U32 = 0
+  while i < r.texture_count
+    d3dr2d_free_regions(r.textures[i.to_usize].regions, r.textures[i.to_usize].region_count)
+    r.textures[i.to_usize].regions = nil
+    r.textures[i.to_usize].region_count = 0
+    r.textures[i.to_usize].width = 0
+    r.textures[i.to_usize].height = 0
+    i = i + 1
+  end
+  r.texture_count = 0
+end
+
+# ── Texture upload (GPU + headless simulation) ─────────────────────────────────
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_upload_texture_internal(
+  r: Ptr[OsmiumD3D11Renderer2D],
+  w: U32,
+  h: U32,
+  pixels_opt: Ptr[U8]?,
+  regions_opt: Ptr[D3dR2dAtlasRegion]?,
+  region_count: U32
+) -> U32
+  if pixels_opt == nil or w == 0 or h == 0 or r.texture_count >= d3dr2d_max_textures
+    d3dr2d_free_regions(regions_opt, region_count)
+    return 0
+  end
+  if r.d3d11_active == 0
+    id = r.texture_count
+    r.textures[id.to_usize] = D3dR2dTexture {
+      texture: nil,
+      srv: nil,
+      regions: regions_opt,
+      width: w,
+      height: h,
+      region_count: region_count,
+      pad: 0
+    }
+    r.texture_count = id + 1
+    return id
+  end
+  dev_opt = r.device
+  if dev_opt == nil
+    d3dr2d_free_regions(regions_opt, region_count)
+    return 0
+  end
+  dev: Ptr[Void] = dev_opt
+  td = D3dR2dTexture2DDesc {
+    width: w,
+    height: h,
+    mip_levels: 1,
+    array_size: 1,
+    format: dxgi_format_r8g8b8a8_unorm,
+    sample_count: 1,
+    sample_quality: 0,
+    usage: d3d11_usage_immutable,
+    bind_flags: d3d11_bind_shader_resource,
+    cpu_access_flags: 0,
+    misc_flags: 0
+  }
+  init_data = D3dR2dSubresourceData {
+    p_sys_mem: bitcast[Ptr[Void]?](pixels_opt),
+    sys_mem_pitch: w * 4,
+    sys_mem_slice_pitch: 0
+  }
+  tex_ptr: Ptr[Void]? = nil
+  fn_create_tex = bitcast[D3dDevCreateTex2DFn](d3dr2d_vtbl_slot(dev, 5))
+  if fn_create_tex(dev, &td, &init_data, &tex_ptr) < 0
+    d3dr2d_free_regions(regions_opt, region_count)
+    return 0
+  end
+  if tex_ptr == nil
+    d3dr2d_free_regions(regions_opt, region_count)
+    return 0
+  end
+  tex_nn = bitcast[Ptr[Void]]((&tex_ptr).volatile_load())
+  srvd = D3dR2dSrvDesc {
+    format: dxgi_format_r8g8b8a8_unorm,
+    view_dimension: d3d11_srv_dim_texture2d,
+    u0: 0,
+    u1: 1,
+    u2: 0,
+    u3: 0
+  }
+  srv_ptr: Ptr[Void]? = nil
+  fn_create_srv = bitcast[D3dDevCreateSrvFn](d3dr2d_vtbl_slot(dev, 7))
+  if fn_create_srv(dev, tex_nn, &srvd, &srv_ptr) < 0 or srv_ptr == nil
+    d3dr2d_com_release(&tex_ptr)
+    d3dr2d_free_regions(regions_opt, region_count)
+    return 0
+  end
+  id = r.texture_count
+  r.textures[id.to_usize] = D3dR2dTexture {
+    texture: tex_ptr,
+    srv: srv_ptr,
+    regions: regions_opt,
+    width: w,
+    height: h,
+    region_count: region_count,
+    pad: 0
+  }
+  r.texture_count = id + 1
+  id
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def d3dr2d_upload_texture_internal(
+  r: Ptr[OsmiumD3D11Renderer2D],
+  w: U32,
+  h: U32,
+  pixels_opt: Ptr[U8]?,
+  regions_opt: Ptr[D3dR2dAtlasRegion]?,
+  region_count: U32
+) -> U32
+  if pixels_opt == nil or w == 0 or h == 0 or r.texture_count >= d3dr2d_max_textures
+    d3dr2d_free_regions(regions_opt, region_count)
+    return 0
+  end
+  id = r.texture_count
+  r.textures[id.to_usize] = D3dR2dTexture {
+    texture: nil,
+    srv: nil,
+    regions: regions_opt,
+    width: w,
+    height: h,
+    region_count: region_count,
+    pad: 0
+  }
+  r.texture_count = id + 1
+  id
+end
+
+@[nogc]
+def d3dr2d_upload_builtin_textures(r: Ptr[OsmiumD3D11Renderer2D]) -> Void
+  white: StaticArray[U8, 4] = [255, 255, 255, 255]
+  _ = d3dr2d_upload_texture_internal(r, 1, 1, &white[0], nil, 0)
+  font_bytes: Usize = 128 * 48 * 4
+  font_raw_opt = d3dr2d_malloc(font_bytes)
+  if font_raw_opt != nil
+    font_raw: Ptr[U8] = font_raw_opt
+    d3dr2d_build_builtin_font_rgba8(font_raw)
+    r.font_texture_id = d3dr2d_upload_texture_internal(r, 128, 48, font_raw, nil, 0)
+    d3dr2d_free(font_raw_opt)
+  end
+end
+
+# ── Windows D3D11 Initialization, Shader Compilation & SwapChain ───────────────
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_load_loader(r: Ptr[OsmiumD3D11Renderer2D]) -> Bool
+  r.d3d11_dll = d3dr2d_dynlib_open("d3d11.dll".cstr)
+  r.dxgi_dll = d3dr2d_dynlib_open("dxgi.dll".cstr)
+  r.d3dcompiler_dll = d3dr2d_dynlib_open("d3dcompiler_47.dll".cstr)
+  if r.d3d11_dll == nil or r.dxgi_dll == nil or r.d3dcompiler_dll == nil
+    return false
+  end
+  r.pfn_create_device = d3dr2d_dynlib_symbol(r.d3d11_dll, "D3D11CreateDevice".cstr)
+  r.pfn_create_dxgi_factory1 = d3dr2d_dynlib_symbol(r.dxgi_dll, "CreateDXGIFactory1".cstr)
+  r.pfn_d3d_compile = d3dr2d_dynlib_symbol(r.d3dcompiler_dll, "D3DCompile".cstr)
+  r.pfn_create_device != nil and r.pfn_create_dxgi_factory1 != nil and r.pfn_d3d_compile != nil
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_create_backbuffer_rtv(r: Ptr[OsmiumD3D11Renderer2D]) -> Bool
+  sc_opt = r.swap_chain
+  dev_opt = r.device
+  if sc_opt == nil or dev_opt == nil return false end
+  sc: Ptr[Void] = sc_opt
+  dev: Ptr[Void] = dev_opt
+  iid_tex2d = d3dr2d_make_guid(0x6f15aaf2, 0xd208, 0x4e89, 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c)
+  bb: Ptr[Void]? = nil
+  fn_get_buf = bitcast[DxgiGetBufferFn](d3dr2d_vtbl_slot(sc, 9))
+  if fn_get_buf(sc, 0, &iid_tex2d, &bb) < 0
+    return false
+  end
+  if bb == nil
+    return false
+  end
+  bb_nn = bitcast[Ptr[Void]]((&bb).volatile_load())
+  d3dr2d_com_release(&r.rtv)
+  fn_create_rtv = bitcast[D3dDevCreateRtvFn](d3dr2d_vtbl_slot(dev, 9))
+  hr = fn_create_rtv(dev, bb_nn, nil, &r.rtv)
+  d3dr2d_com_release(&bb)
+  hr >= 0 and r.rtv != nil
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_create_hdr_rt(r: Ptr[OsmiumD3D11Renderer2D], w: U32, h: U32, rt: Ptr[D3dR2dOffscreenRT]) -> Bool
+  d3dr2d_rt_reset(rt)
+  dev_opt = r.device
+  if dev_opt == nil or w == 0 or h == 0 return false end
+  dev: Ptr[Void] = dev_opt
+  td = D3dR2dTexture2DDesc {
+    width: w,
+    height: h,
+    mip_levels: 1,
+    array_size: 1,
+    format: dxgi_format_r16g16b16a16_float,
+    sample_count: 1,
+    sample_quality: 0,
+    usage: d3d11_usage_default,
+    bind_flags: d3d11_bind_render_target | d3d11_bind_shader_resource,
+    cpu_access_flags: 0,
+    misc_flags: 0
+  }
+  fn_create_tex = bitcast[D3dDevCreateTex2DFn](d3dr2d_vtbl_slot(dev, 5))
+  if fn_create_tex(dev, &td, nil, &rt.texture) < 0
+    return false
+  end
+  rt_tex_opt = rt.texture
+  if rt_tex_opt == nil
+    return false
+  end
+  tex_nn: Ptr[Void] = rt_tex_opt
+  fn_create_rtv = bitcast[D3dDevCreateRtvFn](d3dr2d_vtbl_slot(dev, 9))
+  if fn_create_rtv(dev, tex_nn, nil, &rt.rtv) < 0 or rt.rtv == nil
+    d3dr2d_rt_reset(rt)
+    return false
+  end
+  fn_create_srv = bitcast[D3dDevCreateSrvFn](d3dr2d_vtbl_slot(dev, 7))
+  if fn_create_srv(dev, tex_nn, nil, &rt.srv) < 0 or rt.srv == nil
+    d3dr2d_rt_reset(rt)
+    return false
+  end
+  rt.width = w
+  rt.height = h
+  true
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_create_bloom_targets(r: Ptr[OsmiumD3D11Renderer2D], w: U32, h: U32) -> Bool
+  bw = w / 2
+  if bw < 1 bw = 1 end
+  bh = h / 2
+  if bh < 1 bh = 1 end
+  ok0 = d3dr2d_create_hdr_rt(r, w, h, &r.rt_scene)
+  ok1 = d3dr2d_create_hdr_rt(r, bw, bh, &r.rt_bloom_a)
+  ok2 = d3dr2d_create_hdr_rt(r, bw, bh, &r.rt_bloom_b)
+  ok0 and ok1 and ok2
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_rebuild_swapchain(r: Ptr[OsmiumD3D11Renderer2D]) -> Bool
+  sc_opt = r.swap_chain
+  ctx_opt = r.context
+  if sc_opt == nil or ctx_opt == nil or r.width == 0 or r.height == 0
+    return false
+  end
+  sc: Ptr[Void] = sc_opt
+  ctx: Ptr[Void] = ctx_opt
+  fn_om_rtv = bitcast[D3dCtxOmSetRtvsFn](d3dr2d_vtbl_slot(ctx, 33))
+  fn_om_rtv(ctx, 0, nil, nil)
+  d3dr2d_com_release(&r.rtv)
+  fn_resize = bitcast[DxgiResizeBuffersFn](d3dr2d_vtbl_slot(sc, 13))
+  if fn_resize(sc, 0, r.width, r.height, dxgi_format_unknown, 0) < 0
+    return false
+  end
+  if !d3dr2d_create_backbuffer_rtv(r)
+    return false
+  end
+  r.swapchain_width = r.width
+  r.swapchain_height = r.height
+  _ = d3dr2d_create_bloom_targets(r, r.swapchain_width, r.swapchain_height)
+  r.needs_swapchain_resize = 0
+  true
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_append_blob_err(err_opt: Ptr[Void]?, out_info: Ptr[U8]?, out_cap: Usize) -> Void
+  if err_opt == nil return end
+  eb: Ptr[Void] = err_opt
+  fn_ptr = bitcast[D3dBlobGetPtrFn](d3dr2d_vtbl_slot(eb, 3))
+  fn_sz = bitcast[D3dBlobGetSizeFn](d3dr2d_vtbl_slot(eb, 4))
+  bp_opt = fn_ptr(eb)
+  if bp_opt != nil
+    d3dr2d_append_str(out_info, out_cap, ": ".cstr)
+    d3dr2d_append_n(out_info, out_cap, bitcast[Ptr[U8]](bp_opt), fn_sz(eb))
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_compile_shaders(r: Ptr[OsmiumD3D11Renderer2D], out_info: Ptr[U8]?, out_cap: Usize) -> Bool
+  dev_opt = r.device
+  comp_opt = r.pfn_d3d_compile
+  if dev_opt == nil or comp_opt == nil return false end
+  dev: Ptr[Void] = dev_opt
+  fn_compile = bitcast[D3dR2dCompileFn](comp_opt)
+
+  path_buf = StaticArray[U8, 4096].zero()
+  if d3dr2d_find_shader_file("sprite2d_d3d11.hlsl".cstr, &path_buf[0], 4096) == 0
+    d3dr2d_copy_str(out_info, out_cap, "Missing HLSL shader (sprite2d_d3d11.hlsl)".cstr)
+    return false
+  end
+  src_ptr: Ptr[U8]? = nil
+  src_len: Usize = 0
+  if d3dr2d_read_file_bytes(&path_buf[0], &src_ptr, &src_len) == 0 or src_len == 0
+    d3dr2d_png_free(src_ptr)
+    d3dr2d_copy_str(out_info, out_cap, "Failed to read sprite2d_d3d11.hlsl".cstr)
+    return false
+  end
+  if src_ptr == nil
+    d3dr2d_copy_str(out_info, out_cap, "Failed to read sprite2d_d3d11.hlsl".cstr)
+    return false
+  end
+  src_nn: Ptr[Void] = bitcast[Ptr[Void]](src_ptr)
+
+  vs_target = "vs_4_0".cstr
+  ps_target = "ps_4_0".cstr
+  if r.feature_level >= d3d_fl_11_0
+    vs_target = "vs_5_0".cstr
+    ps_target = "ps_5_0".cstr
+  end
+  hlsl_name = "sprite2d_d3d11.hlsl".cstr
+  fn_create_vs = bitcast[D3dDevCreateShaderFn](d3dr2d_vtbl_slot(dev, 12))
+  fn_create_ps = bitcast[D3dDevCreateShaderFn](d3dr2d_vtbl_slot(dev, 15))
+
+  # VSMain
+  vs_blob: Ptr[Void]? = nil
+  err_blob: Ptr[Void]? = nil
+  hr = fn_compile(src_nn, src_len, hlsl_name, nil, nil, "VSMain".cstr, vs_target, 0, 0, &vs_blob, &err_blob)
+  if hr < 0 or vs_blob == nil
+    d3dr2d_copy_str(out_info, out_cap, "D3DCompile VSMain failed".cstr)
+    d3dr2d_append_blob_err(err_blob, out_info, out_cap)
+    d3dr2d_com_release(&err_blob)
+    d3dr2d_com_release(&vs_blob)
+    d3dr2d_png_free(src_ptr)
+    return false
+  end
+  d3dr2d_com_release(&err_blob)
+
+  # PSMain
+  ps_blob: Ptr[Void]? = nil
+  hr = fn_compile(src_nn, src_len, hlsl_name, nil, nil, "PSMain".cstr, ps_target, 0, 0, &ps_blob, &err_blob)
+  if hr < 0 or ps_blob == nil
+    d3dr2d_copy_str(out_info, out_cap, "D3DCompile PSMain failed".cstr)
+    d3dr2d_append_blob_err(err_blob, out_info, out_cap)
+    d3dr2d_com_release(&err_blob)
+    d3dr2d_com_release(&ps_blob)
+    d3dr2d_com_release(&vs_blob)
+    d3dr2d_png_free(src_ptr)
+    return false
+  end
+  d3dr2d_com_release(&err_blob)
+
+  if vs_blob == nil or ps_blob == nil
+    d3dr2d_com_release(&ps_blob)
+    d3dr2d_com_release(&vs_blob)
+    d3dr2d_png_free(src_ptr)
+    return false
+  end
+  vs_nn = bitcast[Ptr[Void]]((&vs_blob).volatile_load())
+  vs_ptr_fn = bitcast[D3dBlobGetPtrFn](d3dr2d_vtbl_slot(vs_nn, 3))
+  vs_sz_fn = bitcast[D3dBlobGetSizeFn](d3dr2d_vtbl_slot(vs_nn, 4))
+  vs_bc = vs_ptr_fn(vs_nn)
+  if vs_bc == nil
+    d3dr2d_com_release(&ps_blob)
+    d3dr2d_com_release(&vs_blob)
+    d3dr2d_png_free(src_ptr)
+    d3dr2d_copy_str(out_info, out_cap, "CreateVertexShader failed".cstr)
+    return false
+  end
+  vs_bc_nn: Ptr[Void] = vs_bc
+  if fn_create_vs(dev, vs_bc_nn, vs_sz_fn(vs_nn), nil, &r.vertex_shader) < 0
+    d3dr2d_com_release(&ps_blob)
+    d3dr2d_com_release(&vs_blob)
+    d3dr2d_png_free(src_ptr)
+    d3dr2d_copy_str(out_info, out_cap, "CreateVertexShader failed".cstr)
+    return false
+  end
+  d3dr2d_com_release(&vs_blob)
+
+  ps_nn = bitcast[Ptr[Void]]((&ps_blob).volatile_load())
+  ps_ptr_fn = bitcast[D3dBlobGetPtrFn](d3dr2d_vtbl_slot(ps_nn, 3))
+  ps_sz_fn = bitcast[D3dBlobGetSizeFn](d3dr2d_vtbl_slot(ps_nn, 4))
+  ps_bc = ps_ptr_fn(ps_nn)
+  if ps_bc == nil
+    d3dr2d_com_release(&ps_blob)
+    d3dr2d_png_free(src_ptr)
+    d3dr2d_copy_str(out_info, out_cap, "CreatePixelShader failed".cstr)
+    return false
+  end
+  ps_bc_nn: Ptr[Void] = ps_bc
+  if fn_create_ps(dev, ps_bc_nn, ps_sz_fn(ps_nn), nil, &r.pixel_shader) < 0
+    d3dr2d_com_release(&ps_blob)
+    d3dr2d_png_free(src_ptr)
+    d3dr2d_copy_str(out_info, out_cap, "CreatePixelShader failed".cstr)
+    return false
+  end
+  d3dr2d_com_release(&ps_blob)
+
+  # BloomVS
+  bvs_blob: Ptr[Void]? = nil
+  hr = fn_compile(src_nn, src_len, hlsl_name, nil, nil, "BloomVS".cstr, vs_target, 0, 0, &bvs_blob, &err_blob)
+  d3dr2d_com_release(&err_blob)
+  if hr < 0 or bvs_blob == nil
+    d3dr2d_com_release(&bvs_blob)
+    d3dr2d_png_free(src_ptr)
+    d3dr2d_copy_str(out_info, out_cap, "D3DCompile/CreateVertexShader BloomVS failed".cstr)
+    return false
+  end
+  bvs_nn = bitcast[Ptr[Void]]((&bvs_blob).volatile_load())
+  bvs_ptr_fn = bitcast[D3dBlobGetPtrFn](d3dr2d_vtbl_slot(bvs_nn, 3))
+  bvs_sz_fn = bitcast[D3dBlobGetSizeFn](d3dr2d_vtbl_slot(bvs_nn, 4))
+  bvs_bc = bvs_ptr_fn(bvs_nn)
+  if bvs_bc == nil
+    d3dr2d_com_release(&bvs_blob)
+    d3dr2d_png_free(src_ptr)
+    d3dr2d_copy_str(out_info, out_cap, "D3DCompile/CreateVertexShader BloomVS failed".cstr)
+    return false
+  end
+  bvs_bc_nn: Ptr[Void] = bvs_bc
+  if fn_create_vs(dev, bvs_bc_nn, bvs_sz_fn(bvs_nn), nil, &r.bloom_vs) < 0
+    d3dr2d_com_release(&bvs_blob)
+    d3dr2d_png_free(src_ptr)
+    d3dr2d_copy_str(out_info, out_cap, "D3DCompile/CreateVertexShader BloomVS failed".cstr)
+    return false
+  end
+  d3dr2d_com_release(&bvs_blob)
+
+  # BloomPS
+  bps_blob: Ptr[Void]? = nil
+  hr = fn_compile(src_nn, src_len, hlsl_name, nil, nil, "BloomPS".cstr, ps_target, 0, 0, &bps_blob, &err_blob)
+  d3dr2d_com_release(&err_blob)
+  if hr < 0 or bps_blob == nil
+    d3dr2d_com_release(&bps_blob)
+    d3dr2d_png_free(src_ptr)
+    d3dr2d_copy_str(out_info, out_cap, "D3DCompile/CreatePixelShader BloomPS failed".cstr)
+    return false
+  end
+  bps_nn = bitcast[Ptr[Void]]((&bps_blob).volatile_load())
+  bps_ptr_fn = bitcast[D3dBlobGetPtrFn](d3dr2d_vtbl_slot(bps_nn, 3))
+  bps_sz_fn = bitcast[D3dBlobGetSizeFn](d3dr2d_vtbl_slot(bps_nn, 4))
+  bps_bc = bps_ptr_fn(bps_nn)
+  if bps_bc == nil
+    d3dr2d_com_release(&bps_blob)
+    d3dr2d_png_free(src_ptr)
+    d3dr2d_copy_str(out_info, out_cap, "D3DCompile/CreatePixelShader BloomPS failed".cstr)
+    return false
+  end
+  bps_bc_nn: Ptr[Void] = bps_bc
+  if fn_create_ps(dev, bps_bc_nn, bps_sz_fn(bps_nn), nil, &r.bloom_ps) < 0
+    d3dr2d_com_release(&bps_blob)
+    d3dr2d_png_free(src_ptr)
+    d3dr2d_copy_str(out_info, out_cap, "D3DCompile/CreatePixelShader BloomPS failed".cstr)
+    return false
+  end
+  d3dr2d_com_release(&bps_blob)
+  d3dr2d_png_free(src_ptr)
+  true
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_try_create_device(
+  r: Ptr[OsmiumD3D11Renderer2D],
+  drv: U32,
+  flags: U32,
+  levels: Ptr[U32]
+) -> I32
+  fn_opt = r.pfn_create_device
+  if fn_opt == nil return -1 end
+  fn_create = bitcast[D3dR2dCreateDeviceFn](fn_opt)
+  d3dr2d_com_release(&r.context)
+  d3dr2d_com_release(&r.device)
+  fn_create(nil, drv, nil, flags, levels, 3, d3d11_sdk_version, &r.device, &r.feature_level, &r.context)
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_init_d3d11(r: Ptr[OsmiumD3D11Renderer2D], out_info: Ptr[U8]?, out_cap: Usize) -> Bool
+  if !d3dr2d_load_loader(r)
+    d3dr2d_copy_str(out_info, out_cap, "d3d11.dll / dxgi.dll / d3dcompiler_47.dll loader not available".cstr)
+    return false
+  end
+
+  levels: StaticArray[U32, 3] = [d3d_fl_11_1, d3d_fl_11_0, d3d_fl_10_0]
+  base_flags: U32 = d3d11_create_device_bgra_support
+  flags: U32 = base_flags
+  if r.validation_active != 0
+    flags = base_flags | d3d11_create_device_debug
+  end
+  hr = d3dr2d_try_create_device(r, d3d_driver_type_hardware, flags, &levels[0])
+  if hr < 0 and r.validation_active != 0
+    r.validation_active = 0
+    hr = d3dr2d_try_create_device(r, d3d_driver_type_hardware, base_flags, &levels[0])
+  end
+  if hr < 0
+    flags = base_flags
+    if r.validation_active != 0
+      flags = base_flags | d3d11_create_device_debug
+    end
+    hr = d3dr2d_try_create_device(r, d3d_driver_type_warp, flags, &levels[0])
+    if hr < 0 and r.validation_active != 0
+      r.validation_active = 0
+      hr = d3dr2d_try_create_device(r, d3d_driver_type_warp, base_flags, &levels[0])
+    end
+  end
+  if hr < 0 or r.device == nil or r.context == nil
+    d3dr2d_copy_str(out_info, out_cap, "D3D11CreateDevice failed".cstr)
+    return false
+  end
+
+  if !d3dr2d_compile_shaders(r, out_info, out_cap)
+    return false
+  end
+
+  dev_opt2 = r.device
+  if dev_opt2 == nil return false end
+  dev: Ptr[Void] = dev_opt2
+  fn_create_buf = bitcast[D3dDevCreateBufferFn](d3dr2d_vtbl_slot(dev, 3))
+  fn_create_srv = bitcast[D3dDevCreateSrvFn](d3dr2d_vtbl_slot(dev, 7))
+  fn_create_blend = bitcast[D3dDevCreateBlendFn](d3dr2d_vtbl_slot(dev, 20))
+  fn_create_depth = bitcast[D3dDevCreateDepthFn](d3dr2d_vtbl_slot(dev, 21))
+  fn_create_raster = bitcast[D3dDevCreateRasterFn](d3dr2d_vtbl_slot(dev, 22))
+  fn_create_sampler = bitcast[D3dDevCreateSamplerFn](d3dr2d_vtbl_slot(dev, 23))
+
+  cbd = D3dR2dBufferDesc {
+    byte_width: 80,
+    usage: d3d11_usage_dynamic,
+    bind_flags: d3d11_bind_constant_buffer,
+    cpu_access_flags: d3d11_cpu_access_write,
+    misc_flags: 0,
+    structure_byte_stride: 0
+  }
+  if fn_create_buf(dev, &cbd, nil, &r.camera_cb) < 0
+    d3dr2d_copy_str(out_info, out_cap, "CreateBuffer (camera cbuffer) failed".cstr)
+    return false
+  end
+
+  lbd = D3dR2dBufferDesc {
+    byte_width: 1056,
+    usage: d3d11_usage_dynamic,
+    bind_flags: d3d11_bind_constant_buffer,
+    cpu_access_flags: d3d11_cpu_access_write,
+    misc_flags: 0,
+    structure_byte_stride: 0
+  }
+  if fn_create_buf(dev, &lbd, nil, &r.lighting_cb) < 0
+    d3dr2d_copy_str(out_info, out_cap, "CreateBuffer (lighting cbuffer) failed".cstr)
+    return false
+  end
+
+  bbd = D3dR2dBufferDesc {
+    byte_width: 32,
+    usage: d3d11_usage_dynamic,
+    bind_flags: d3d11_bind_constant_buffer,
+    cpu_access_flags: d3d11_cpu_access_write,
+    misc_flags: 0,
+    structure_byte_stride: 0
+  }
+  if fn_create_buf(dev, &bbd, nil, &r.bloom_cb) < 0
+    d3dr2d_copy_str(out_info, out_cap, "CreateBuffer (bloom cbuffer) failed".cstr)
+    return false
+  end
+
+  sbd = D3dR2dBufferDesc {
+    byte_width: 64 * d3dr2d_max_sprites_per_frame,
+    usage: d3d11_usage_dynamic,
+    bind_flags: d3d11_bind_shader_resource,
+    cpu_access_flags: d3d11_cpu_access_write,
+    misc_flags: d3d11_misc_buffer_structured,
+    structure_byte_stride: 64
+  }
+  if fn_create_buf(dev, &sbd, nil, &r.sprite_buffer) < 0 or r.sprite_buffer == nil
+    d3dr2d_copy_str(out_info, out_cap, "CreateBuffer (sprite StructuredBuffer) failed".cstr)
+    return false
+  end
+
+  srvd = D3dR2dSrvDesc {
+    format: dxgi_format_unknown,
+    view_dimension: d3d11_srv_dim_buffer,
+    u0: 0,
+    u1: d3dr2d_max_sprites_per_frame,
+    u2: 0,
+    u3: 0
+  }
+  sb_opt2 = r.sprite_buffer
+  if sb_opt2 == nil
+    d3dr2d_copy_str(out_info, out_cap, "CreateBuffer (sprite StructuredBuffer) failed".cstr)
+    return false
+  end
+  sb_nn: Ptr[Void] = sb_opt2
+  if fn_create_srv(dev, sb_nn, &srvd, &r.sprite_srv) < 0
+    d3dr2d_copy_str(out_info, out_cap, "CreateShaderResourceView (sprite buffer) failed".cstr)
+    return false
+  end
+
+  sd = D3dR2dSamplerDesc {
+    filter: d3d11_filter_point,
+    address_u: d3d11_addr_clamp,
+    address_v: d3d11_addr_clamp,
+    address_w: d3d11_addr_clamp,
+    mip_lod_bias: 0.0,
+    max_anisotropy: 0,
+    comparison_func: d3d11_comp_never,
+    border_color: [0.0, 0.0, 0.0, 0.0],
+    min_lod: 0.0,
+    max_lod: d3dr2d_float32_max()
+  }
+  if fn_create_sampler(dev, &sd, &r.sampler) < 0
+    d3dr2d_copy_str(out_info, out_cap, "CreateSamplerState failed".cstr)
+    return false
+  end
+  sd.filter = d3d11_filter_linear
+  if fn_create_sampler(dev, &sd, &r.linear_sampler) < 0
+    d3dr2d_copy_str(out_info, out_cap, "CreateSamplerState (linear) failed".cstr)
+    return false
+  end
+
+  bd = D3dR2dBlendDesc.zero()
+  bd.render_target[0].blend_enable = 1
+  bd.render_target[0].src_blend = d3d11_blend_src_alpha
+  bd.render_target[0].dest_blend = d3d11_blend_inv_src_alpha
+  bd.render_target[0].blend_op = d3d11_blend_op_add
+  bd.render_target[0].src_blend_alpha = d3d11_blend_one
+  bd.render_target[0].dest_blend_alpha = d3d11_blend_inv_src_alpha
+  bd.render_target[0].blend_op_alpha = d3d11_blend_op_add
+  bd.render_target[0].render_target_write_mask = d3d11_color_write_all
+  if fn_create_blend(dev, &bd, &r.blend_state) < 0
+    d3dr2d_copy_str(out_info, out_cap, "CreateBlendState failed".cstr)
+    return false
+  end
+
+  obd = D3dR2dBlendDesc.zero()
+  obd.render_target[0].blend_enable = 0
+  obd.render_target[0].render_target_write_mask = d3d11_color_write_all
+  if fn_create_blend(dev, &obd, &r.opaque_blend_state) < 0
+    d3dr2d_copy_str(out_info, out_cap, "CreateBlendState (opaque) failed".cstr)
+    return false
+  end
+
+  rd = D3dR2dRasterizerDesc.zero()
+  rd.fill_mode = d3d11_fill_solid
+  rd.cull_mode = d3d11_cull_none
+  rd.depth_clip_enable = 1
+  if fn_create_raster(dev, &rd, &r.raster_state) < 0
+    d3dr2d_copy_str(out_info, out_cap, "CreateRasterizerState failed".cstr)
+    return false
+  end
+
+  dsd = D3dR2dDepthStencilDesc.zero()
+  dsd.depth_enable = 0
+  dsd.depth_write_mask = d3d11_depth_write_zero
+  dsd.depth_func = d3d11_comp_always
+  if fn_create_depth(dev, &dsd, &r.depth_state) < 0
+    d3dr2d_copy_str(out_info, out_cap, "CreateDepthStencilState failed".cstr)
+    return false
+  end
+
+  r.d3d11_active = 1
+  d3dr2d_upload_builtin_textures(r)
+
+  if r.headless != 0
+    d3dr2d_copy_str(out_info, out_cap, "Direct3D 11 headless device ready".cstr)
+    return true
+  end
+
+  iid_dxgi_dev = d3dr2d_make_guid(0x54ec77fa, 0x1377, 0x44e6, 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c)
+  iid_dxgi_adp = d3dr2d_make_guid(0x2411e7e1, 0x12ac, 0x4ccf, 0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0)
+  iid_dxgi_fac = d3dr2d_make_guid(0x7b7166ec, 0x21c7, 0x44ae, 0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69)
+
+  dxgi_dev: Ptr[Void]? = nil
+  dxgi_adp: Ptr[Void]? = nil
+  dxgi_fac: Ptr[Void]? = nil
+  fn_qi = bitcast[D3dComQueryInterfaceFn](d3dr2d_vtbl_slot(dev, 0))
+  got_fac = false
+  if fn_qi(dev, &iid_dxgi_dev, &dxgi_dev) >= 0
+    if dxgi_dev != nil
+      dd_nn: Ptr[Void] = dxgi_dev
+      fn_gp1 = bitcast[DxgiGetParentFn](d3dr2d_vtbl_slot(dd_nn, 6))
+      if fn_gp1(dd_nn, &iid_dxgi_adp, &dxgi_adp) >= 0
+        if dxgi_adp != nil
+          da_nn: Ptr[Void] = dxgi_adp
+          fn_gp2 = bitcast[DxgiGetParentFn](d3dr2d_vtbl_slot(da_nn, 6))
+          if fn_gp2(da_nn, &iid_dxgi_fac, &dxgi_fac) >= 0
+            if dxgi_fac != nil
+              got_fac = true
+            end
+          end
+        end
+      end
+    end
+  end
+  d3dr2d_com_release(&dxgi_adp)
+  d3dr2d_com_release(&dxgi_dev)
+
+  if !got_fac
+    f1_opt = r.pfn_create_dxgi_factory1
+    if f1_opt == nil
+      d3dr2d_copy_str(out_info, out_cap, "Failed to obtain IDXGIFactory".cstr)
+      return false
+    end
+    fn_f1 = bitcast[D3dR2dCreateDxgiFactory1Fn](f1_opt)
+    if fn_f1(&iid_dxgi_fac, &dxgi_fac) < 0 or dxgi_fac == nil
+      d3dr2d_copy_str(out_info, out_cap, "Failed to obtain IDXGIFactory".cstr)
+      return false
+    end
+  end
+
+  if dxgi_fac == nil
+    d3dr2d_copy_str(out_info, out_cap, "Failed to obtain IDXGIFactory".cstr)
+    return false
+  end
+  fac_nn = bitcast[Ptr[Void]]((&dxgi_fac).volatile_load())
+  scd = D3dR2dDxgiSwapChainDesc.zero()
+  scd.width = r.width
+  scd.height = r.height
+  scd.refresh_num = 60
+  scd.refresh_den = 1
+  scd.format = dxgi_format_b8g8r8a8_unorm
+  scd.sample_count = 1
+  scd.sample_quality = 0
+  scd.buffer_usage = dxgi_usage_rt_output
+  scd.buffer_count = 2
+  scd.output_window = r.hwnd
+  scd.windowed = 1
+  scd.swap_effect = dxgi_swap_effect_discard
+
+  fn_create_sc = bitcast[DxgiCreateSwapChainFn](d3dr2d_vtbl_slot(fac_nn, 10))
+  sc_hr = fn_create_sc(fac_nn, dev, &scd, &r.swap_chain)
+  if sc_hr < 0 or r.swap_chain == nil
+    d3dr2d_com_release(&dxgi_fac)
+    d3dr2d_copy_str(out_info, out_cap, "IDXGIFactory::CreateSwapChain failed".cstr)
+    return false
+  end
+  fn_mwa = bitcast[DxgiMakeWindowAssocFn](d3dr2d_vtbl_slot(fac_nn, 8))
+  _ = fn_mwa(fac_nn, r.hwnd, dxgi_mwa_no_alt_enter)
+  d3dr2d_com_release(&dxgi_fac)
+
+  if !d3dr2d_create_backbuffer_rtv(r)
+    d3dr2d_copy_str(out_info, out_cap, "CreateRenderTargetView failed".cstr)
+    return false
+  end
+
+  r.swapchain_width = r.width
+  r.swapchain_height = r.height
+  _ = d3dr2d_create_bloom_targets(r, r.swapchain_width, r.swapchain_height)
+  r.needs_swapchain_resize = 0
+  d3dr2d_copy_str(out_info, out_cap, "Direct3D 11 2D renderer active".cstr)
+  true
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_destroy_all(r: Ptr[OsmiumD3D11Renderer2D]) -> Void
+  d3dr2d_clear_textures(r)
+  r.font_texture_id = 0
+  ctx_opt = r.context
+  if ctx_opt != nil
+    ctx: Ptr[Void] = ctx_opt
+    fn_clear = bitcast[D3dCtxVoidFn](d3dr2d_vtbl_slot(ctx, 110))
+    fn_flush = bitcast[D3dCtxVoidFn](d3dr2d_vtbl_slot(ctx, 111))
+    fn_clear(ctx)
+    fn_flush(ctx)
+  end
+  d3dr2d_rt_reset(&r.rt_bloom_b)
+  d3dr2d_rt_reset(&r.rt_bloom_a)
+  d3dr2d_rt_reset(&r.rt_scene)
+  d3dr2d_com_release(&r.rtv)
+  d3dr2d_com_release(&r.swap_chain)
+  d3dr2d_com_release(&r.depth_state)
+  d3dr2d_com_release(&r.raster_state)
+  d3dr2d_com_release(&r.opaque_blend_state)
+  d3dr2d_com_release(&r.blend_state)
+  d3dr2d_com_release(&r.linear_sampler)
+  d3dr2d_com_release(&r.sampler)
+  d3dr2d_com_release(&r.sprite_srv)
+  d3dr2d_com_release(&r.sprite_buffer)
+  d3dr2d_com_release(&r.bloom_cb)
+  d3dr2d_com_release(&r.lighting_cb)
+  d3dr2d_com_release(&r.camera_cb)
+  d3dr2d_com_release(&r.bloom_ps)
+  d3dr2d_com_release(&r.bloom_vs)
+  d3dr2d_com_release(&r.pixel_shader)
+  d3dr2d_com_release(&r.vertex_shader)
+  d3dr2d_com_release(&r.context)
+  d3dr2d_com_release(&r.device)
+
+  if r.d3dcompiler_dll != nil
+    d3dr2d_dynlib_close(r.d3dcompiler_dll)
+    r.d3dcompiler_dll = nil
+  end
+  if r.dxgi_dll != nil
+    d3dr2d_dynlib_close(r.dxgi_dll)
+    r.dxgi_dll = nil
+  end
+  if r.d3d11_dll != nil
+    d3dr2d_dynlib_close(r.d3d11_dll)
+    r.d3d11_dll = nil
+  end
+  r.pfn_create_device = nil
+  r.pfn_create_dxgi_factory1 = nil
+  r.pfn_d3d_compile = nil
+  r.d3d11_active = 0
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def d3dr2d_destroy_all(r: Ptr[OsmiumD3D11Renderer2D]) -> Void
+  d3dr2d_clear_textures(r)
+  r.font_texture_id = 0
+  r.d3d11_active = 0
+end
+
+# ── Windows Draw Range & Bloom Post-Processing Helpers ─────────────────────────
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_draw_sprite_range(
+  r: Ptr[OsmiumD3D11Renderer2D],
+  ctx: Ptr[Void],
+  lst_opt: Ptr[D3dR2dSortedDrawSprite]?,
+  buf_base: U32,
+  cnt: U32,
+  vp_mat: Ptr[F32],
+  unlit_mode: U32,
+  io_draw_calls: Ptr[U32]
+) -> Void
+  if cnt == 0 or lst_opt == nil return end
+  lst: Ptr[D3dR2dSortedDrawSprite] = lst_opt
+  blend_factor: StaticArray[F32, 4] = [0.0, 0.0, 0.0, 0.0]
+
+  fn_om_blend = bitcast[D3dCtxOmSetBlendFn](d3dr2d_vtbl_slot(ctx, 35))
+  fn_vs_set = bitcast[D3dCtxSetShaderFn](d3dr2d_vtbl_slot(ctx, 11))
+  fn_ps_set = bitcast[D3dCtxSetShaderFn](d3dr2d_vtbl_slot(ctx, 9))
+  fn_vs_cb = bitcast[D3dCtxSetResFn](d3dr2d_vtbl_slot(ctx, 7))
+  fn_ps_cb = bitcast[D3dCtxSetResFn](d3dr2d_vtbl_slot(ctx, 16))
+  fn_vs_srv = bitcast[D3dCtxSetResFn](d3dr2d_vtbl_slot(ctx, 25))
+  fn_ps_samp = bitcast[D3dCtxSetResFn](d3dr2d_vtbl_slot(ctx, 10))
+  fn_ps_srv = bitcast[D3dCtxSetResFn](d3dr2d_vtbl_slot(ctx, 8))
+  fn_map = bitcast[D3dCtxMapFn](d3dr2d_vtbl_slot(ctx, 14))
+  fn_unmap = bitcast[D3dCtxUnmapFn](d3dr2d_vtbl_slot(ctx, 15))
+  fn_draw_inst = bitcast[D3dCtxDrawInstFn](d3dr2d_vtbl_slot(ctx, 21))
+
+  fn_om_blend(ctx, r.blend_state, &blend_factor[0], 0xFFFFFFFF)
+  fn_vs_set(ctx, r.vertex_shader, nil, 0)
+  fn_ps_set(ctx, r.pixel_shader, nil, 0)
+
+  cbs: StaticArray[Ptr[Void]?, 2] = [r.camera_cb, r.lighting_cb]
+  sprite_srv_arr: StaticArray[Ptr[Void]?, 1] = [r.sprite_srv]
+  samps: StaticArray[Ptr[Void]?, 2] = [r.sampler, r.linear_sampler]
+  fn_vs_cb(ctx, 0, 1, &cbs[0])
+  fn_ps_cb(ctx, 0, 2, &cbs[0])
+  fn_vs_srv(ctx, 0, 1, &sprite_srv_arr[0])
+  fn_ps_samp(ctx, 0, 2, &samps[0])
+
+  cam_cb_opt = r.camera_cb
+  i: U32 = 0
+  while i < cnt
+    first = i
+    tex_id = lst[i.to_usize].texture_id
+    while i < cnt and lst[i.to_usize].texture_id == tex_id
+      i = i + 1
+    end
+    batch_count = i - first
+
+    if cam_cb_opt != nil
+      cam_cb_nn: Ptr[Void] = cam_cb_opt
+      cb_map = D3dR2dMappedSubresource.zero()
+      if fn_map(ctx, cam_cb_nn, 0, d3d11_map_write_discard, 0, &cb_map) >= 0 and cb_map.p_data != nil
+        cb = bitcast[Ptr[D3dR2dGpuCameraCBuffer]](cb_map.p_data)
+        _ = d3dr2d_memcpy(bitcast[Ptr[U8]](&cb.view_proj[0]), bitcast[Ptr[U8]](vp_mat), 64)
+        cb.instance_offset = buf_base + first
+        cb.unlit_mode = unlit_mode
+        cb.pad0 = 0
+        cb.pad1 = 0
+        fn_unmap(ctx, cam_cb_nn, 0)
+      end
+    end
+
+    safe_tex: U32 = tex_id
+    if safe_tex >= r.texture_count safe_tex = 0 end
+    tex_srv_arr: StaticArray[Ptr[Void]?, 1] = [r.textures[safe_tex.to_usize].srv]
+    fn_ps_srv(ctx, 1, 1, &tex_srv_arr[0])
+    fn_draw_inst(ctx, 6, batch_count, 0, 0)
+    io_draw_calls[0] = io_draw_calls[0] + 1
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+def d3dr2d_run_bloom_pass(
+  r: Ptr[OsmiumD3D11Renderer2D],
+  ctx: Ptr[Void],
+  dst_rtv: Ptr[Void]?,
+  pw: U32,
+  ph: U32,
+  srv0: Ptr[Void]?,
+  srv1: Ptr[Void]?,
+  mode: F32,
+  threshold: F32,
+  intensity: F32,
+  step_x: F32,
+  step_y: F32,
+  io_draw_calls: Ptr[U32]
+) -> Void
+  null2: StaticArray[Ptr[Void]?, 2] = [nil, nil]
+  rtv_arr: StaticArray[Ptr[Void]?, 1] = [dst_rtv]
+  blend_factor: StaticArray[F32, 4] = [0.0, 0.0, 0.0, 0.0]
+
+  fn_ps_srv = bitcast[D3dCtxSetResFn](d3dr2d_vtbl_slot(ctx, 8))
+  fn_om_rtv = bitcast[D3dCtxOmSetRtvsFn](d3dr2d_vtbl_slot(ctx, 33))
+  fn_rs_vp = bitcast[D3dCtxRsSetVpFn](d3dr2d_vtbl_slot(ctx, 44))
+  fn_om_blend = bitcast[D3dCtxOmSetBlendFn](d3dr2d_vtbl_slot(ctx, 35))
+  fn_vs_set = bitcast[D3dCtxSetShaderFn](d3dr2d_vtbl_slot(ctx, 11))
+  fn_ps_set = bitcast[D3dCtxSetShaderFn](d3dr2d_vtbl_slot(ctx, 9))
+  fn_map = bitcast[D3dCtxMapFn](d3dr2d_vtbl_slot(ctx, 14))
+  fn_unmap = bitcast[D3dCtxUnmapFn](d3dr2d_vtbl_slot(ctx, 15))
+  fn_ps_cb = bitcast[D3dCtxSetResFn](d3dr2d_vtbl_slot(ctx, 16))
+  fn_ps_samp = bitcast[D3dCtxSetResFn](d3dr2d_vtbl_slot(ctx, 10))
+  fn_draw = bitcast[D3dCtxDrawFn](d3dr2d_vtbl_slot(ctx, 13))
+
+  fn_ps_srv(ctx, 1, 2, &null2[0])
+  fn_om_rtv(ctx, 1, &rtv_arr[0], nil)
+  bvp = D3dR2dViewport {
+    top_left_x: 0.0,
+    top_left_y: 0.0,
+    width: pw.to_f32,
+    height: ph.to_f32,
+    min_depth: 0.0,
+    max_depth: 1.0
+  }
+  fn_rs_vp(ctx, 1, &bvp)
+  fn_om_blend(ctx, r.opaque_blend_state, &blend_factor[0], 0xFFFFFFFF)
+  fn_vs_set(ctx, r.bloom_vs, nil, 0)
+  fn_ps_set(ctx, r.bloom_ps, nil, 0)
+
+  bloom_cb_opt = r.bloom_cb
+  if bloom_cb_opt != nil
+    bloom_cb_nn: Ptr[Void] = bloom_cb_opt
+    bmap = D3dR2dMappedSubresource.zero()
+    if fn_map(ctx, bloom_cb_nn, 0, d3d11_map_write_discard, 0, &bmap) >= 0 and bmap.p_data != nil
+      bcb = bitcast[Ptr[D3dR2dGpuBloomCBuffer]](bmap.p_data)
+      bcb.params0[0] = mode
+      bcb.params0[1] = threshold
+      bcb.params0[2] = intensity
+      bcb.params0[3] = 0.0
+      bcb.params1[0] = step_x
+      bcb.params1[1] = step_y
+      bcb.params1[2] = 0.0
+      bcb.params1[3] = 0.0
+      fn_unmap(ctx, bloom_cb_nn, 0)
+    end
+  end
+
+  bcb_arr: StaticArray[Ptr[Void]?, 1] = [r.bloom_cb]
+  samps: StaticArray[Ptr[Void]?, 2] = [r.sampler, r.linear_sampler]
+  srvs: StaticArray[Ptr[Void]?, 2] = [srv0, srv1]
+  fn_ps_cb(ctx, 2, 1, &bcb_arr[0])
+  fn_ps_samp(ctx, 0, 2, &samps[0])
+  fn_ps_srv(ctx, 1, 2, &srvs[0])
+  fn_draw(ctx, 3, 0)
+  fn_ps_srv(ctx, 1, 2, &null2[0])
+  io_draw_calls[0] = io_draw_calls[0] + 1
+end
+
+# ── Exported C ABI Surface ─────────────────────────────────────────────────────
+@[export("osmium_h_d3d11_r2d_create")]
+@[nogc]
+def osmium_h_d3d11_r2d_create() -> Ptr[OsmiumD3D11Renderer2D]?
+  raw_opt = d3dr2d_calloc(1, sizeof[OsmiumD3D11Renderer2D]())
+  if raw_opt == nil return nil end
+  r = bitcast[Ptr[OsmiumD3D11Renderer2D]](raw_opt)
+  r.width = 1280
+  r.height = 720
+  r
+end
+
+@[export("osmium_h_d3d11_r2d_destroy")]
+@[nogc]
+def osmium_h_d3d11_r2d_destroy(r_opt: Ptr[OsmiumD3D11Renderer2D]?) -> Void
+  if r_opt == nil return end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  d3dr2d_destroy_all(r)
+  d3dr2d_free(bitcast[Ptr[U8]?](r))
+end
+
+@[cfg(windows)]
+@[export("osmium_h_d3d11_r2d_init")]
+@[nogc]
+def osmium_h_d3d11_r2d_init(
+  r_opt: Ptr[OsmiumD3D11Renderer2D]?,
+  native_hwnd: Ptr[Void]?,
+  native_hinstance: Ptr[Void]?,
+  width: U32,
+  height: U32,
+  enable_validation: U8,
+  headless: U8,
+  out_info: Ptr[U8]?,
+  out_info_cap: Usize
+) -> I32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  r.hwnd = native_hwnd
+  r.hinstance = native_hinstance
+  if width > 0
+    r.width = width
+  else
+    r.width = 1280
+  end
+  if height > 0
+    r.height = height
+  else
+    r.height = 720
+  end
+  if headless != 0 or native_hwnd == nil
+    r.headless = 1
+  else
+    r.headless = 0
+  end
+  r.validation_active = enable_validation
+  r.swapchain_width = r.width
+  r.swapchain_height = r.height
+  r.feature_level = d3d_fl_11_0
+
+  if !d3dr2d_init_d3d11(r, out_info, out_info_cap)
+    d3dr2d_destroy_all(r)
+    if r.headless != 0
+      d3dr2d_upload_builtin_textures(r)
+      d3dr2d_append_str(out_info, out_info_cap, " (running headless simulation fallback)".cstr)
+      return 1
+    end
+    return 0
+  end
+  1
+end
+
+@[cfg(not(windows))]
+@[export("osmium_h_d3d11_r2d_init")]
+@[nogc]
+def osmium_h_d3d11_r2d_init(
+  r_opt: Ptr[OsmiumD3D11Renderer2D]?,
+  native_hwnd: Ptr[Void]?,
+  native_hinstance: Ptr[Void]?,
+  width: U32,
+  height: U32,
+  enable_validation: U8,
+  headless: U8,
+  out_info: Ptr[U8]?,
+  out_info_cap: Usize
+) -> I32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  r.hwnd = native_hwnd
+  r.hinstance = native_hinstance
+  if width > 0
+    r.width = width
+  else
+    r.width = 1280
+  end
+  if height > 0
+    r.height = height
+  else
+    r.height = 720
+  end
+  if headless != 0 or native_hwnd == nil
+    r.headless = 1
+  else
+    r.headless = 0
+  end
+  r.validation_active = enable_validation
+
+  if r.headless != 0
+    d3dr2d_upload_builtin_textures(r)
+    d3dr2d_copy_str(out_info, out_info_cap, "Direct3D 11 unavailable on non-Windows host (running headless simulation fallback)".cstr)
+    return 1
+  end
+  d3dr2d_copy_str(out_info, out_info_cap, "Direct3D 11 is only supported on Windows".cstr)
+  0
+end
+
+@[export("osmium_h_d3d11_r2d_shutdown")]
+@[nogc]
+def osmium_h_d3d11_r2d_shutdown(r_opt: Ptr[OsmiumD3D11Renderer2D]?) -> Void
+  if r_opt == nil return end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  d3dr2d_destroy_all(r)
+end
+
+@[export("osmium_h_d3d11_r2d_resize")]
+@[nogc]
+def osmium_h_d3d11_r2d_resize(r_opt: Ptr[OsmiumD3D11Renderer2D]?, width: U32, height: U32) -> Void
+  if r_opt == nil or width == 0 or height == 0 return end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  if r.width != width or r.height != height
+    r.width = width
+    r.height = height
+    r.needs_swapchain_resize = 1
+  end
+end
+
+@[export("osmium_h_d3d11_r2d_upload_texture_rgba8")]
+@[nogc]
+def osmium_h_d3d11_r2d_upload_texture_rgba8(
+  r_opt: Ptr[OsmiumD3D11Renderer2D]?,
+  width: U32,
+  height: U32,
+  pixels_rgba8: Ptr[U8]?
+) -> U32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  d3dr2d_upload_texture_internal(r, width, height, pixels_rgba8, nil, 0)
+end
+
+@[export("osmium_h_d3d11_r2d_load_oatlas_texture")]
+@[nogc]
+def osmium_h_d3d11_r2d_load_oatlas_texture(
+  r_opt: Ptr[OsmiumD3D11Renderer2D]?,
+  oatlas_path_utf8: Ptr[U8]?,
+  out_error: Ptr[U8]?,
+  out_error_cap: Usize
+) -> U32
+  if r_opt == nil or oatlas_path_utf8 == nil
+    d3dr2d_copy_str(out_error, out_error_cap, "Invalid .oatlas path".cstr)
+    return 0
+  end
+  p: Ptr[U8] = oatlas_path_utf8
+  if p[0] == 0
+    d3dr2d_copy_str(out_error, out_error_cap, "Invalid .oatlas path".cstr)
+    return 0
+  end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+
+  raw_opt: Ptr[U8]? = nil
+  raw_len: Usize = 0
+  if d3dr2d_read_file_bytes(p, &raw_opt, &raw_len) == 0
+    d3dr2d_copy_str(out_error, out_error_cap, "Failed to read .oatlas file: ".cstr)
+    d3dr2d_append_str(out_error, out_error_cap, p)
+    return 0
+  end
+  if raw_opt == nil
+    d3dr2d_copy_str(out_error, out_error_cap, "Failed to read .oatlas file: ".cstr)
+    d3dr2d_append_str(out_error, out_error_cap, p)
+    return 0
+  end
+  raw = bitcast[Ptr[U8]]((&raw_opt).volatile_load())
+
+  w: U32 = 0
+  h: U32 = 0
+  rcnt: U32 = 0
+  cursor: Usize = 0
+  if d3dr2d_oatlas_parse_header(raw, raw_len, &w, &h, &rcnt, &cursor) == 0
+    d3dr2d_png_free(raw_opt)
+    d3dr2d_copy_str(out_error, out_error_cap, "Invalid or truncated .oatlas payload".cstr)
+    return 0
+  end
+
+  regions_opt: Ptr[D3dR2dAtlasRegion]? = nil
+  if rcnt > 0
+    mem_opt = d3dr2d_calloc(rcnt.to_usize, sizeof[D3dR2dAtlasRegion]())
+    if mem_opt == nil
+      d3dr2d_png_free(raw_opt)
+      d3dr2d_copy_str(out_error, out_error_cap, "Out of memory allocating .oatlas regions".cstr)
+      return 0
+    end
+    regs = bitcast[Ptr[D3dR2dAtlasRegion]](mem_opt)
+    regions_opt = regs
+    i: U32 = 0
+    while i < rcnt
+      nptr_opt: Ptr[U8]? = nil
+      nlen: U32 = 0
+      ru: F32 = 0.0
+      rv: F32 = 0.0
+      rw: F32 = 1.0
+      rh: F32 = 1.0
+      px_w: U32 = 0
+      px_h: U32 = 0
+      if d3dr2d_oatlas_read_region(raw, raw_len, &cursor, &nptr_opt, &nlen, &ru, &rv, &rw, &rh, &px_w, &px_h) == 0
+        d3dr2d_free_regions(regions_opt, i)
+        d3dr2d_png_free(raw_opt)
+        d3dr2d_copy_str(out_error, out_error_cap, "Truncated .oatlas region record".cstr)
+        return 0
+      end
+      name_copy_opt: Ptr[U8]? = nil
+      nptr_val = nptr_opt
+      if nptr_val != nil and nlen > 0
+        nptr: Ptr[U8] = nptr_val
+        nbuf_opt = d3dr2d_malloc(nlen.to_usize + 1)
+        if nbuf_opt != nil
+          nbuf: Ptr[U8] = nbuf_opt
+          _ = d3dr2d_memcpy(nbuf, nptr, nlen.to_usize)
+          nbuf[nlen.to_usize] = 0
+          name_copy_opt = nbuf_opt
+        end
+      end
+      regs[i.to_usize] = D3dR2dAtlasRegion {
+        name: name_copy_opt,
+        u: ru,
+        v: rv,
+        w: rw,
+        h: rh,
+        px_w: px_w,
+        px_h: px_h
+      }
+      i = i + 1
+    end
+  end
+
+  id = d3dr2d_upload_texture_internal(r, w, h, &raw[20], regions_opt, rcnt)
+  d3dr2d_png_free(raw_opt)
+  id
+end
+
+@[export("osmium_h_d3d11_r2d_get_atlas_region")]
+@[nogc]
+def osmium_h_d3d11_r2d_get_atlas_region(
+  r_opt: Ptr[OsmiumD3D11Renderer2D]?,
+  texture_id: U32,
+  region_name_utf8: Ptr[U8]?,
+  out_uv_opt: Ptr[D3dR2dRect]?
+) -> I32
+  if r_opt == nil or region_name_utf8 == nil or out_uv_opt == nil return 0 end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  if texture_id >= r.texture_count return 0 end
+  regs_opt = r.textures[texture_id.to_usize].regions
+  rcnt = r.textures[texture_id.to_usize].region_count
+  if regs_opt == nil or rcnt == 0 return 0 end
+  regs: Ptr[D3dR2dAtlasRegion] = regs_opt
+  target: Ptr[U8] = region_name_utf8
+  out_uv: Ptr[D3dR2dRect] = out_uv_opt
+  i: U32 = 0
+  while i < rcnt
+    n_opt = regs[i.to_usize].name
+    if n_opt != nil
+      n: Ptr[U8] = n_opt
+      if d3dr2d_strcmp(n, target) == 0
+        out_uv.x = regs[i.to_usize].u
+        out_uv.y = regs[i.to_usize].v
+        out_uv.w = regs[i.to_usize].w
+        out_uv.h = regs[i.to_usize].h
+        return 1
+      end
+    end
+    i = i + 1
+  end
+  0
+end
+
+@[cfg(windows)]
+@[export("osmium_h_d3d11_r2d_prepare_frame")]
+@[nogc]
+def osmium_h_d3d11_r2d_prepare_frame(
+  r_opt: Ptr[OsmiumD3D11Renderer2D]?,
+  out_vp_w: Ptr[U32]?,
+  out_vp_h: Ptr[U32]?,
+  out_tex_count: Ptr[U32]?,
+  out_font_tex_id: Ptr[U32]?
+) -> I32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  if r.d3d11_active != 0 and r.headless == 0 and r.swap_chain != nil and r.needs_swapchain_resize != 0
+    if !d3dr2d_rebuild_swapchain(r)
+      return 0
+    end
+  end
+  vp_w = r.width
+  vp_h = r.height
+  if r.d3d11_active != 0 and r.headless == 0 and r.swap_chain != nil
+    vp_w = r.swapchain_width
+    vp_h = r.swapchain_height
+  end
+  if out_vp_w != nil
+    pw: Ptr[U32] = out_vp_w
+    pw[0] = vp_w
+  end
+  if out_vp_h != nil
+    ph: Ptr[U32] = out_vp_h
+    ph[0] = vp_h
+  end
+  if out_tex_count != nil
+    pt: Ptr[U32] = out_tex_count
+    pt[0] = r.texture_count
+  end
+  if out_font_tex_id != nil
+    pf: Ptr[U32] = out_font_tex_id
+    pf[0] = r.font_texture_id
+  end
+  1
+end
+
+@[cfg(not(windows))]
+@[export("osmium_h_d3d11_r2d_prepare_frame")]
+@[nogc]
+def osmium_h_d3d11_r2d_prepare_frame(
+  r_opt: Ptr[OsmiumD3D11Renderer2D]?,
+  out_vp_w: Ptr[U32]?,
+  out_vp_h: Ptr[U32]?,
+  out_tex_count: Ptr[U32]?,
+  out_font_tex_id: Ptr[U32]?
+) -> I32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  if out_vp_w != nil
+    pw: Ptr[U32] = out_vp_w
+    pw[0] = r.width
+  end
+  if out_vp_h != nil
+    ph: Ptr[U32] = out_vp_h
+    ph[0] = r.height
+  end
+  if out_tex_count != nil
+    pt: Ptr[U32] = out_tex_count
+    pt[0] = r.texture_count
+  end
+  if out_font_tex_id != nil
+    pf: Ptr[U32] = out_font_tex_id
+    pf[0] = r.font_texture_id
+  end
+  1
+end
+
+@[cfg(windows)]
+@[export("osmium_h_d3d11_r2d_render_world")]
+@[nogc]
+def osmium_h_d3d11_r2d_render_world(
+  r_opt: Ptr[OsmiumD3D11Renderer2D]?,
+  params_opt: Ptr[D3dR2dFrameParams]?,
+  out_summary_opt: Ptr[D3dR2dBatchSummary]?
+) -> Void
+  if r_opt == nil or out_summary_opt == nil return end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  summary: Ptr[D3dR2dBatchSummary] = out_summary_opt
+  summary.draw_calls = 0
+  summary.sprite_instances = 0
+  summary.using_vulkan = 0
+  summary.using_d3d11 = r.d3d11_active
+  summary.validation_active = r.validation_active
+  summary.pad = 0
+  if params_opt == nil return end
+  p: Ptr[D3dR2dFrameParams] = params_opt
+
+  if r.d3d11_active != 0 and r.headless == 0 and r.swap_chain != nil and r.needs_swapchain_resize != 0
+    if !d3dr2d_rebuild_swapchain(r) return end
+  end
+
+  world_count = p.draw_count
+  if world_count > d3dr2d_max_sprites_per_frame
+    world_count = d3dr2d_max_sprites_per_frame
+  end
+  overlay_cap = d3dr2d_max_sprites_per_frame - world_count
+  overlay_count = p.overlay_count
+  if overlay_count > overlay_cap
+    overlay_count = overlay_cap
+  end
+  ui_cap = d3dr2d_max_sprites_per_frame - world_count - overlay_count
+  ui_count = p.ui_count
+  if ui_count > ui_cap
+    ui_count = ui_cap
+  end
+  total = world_count + overlay_count + ui_count
+  summary.sprite_instances = total
+
+  ctx_opt = r.context
+  sb_opt = r.sprite_buffer
+  if r.d3d11_active != 0 and total > 0 and sb_opt != nil and ctx_opt != nil
+    ctx_u: Ptr[Void] = ctx_opt
+    sb_nn: Ptr[Void] = sb_opt
+    fn_map = bitcast[D3dCtxMapFn](d3dr2d_vtbl_slot(ctx_u, 14))
+    fn_unmap = bitcast[D3dCtxUnmapFn](d3dr2d_vtbl_slot(ctx_u, 15))
+    mapped = D3dR2dMappedSubresource.zero()
+    if fn_map(ctx_u, sb_nn, 0, d3d11_map_write_discard, 0, &mapped) >= 0 and mapped.p_data != nil
+      dst = bitcast[Ptr[D3dR2dGpuSpriteInstance]](mapped.p_data)
+      d3dr2d_copy_sprite_instances(p.draw_list, world_count, bitcast[Ptr[Void]?](dst))
+      d3dr2d_copy_sprite_instances(p.overlay_list, overlay_count, bitcast[Ptr[Void]?](&dst[world_count.to_usize]))
+      d3dr2d_copy_sprite_instances(p.ui_list, ui_count, bitcast[Ptr[Void]?](&dst[(world_count + overlay_count).to_usize]))
+      fn_unmap(ctx_u, sb_nn, 0)
+    end
+  end
+
+  sc_opt = r.swap_chain
+  rtv_opt = r.rtv
+  if r.d3d11_active == 0 or r.headless != 0 or sc_opt == nil or rtv_opt == nil or ctx_opt == nil
+    dc: U32 = 0
+    dc = dc + d3dr2d_count_sprite_batches(p.draw_list, world_count)
+    dc = dc + d3dr2d_count_sprite_batches(p.overlay_list, overlay_count)
+    dc = dc + d3dr2d_count_sprite_batches(p.ui_list, ui_count)
+    summary.draw_calls = dc
+    return
+  end
+
+  ctx: Ptr[Void] = ctx_opt
+  sc: Ptr[Void] = sc_opt
+  rtv_nn: Ptr[Void] = rtv_opt
+
+  clear_rgba: StaticArray[F32, 4] = [
+    p.clear_r.to_f32 / 255.0,
+    p.clear_g.to_f32 / 255.0,
+    p.clear_b.to_f32 / 255.0,
+    p.clear_a.to_f32 / 255.0
+  ]
+
+  lcb_opt = r.lighting_cb
+  if lcb_opt != nil
+    lcb_nn: Ptr[Void] = lcb_opt
+    fn_map = bitcast[D3dCtxMapFn](d3dr2d_vtbl_slot(ctx, 14))
+    fn_unmap = bitcast[D3dCtxUnmapFn](d3dr2d_vtbl_slot(ctx, 15))
+    lmap = D3dR2dMappedSubresource.zero()
+    if fn_map(ctx, lcb_nn, 0, d3d11_map_write_discard, 0, &lmap) >= 0 and lmap.p_data != nil
+      d3dr2d_pack_lighting_2d(
+        p.ambient_r, p.ambient_g, p.ambient_b, p.ambient_intensity,
+        p.lighting_enabled, p.lights, p.light_count,
+        bitcast[Ptr[F32]?](lmap.p_data)
+      )
+      fn_unmap(ctx, lcb_nn, 0)
+    end
+  end
+
+  fn_om_depth = bitcast[D3dCtxOmSetDepthFn](d3dr2d_vtbl_slot(ctx, 36))
+  fn_rs_state = bitcast[D3dCtxSetPtrFn](d3dr2d_vtbl_slot(ctx, 43))
+  fn_ia_layout = bitcast[D3dCtxSetPtrFn](d3dr2d_vtbl_slot(ctx, 17))
+  fn_ia_topo = bitcast[D3dCtxSetU32Fn](d3dr2d_vtbl_slot(ctx, 24))
+  fn_om_depth(ctx, r.depth_state, 0)
+  fn_rs_state(ctx, r.raster_state)
+  fn_ia_layout(ctx, nil)
+  fn_ia_topo(ctx, d3d11_topo_trianglelist)
+
+  cam_x = p.cam_x + p.shake_x
+  cam_y = p.cam_y + p.shake_y
+  if p.pixel_art_enabled != 0 and p.pixel_art_snap != 0
+    vh = p.pixel_art_virtual_height
+    if vh == 0 vh = r.swapchain_height end
+    if vh < 1 vh = 1 end
+    d3dr2d_snap_camera_2d_pixel_art(&cam_x, &cam_y, p.cam_zoom, vh)
+  end
+
+  ortho_vp = StaticArray[F32, 16].zero()
+  d3dr2d_build_ortho_2d(cam_x, cam_y, p.cam_zoom, p.cam_rot, r.swapchain_width, r.swapchain_height, 0, &ortho_vp[0])
+  ui_vp = StaticArray[F32, 16].zero()
+  d3dr2d_build_ui_ortho(r.swapchain_width, r.swapchain_height, 0, &ui_vp[0])
+
+  use_bloom = p.bloom_enabled != 0 and r.bloom_vs != nil and r.bloom_ps != nil and r.bloom_cb != nil and r.rt_scene.rtv != nil and r.rt_bloom_a.rtv != nil and r.rt_bloom_b.rtv != nil
+
+  fn_rs_vp = bitcast[D3dCtxRsSetVpFn](d3dr2d_vtbl_slot(ctx, 44))
+  fn_om_rtv = bitcast[D3dCtxOmSetRtvsFn](d3dr2d_vtbl_slot(ctx, 33))
+  fn_clear_rtv = bitcast[D3dCtxClearRtvFn](d3dr2d_vtbl_slot(ctx, 50))
+  dc: U32 = 0
+
+  if use_bloom
+    scene_rtv_opt = r.rt_scene.rtv
+    if scene_rtv_opt != nil
+      scene_rtv_nn: Ptr[Void] = scene_rtv_opt
+      vp = D3dR2dViewport {
+        top_left_x: 0.0,
+        top_left_y: 0.0,
+        width: r.rt_scene.width.to_f32,
+        height: r.rt_scene.height.to_f32,
+        min_depth: 0.0,
+        max_depth: 1.0
+      }
+      fn_rs_vp(ctx, 1, &vp)
+      srtv_arr: StaticArray[Ptr[Void]?, 1] = [r.rt_scene.rtv]
+      fn_om_rtv(ctx, 1, &srtv_arr[0], nil)
+      fn_clear_rtv(ctx, scene_rtv_nn, &clear_rgba[0])
+      d3dr2d_draw_sprite_range(r, ctx, p.draw_list, 0, world_count, &ortho_vp[0], 0, &dc)
+
+      bw = r.rt_bloom_a.width
+      bh = r.rt_bloom_a.height
+      bw_safe = bw
+      if bw_safe < 1 bw_safe = 1 end
+      bh_safe = bh
+      if bh_safe < 1 bh_safe = 1 end
+      inv_bw: F32 = 1.0 / bw_safe.to_f32
+      inv_bh: F32 = 1.0 / bh_safe.to_f32
+
+      d3dr2d_run_bloom_pass(r, ctx, r.rt_bloom_a.rtv, bw, bh, r.rt_scene.srv, nil, 0.0, p.bloom_threshold, p.bloom_intensity, 0.0, 0.0, &dc)
+      d3dr2d_run_bloom_pass(r, ctx, r.rt_bloom_b.rtv, bw, bh, r.rt_bloom_a.srv, nil, 1.0, p.bloom_threshold, p.bloom_intensity, inv_bw, 0.0, &dc)
+      d3dr2d_run_bloom_pass(r, ctx, r.rt_bloom_a.rtv, bw, bh, r.rt_bloom_b.srv, nil, 1.0, p.bloom_threshold, p.bloom_intensity, 0.0, inv_bh, &dc)
+      d3dr2d_run_bloom_pass(r, ctx, r.rtv, r.swapchain_width, r.swapchain_height, r.rt_scene.srv, r.rt_bloom_a.srv, 2.0, p.bloom_threshold, p.bloom_intensity, 0.0, 0.0, &dc)
+
+      d3dr2d_draw_sprite_range(r, ctx, p.overlay_list, world_count, overlay_count, &ortho_vp[0], 1, &dc)
+      d3dr2d_draw_sprite_range(r, ctx, p.ui_list, world_count + overlay_count, ui_count, &ui_vp[0], 1, &dc)
+    end
+  else
+    rtv_arr: StaticArray[Ptr[Void]?, 1] = [r.rtv]
+    fn_om_rtv(ctx, 1, &rtv_arr[0], nil)
+    fn_clear_rtv(ctx, rtv_nn, &clear_rgba[0])
+
+    vp = D3dR2dViewport {
+      top_left_x: 0.0,
+      top_left_y: 0.0,
+      width: r.swapchain_width.to_f32,
+      height: r.swapchain_height.to_f32,
+      min_depth: 0.0,
+      max_depth: 1.0
+    }
+    fn_rs_vp(ctx, 1, &vp)
+
+    d3dr2d_draw_sprite_range(r, ctx, p.draw_list, 0, world_count, &ortho_vp[0], 0, &dc)
+    d3dr2d_draw_sprite_range(r, ctx, p.overlay_list, world_count, overlay_count, &ortho_vp[0], 1, &dc)
+    d3dr2d_draw_sprite_range(r, ctx, p.ui_list, world_count + overlay_count, ui_count, &ui_vp[0], 1, &dc)
+  end
+
+  summary.draw_calls = dc
+  null2: StaticArray[Ptr[Void]?, 2] = [nil, nil]
+  fn_ps_srv = bitcast[D3dCtxSetResFn](d3dr2d_vtbl_slot(ctx, 8))
+  fn_vs_srv = bitcast[D3dCtxSetResFn](d3dr2d_vtbl_slot(ctx, 25))
+  fn_ps_srv(ctx, 1, 2, &null2[0])
+  fn_vs_srv(ctx, 0, 1, &null2[0])
+
+  fn_present = bitcast[DxgiPresentFn](d3dr2d_vtbl_slot(sc, 8))
+  _ = fn_present(sc, 1, 0)
+end
+
+@[cfg(not(windows))]
+@[export("osmium_h_d3d11_r2d_render_world")]
+@[nogc]
+def osmium_h_d3d11_r2d_render_world(
+  r_opt: Ptr[OsmiumD3D11Renderer2D]?,
+  params_opt: Ptr[D3dR2dFrameParams]?,
+  out_summary_opt: Ptr[D3dR2dBatchSummary]?
+) -> Void
+  if r_opt == nil or out_summary_opt == nil return end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  summary: Ptr[D3dR2dBatchSummary] = out_summary_opt
+  summary.draw_calls = 0
+  summary.sprite_instances = 0
+  summary.using_vulkan = 0
+  summary.using_d3d11 = r.d3d11_active
+  summary.validation_active = r.validation_active
+  summary.pad = 0
+  if params_opt == nil return end
+  p: Ptr[D3dR2dFrameParams] = params_opt
+
+  world_count = p.draw_count
+  if world_count > d3dr2d_max_sprites_per_frame
+    world_count = d3dr2d_max_sprites_per_frame
+  end
+  overlay_cap = d3dr2d_max_sprites_per_frame - world_count
+  overlay_count = p.overlay_count
+  if overlay_count > overlay_cap
+    overlay_count = overlay_cap
+  end
+  ui_cap = d3dr2d_max_sprites_per_frame - world_count - overlay_count
+  ui_count = p.ui_count
+  if ui_count > ui_cap
+    ui_count = ui_cap
+  end
+  summary.sprite_instances = world_count + overlay_count + ui_count
+
+  dc: U32 = 0
+  dc = dc + d3dr2d_count_sprite_batches(p.draw_list, world_count)
+  dc = dc + d3dr2d_count_sprite_batches(p.overlay_list, overlay_count)
+  dc = dc + d3dr2d_count_sprite_batches(p.ui_list, ui_count)
+  summary.draw_calls = dc
+end
+
+@[export("osmium_h_d3d11_r2d_viewport_width")]
+@[nogc]
+def osmium_h_d3d11_r2d_viewport_width(r_opt: Ptr[OsmiumD3D11Renderer2D]?) -> U32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  r.width
+end
+
+@[export("osmium_h_d3d11_r2d_viewport_height")]
+@[nogc]
+def osmium_h_d3d11_r2d_viewport_height(r_opt: Ptr[OsmiumD3D11Renderer2D]?) -> U32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  r.height
+end
+
+@[export("osmium_h_d3d11_r2d_is_active")]
+@[nogc]
+def osmium_h_d3d11_r2d_is_active(r_opt: Ptr[OsmiumD3D11Renderer2D]?) -> I32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  if r.d3d11_active != 0 return 1 end
+  0
+end
+
+@[export("osmium_h_d3d11_r2d_is_validation_active")]
+@[nogc]
+def osmium_h_d3d11_r2d_is_validation_active(r_opt: Ptr[OsmiumD3D11Renderer2D]?) -> I32
+  if r_opt == nil return 0 end
+  r: Ptr[OsmiumD3D11Renderer2D] = r_opt
+  if r.validation_active != 0 return 1 end
+  0
+end

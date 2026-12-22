@@ -1,0 +1,449 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Automated Release Artifact Hygiene & Leak Scanner in pure H.
+
+import env
+import fs
+import path
+import process
+import result
+import str
+
+import bytes_io
+
+class ScanState
+  files_scanned: Usize
+  archives_scanned: Usize
+  temp_seq: Usize
+  hits: Array[String]
+  u16_scratch: Array[U8]
+
+  def initialize()
+    @files_scanned = 0
+    @archives_scanned = 0
+    @temp_seq = 0
+    @hits = Array[String].new()
+    @u16_scratch = Array[U8].new()
+  end
+
+  def record_hit(label: String, kind: String, detail: String) -> Void
+    if @hits.len < 64
+      @hits.push("[#{kind}] #{label}: #{detail}")
+    end
+  end
+end
+
+def join_parts(parts: Array[String]) -> String
+  out = ""
+  i: Usize = 0
+  while i < parts.len
+    out = out + parts[i]
+    i += 1
+  end
+  out
+end
+
+@[nogc]
+def is_printable_run_byte(b: U8) -> Bool
+  (b >= 32.to_u8 and b <= 126.to_u8) or b == 9.to_u8
+end
+
+@[nogc]
+def is_trigger_byte(b: U8) -> Bool
+  b == '/'.to_u8 or b == '\\'.to_u8 or b == '_'.to_u8 or \
+    b == '-'.to_u8 or b == 'A'.to_u8 or b == 'l'.to_u8 or b == 'L'.to_u8
+end
+
+@[nogc]
+def is_token_tail_byte(b: U8) -> Bool
+  (b >= 'A'.to_u8 and b <= 'Z'.to_u8) or \
+    (b >= 'a'.to_u8 and b <= 'z'.to_u8) or \
+    (b >= '0'.to_u8 and b <= '9'.to_u8) or \
+    b == '_'.to_u8 or b == '-'.to_u8
+end
+
+@[nogc]
+def is_upper_alnum_byte(b: U8) -> Bool
+  (b >= 'A'.to_u8 and b <= 'Z'.to_u8) or (b >= '0'.to_u8 and b <= '9'.to_u8)
+end
+
+@[nogc]
+def is_user_seg_byte(b: U8) -> Bool
+  (b >= 'A'.to_u8 and b <= 'Z'.to_u8) or \
+    (b >= 'a'.to_u8 and b <= 'z'.to_u8) or \
+    (b >= '0'.to_u8 and b <= '9'.to_u8) or \
+    b == '_'.to_u8 or b == '-'.to_u8 or b == '.'.to_u8
+end
+
+@[nogc]
+def is_word_or_host_byte(b: U8) -> Bool
+  (b >= 'A'.to_u8 and b <= 'Z'.to_u8) or \
+    (b >= 'a'.to_u8 and b <= 'z'.to_u8) or \
+    (b >= '0'.to_u8 and b <= '9'.to_u8) or \
+    b == '.'.to_u8 or b == '_'.to_u8 or b == '-'.to_u8
+end
+
+def check_token_prefix(run_s: String, pfx: String, min_tail: Usize, upper_only: Bool) -> Bool
+  start: Usize = 0
+  while start + pfx.len + min_tail <= run_s.len
+    rem = run_s.slice(start, run_s.len).to_string
+    idx_opt = str.index_of(rem, pfx)
+    if idx_opt == nil return false end
+    rel: Usize = idx_opt
+    pos = start + rel
+    if pos == 0 or !is_token_tail_byte(run_s[pos - 1])
+      tail_start = pos + pfx.len
+      tail_len: Usize = 0
+      while tail_start + tail_len < run_s.len
+        ch = run_s[tail_start + tail_len]
+        ok = false
+        if upper_only
+          ok = is_upper_alnum_byte(ch)
+        else
+          ok = is_token_tail_byte(ch)
+        end
+        if !ok break end
+        tail_len += 1
+      end
+      if tail_len >= min_tail
+        return true
+      end
+    end
+    start = pos + 1
+  end
+  false
+end
+
+def check_private_key_header(run_s: String) -> Bool
+  beg = join_parts(["-----", "BEGIN "])
+  pk = join_parts(["PRIVATE ", "KEY-----"])
+  b_opt = str.index_of(run_s, beg)
+  if b_opt == nil return false end
+  bp: Usize = b_opt
+  after = run_s.slice(bp + beg.len, run_s.len).to_string
+  p_opt = str.index_of(after, pk)
+  if p_opt == nil return false end
+  pp: Usize = p_opt
+  pp <= 48
+end
+
+def check_unix_home_prefix(run_s: String, pfx: String, allow_shared: Bool) -> String?
+  start: Usize = 0
+  while start + pfx.len < run_s.len
+    rem = run_s.slice(start, run_s.len).to_string
+    idx_opt = str.index_of(rem, pfx)
+    if idx_opt == nil return nil end
+    rel: Usize = idx_opt
+    pos = start + rel
+    boundary_ok = true
+    if pos > 0
+      prev = run_s[pos - 1]
+      # Allow '/usr' immediately before '/home/', reject URL hostnames like 'example.com/home/'
+      if prev == 'r'.to_u8 and pos >= 4 and run_s.slice(pos - 4, pos).to_string == "/usr"
+        boundary_ok = true
+      elsif is_word_or_host_byte(prev) or prev == '/'.to_u8
+        boundary_ok = false
+      end
+    end
+    if boundary_ok
+      ustart = pos + pfx.len
+      uend = ustart
+      while uend < run_s.len and is_user_seg_byte(run_s[uend])
+        uend += 1
+      end
+      if uend > ustart
+        user = run_s.slice(ustart, uend).to_string
+        low_u = str.to_lower(user)
+        excluded = (low_u == "runner")
+        if allow_shared and (low_u == "shared" or low_u == "public")
+          excluded = true
+        end
+        if !excluded and user != "." and user != ".."
+          return pfx + "<redacted>"
+        end
+      end
+    end
+    start = pos + 1
+  end
+  nil
+end
+
+def check_windows_users_path(run_s: String) -> String?
+  low = str.to_lower(run_s)
+  pats = [
+    join_parts([":\\", "us", "ers\\"]),
+    join_parts([":/", "us", "ers/"])
+  ]
+  pi: Usize = 0
+  while pi < pats.len
+    pat = pats[pi]
+    start: Usize = 0
+    while start + pat.len < low.len
+      rem = low.slice(start, low.len).to_string
+      idx_opt = str.index_of(rem, pat)
+      if idx_opt == nil break end
+      rel: Usize = idx_opt
+      pos = start + rel
+      if pos >= 1
+        drv = low[pos - 1]
+        drv_boundary = pos == 1 or !is_word_or_host_byte(low[pos - 2])
+        if drv >= 'a'.to_u8 and drv <= 'z'.to_u8 and drv_boundary
+          ustart = pos + pat.len
+          uend = ustart
+          while uend < low.len and is_user_seg_byte(low[uend])
+            uend += 1
+          end
+          if uend > ustart
+            user = low.slice(ustart, uend).to_string
+            if user != "runneradmin" and user != "public" and user != "default" and user != "allusers"
+              drive_ch = run_s.slice(pos - 1, pos).to_string
+              return drive_ch + pat + "<redacted>"
+            end
+          end
+        end
+      end
+      start = pos + 1
+    end
+    pi += 1
+  end
+  nil
+end
+
+def inspect_printable_run(run: Slice[U8], label: String, encoding_tag: String, st: ScanState) -> Void
+  if run.len < 6 return end
+  has_trig = false
+  i: Usize = 0
+  while i < run.len
+    if is_trigger_byte(run[i])
+      has_trig = true
+      break
+    end
+    i += 1
+  end
+  if !has_trig return end
+
+  run_s = String.from_bytes(run.ptr, run.len)
+
+  # 1. API tokens & private keys
+  p_ghp = join_parts(["gh", "p_"])
+  p_gho = join_parts(["gh", "o_"])
+  p_pat = join_parts(["github", "_pat_"])
+  p_aws = join_parts(["AK", "IA"])
+  p_gcp = join_parts(["AI", "za"])
+  p_oai = join_parts(["sk-", "proj-"])
+
+  if check_token_prefix(run_s, p_ghp, 12, false) or \
+     check_token_prefix(run_s, p_gho, 12, false) or \
+     check_token_prefix(run_s, p_pat, 12, false)
+    st.record_hit(label, "SECRET", "GitHub token pattern detected (#{encoding_tag})")
+    return
+  end
+  if check_token_prefix(run_s, p_aws, 12, true)
+    st.record_hit(label, "SECRET", "AWS access key ID pattern detected (#{encoding_tag})")
+    return
+  end
+  if check_token_prefix(run_s, p_gcp, 12, false)
+    st.record_hit(label, "SECRET", "Google API key pattern detected (#{encoding_tag})")
+    return
+  end
+  if check_token_prefix(run_s, p_oai, 12, false)
+    st.record_hit(label, "SECRET", "OpenAI project key pattern detected (#{encoding_tag})")
+    return
+  end
+  if check_private_key_header(run_s)
+    st.record_hit(label, "SECRET", "PEM private key header detected (#{encoding_tag})")
+    return
+  end
+
+  # 2. Local developer home directory paths
+  h1 = check_unix_home_prefix(run_s, join_parts(["/usr", "/ho", "me/"]), false)
+  if h1 != nil
+    h1s: String = h1
+    st.record_hit(label, "LOCAL_PATH", "leaked FreeBSD home directory '#{h1s}' (#{encoding_tag})")
+    return
+  end
+  h2 = check_unix_home_prefix(run_s, join_parts(["/ho", "me/"]), false)
+  if h2 != nil
+    h2s: String = h2
+    st.record_hit(label, "LOCAL_PATH", "leaked Linux/Unix home directory '#{h2s}' (#{encoding_tag})")
+    return
+  end
+  h3 = check_unix_home_prefix(run_s, join_parts(["/Us", "ers/"]), true)
+  if h3 != nil
+    h3s: String = h3
+    st.record_hit(label, "LOCAL_PATH", "leaked macOS home directory '#{h3s}' (#{encoding_tag})")
+    return
+  end
+  hw = check_windows_users_path(run_s)
+  if hw != nil
+    hws: String = hw
+    st.record_hit(label, "LOCAL_PATH", "leaked Windows user profile path '#{hws}' (#{encoding_tag})")
+    return
+  end
+
+  # 3. Forbidden proprietary third-party SDK markers
+  low_s = str.to_lower(run_s)
+  v_lsc = join_parts(["ls", "team", "client"])
+  v_api64 = join_parts(["st", "eam", "_api64.dll"])
+  v_api32 = join_parts(["st", "eam", "_api.dll"])
+  v_sdk = join_parts(["st", "eam", "works", "_sdk"])
+  if str.contains(low_s, v_lsc) or \
+     str.contains(low_s, v_api64) or \
+     str.contains(low_s, v_api32) or \
+     str.contains(low_s, v_sdk)
+    st.record_hit(label, "PROPRIETARY_SDK", "forbidden proprietary third-party SDK marker detected (#{encoding_tag})")
+    return
+  end
+end
+
+def scan_raw_bytes(data: Slice[U8], label: String, st: ScanState) -> Void
+  # Pass 1: ASCII / UTF-8 printable runs >= 6 bytes
+  n = data.len
+  i: Usize = 0
+  while i < n
+    if is_printable_run_byte(data[i])
+      start = i
+      i += 1
+      while i < n and is_printable_run_byte(data[i])
+        i += 1
+      end
+      if i - start >= 6
+        inspect_printable_run(data.slice(start, i), label, "ascii", st)
+      end
+    else
+      i += 1
+    end
+  end
+
+  # Pass 2: UTF-16LE printable runs >= 6 code units (even & odd alignments for PE binaries)
+  parity: Usize = 0
+  while parity < 2
+    p = parity
+    while p + 1 < n
+      if is_printable_run_byte(data[p]) and data[p + 1] == 0.to_u8
+        u16_buf = Array[U8].new()
+        while p + 1 < n and is_printable_run_byte(data[p]) and data[p + 1] == 0.to_u8
+          u16_buf.push(data[p])
+          p += 2
+        end
+        if u16_buf.len >= 6
+          inspect_printable_run(u16_buf.as_slice, label, "utf16le", st)
+        end
+      else
+        p += 2
+      end
+    end
+    parity += 1
+  end
+end
+
+def is_tar_gz_path(p: String) -> Bool
+  low = str.to_lower(p)
+  str.ends_with(low, ".tar.gz") or str.ends_with(low, ".tgz")
+end
+
+def scan_target_recursive(abs_path: String, display_label: String, st: ScanState) -> Result[Bool, String]
+  if fs.is_dir(abs_path)
+    entries = fs.list_dir(abs_path)?
+    i: Usize = 0
+    while i < entries.len
+      ent = entries[i]
+      if ent.name != "." and ent.name != ".."
+        child_abs = path.join(abs_path, ent.name)
+        child_lbl = "#{display_label}/#{ent.name}"
+        _ = scan_target_recursive(child_abs, child_lbl, st)?
+      end
+      i += 1
+    end
+    return Result[Bool, String].ok(true)
+  end
+
+  if is_tar_gz_path(abs_path)
+    st.archives_scanned += 1
+    st.temp_seq += 1
+    tmp_dir = path.join(fs.temp_dir(), "osmium_relscan_#{process.pid()}_#{st.temp_seq}")
+    _ = fs.remove_all(tmp_dir)
+    _ = bytes_io.mkdir_p(tmp_dir)?
+
+    tar_res = process.capture("tar", ["-xzf", abs_path, "-C", tmp_dir])
+    match tar_res
+    when .err(e)
+      _ = fs.remove_all(tmp_dir)
+      return Result[Bool, String].err("verify-release: failed to run 'tar' to extract '#{abs_path}': #{e}")
+    when .ok(out)
+      if out.status != 0
+        _ = fs.remove_all(tmp_dir)
+        return Result[Bool, String].err("verify-release: 'tar -xzf' failed on '#{abs_path}':\n#{out.stderr}")
+      end
+    end
+
+    walk_res = scan_target_recursive(tmp_dir, "#{display_label}!", st)
+    _ = fs.remove_all(tmp_dir)
+    return walk_res
+  end
+
+  if fs.is_file(abs_path)
+    st.files_scanned += 1
+    raw = bytes_io.read_bytes_checked(abs_path)?
+    scan_raw_bytes(raw.as_slice, display_label, st)
+  end
+  Result[Bool, String].ok(true)
+end
+
+def scan_artifact_pure_h(target_path: String) -> Result[Usize, String]
+  if !fs.exists(target_path)
+    return Result[Usize, String].err("verify-release: target '#{target_path}' does not exist")
+  end
+  st = ScanState.new()
+  lbl = path.basename(bytes_io.norm_slashes(target_path))
+  if lbl == "" lbl = target_path end
+  _ = scan_target_recursive(target_path, lbl, st)?
+
+  if st.hits.len > 0
+    msg = "release artifact hygiene gate failed on '#{target_path}' (#{st.hits.len} violation(s) across #{st.files_scanned} file(s)):\n"
+    hi: Usize = 0
+    while hi < st.hits.len
+      msg = msg + "  - #{st.hits[hi]}\n"
+      hi += 1
+    end
+    return Result[Usize, String].err(str.trim(msg))
+  end
+  Result[Usize, String].ok(st.files_scanned)
+end
+
+def find_airlock_bin() -> String?
+  cands = ["airlock"]
+  if env.os_name() == "windows" cands = ["airlock.exe", "airlock"] end
+  bytes_io.find_on_path(cands)
+end
+
+def verify_release_artifact(target_path: String) -> Result[Bool, String]
+  if !fs.exists(target_path)
+    return Result[Bool, String].err("verify-release: target '#{target_path}' does not exist")
+  end
+
+  airlock_used = false
+  al_opt = find_airlock_bin()
+  if al_opt != nil
+    al: String = al_opt
+    sub = "artifact"
+    if fs.is_dir(target_path) sub = "scan" end
+    res = process.capture(al, [sub, "--strict", target_path])
+    match res
+    when .err(e)
+      return Result[Bool, String].err("verify-release: failed to invoke airlock '#{al}': #{e}")
+    when .ok(out)
+      if out.status != 0
+        detail = str.trim(out.stdout + "\n" + out.stderr)
+        return Result[Bool, String].err("verify-release: airlock #{sub} --strict failed on '#{target_path}':\n#{detail}")
+      end
+    end
+    airlock_used = true
+  end
+
+  scanned_files = scan_artifact_pure_h(target_path)?
+  mode_note = "pure-H scanner"
+  if airlock_used mode_note = "airlock --strict + pure-H scanner" end
+  process.print("Release hygiene verified: '#{target_path}' clean (#{scanned_files} file(s), #{mode_note})\n")
+  Result[Bool, String].ok(true)
+end

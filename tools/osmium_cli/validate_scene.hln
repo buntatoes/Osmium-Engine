@@ -1,0 +1,355 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Declarative 2D/3D scene validation and asset-reference checker.
+
+import fs
+import json
+import path
+import process
+import result
+import str
+
+import bytes_io
+import scene_2d
+import scene_3d
+
+class SceneValidationReport
+  scene_path: String
+  mode: String
+  entity_count: Usize
+  asset_refs_checked: Usize
+  errors: Array[String]
+  warnings: Array[String]
+
+  def initialize(@scene_path: String, @mode: String)
+    @entity_count = 0
+    @asset_refs_checked = 0
+    @errors = Array[String].new()
+    @warnings = Array[String].new()
+  end
+
+  def to_json(strict: Bool) -> JsonValue
+    ok = @errors.len == 0 and (!strict or @warnings.len == 0)
+    err_arr = Array[JsonValue].new()
+    i: Usize = 0
+    while i < @errors.len
+      err_arr.push(json.j_str(@errors[i]))
+      i += 1
+    end
+    warn_arr = Array[JsonValue].new()
+    i = 0
+    while i < @warnings.len
+      warn_arr.push(json.j_str(@warnings[i]))
+      i += 1
+    end
+    f = Array[json.JsonField].new()
+    f.push(bytes_io.jf("scene", json.j_str(bytes_io.norm_slashes(@scene_path))))
+    f.push(bytes_io.jf("mode", json.j_str(@mode)))
+    f.push(bytes_io.jf("ok", json.j_bool(ok)))
+    f.push(bytes_io.jf("entities", json.j_int(@entity_count.to_i64)))
+    f.push(bytes_io.jf("asset_refs_checked", json.j_int(@asset_refs_checked.to_i64)))
+    f.push(bytes_io.jf("errors", json.j_arr(err_arr)))
+    f.push(bytes_io.jf("warnings", json.j_arr(warn_arr)))
+    json.j_obj(f)
+  end
+end
+
+def find_name_index(names: Array[String], target: String) -> I64
+  i: Usize = 0
+  while i < names.len
+    if names[i] == target
+      return i.to_i64
+    end
+    i += 1
+  end
+  -1
+end
+
+def is_script_file_ref(s: String) -> Bool
+  if s == "" return false end
+  low = str.to_lower(s)
+  str.contains(s, "/") or str.contains(s, "\\") or \
+    str.ends_with(low, ".hln") or str.ends_with(low, ".so") or \
+    str.ends_with(low, ".dll") or str.ends_with(low, ".dylib")
+end
+
+def asset_exists(proj_dir: String, scene_dir: String, ref_path: String) -> Bool
+  if ref_path == "" return true end
+  if path.is_abs_path(ref_path)
+    return fs.is_file(ref_path)
+  end
+  if fs.is_file(bytes_io.resolve_rel_path(proj_dir, ref_path))
+    return true
+  end
+  if fs.is_file(bytes_io.resolve_rel_path(scene_dir, ref_path))
+    return true
+  end
+  false
+end
+
+def check_asset_list(
+  rep: SceneValidationReport,
+  proj_dir: String,
+  scene_dir: String,
+  kind: String,
+  items: Array[String]
+) -> Void
+  i: Usize = 0
+  while i < items.len
+    ref_p = items[i]
+    if ref_p != ""
+      rep.asset_refs_checked += 1
+      if !asset_exists(proj_dir, scene_dir, ref_p)
+        rep.warnings.push("missing #{kind} asset '#{ref_p}'")
+      end
+    end
+    i += 1
+  end
+end
+
+def validate_single_scene(abs_scene: String) -> SceneValidationReport
+  rep = SceneValidationReport.new(abs_scene, "unknown")
+  if str.ends_with(str.to_lower(abs_scene), ".osmium.rb")
+    rep.errors.push("legacy '.osmium.rb' scene format is unsupported; convert to '.osmium.json'")
+    return rep
+  end
+  if !fs.is_file(abs_scene)
+    rep.errors.push("scene file not found")
+    return rep
+  end
+
+  root = json.j_null()
+  match bytes_io.json_parse_file(abs_scene, "ensure the scene file is valid UTF-8 JSON (.osmium.json)")
+  when .err(e)
+    rep.errors.push(e)
+    return rep
+  when .ok(v)
+    root = v
+  end
+
+  mode_str = ""
+  match bytes_io.json_opt_str(root, "mode", "", abs_scene)
+  when .err(e)
+    rep.errors.push(e)
+    return rep
+  when .ok(m)
+    mode_str = m
+  end
+
+  is_3d = str.to_lower(mode_str) == "3d" or \
+          bytes_io.json_get(root, "camera3d") != nil or \
+          bytes_io.json_get(root, "sun") != nil
+
+  scene_dir = path.dirname(abs_scene)
+  proj_dir = scene_dir
+  if str.to_lower(path.basename(scene_dir)) == "scenes"
+    proj_dir = path.dirname(scene_dir)
+  end
+
+  if is_3d
+    rep.mode = "3d"
+    sc3_res = scene_3d.parse_scene3d_json(root, abs_scene)
+    match sc3_res
+    when .err(e)
+      rep.errors.push(e)
+      return rep
+    when .ok(sc3)
+      rep.entity_count = sc3.entities.len
+      names = Array[String].new()
+      i: Usize = 0
+      while i < sc3.entities.len
+        en = sc3.entities[i].name
+        if find_name_index(names, en) >= 0
+          rep.errors.push("duplicate entity name '#{en}'")
+        end
+        names.push(en)
+        i += 1
+      end
+
+      # Validate parent references and detect hierarchy cycles.
+      i = 0
+      while i < sc3.entities.len
+        e = sc3.entities[i]
+        if e.parent_name != ""
+          if e.parent_name == e.name
+            rep.errors.push("entity '#{e.name}' cannot parent itself")
+          elsif find_name_index(names, e.parent_name) < 0
+            rep.errors.push("entity '#{e.name}' references missing parent '#{e.parent_name}'")
+          else
+            cur_idx: I64 = i.to_i64
+            steps: Usize = 0
+            while steps <= sc3.entities.len
+              pname = sc3.entities[cur_idx.to_usize].parent_name
+              if pname == "" break end
+              next_idx = find_name_index(names, pname)
+              if next_idx < 0 break end
+              if next_idx == i.to_i64
+                rep.errors.push("entity '#{e.name}' participates in a parent hierarchy cycle")
+                break
+              end
+              cur_idx = next_idx
+              steps += 1
+            end
+          end
+        end
+        if is_script_file_ref(e.script)
+          rep.asset_refs_checked += 1
+          if !asset_exists(proj_dir, scene_dir, e.script)
+            rep.warnings.push("entity '#{e.name}' references missing script '#{e.script}'")
+          end
+        end
+        i += 1
+      end
+
+      # Validate constraint endpoint names.
+      ci: Usize = 0
+      while ci < sc3.constraints.len
+        c = sc3.constraints[ci]
+        if c.entity_a != "" and find_name_index(names, c.entity_a) < 0
+          rep.errors.push("constraint[#{ci}] references missing entity_a '#{c.entity_a}'")
+        end
+        if c.entity_b != "" and find_name_index(names, c.entity_b) < 0
+          rep.errors.push("constraint[#{ci}] references missing entity_b '#{c.entity_b}'")
+        end
+        if c.entity_a != "" and c.entity_a == c.entity_b
+          rep.warnings.push("constraint[#{ci}] links entity '#{c.entity_a}' to itself")
+        end
+        ci += 1
+      end
+
+      check_asset_list(rep, proj_dir, scene_dir, "mesh", sc3.meshes3d)
+      check_asset_list(rep, proj_dir, scene_dir, "texture", sc3.textures3d)
+      check_asset_list(rep, proj_dir, scene_dir, "audio", sc3.audios3d)
+      extra_maps = Array[String].new()
+      ei_m: Usize = 0
+      while ei_m < sc3.entities.len
+        ent_m = sc3.entities[ei_m]
+        if ent_m.ao_path != "" extra_maps.push(ent_m.ao_path) end
+        if ent_m.roughness_path != "" extra_maps.push(ent_m.roughness_path) end
+        if ent_m.metallic_path != "" extra_maps.push(ent_m.metallic_path) end
+        ei_m += 1
+      end
+      check_asset_list(rep, proj_dir, scene_dir, "texture", extra_maps)
+    end
+  else
+    rep.mode = "2d"
+    sc2_res = scene_2d.parse_scene2d_json(root, abs_scene)
+    match sc2_res
+    when .err(e)
+      rep.errors.push(e)
+      return rep
+    when .ok(sc2)
+      rep.entity_count = sc2.entities.len
+      names = Array[String].new()
+      i: Usize = 0
+      while i < sc2.entities.len
+        en = sc2.entities[i].name
+        if find_name_index(names, en) >= 0
+          rep.errors.push("duplicate entity name '#{en}'")
+        end
+        names.push(en)
+        if is_script_file_ref(sc2.entities[i].script)
+          rep.asset_refs_checked += 1
+          if !asset_exists(proj_dir, scene_dir, sc2.entities[i].script)
+            rep.warnings.push("entity '#{en}' references missing script '#{sc2.entities[i].script}'")
+          end
+        end
+        i += 1
+      end
+      if sc2.has_camera_follow and sc2.cf_target != "" and find_name_index(names, sc2.cf_target) < 0
+        rep.warnings.push("camera_follow target '#{sc2.cf_target}' not found in scene")
+      end
+      check_asset_list(rep, proj_dir, scene_dir, "atlas", sc2.atlases)
+      check_asset_list(rep, proj_dir, scene_dir, "audio", sc2.audios)
+    end
+  end
+  rep
+end
+
+def collect_scene_targets(target_path: String) -> Result[Array[String], String]
+  out = Array[String].new()
+  if fs.is_file(target_path)
+    out.push(target_path)
+    return Result[Array[String], String].ok(out)
+  end
+  if !fs.is_dir(target_path)
+    return Result[Array[String], String].err("validate-scene: target not found '#{target_path}'")
+  end
+  scan_dir = path.join(target_path, "scenes")
+  if !fs.is_dir(scan_dir)
+    scan_dir = target_path
+  end
+  names = fs.list_names(scan_dir)?
+  i: Usize = 0
+  while i < names.len
+    if str.ends_with(str.to_lower(names[i]), ".osmium.json")
+      out.push(path.join(scan_dir, names[i]))
+    end
+    i += 1
+  end
+  if out.len == 0
+    return Result[Array[String], String].err("validate-scene: no '*.osmium.json' scene files found in '#{scan_dir}'")
+  end
+  Result[Array[String], String].ok(out)
+end
+
+def validate_scene_cmd(target_path: String, strict: Bool, emit_json: Bool) -> Result[Bool, String]
+  targets = collect_scene_targets(target_path)?
+  reports = Array[SceneValidationReport].new()
+  total_errors: Usize = 0
+  total_warnings: Usize = 0
+  i: Usize = 0
+  while i < targets.len
+    rep = validate_single_scene(targets[i])
+    total_errors += rep.errors.len
+    total_warnings += rep.warnings.len
+    reports.push(rep)
+    i += 1
+  end
+
+  all_ok = total_errors == 0 and (!strict or total_warnings == 0)
+  if emit_json
+    arr = Array[JsonValue].new()
+    i = 0
+    while i < reports.len
+      arr.push(reports[i].to_json(strict))
+      i += 1
+    end
+    root_f = Array[json.JsonField].new()
+    root_f.push(bytes_io.jf("ok", json.j_bool(all_ok)))
+    root_f.push(bytes_io.jf("strict", json.j_bool(strict)))
+    root_f.push(bytes_io.jf("scenes_checked", json.j_int(reports.len.to_i64)))
+    root_f.push(bytes_io.jf("error_count", json.j_int(total_errors.to_i64)))
+    root_f.push(bytes_io.jf("warning_count", json.j_int(total_warnings.to_i64)))
+    root_f.push(bytes_io.jf("reports", json.j_arr(arr)))
+    process.print(bytes_io.json_pretty(json.j_obj(root_f)))
+  else
+    i = 0
+    while i < reports.len
+      rep = reports[i]
+      status = "OK"
+      if rep.errors.len > 0 or (strict and rep.warnings.len > 0)
+        status = "FAIL"
+      elsif rep.warnings.len > 0
+        status = "WARN"
+      end
+      process.print("[#{status}] #{bytes_io.norm_slashes(rep.scene_path)} (#{rep.mode}, #{rep.entity_count} entities, #{rep.asset_refs_checked} asset ref(s))\n")
+      ei: Usize = 0
+      while ei < rep.errors.len
+        process.print("  error: #{rep.errors[ei]}\n")
+        ei += 1
+      end
+      wi: Usize = 0
+      while wi < rep.warnings.len
+        process.print("  warning: #{rep.warnings[wi]}\n")
+        wi += 1
+      end
+      i += 1
+    end
+  end
+
+  if !all_ok
+    return Result[Bool, String].err("validate-scene failed: #{total_errors} error(s), #{total_warnings} warning(s) across #{reports.len} scene(s)")
+  end
+  Result[Bool, String].ok(true)
+end

@@ -1,0 +1,1062 @@
+import env
+import fs
+import json
+import math
+import path
+import process
+import result
+import str
+
+import atlas
+import abi_verify
+import bytes_io
+import mesh_3d
+import png_wav
+import release_gate
+import scene_2d
+import scene_3d
+import starter_gen
+
+@[cfg(windows)]
+extern "C" def c_chdir(dir_path: Ptr[U8]) -> I32 = "_chdir"
+
+@[cfg(not(windows))]
+extern "C" def c_chdir(dir_path: Ptr[U8]) -> I32 = "chdir"
+
+def out_ln(s: String) -> Void
+  process.print("#{s}\n")
+end
+
+def err_ln(s: String) -> Void
+  process.eputs("#{s}\n")
+end
+
+def is_windows() -> Bool
+  env.os_name() == "windows"
+end
+
+def native_bin_dir(repo_root: String) -> String
+  if is_windows()
+    return path.join(repo_root, "build/bin/Release")
+  end
+  path.join(repo_root, "build/bin")
+end
+
+def obj_ext() -> String
+  if is_windows() return ".obj" end
+  ".o"
+end
+
+def core_lib_name() -> String
+  if is_windows() return "osmium_core.dll" end
+  "libosmium_core.so"
+end
+
+def exe_suffix() -> String
+  if is_windows() return ".exe" end
+  ""
+end
+
+def shared_lib_ext() -> String
+  if is_windows() return ".dll" end
+  osn = env.os_name()
+  if osn == "macos" or osn == "darwin" return ".dylib" end
+  ".so"
+end
+
+def run_tool(prog: String, argv_list: Array[String], cwd_dir: String = "") -> Result[Bool, String]
+  prev = env.cwd()
+  changed_cwd = false
+  if cwd_dir != "" and cwd_dir != prev
+    if c_chdir(cwd_dir.cstr) != 0
+      return Result[Bool, String].err("failed to change working directory to '#{cwd_dir}'")
+    end
+    changed_cwd = true
+  end
+  out_ln("+ #{prog} #{str.join(argv_list, " ")}")
+  res = process.capture(prog, argv_list)
+  if changed_cwd and prev != ""
+    _ = c_chdir(prev.cstr)
+  end
+  match res
+  when .err(e)
+    return Result[Bool, String].err("failed to launch '#{prog}': #{e}")
+  when .ok(out)
+    if out.stdout != "" process.print(out.stdout) end
+    if out.stderr != "" process.eputs(out.stderr) end
+    if out.status != 0
+      return Result[Bool, String].err("command failed (exit #{out.status}): #{prog} #{str.join(argv_list, " ")}")
+    end
+    return Result[Bool, String].ok(true)
+  end
+end
+
+def find_hlc() -> Result[String, String]
+  cands = ["hlc"]
+  if is_windows() cands = ["hlc.exe", "hlc"] end
+  found = bytes_io.find_on_path(cands)
+  if found != nil
+    f: String = found
+    return Result[String, String].ok(f)
+  end
+  home_opt = env.home_dir()
+  if home_opt != nil
+    hm: String = home_opt
+    rel_h = ".local/bin/hlc"
+    if is_windows() rel_h = ".local/bin/hlc.exe" end
+    loc = path.join(hm, rel_h)
+    if fs.is_file(loc) return Result[String, String].ok(loc) end
+  end
+  Result[String, String].err("could not locate 'hlc' H compiler in PATH or ~/.local/bin/hlc\nhint: install H compiler from https://h-lang.dev (https://github.com/hlangdev/h-lang) and add it to PATH")
+end
+
+def find_glsl_compiler() -> String?
+  cands = ["glslc", "glslangValidator", "glslang"]
+  if is_windows() cands = ["glslc.exe", "glslangValidator.exe", "glslang.exe"] end
+  bytes_io.find_on_path(cands)
+end
+
+def find_cc() -> String?
+  cands = ["cc", "clang", "gcc"]
+  if is_windows() cands = ["clang.exe", "cl.exe", "gcc.exe"] end
+  bytes_io.find_on_path(cands)
+end
+
+def find_dotnet() -> String?
+  cands = ["dotnet"]
+  if is_windows() cands = ["dotnet.exe", "dotnet"] end
+  found = bytes_io.find_on_path(cands)
+  if found != nil return found end
+  dn_root = env.get_or("DOTNET_ROOT", "")
+  if dn_root != ""
+    bin_n = "dotnet"
+    if is_windows() bin_n = "dotnet.exe" end
+    cand = path.join(dn_root, bin_n)
+    if fs.is_file(cand) return cand end
+  end
+  home_opt = env.home_dir()
+  if home_opt != nil
+    hm: String = home_opt
+    rel_d = ".dotnet/dotnet"
+    if is_windows() rel_d = ".dotnet/dotnet.exe" end
+    cand = path.join(hm, rel_d)
+    if fs.is_file(cand) return cand end
+  end
+  nil
+end
+
+def compile_shaders(repo_root: String, build_dir: String, require_shaders: Bool) -> Result[Bool, String]
+  sh_src_dir = path.join(repo_root, "native/shaders")
+  sh_out_dir = path.join(build_dir, "shaders")
+  _ = bytes_io.mkdir_p(sh_out_dir)?
+
+  # Copy D3D11 HLSL shader source
+  hlsl_src = path.join(sh_src_dir, "sprite2d_d3d11.hlsl")
+  if fs.is_file(hlsl_src)
+    _ = bytes_io.copy_file_checked(hlsl_src, path.join(sh_out_dir, "sprite2d_d3d11.hlsl"))?
+  end
+
+  gl_opt = find_glsl_compiler()
+  if gl_opt == nil
+    msg = "no SPIR-V GLSL compiler found (checked 'glslc', 'glslangValidator', 'glslang'); skipping .spv shader compilation (headless rendering works; windowed Vulkan 2D/3D requires compiled .spv shaders)"
+    if require_shaders
+      return Result[Bool, String].err("#{msg}\nhint: install 'glslang-tools' (Linux/FreeBSD) or LunarG Vulkan SDK / glslang (Windows), or omit --require-shaders")
+    end
+    err_ln("warning: #{msg}")
+    return Result[Bool, String].ok(true)
+  end
+
+  gl: String = gl_opt
+  gl_base = str.to_lower(path.basename(gl))
+  is_glslc = str.starts_with(gl_base, "glslc")
+
+  entries = fs.list_names(sh_src_dir)?
+  compiled = 0
+  i: Usize = 0
+  while i < entries.len
+    nm = entries[i]
+    low = str.to_lower(nm)
+    if str.ends_with(low, ".vert") or str.ends_with(low, ".frag") or str.ends_with(low, ".comp")
+      src = path.join(sh_src_dir, nm)
+      dst = path.join(sh_out_dir, "#{nm}.spv")
+      argv = Array[String].new()
+      if is_glslc
+        argv = [src, "-o", dst]
+      else
+        argv = ["-V", src, "-o", dst]
+      end
+      res = process.capture(gl, argv)
+      match res
+      when .err(e)
+        return Result[Bool, String].err("shader compilation failed launching '#{gl}' on '#{src}': #{e}")
+      when .ok(out)
+        if out.status != 0
+          return Result[Bool, String].err("GLSL -> SPIR-V compilation error in '#{src}':\n#{out.stdout}\n#{out.stderr}")
+        end
+      end
+      compiled += 1
+    end
+    i += 1
+  end
+  out_ln("Compiled #{compiled} SPIR-V shaders -> #{sh_out_dir}")
+  Result[Bool, String].ok(true)
+end
+
+def copy_shaders(build_dir: String, sh_dst: String) -> Result[Bool, String]
+  _ = bytes_io.mkdir_p(sh_dst)?
+  sh_src = path.join(build_dir, "shaders")
+  if fs.is_dir(sh_src)
+    names = fs.list_names(sh_src)?
+    i: Usize = 0
+    while i < names.len
+      nm = names[i]
+      low = str.to_lower(nm)
+      if str.ends_with(low, ".spv") or str.ends_with(low, ".hlsl")
+        _ = bytes_io.copy_file_checked(path.join(sh_src, nm), path.join(sh_dst, nm))?
+      end
+      i += 1
+    end
+  end
+  Result[Bool, String].ok(true)
+end
+
+def compile_h_obj(
+  hlc: String, repo_root: String, src_rel: String, out_obj: String,
+  with_pic: Bool, extra_flags: Array[String], freestanding: Bool = false
+) -> Result[Bool, String]
+  src = path.join(repo_root, src_rel)
+  if !fs.is_file(src)
+    return Result[Bool, String].err("missing H engine source file '#{src}'")
+  end
+  inc = path.join(repo_root, "native/h_engine")
+  argv = Array[String].new()
+  argv.push("-c")
+  if freestanding
+    argv.push("--freestanding")
+  else
+    argv.push("--no-gc")
+  end
+  if with_pic argv.push("--pic") end
+  argv.push("-O2")
+  argv.push("-I")
+  argv.push(inc)
+  ei: Usize = 0
+  while ei < extra_flags.len
+    argv.push(extra_flags[ei])
+    ei += 1
+  end
+  argv.push(src)
+  argv.push("-o")
+  argv.push(out_obj)
+  run_tool(hlc, argv)
+end
+
+def link_shared_core(cc: String, objs: Array[String], out_lib: String) -> Result[Bool, String]
+  argv = Array[String].new()
+  _ = bytes_io.mkdir_p(path.dirname(out_lib))?
+  if is_windows()
+    is_clang = str.contains(str.to_lower(cc), "clang")
+    if is_clang
+      argv.push("-shared")
+      oi: Usize = 0
+      while oi < objs.len argv.push(objs[oi]); oi += 1 end
+      argv.push("-o"); argv.push(out_lib)
+      argv.push("-lws2_32"); argv.push("-luser32"); argv.push("-lgdi32"); argv.push("-lole32")
+    else
+      # MSVC link.exe / cl.exe
+      argv.push("/nologo"); argv.push("/LD")
+      oi: Usize = 0
+      while oi < objs.len argv.push(objs[oi]); oi += 1 end
+      argv.push("/Fe:" + out_lib)
+      argv.push("/link"); argv.push("ws2_32.lib"); argv.push("user32.lib"); argv.push("gdi32.lib"); argv.push("ole32.lib")
+    end
+  else
+    argv.push("-shared")
+    osn = env.os_name()
+    if osn == "macos" or osn == "darwin"
+      argv.push("-Wl,-install_name,@rpath/" + path.basename(out_lib))
+    else
+      argv.push("-Wl,-soname," + path.basename(out_lib))
+    end
+    oi: Usize = 0
+    while oi < objs.len argv.push(objs[oi]); oi += 1 end
+    argv.push("-o"); argv.push(out_lib)
+    argv.push("-lm")
+    if osn == "linux" argv.push("-ldl") end
+    argv.push("-lpthread")
+  end
+  run_tool(cc, argv)
+end
+
+def link_native_exe(cc: String, main_obj: String, h_core_obj: String, core_lib: String, out_exe: String, win_subsystem: Bool = false) -> Result[Bool, String]
+  _ = bytes_io.mkdir_p(path.dirname(out_exe))?
+  argv = Array[String].new()
+  if is_windows()
+    is_clang = str.contains(str.to_lower(cc), "clang")
+    imp_lib = str.replace_all(core_lib, ".dll", ".lib")
+    if is_clang
+      argv.push(main_obj)
+      argv.push(h_core_obj)
+      if fs.is_file(imp_lib) argv.push(imp_lib) end
+      argv.push("-o"); argv.push(out_exe)
+      argv.push("-lws2_32"); argv.push("-luser32"); argv.push("-lgdi32"); argv.push("-lshell32"); argv.push("-lole32"); argv.push("-ladvapi32"); argv.push("-lcabinet"); argv.push("-lcomctl32")
+      if win_subsystem
+        argv.push("-Wl,/SUBSYSTEM:WINDOWS,/ENTRY:wWinMainCRTStartup")
+      end
+    else
+      argv.push("/nologo")
+      argv.push(main_obj)
+      argv.push(h_core_obj)
+      if fs.is_file(imp_lib) argv.push(imp_lib) end
+      argv.push("/Fe:" + out_exe)
+      if win_subsystem
+        argv.push("/link"); argv.push("/SUBSYSTEM:WINDOWS"); argv.push("/ENTRY:wWinMainCRTStartup")
+        argv.push("cabinet.lib"); argv.push("comctl32.lib"); argv.push("shell32.lib"); argv.push("ole32.lib"); argv.push("advapi32.lib"); argv.push("user32.lib"); argv.push("gdi32.lib")
+      end
+    end
+  else
+    argv.push(main_obj)
+    argv.push(h_core_obj)
+    argv.push("-L"); argv.push(path.dirname(core_lib))
+    argv.push("-losmium_core")
+    osn = env.os_name()
+    if osn == "macos" or osn == "darwin"
+      argv.push("-Wl,-rpath,@loader_path")
+    else
+      argv.push("-Wl,-rpath,$ORIGIN")
+    end
+    argv.push("-lm")
+    if osn == "linux" argv.push("-ldl") end
+    argv.push("-lpthread")
+    argv.push("-o"); argv.push(out_exe)
+  end
+  run_tool(cc, argv)
+end
+
+def bake_single_scene(abs_scene: String) -> Result[String, String]
+  if str.ends_with(str.to_lower(abs_scene), ".osmium.rb")
+    return Result[String, String].err("legacy Ruby scene '#{abs_scene}' is no longer supported; convert it to '.osmium.json' declarative JSON schema")
+  end
+  root = bytes_io.json_parse_file(abs_scene, "ensure the scene file is valid UTF-8 JSON (.osmium.json)")?
+  proj_dir = path.dirname(path.dirname(abs_scene))
+
+  mode_str = bytes_io.json_opt_str(root, "mode", "", abs_scene)?
+  is_3d = str.to_lower(mode_str) == "3d" or \
+          bytes_io.json_get(root, "camera3d") != nil or \
+          bytes_io.json_get(root, "sun") != nil
+
+  dst = path.join(path.dirname(abs_scene), path.stem(abs_scene) + ".oscene")
+  if str.ends_with(str.to_lower(abs_scene), ".osmium.json")
+    dst = abs_scene.slice(0, abs_scene.len - 12).to_string + ".oscene"
+  end
+
+  if is_3d
+    sc3 = scene_3d.parse_scene3d_json(root, abs_scene)?
+    bin = scene_3d.scene3d_to_oscene(sc3)
+    _ = bytes_io.write_bytes_checked(dst, bin.as_slice)?
+    out_ln("Baked 3D #{abs_scene} -> #{dst} (#{sc3.entities.len} entities)")
+  else
+    sc2 = scene_2d.parse_scene2d_json(root, abs_scene)?
+    bin = scene_2d.scene2d_to_oscene(sc2, proj_dir, 4)?
+    _ = bytes_io.write_bytes_checked(dst, bin.as_slice)?
+    out_ln("Baked 2D #{abs_scene} -> #{dst} (#{sc2.entities.len} entities)")
+  end
+  Result[String, String].ok(dst)
+end
+
+def bake_directory(project_dir: String) -> Result[Array[String], String]
+  if !fs.is_dir(project_dir)
+    return Result[Array[String], String].err("bake failed: project directory '#{project_dir}' does not exist")
+  end
+  scenes_dir = path.join(project_dir, "scenes")
+  if !fs.is_dir(scenes_dir)
+    return Result[Array[String], String].err("bake failed: expected scenes directory at '#{scenes_dir}'")
+  end
+  names = fs.list_names(scenes_dir)?
+  baked = Array[String].new()
+  i: Usize = 0
+  while i < names.len
+    nm = names[i]
+    if str.ends_with(str.to_lower(nm), ".osmium.json")
+      p = bake_single_scene(path.join(scenes_dir, nm))?
+      baked.push(p)
+    end
+    i += 1
+  end
+  if baked.len == 0
+    return Result[Array[String], String].err("bake failed: no '*.osmium.json' scene files found in '#{scenes_dir}'")
+  end
+  Result[Array[String], String].ok(baked)
+end
+
+def save_scene_from_json(scene_path: String, edit_json_path: String) -> Result[Bool, String]
+  if str.ends_with(str.to_lower(scene_path), ".osmium.rb")
+    return Result[Bool, String].err("save-scene: target '#{scene_path}' uses removed '.osmium.rb' format; pass a '.osmium.json' path instead")
+  end
+  edit_root = bytes_io.json_parse_file(edit_json_path, "pass valid JSON scene snapshot")?
+  _ = bytes_io.json_req_obj(edit_root, edit_json_path)?
+
+  prev_sc_opt: scene_2d.Scene2D? = nil
+  if fs.is_file(scene_path)
+    prev_root_res = bytes_io.json_parse_file(scene_path)
+    match prev_root_res
+    when .ok(pr)
+      is_3d = str.to_lower(bytes_io.json_opt_str(pr, "mode", "", scene_path)?) == "3d" or bytes_io.json_get(pr, "camera3d") != nil
+      if !is_3d
+        match scene_2d.parse_scene2d_json(pr, scene_path)
+        when .ok(ps2) prev_sc_opt = ps2
+        else
+        end
+      end
+    else
+    end
+  end
+
+  # Validate edit snapshot & merge missing asset metadata from existing 2D scene if needed.
+  new_is_3d = str.to_lower(bytes_io.json_opt_str(edit_root, "mode", "", edit_json_path)?) == "3d" or bytes_io.json_get(edit_root, "camera3d") != nil
+  if !new_is_3d and prev_sc_opt != nil
+    psc: scene_2d.Scene2D = prev_sc_opt
+    new_sc = scene_2d.parse_scene2d_json(edit_root, edit_json_path)?
+    # Carry over atlas/audio tables & anim_states where edit omitted them.
+    k: Usize = 0
+    while k < psc.atlases.len
+      _ = new_sc.register_atlas(psc.atlases[k])
+      k += 1
+    end
+    k = 0
+    while k < psc.audios.len
+      _ = new_sc.register_audio(psc.audios[k])
+      k += 1
+    end
+    # Write formatted JSON directly if edit_root came complete, ensuring clean pretty formatting.
+    _ = new_sc
+  end
+
+  _ = bytes_io.write_text_checked(scene_path, bytes_io.json_pretty(edit_root))?
+  _ = bake_single_scene(scene_path)?
+  out_ln("Saved #{scene_path} and updated .oscene")
+  Result[Bool, String].ok(true)
+end
+
+def scene_meta_cmd_json(scene_path: String) -> Result[String, String]
+  root = bytes_io.json_parse_file(scene_path)?
+  is_3d = str.to_lower(bytes_io.json_opt_str(root, "mode", "", scene_path)?) == "3d" or \
+          bytes_io.json_get(root, "camera3d") != nil or \
+          bytes_io.json_get(root, "sun") != nil
+  if is_3d
+    sc3 = scene_3d.parse_scene3d_json(root, scene_path)?
+    return Result[String, String].ok(scene_3d.scene3d_meta_json(sc3))
+  end
+  sc2 = scene_2d.parse_scene2d_json(root, scene_path)?
+  Result[String, String].ok(scene_2d.scene2d_meta_json(sc2))
+end
+
+def import_asset_file(
+  src_path: String,
+  project_dir: String,
+  subdir: String = "",
+  slice_cols: I32 = 0,
+  slice_rows: I32 = 0,
+  prefix: String = "",
+  trim_empty: Bool = false
+) -> Result[JsonValue, String]
+  if !fs.is_file(src_path)
+    return Result[JsonValue, String].err("import-asset: source file '#{src_path}' not found")
+  end
+  ext = str.to_lower(path.extension(src_path))
+  kind = ""
+  width: I32 = 0
+  height: I32 = 0
+
+  if ext == ".png"
+    kind = "texture"
+    img = png_wav.read_png_file(src_path)?
+    width = img.width
+    height = img.height
+  elsif ext == ".hlav"
+    kind = "audio"
+    hdr = bytes_io.read_bytes_checked(src_path)?
+    if hdr.len < 64 or String.from_bytes(hdr.slice(0, 4).ptr, 4) != "HLAV"
+      return Result[JsonValue, String].err("import-asset: '#{src_path}' has an invalid HLAV header (expected HLAV magic)")
+    end
+  elsif ext == ".wav"
+    kind = "audio"
+    hdr = bytes_io.read_bytes_checked(src_path)?
+    if hdr.len < 12 or String.from_bytes(hdr.slice(0, 4).ptr, 4) != "RIFF" or String.from_bytes(hdr.slice(8, 12).ptr, 4) != "WAVE"
+      return Result[JsonValue, String].err("import-asset: '#{src_path}' has an invalid WAV header (expected RIFF/WAVE)")
+    end
+  elsif ext == ".oatlas"
+    kind = "atlas"
+    pa = atlas.read_oatlas(src_path)?
+    width = pa.width
+    height = pa.height
+  else
+    return Result[JsonValue, String].err("import-asset: unsupported file extension '#{ext}' for '#{src_path}' (supported: .png, .hlav, .wav, .oatlas; for 3D models use 'osmium import-mesh')")
+  end
+
+  def_sub = "textures"
+  if kind == "audio" def_sub = "audio"
+  elsif kind == "atlas" def_sub = "atlases"
+  end
+  clean_sub = def_sub
+  if str.trim(subdir) != "" clean_sub = bytes_io.norm_slashes(str.trim(subdir)) end
+  while str.starts_with(clean_sub, "/")
+    clean_sub = clean_sub.slice(1, clean_sub.len).to_string
+  end
+
+  target_dir = path.join(path.join(project_dir, "assets"), clean_sub)
+  _ = bytes_io.mkdir_p(target_dir)?
+  base_nm = path.basename(src_path)
+  dst_path = path.join(target_dir, base_nm)
+  if bytes_io.norm_slashes(src_path) != bytes_io.norm_slashes(dst_path)
+    _ = bytes_io.copy_file_checked(src_path, dst_path)?
+  end
+
+  rel = "assets/#{clean_sub}/#{base_nm}"
+  rf = Array[json.JsonField].new()
+  rf.push(bytes_io.jf("kind", json.j_str(kind)))
+  rf.push(bytes_io.jf("imported_path", json.j_str(dst_path)))
+  rf.push(bytes_io.jf("relative_path", json.j_str(rel)))
+  rf.push(bytes_io.jf("width", json.j_int(width.to_i64)))
+  rf.push(bytes_io.jf("height", json.j_int(height.to_i64)))
+
+  if kind == "texture" and slice_cols > 0 and slice_rows > 0
+    sliced = atlas.slice_sheet_to_oatlas(dst_path, "", slice_cols, slice_rows, prefix, 0, trim_empty)?
+    oat_abs = json.obj_get_str(sliced, "oatlas_path") ?? ""
+    oat_nm = path.basename(oat_abs)
+    oat_rel = "assets/#{clean_sub}/#{oat_nm}"
+    rc = json.obj_get_i64(sliced, "region_count") ?? 0
+    rf.push(bytes_io.jf("oatlas_path", json.j_str(oat_abs)))
+    rf.push(bytes_io.jf("oatlas_relative", json.j_str(oat_rel)))
+    rf.push(bytes_io.jf("region_count", json.j_int(rc)))
+  end
+  Result[JsonValue, String].ok(json.j_obj(rf))
+end
+
+def import_mesh_file(repo_root: String, src_path: String, project_dir: String) -> Result[JsonValue, String]
+  _ = repo_root
+  if !fs.is_file(src_path)
+    return Result[JsonValue, String].err("import-mesh: file not found '#{src_path}'")
+  end
+  ext = str.to_lower(path.extension(src_path))
+  stem = path.stem(src_path)
+  mesh_dir = path.join(project_dir, "assets/meshes")
+  _ = bytes_io.mkdir_p(mesh_dir)?
+  out_omesh = path.join(mesh_dir, "#{stem}.omesh")
+
+  if ext == ".glb"
+    return mesh_3d.convert_glb_to_omesh(src_path, out_omesh)
+  elsif ext == ".omesh"
+    hdr = bytes_io.read_bytes_checked(src_path)?
+    if hdr.len < 16 or String.from_bytes(hdr.slice(0, 4).ptr, 4) != "ORMS"
+      return Result[JsonValue, String].err("import-mesh: '#{src_path}' is not a valid .omesh file (expected 'ORMS' header)")
+    end
+    if bytes_io.norm_slashes(src_path) != bytes_io.norm_slashes(out_omesh)
+      _ = bytes_io.copy_file_checked(src_path, out_omesh)?
+    end
+    rf = Array[json.JsonField].new()
+    rf.push(bytes_io.jf("omesh", json.j_str(out_omesh)))
+    rf.push(bytes_io.jf("copied", json.j_bool(true)))
+    return Result[JsonValue, String].ok(json.j_obj(rf))
+  end
+  Result[JsonValue, String].err("import-mesh: unsupported extension '#{ext}' (supported: .glb, .omesh)")
+end
+
+def cmd_doctor(repo_root: String) -> Result[Bool, String]
+  hlc_cands = ["hlc"]
+  if is_windows() hlc_cands = ["hlc.exe", "hlc"] end
+  hlc_opt = bytes_io.find_on_path(hlc_cands)
+  cc_opt = find_cc()
+  gl_opt = find_glsl_compiler()
+
+  out_ln("Osmium Engine Pure-H Toolchain Doctor")
+  out_ln("=====================================")
+  out_ln("repo_root  : #{repo_root}")
+  out_ln("os / arch  : #{env.os_name()} / #{env.arch_name()}")
+  out_ln("hlc        : #{hlc_opt ?? "MISSING (install H toolchain)"}")
+  out_ln("linker(cc) : #{cc_opt ?? "MISSING (install clang/gcc or MSVC)"}")
+  out_ln("spirv_glsl : #{gl_opt ?? "not installed (optional for headless tests; required for windowed Vulkan)"}")
+
+  if hlc_opt == nil
+    return Result[Bool, String].err("doctor failed: 'hlc' H compiler is required")
+  end
+  Result[Bool, String].ok(true)
+end
+
+def sync_runtime_bins(repo_root: String, build_dir: String, config: String) -> Result[Bool, String]
+  _ = config
+  bdir = native_bin_dir(repo_root)
+  lib_src = path.join(bdir, core_lib_name())
+  ed_bin = path.join(repo_root, "build/editor_bin")
+  _ = bytes_io.mkdir_p(ed_bin)?
+  if fs.is_file(lib_src)
+    _ = bytes_io.copy_file_checked(lib_src, path.join(ed_bin, core_lib_name()))?
+    _ = copy_shaders(build_dir, path.join(ed_bin, "shaders"))?
+  end
+  Result[Bool, String].ok(true)
+end
+
+def cmd_build(repo_root: String, require_shaders: Bool = false, skip_editor: Bool = false) -> Result[Bool, String]
+  hlc = find_hlc()?
+  cc_opt = find_cc()
+  if cc_opt == nil
+    return Result[Bool, String].err("build failed: no native system linker ('cc', 'clang', 'gcc', or 'cl') found in PATH\nhint: install clang or gcc to link shared/executable binaries")
+  end
+  cc: String = cc_opt
+
+  build_dir = path.join(repo_root, "build")
+  bdir = native_bin_dir(repo_root)
+  _ = bytes_io.mkdir_p(bdir)?
+
+  _ = compile_shaders(repo_root, build_dir, require_shaders)?
+
+  ext = obj_ext()
+  h_core_obj = path.join(build_dir, "osmium_h_core#{ext}")
+  eng_obj = path.join(build_dir, "osmium_engine#{ext}")
+  player_obj = path.join(build_dir, "player_main#{ext}")
+  agent_obj = path.join(build_dir, "agent_runner_main#{ext}")
+  tests_obj = path.join(build_dir, "native_tests#{ext}")
+
+  empty_f = Array[String].new()
+  out_ln("Compiling freestanding pure-H Osmium core objects...")
+  _ = compile_h_obj(hlc, repo_root, "native/h_engine/osmium_h_core.hln", h_core_obj, true, empty_f, true)?
+  _ = compile_h_obj(hlc, repo_root, "native/h_engine/engine.hln", eng_obj, true, empty_f, true)?
+
+  core_lib = path.join(bdir, core_lib_name())
+  _ = link_shared_core(cc, [eng_obj, h_core_obj], core_lib)?
+
+  _ = compile_h_obj(hlc, repo_root, "native/h_engine/player_main.hln", player_obj, !is_windows(), empty_f)?
+  _ = link_native_exe(cc, player_obj, h_core_obj, core_lib, path.join(bdir, "osmium_player" + exe_suffix()), false)?
+
+  _ = compile_h_obj(hlc, repo_root, "native/h_engine/agent_runner_main.hln", agent_obj, !is_windows(), empty_f)?
+  _ = link_native_exe(cc, agent_obj, h_core_obj, core_lib, path.join(bdir, "osmium_agent_runner" + exe_suffix()), false)?
+
+  _ = compile_h_obj(hlc, repo_root, "tests/native_tests.hln", tests_obj, !is_windows(), empty_f)?
+  _ = link_native_exe(cc, tests_obj, h_core_obj, core_lib, path.join(bdir, "osmium_native_tests" + exe_suffix()), false)?
+
+  if is_windows()
+    inst_obj = path.join(build_dir, "installer_main#{ext}")
+    _ = compile_h_obj(hlc, repo_root, "native/h_engine/installer_main.hln", inst_obj, false, empty_f)?
+    _ = link_native_exe(cc, inst_obj, h_core_obj, core_lib, path.join(bdir, "osmium_installer_stub.exe"), true)?
+  end
+
+  if !skip_editor
+    ed_dir = path.join(repo_root, "tools/osmium_editor")
+    ed_src = path.join(ed_dir, "main.hln")
+    ed_toml = path.join(ed_dir, "h.toml")
+    if fs.is_file(ed_src)
+      ed_out = path.join(bdir, "osmium_editor" + exe_suffix())
+      hllibs_env = env.get_or("HLLIBS_DIR", "")
+      hllibs_dir = path.join(path.dirname(repo_root), "hllibs")
+      if hllibs_env != "" and fs.is_dir(hllibs_env)
+        hllibs_dir = hllibs_env
+      end
+      ed_target = ed_src
+      ed_cwd = ""
+      if fs.is_file(ed_toml)
+        ed_target = ed_dir
+        ed_cwd = ed_dir
+      end
+      ed_argv = ["build", ed_target, "-O2"]
+      if env.get_or("OSMIUM_OFFLINE", "") == "1"
+        ed_argv.push("--offline")
+      end
+      ed_argv.push("-I"); ed_argv.push(ed_dir)
+      ed_argv.push("-I"); ed_argv.push(path.join(repo_root, "tools/osmium_cli"))
+      ed_argv.push("-I"); ed_argv.push(path.join(repo_root, "native/h_engine"))
+      if fs.is_dir(hllibs_dir)
+        hlwin_src = path.join(hllibs_dir, "hlwin/src")
+        hlgui_src = path.join(hllibs_dir, "hlgui/src")
+        hlgfx_src = path.join(hllibs_dir, "hlgraphics/src")
+        hlshd_src = path.join(hllibs_dir, "hlshaders/src")
+        if fs.is_dir(hlwin_src) ed_argv.push("-I"); ed_argv.push(hlwin_src) end
+        if fs.is_dir(hlgui_src) ed_argv.push("-I"); ed_argv.push(hlgui_src) end
+        if fs.is_dir(hlgfx_src) ed_argv.push("-I"); ed_argv.push(hlgfx_src) end
+        if fs.is_dir(hlshd_src) ed_argv.push("-I"); ed_argv.push(hlshd_src) end
+      end
+      ed_argv.push("-o"); ed_argv.push(ed_out)
+      _ = run_tool(hlc, ed_argv, ed_cwd)?
+    end
+  end
+
+  # Ensure starter sample assets, baked scenes, and pure-H gameplay scripts exist
+  s2d_dir = path.join(repo_root, "samples/sandbox_2d")
+  if !fs.is_file(path.join(s2d_dir, "assets/sandbox_atlas.oatlas"))
+    _ = atlas.generate_sandbox_assets_2d(path.join(s2d_dir, "assets"))?
+  end
+  _ = bake_directory(s2d_dir)?
+  s2d_script = path.join(s2d_dir, "scripts/game_script.hln")
+  if fs.is_file(s2d_script)
+    s2d_out = "libgame_script" + shared_lib_ext()
+    if is_windows() s2d_out = "game_script.dll" end
+    _ = cmd_build_script(repo_root, s2d_script, path.join(s2d_dir, "scripts/" + s2d_out))?
+  end
+
+  s3d_dir = path.join(repo_root, "samples/open_world_sandbox")
+  if fs.is_dir(s3d_dir)
+    if !fs.is_file(path.join(s3d_dir, "assets/meshes/sandbox_car.omesh"))
+      _ = png_wav.generate_pbr_textures3d(path.join(s3d_dir, "assets"))?
+      _ = mesh_3d.generate_sample_meshes_3d(path.join(s3d_dir, "assets"))?
+    end
+    _ = bake_directory(s3d_dir)?
+    s3d_script = path.join(s3d_dir, "scripts/game_script.hln")
+    if fs.is_file(s3d_script)
+      s3d_out = "libgame_script" + shared_lib_ext()
+      if is_windows() s3d_out = "game_script.dll" end
+      _ = cmd_build_script(repo_root, s3d_script, path.join(s3d_dir, "scripts/" + s3d_out))?
+    end
+  end
+
+  _ = copy_shaders(build_dir, path.join(bdir, "shaders"))?
+  _ = sync_runtime_bins(repo_root, build_dir, "Release")?
+  out_ln("Build complete -> #{bdir}")
+  Result[Bool, String].ok(true)
+end
+
+def cmd_build_script(repo_root: String, script_path: String, out_path_opt: String = "") -> Result[String, String]
+  if !fs.is_file(script_path)
+    return Result[String, String].err("build-script: script file '#{script_path}' not found")
+  end
+  if !str.ends_with(str.to_lower(script_path), ".hln")
+    return Result[String, String].err("build-script: expected '.hln' H source file, got '#{script_path}'")
+  end
+  hlc = find_hlc()?
+  out_path = out_path_opt
+  if out_path == ""
+    out_path = path.join(path.dirname(script_path), path.stem(script_path) + shared_lib_ext())
+  end
+  out_dir = path.dirname(out_path)
+  if out_dir != "" and out_dir != "."
+    _ = bytes_io.mkdir_p(out_dir)?
+  end
+
+  argv = ["--shared", "--no-gc", "-O2", "-I", path.dirname(script_path)]
+  sdk_inc = path.join(repo_root, "native/h_sdk")
+  if fs.is_dir(sdk_inc)
+    argv.push("-I")
+    argv.push(sdk_inc)
+  end
+  eng_inc = path.join(repo_root, "native/h_engine")
+  if fs.is_dir(eng_inc)
+    argv.push("-I")
+    argv.push(eng_inc)
+  end
+  argv.push(script_path)
+  argv.push("-o")
+  argv.push(out_path)
+  _ = run_tool(hlc, argv)?
+  out_ln("Compiled pure-H gameplay script -> #{out_path}")
+  Result[String, String].ok(out_path)
+end
+
+def is_prebuilt_native_script_name(nm: String) -> Bool
+  low = str.to_lower(nm)
+  has_ext = str.ends_with(low, ".so") or str.ends_with(low, ".dll") or str.ends_with(low, ".dylib")
+  if !has_ext return false end
+  st = str.to_lower(path.stem(nm))
+  str.ends_with(st, "_script")
+end
+
+def resolve_sample_native_script(repo_root: String, sample_dir: String, out_dir: String) -> Result[String, String]
+  scripts_dir = path.join(sample_dir, "scripts")
+  if !fs.is_dir(scripts_dir)
+    return Result[String, String].ok("")
+  end
+  names = fs.list_names(scripts_dir)?
+  chosen_hln = ""
+  prebuilt_lib = ""
+
+  # Prefer main.hln / game_script.hln / script.hln, otherwise first *.hln
+  preferred = ["main.hln", "game_script.hln", "script.hln"]
+  pi: Usize = 0
+  while pi < preferred.len and chosen_hln == ""
+    cand = path.join(scripts_dir, preferred[pi])
+    if fs.is_file(cand) chosen_hln = cand end
+    pi += 1
+  end
+
+  ni: Usize = 0
+  while ni < names.len
+    nm = names[ni]
+    low = str.to_lower(nm)
+    full = path.join(scripts_dir, nm)
+    if fs.is_file(full)
+      if chosen_hln == "" and str.ends_with(low, ".hln")
+        chosen_hln = full
+      elsif prebuilt_lib == "" and is_prebuilt_native_script_name(nm)
+        prebuilt_lib = full
+      end
+    end
+    ni += 1
+  end
+
+  if chosen_hln != ""
+    st = path.stem(chosen_hln)
+    base_stem = st
+    if !str.ends_with(str.to_lower(base_stem), "_script")
+      base_stem = base_stem + "_script"
+    end
+    out_name = base_stem + shared_lib_ext()
+    if !is_windows() and !str.starts_with(base_stem, "lib")
+      out_name = "lib" + out_name
+    end
+    _ = cmd_build_script(repo_root, chosen_hln, path.join(out_dir, out_name))?
+    return Result[String, String].ok(out_name)
+  end
+
+  if prebuilt_lib != ""
+    lib_nm = path.basename(prebuilt_lib)
+    _ = bytes_io.copy_file_checked(prebuilt_lib, path.join(out_dir, lib_nm))?
+    return Result[String, String].ok(lib_nm)
+  end
+
+  Result[String, String].ok("")
+end
+
+def cmd_editor(repo_root: String, raw_args: Array[String]) -> Result[Bool, String]
+  ed_args = Array[String].new()
+  i: Usize = 0
+  while i < raw_args.len
+    if raw_args[i] != "--pure-h"
+      ed_args.push(raw_args[i])
+    end
+    i += 1
+  end
+
+  _ = cmd_build(repo_root, false, false)?
+  bdir = native_bin_dir(repo_root)
+
+  ed = path.join(bdir, "osmium_editor" + exe_suffix())
+  if !fs.is_file(ed)
+    alt_ed = path.join(repo_root, "build/bin/osmium_editor" + exe_suffix())
+    if fs.is_file(alt_ed) ed = alt_ed end
+  end
+  if !fs.is_file(ed)
+    return Result[Bool, String].err("editor binary '#{ed}' was not produced")
+  end
+  run_tool(ed, ed_args)
+end
+
+def cmd_package(repo_root: String, sample_dir: String, out_dir: String, backend: String, skip_build: Bool) -> Result[Bool, String]
+  if backend != "auto" and backend != "vulkan" and backend != "d3d11"
+    return Result[Bool, String].err("package: invalid --backend '#{backend}' (expected: auto, vulkan, d3d11)")
+  end
+  if !fs.is_dir(sample_dir)
+    return Result[Bool, String].err("package: sample directory '#{sample_dir}' does not exist")
+  end
+  if !skip_build
+    _ = cmd_build(repo_root, false, true)?
+  end
+  _ = bake_directory(sample_dir)?
+
+  _ = bytes_io.mkdir_p(out_dir)?
+  bdir = native_bin_dir(repo_root)
+  _ = bytes_io.copy_file_checked(path.join(bdir, "osmium_player" + exe_suffix()), path.join(out_dir, "osmium_player" + exe_suffix()))?
+  _ = bytes_io.copy_file_checked(path.join(bdir, core_lib_name()), path.join(out_dir, core_lib_name()))?
+  _ = copy_shaders(path.join(repo_root, "build"), path.join(out_dir, "shaders"))?
+
+  scenes_src = path.join(sample_dir, "scenes")
+  scenes_dst = path.join(out_dir, "scenes")
+  _ = bytes_io.mkdir_p(scenes_dst)?
+  sc_names = fs.list_names(scenes_src)?
+  def_scene = ""
+  sci: Usize = 0
+  while sci < sc_names.len
+    sn = sc_names[sci]
+    if str.ends_with(sn, ".oscene") or str.ends_with(sn, ".oworld")
+      _ = bytes_io.copy_file_checked(path.join(scenes_src, sn), path.join(scenes_dst, sn))?
+      if str.ends_with(sn, ".oscene")
+        if sn == "arena.oscene" or sn == "open_world.oscene" or def_scene == ""
+          def_scene = sn
+        end
+      end
+    end
+    sci += 1
+  end
+  if def_scene == ""
+    return Result[Bool, String].err("package: no '.oscene' files produced under '#{scenes_src}'")
+  end
+
+  assets_src = path.join(sample_dir, "assets")
+  if fs.is_dir(assets_src)
+    _ = bytes_io.copy_dir_recursive(assets_src, path.join(out_dir, "assets"))?
+  end
+
+  native_script_name = resolve_sample_native_script(repo_root, sample_dir, out_dir)?
+
+  mf = Array[json.JsonField].new()
+  mf.push(bytes_io.jf("scene", json.j_str("scenes/#{def_scene}")))
+  if native_script_name != ""
+    mf.push(bytes_io.jf("native_script", json.j_str(native_script_name)))
+  end
+  mf.push(bytes_io.jf("backend", json.j_str(backend)))
+  _ = bytes_io.write_text_checked(path.join(out_dir, "osmium.manifest.json"), bytes_io.json_pretty(json.j_obj(mf)))?
+  out_ln("Packaged #{path.basename(sample_dir)} -> #{out_dir} (backend=#{backend})")
+  Result[Bool, String].ok(true)
+end
+
+def cmd_release_unix(repo_root: String, version: String, platform: String, skip_build: Bool, starter_override: String) -> Result[Bool, String]
+  stage_name = "OsmiumEngine-v#{version}-#{platform}"
+  stage_dir = path.join(repo_root, "dist/#{stage_name}")
+  _ = cmd_package(repo_root, path.join(repo_root, "samples/open_world_sandbox"), path.join(stage_dir, "open_world_sandbox"), "vulkan", skip_build)?
+  _ = cmd_package(repo_root, path.join(repo_root, "samples/sandbox_2d"), path.join(stage_dir, "sandbox_2d_vulkan"), "vulkan", true)?
+
+  starter_src = starter_override
+  if starter_src == "" starter_src = path.join(repo_root, "starter_assets") end
+  if fs.is_dir(starter_src)
+    _ = bytes_io.copy_dir_recursive(starter_src, path.join(stage_dir, "starter_assets"))?
+  end
+
+  bdir = native_bin_dir(repo_root)
+  ar_bin = path.join(bdir, "osmium_agent_runner")
+  if fs.is_file(ar_bin)
+    tools_dst = path.join(stage_dir, "agent_tools")
+    _ = bytes_io.mkdir_p(tools_dst)?
+    _ = bytes_io.copy_file_checked(ar_bin, path.join(tools_dst, "osmium_agent_runner"))?
+    _ = bytes_io.copy_file_checked(path.join(bdir, "libosmium_core.so"), path.join(tools_dst, "libosmium_core.so"))?
+    _ = copy_shaders(path.join(repo_root, "build"), path.join(tools_dst, "shaders"))?
+  end
+
+  ed_bin = path.join(bdir, "osmium_editor")
+  if fs.is_file(ed_bin)
+    ed_dst = path.join(stage_dir, "editor")
+    _ = bytes_io.mkdir_p(ed_dst)?
+    _ = bytes_io.copy_file_checked(ed_bin, path.join(ed_dst, "osmium_editor"))?
+    _ = bytes_io.copy_file_checked(path.join(bdir, "libosmium_core.so"), path.join(ed_dst, "libosmium_core.so"))?
+    _ = copy_shaders(path.join(repo_root, "build"), path.join(ed_dst, "shaders"))?
+  end
+
+  rel_lic = path.join(repo_root, "packaging/RELEASE_LICENSE")
+  lic_src = path.join(repo_root, "LICENSE")
+  if fs.is_file(rel_lic) lic_src = rel_lic end
+  if fs.is_file(lic_src) _ = bytes_io.copy_file_checked(lic_src, path.join(stage_dir, "LICENSE"))? end
+  tp_lic = path.join(repo_root, "THIRD_PARTY_LICENSES.md")
+  if fs.is_file(tp_lic) _ = bytes_io.copy_file_checked(tp_lic, path.join(stage_dir, "THIRD_PARTY_LICENSES.md"))? end
+
+  readme_txt = "Osmium Engine #{version} (#{platform})\n" + \
+    "========================================\n\n" + \
+    "License: Apache License 2.0 (Apache-2.0). See LICENSE and THIRD_PARTY_LICENSES.md.\n\n" + \
+    "Contents:\n" + \
+    "- open_world_sandbox/osmium_player : 3D Open-World Sandbox (Vulkan PBR, Water, Nav3D, 3D Physics)\n" + \
+    "- sandbox_2d_vulkan/osmium_player  : 2D Sandbox (Vulkan backend + lighting)\n" + \
+    "- editor/osmium_editor             : Pure-H cross-platform 2D/3D Scene Editor\n" + \
+    "- agent_tools/osmium_agent_runner  : Headless GPU PNG renderer & JSON automation runner\n" + \
+    "- starter_assets/                  : CC0 1.0 game assets\n"
+  _ = bytes_io.write_text_checked(path.join(stage_dir, "README.txt"), readme_txt)?
+
+  archive = path.join(repo_root, "dist/#{stage_name}.tar.gz")
+  _ = run_tool("tar", ["-czf", archive, "-C", path.join(repo_root, "dist"), stage_name])?
+  out_ln("Built #{platform} archive -> #{archive}")
+  Result[Bool, String].ok(true)
+end
+
+def cmd_release_win64(repo_root: String, version: String, starter_override: String, skip_build: Bool = false) -> Result[Bool, String]
+  stage_name = "OsmiumEngine-v#{version}-win64"
+  stage_dir = path.join(repo_root, "dist/#{stage_name}")
+  _ = cmd_package(repo_root, path.join(repo_root, "samples/open_world_sandbox"), path.join(stage_dir, "open_world_sandbox"), "vulkan", skip_build)?
+  _ = cmd_package(repo_root, path.join(repo_root, "samples/sandbox_2d"), path.join(stage_dir, "sandbox_2d_vulkan"), "vulkan", true)?
+  _ = cmd_package(repo_root, path.join(repo_root, "samples/sandbox_2d"), path.join(stage_dir, "sandbox_2d_d3d11"), "d3d11", true)?
+
+  bdir = native_bin_dir(repo_root)
+  ed_stage = path.join(stage_dir, "editor")
+  pure_ed_bin = path.join(bdir, "osmium_editor.exe")
+  if !fs.is_file(pure_ed_bin)
+    alt_ed_bin = path.join(repo_root, "build/bin/osmium_editor.exe")
+    if fs.is_file(alt_ed_bin) pure_ed_bin = alt_ed_bin end
+  end
+  if fs.is_file(pure_ed_bin)
+    _ = bytes_io.mkdir_p(ed_stage)?
+    _ = bytes_io.copy_file_checked(pure_ed_bin, path.join(ed_stage, "osmium_editor.exe"))?
+    core_dll = path.join(bdir, "osmium_core.dll")
+    if fs.is_file(core_dll)
+      _ = bytes_io.copy_file_checked(core_dll, path.join(ed_stage, "osmium_core.dll"))?
+    end
+    _ = copy_shaders(path.join(repo_root, "build"), path.join(ed_stage, "shaders"))?
+  end
+  starter_src = starter_override
+  if starter_src == "" starter_src = path.join(repo_root, "starter_assets") end
+  if fs.is_dir(starter_src)
+    _ = bytes_io.copy_dir_recursive(starter_src, path.join(stage_dir, "starter_assets"))?
+  end
+
+  ar_bin = path.join(bdir, "osmium_agent_runner.exe")
+  if fs.is_file(ar_bin)
+    tools_dst = path.join(stage_dir, "agent_tools")
+    _ = bytes_io.mkdir_p(tools_dst)?
+    _ = bytes_io.copy_file_checked(ar_bin, path.join(tools_dst, "osmium_agent_runner.exe"))?
+    _ = bytes_io.copy_file_checked(path.join(bdir, "osmium_core.dll"), path.join(tools_dst, "osmium_core.dll"))?
+    _ = copy_shaders(path.join(repo_root, "build"), path.join(tools_dst, "shaders"))?
+  end
+
+  rel_lic = path.join(repo_root, "packaging/RELEASE_LICENSE")
+  lic_src = path.join(repo_root, "LICENSE")
+  if fs.is_file(rel_lic) lic_src = rel_lic end
+  if fs.is_file(lic_src) _ = bytes_io.copy_file_checked(lic_src, path.join(stage_dir, "LICENSE"))? end
+  tp_lic = path.join(repo_root, "THIRD_PARTY_LICENSES.md")
+  if fs.is_file(tp_lic) _ = bytes_io.copy_file_checked(tp_lic, path.join(stage_dir, "THIRD_PARTY_LICENSES.md"))? end
+
+  stub_exe = path.join(bdir, "osmium_installer_stub.exe")
+  if !fs.is_file(stub_exe)
+    return Result[Bool, String].err("release-win64: missing installer stub at '#{stub_exe}'")
+  end
+  setup_exe = path.join(repo_root, "dist/OsmiumEngine-Setup-v#{version}-win64.exe")
+  _ = run_tool(stub_exe, ["--pack", stage_dir, setup_exe])?
+  _ = run_tool(setup_exe, ["--verify"])?
+  out_ln("Built Windows x64 Installer -> #{setup_exe}")
+  Result[Bool, String].ok(true)
+end
+
+def cmd_test(repo_root: String) -> Result[Bool, String]
+  _ = abi_verify.verify_abi(repo_root)?
+  hlc = find_hlc()?
+  _ = run_tool(hlc, ["test", "-I", path.join(repo_root, "tools/osmium_cli"), path.join(repo_root, "tests/osmium_cli_test.hln")])?
+  _ = run_tool(hlc, ["test", "-I", path.join(repo_root, "native/h_engine"), path.join(repo_root, "tests/h_engine_test.hln")])?
+  _ = run_tool(hlc, ["test", "-I", path.join(repo_root, "native/h_engine"), path.join(repo_root, "tests/audio_codecs_test.hln")])?
+  net_test_argv = ["test", "-I", path.join(repo_root, "native/h_engine")]
+  if is_windows() net_test_argv.push("-lws2_32") end
+  net_test_argv.push(path.join(repo_root, "tests/net_multiplayer_test.hln"))
+  _ = run_tool(hlc, net_test_argv)?
+  _ = run_tool(hlc, ["test", "-I", path.join(repo_root, "native/h_engine"), path.join(repo_root, "tests/save_system_test.hln")])?
+  _ = run_tool(hlc, ["test", "-I", path.join(repo_root, "native/h_engine"), path.join(repo_root, "tests/particles_3d_test.hln")])?
+  _ = run_tool(hlc, ["test", "-I", path.join(repo_root, "native/h_engine"), path.join(repo_root, "tests/physics_3d_test.hln")])?
+
+  ed_test = path.join(repo_root, "tests/osmium_editor_test.hln")
+  if fs.is_file(ed_test)
+    ed_dir = path.join(repo_root, "tools/osmium_editor")
+    ed_cwd = ""
+    if fs.is_file(path.join(ed_dir, "h.toml"))
+      ed_cwd = ed_dir
+    end
+    hllibs_env = env.get_or("HLLIBS_DIR", "")
+    hllibs_dir = path.join(path.dirname(repo_root), "hllibs")
+    if hllibs_env != "" and fs.is_dir(hllibs_env)
+      hllibs_dir = hllibs_env
+    end
+    ed_t_argv = ["test", "-I", ed_dir, "-I", path.join(repo_root, "tools/osmium_cli"), "-I", path.join(repo_root, "native/h_engine")]
+    if env.get_or("OSMIUM_OFFLINE", "") == "1"
+      ed_t_argv.push("--offline")
+    end
+    if fs.is_dir(hllibs_dir)
+      hlwin_src = path.join(hllibs_dir, "hlwin/src")
+      hlgui_src = path.join(hllibs_dir, "hlgui/src")
+      hlgfx_src = path.join(hllibs_dir, "hlgraphics/src")
+      hlshd_src = path.join(hllibs_dir, "hlshaders/src")
+      if fs.is_dir(hlwin_src) ed_t_argv.push("-I"); ed_t_argv.push(hlwin_src) end
+      if fs.is_dir(hlgui_src) ed_t_argv.push("-I"); ed_t_argv.push(hlgui_src) end
+      if fs.is_dir(hlgfx_src) ed_t_argv.push("-I"); ed_t_argv.push(hlgfx_src) end
+      if fs.is_dir(hlshd_src) ed_t_argv.push("-I"); ed_t_argv.push(hlshd_src) end
+    end
+    ed_t_argv.push(ed_test)
+    _ = run_tool(hlc, ed_t_argv, ed_cwd)?
+  end
+
+  _ = cmd_build(repo_root, false, false)?
+
+  bdir = native_bin_dir(repo_root)
+  nt_bin = path.join(bdir, "osmium_native_tests" + exe_suffix())
+  if !fs.is_file(nt_bin)
+    return Result[Bool, String].err("test: missing '#{nt_bin}' after build")
+  end
+  _ = run_tool(nt_bin, Array[String].new())?
+  Result[Bool, String].ok(true)
+end

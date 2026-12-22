@@ -1,0 +1,1531 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Cross-platform @[nogc] UDP multiplayer and entity-replication transport.
+# Wire protocol ("OSN1"): 16-byte little-endian header, reliable/unreliable delivery,
+# 32-peer session management, heartbeat/RTT EMA, and entity state replication.
+
+# ---------------------------------------------------------------------------
+# C runtime & OS socket FFI bindings
+# ---------------------------------------------------------------------------
+
+priv extern "C" def osm_net_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+priv extern "C" def osm_net_free(ptr: Ptr[U8]?) -> Void = "free"
+priv extern "C" def osm_net_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+priv extern "C" def osm_net_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8] = "memset"
+
+@[cfg(any(freebsd, macos))]
+@[repr(C)]
+struct OsmNetSockAddrIn
+  sin_len: U8
+  sin_family: U8
+  sin_port: U16
+  sin_addr: U32
+  sin_zero: StaticArray[U8, 8]
+end
+
+@[cfg(not(any(freebsd, macos)))]
+@[repr(C)]
+struct OsmNetSockAddrIn
+  sin_family: U16
+  sin_port: U16
+  sin_addr: U32
+  sin_zero: StaticArray[U8, 8]
+end
+
+static_assert(sizeof[OsmNetSockAddrIn]() == 16, "OsmNetSockAddrIn must be 16 bytes")
+
+@[cfg(not(windows))]
+priv extern "C" def osm_posix_socket(domain: I32, sock_type: I32, proto: I32) -> I32 = "socket"
+@[cfg(not(windows))]
+priv extern "C" def osm_posix_bind(fd: I32, addr: Ptr[OsmNetSockAddrIn], addrlen: U32) -> I32 = "bind"
+@[cfg(not(windows))]
+priv extern "C" def osm_posix_sendto(fd: I32, buf: Ptr[U8], len: Usize, flags: I32, addr: Ptr[OsmNetSockAddrIn], addrlen: U32) -> Isize = "sendto"
+@[cfg(not(windows))]
+priv extern "C" def osm_posix_recvfrom(fd: I32, buf: Ptr[U8], len: Usize, flags: I32, addr: Ptr[OsmNetSockAddrIn], addrlen: Ptr[U32]) -> Isize = "recvfrom"
+@[cfg(not(windows))]
+priv extern "C" def osm_posix_close(fd: I32) -> I32 = "close"
+@[cfg(not(windows))]
+priv extern "C" def osm_posix_fcntl(fd: I32, cmd: I32, arg: I32) -> I32 = "fcntl"
+@[cfg(not(windows))]
+priv extern "C" def osm_posix_getsockname(fd: I32, addr: Ptr[OsmNetSockAddrIn], addrlen: Ptr[U32]) -> I32 = "getsockname"
+
+@[cfg(linux)]
+const osm_net_o_nonblock: I32 = 2048
+@[cfg(any(freebsd, macos))]
+const osm_net_o_nonblock: I32 = 4
+
+@[cfg(windows)]
+priv extern "C" def osm_wsa_startup(version: U16, wsadata: Ptr[U8]) -> I32 = "WSAStartup"
+@[cfg(windows)]
+priv extern "C" def osm_wsa_socket(af: I32, sock_type: I32, proto: I32) -> U64 = "socket"
+@[cfg(windows)]
+priv extern "C" def osm_wsa_bind(s: U64, addr: Ptr[OsmNetSockAddrIn], namelen: I32) -> I32 = "bind"
+@[cfg(windows)]
+priv extern "C" def osm_wsa_sendto(s: U64, buf: Ptr[U8], len: I32, flags: I32, to: Ptr[OsmNetSockAddrIn], tolen: I32) -> I32 = "sendto"
+@[cfg(windows)]
+priv extern "C" def osm_wsa_recvfrom(s: U64, buf: Ptr[U8], len: I32, flags: I32, from: Ptr[OsmNetSockAddrIn], fromlen: Ptr[I32]) -> I32 = "recvfrom"
+@[cfg(windows)]
+priv extern "C" def osm_wsa_closesocket(s: U64) -> I32 = "closesocket"
+@[cfg(windows)]
+priv extern "C" def osm_wsa_ioctlsocket(s: U64, cmd: I32, argp: Ptr[U32]) -> I32 = "ioctlsocket"
+@[cfg(windows)]
+priv extern "C" def osm_wsa_getsockname(s: U64, name: Ptr[OsmNetSockAddrIn], namelen: Ptr[I32]) -> I32 = "getsockname"
+
+@[cfg(windows)]
+g_osm_net_wsa_ready: I32 = 0
+
+# ---------------------------------------------------------------------------
+# Protocol & capacity constants
+# ---------------------------------------------------------------------------
+
+const osm_net_magic: U32 = 0x4F534E31
+const osm_net_protocol_ver: U32 = 1
+const osm_net_header_size: U32 = 16
+const osm_net_max_payload: U32 = 1200
+const osm_net_max_datagram: U32 = 1216
+const osm_net_max_peers: U32 = 32
+const osm_net_rel_window: U32 = 32
+const osm_net_in_msg_cap: U32 = 128
+const osm_net_in_entity_cap: U32 = 256
+const osm_net_entity_wire_size: U32 = 88
+
+const osm_net_role_idle: U32 = 0
+const osm_net_role_host: U32 = 1
+const osm_net_role_client: U32 = 2
+
+const osm_net_peer_free: U8 = 0
+const osm_net_peer_connecting: U8 = 1
+const osm_net_peer_connected: U8 = 2
+
+const osm_net_msg_connect_req: U8 = 1
+const osm_net_msg_connect_ack: U8 = 2
+const osm_net_msg_disconnect: U8 = 3
+const osm_net_msg_heartbeat: U8 = 4
+const osm_net_msg_data_unreliable: U8 = 5
+const osm_net_msg_data_reliable: U8 = 6
+const osm_net_msg_entity_state: U8 = 7
+
+const osm_net_flag_reliable: U16 = 0x0001
+const osm_net_flag_has_ack: U16 = 0x0002
+
+const osm_net_hb_ping: U32 = 0
+const osm_net_hb_pong: U32 = 1
+const osm_net_hb_ack_only: U32 = 2
+
+const osm_net_resend_interval_sec: F64 = 0.1
+const osm_net_heartbeat_interval_sec: F64 = 0.5
+const osm_net_connect_retry_sec: F64 = 0.1
+const osm_net_default_timeout_sec: F64 = 5.0
+
+# ---------------------------------------------------------------------------
+# Exported C ABI structs
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct OsmiumNetStats
+  role: U32
+  connected: U32
+  peer_count: U32
+  local_port: U32
+  packets_sent: U64
+  packets_recv: U64
+  bytes_sent: U64
+  bytes_recv: U64
+  rtt_ms: F32
+  packet_loss: F32
+end
+
+static_assert(sizeof[OsmiumNetStats]() == 56, "OsmiumNetStats must be 56 bytes")
+
+@[repr(C)]
+struct OsmiumNetEntityState
+  net_id: U64
+  owner_peer: U32
+  state_flags: U32
+  pos_x: F64
+  pos_y: F64
+  pos_z: F64
+  rot_x: F32
+  rot_y: F32
+  rot_z: F32
+  rot_w: F32
+  vel_x: F32
+  vel_y: F32
+  vel_z: F32
+  health: F32
+  anim_state: U32
+  weapon_id: U32
+  timestamp_ms: U64
+end
+
+static_assert(sizeof[OsmiumNetEntityState]() == 88, "OsmiumNetEntityState must be 88 bytes")
+
+# ---------------------------------------------------------------------------
+# Internal session data structures (allocated on heap in osmium_net_create)
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct OsmNetReliableSlot
+  active: U8
+  channel: U8
+  seq: U16
+  len: U32
+  first_sent_sec: F64
+  last_sent_sec: F64
+  resend_count: U32
+  reserved: U32
+  payload: StaticArray[U8, 1200]
+end
+
+@[repr(C)]
+struct OsmNetPeer
+  state: U8
+  rel_recv_init: U8
+  ack_dirty: U8
+  timestamps_inited: U8
+  peer_id: U32
+  addr_ip: U32
+  addr_port: U16
+  rel_send_seq: U16
+  rel_recv_seq: U16
+  unrel_send_seq: U16
+  rel_recv_bits: U32
+  rtt_ms: F32
+  rtt_samples: U32
+  connect_start_sec: F64
+  last_connect_req_sec: F64
+  last_recv_sec: F64
+  last_hb_sec: F64
+  rel_out: StaticArray[OsmNetReliableSlot, 32]
+end
+
+@[repr(C)]
+struct OsmNetInboundMsg
+  peer_id: U32
+  len: U32
+  channel: U8
+  reserved: StaticArray[U8, 7]
+  data: StaticArray[U8, 1200]
+end
+
+@[repr(C)]
+struct OsmNetInboundEntity
+  peer_id: U32
+  reserved: U32
+  state: OsmiumNetEntityState
+end
+
+@[repr(C)]
+struct OsmiumNetSession
+  sock_fd: I64
+  role: U32
+  connected: U32
+  max_peers: U32
+  assigned_client_id: U32
+  local_port: U16
+  has_clock: U8
+  reserved_pad: U8
+  last_now_sec: F64
+  timeout_sec: F64
+  packets_sent: U64
+  packets_recv: U64
+  bytes_sent: U64
+  bytes_recv: U64
+  rel_tx_total: U64
+  rel_resend_total: U64
+  in_msg_head: U32
+  in_msg_tail: U32
+  in_msg_count: U32
+  in_entity_head: U32
+  in_entity_tail: U32
+  in_entity_count: U32
+  peers: StaticArray[OsmNetPeer, 32]
+  in_msgs: StaticArray[OsmNetInboundMsg, 128]
+  in_entities: StaticArray[OsmNetInboundEntity, 256]
+end
+
+# ---------------------------------------------------------------------------
+# Endianness & wire serialization helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def osm_net_htons(v: U16) -> U16
+  (((v & 0x00FF) << 8) | ((v >> 8) & 0x00FF)).to_u16
+end
+
+@[nogc]
+priv def osm_net_ntohs(v: U16) -> U16
+  osm_net_htons(v)
+end
+
+@[nogc]
+priv def osm_net_put_u16_le(buf: Ptr[U8], off: U32, v: U16) -> Void
+  idx = off.to_usize
+  buf[idx] = (v & 0xFF).to_u8
+  buf[idx + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+priv def osm_net_put_u32_le(buf: Ptr[U8], off: U32, v: U32) -> Void
+  idx = off.to_usize
+  buf[idx] = (v & 0xFF).to_u8
+  buf[idx + 1] = ((v >> 8) & 0xFF).to_u8
+  buf[idx + 2] = ((v >> 16) & 0xFF).to_u8
+  buf[idx + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+priv def osm_net_put_u64_le(buf: Ptr[U8], off: U32, v: U64) -> Void
+  idx = off.to_usize
+  buf[idx] = (v & 0xFF).to_u8
+  buf[idx + 1] = ((v >> 8) & 0xFF).to_u8
+  buf[idx + 2] = ((v >> 16) & 0xFF).to_u8
+  buf[idx + 3] = ((v >> 24) & 0xFF).to_u8
+  buf[idx + 4] = ((v >> 32) & 0xFF).to_u8
+  buf[idx + 5] = ((v >> 40) & 0xFF).to_u8
+  buf[idx + 6] = ((v >> 48) & 0xFF).to_u8
+  buf[idx + 7] = ((v >> 56) & 0xFF).to_u8
+end
+
+@[nogc]
+priv def osm_net_get_u16_le(buf: Ptr[U8], off: U32) -> U16
+  idx = off.to_usize
+  (buf[idx].to_u16) | (buf[idx + 1].to_u16 << 8)
+end
+
+@[nogc]
+priv def osm_net_get_u32_le(buf: Ptr[U8], off: U32) -> U32
+  idx = off.to_usize
+  buf[idx].to_u32 | (buf[idx + 1].to_u32 << 8) | (buf[idx + 2].to_u32 << 16) | (buf[idx + 3].to_u32 << 24)
+end
+
+@[nogc]
+priv def osm_net_get_u64_le(buf: Ptr[U8], off: U32) -> U64
+  lo = osm_net_get_u32_le(buf, off).to_u64
+  hi = osm_net_get_u32_le(buf, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+priv def osm_net_put_f32_le(buf: Ptr[U8], off: U32, v: F32) -> Void
+  osm_net_put_u32_le(buf, off, bitcast[U32](v))
+end
+
+@[nogc]
+priv def osm_net_get_f32_le(buf: Ptr[U8], off: U32) -> F32
+  bitcast[F32](osm_net_get_u32_le(buf, off))
+end
+
+@[nogc]
+priv def osm_net_put_f64_le(buf: Ptr[U8], off: U32, v: F64) -> Void
+  osm_net_put_u64_le(buf, off, bitcast[U64](v))
+end
+
+@[nogc]
+priv def osm_net_get_f64_le(buf: Ptr[U8], off: U32) -> F64
+  bitcast[F64](osm_net_get_u64_le(buf, off))
+end
+
+@[nogc]
+priv def osm_net_encode_entity_state(buf: Ptr[U8], st: Ptr[OsmiumNetEntityState]) -> Void
+  osm_net_put_u64_le(buf, 0, st.net_id)
+  osm_net_put_u32_le(buf, 8, st.owner_peer)
+  osm_net_put_u32_le(buf, 12, st.state_flags)
+  osm_net_put_f64_le(buf, 16, st.pos_x)
+  osm_net_put_f64_le(buf, 24, st.pos_y)
+  osm_net_put_f64_le(buf, 32, st.pos_z)
+  osm_net_put_f32_le(buf, 40, st.rot_x)
+  osm_net_put_f32_le(buf, 44, st.rot_y)
+  osm_net_put_f32_le(buf, 48, st.rot_z)
+  osm_net_put_f32_le(buf, 52, st.rot_w)
+  osm_net_put_f32_le(buf, 56, st.vel_x)
+  osm_net_put_f32_le(buf, 60, st.vel_y)
+  osm_net_put_f32_le(buf, 64, st.vel_z)
+  osm_net_put_f32_le(buf, 68, st.health)
+  osm_net_put_u32_le(buf, 72, st.anim_state)
+  osm_net_put_u32_le(buf, 76, st.weapon_id)
+  osm_net_put_u64_le(buf, 80, st.timestamp_ms)
+end
+
+@[nogc]
+priv def osm_net_decode_entity_state(buf: Ptr[U8], st: Ptr[OsmiumNetEntityState]) -> Void
+  st.net_id = osm_net_get_u64_le(buf, 0)
+  st.owner_peer = osm_net_get_u32_le(buf, 8)
+  st.state_flags = osm_net_get_u32_le(buf, 12)
+  st.pos_x = osm_net_get_f64_le(buf, 16)
+  st.pos_y = osm_net_get_f64_le(buf, 24)
+  st.pos_z = osm_net_get_f64_le(buf, 32)
+  st.rot_x = osm_net_get_f32_le(buf, 40)
+  st.rot_y = osm_net_get_f32_le(buf, 44)
+  st.rot_z = osm_net_get_f32_le(buf, 48)
+  st.rot_w = osm_net_get_f32_le(buf, 52)
+  st.vel_x = osm_net_get_f32_le(buf, 56)
+  st.vel_y = osm_net_get_f32_le(buf, 60)
+  st.vel_z = osm_net_get_f32_le(buf, 64)
+  st.health = osm_net_get_f32_le(buf, 68)
+  st.anim_state = osm_net_get_u32_le(buf, 72)
+  st.weapon_id = osm_net_get_u32_le(buf, 76)
+  st.timestamp_ms = osm_net_get_u64_le(buf, 80)
+end
+
+# ---------------------------------------------------------------------------
+# Cross-platform socket address & UDP I/O abstraction
+# ---------------------------------------------------------------------------
+
+@[cfg(any(freebsd, macos))]
+@[nogc]
+priv def osm_net_sockaddr_init(addr: Ptr[OsmNetSockAddrIn], ip_be: U32, port_host: U16) -> Void
+  _ = osm_net_memset(bitcast[Ptr[U8]](addr), 0, sizeof[OsmNetSockAddrIn]())
+  addr.sin_len = 16
+  addr.sin_family = 2
+  addr.sin_port = osm_net_htons(port_host)
+  addr.sin_addr = ip_be
+end
+
+@[cfg(not(any(freebsd, macos)))]
+@[nogc]
+priv def osm_net_sockaddr_init(addr: Ptr[OsmNetSockAddrIn], ip_be: U32, port_host: U16) -> Void
+  _ = osm_net_memset(bitcast[Ptr[U8]](addr), 0, sizeof[OsmNetSockAddrIn]())
+  addr.sin_family = 2
+  addr.sin_port = osm_net_htons(port_host)
+  addr.sin_addr = ip_be
+end
+
+@[nogc]
+priv def osm_net_parse_ipv4(text: Ptr[U8]?, out_ip_be: Ptr[U32]) -> I32
+  if text == nil
+    return 0
+  end
+  p: Ptr[U8] = text
+  if p[0] == 0
+    return 0
+  end
+  # Exact match for "localhost" -> 127.0.0.1
+  if p[0] == 108 and p[1] == 111 and p[2] == 99 and p[3] == 97 and p[4] == 108 and p[5] == 104 and p[6] == 111 and p[7] == 115 and p[8] == 116 and p[9] == 0
+    out_bytes = bitcast[Ptr[U8]](out_ip_be)
+    out_bytes[0] = 127
+    out_bytes[1] = 0
+    out_bytes[2] = 0
+    out_bytes[3] = 1
+    return 1
+  end
+
+  octets = StaticArray[U8, 4].zero()
+  octet_idx: U32 = 0
+  i: Usize = 0
+  while octet_idx < 4
+    val: U32 = 0
+    digits: U32 = 0
+    while true
+      ch = p[i]
+      if ch >= 48 and ch <= 57
+        val = val * 10 + (ch - 48).to_u32
+        digits += 1
+        if digits > 3 or val > 255
+          return 0
+        end
+        i += 1
+      else
+        break
+      end
+    end
+    if digits == 0
+      return 0
+    end
+    octets[octet_idx.to_usize] = val.to_u8
+    if octet_idx < 3
+      if p[i] != 46
+        return 0
+      end
+      i += 1
+    else
+      if p[i] != 0
+        return 0
+      end
+    end
+    octet_idx += 1
+  end
+
+  out_bytes = bitcast[Ptr[U8]](out_ip_be)
+  out_bytes[0] = octets[0]
+  out_bytes[1] = octets[1]
+  out_bytes[2] = octets[2]
+  out_bytes[3] = octets[3]
+  1
+end
+
+@[cfg(not(windows))]
+@[nogc]
+priv def osm_net_sock_open_bind(port: U16, out_local_port: Ptr[U16]) -> I64
+  # AF_INET = 2, SOCK_DGRAM = 2
+  fd = osm_posix_socket(2, 2, 0)
+  if fd < 0
+    return -1
+  end
+  # F_GETFL = 3, F_SETFL = 4
+  flags = osm_posix_fcntl(fd, 3, 0)
+  if flags < 0 or osm_posix_fcntl(fd, 4, flags | osm_net_o_nonblock) < 0
+    _ = osm_posix_close(fd)
+    return -1
+  end
+  addr = OsmNetSockAddrIn.zero()
+  osm_net_sockaddr_init(&addr, 0, port)
+  if osm_posix_bind(fd, &addr, 16) != 0
+    _ = osm_posix_close(fd)
+    return -1
+  end
+  bound = OsmNetSockAddrIn.zero()
+  bound_len: U32 = 16
+  if osm_posix_getsockname(fd, &bound, &bound_len) != 0
+    _ = osm_posix_close(fd)
+    return -1
+  end
+  out_local_port.* = osm_net_ntohs(bound.sin_port)
+  fd.to_i64
+end
+
+@[cfg(not(windows))]
+@[nogc]
+priv def osm_net_sock_close(fd: I64) -> Void
+  if fd >= 0
+    _ = osm_posix_close(fd.to_i32)
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+priv def osm_net_sock_sendto(fd: I64, buf: Ptr[U8], len: U32, ip_be: U32, port_host: U16) -> I32
+  if fd < 0
+    return -1
+  end
+  addr = OsmNetSockAddrIn.zero()
+  osm_net_sockaddr_init(&addr, ip_be, port_host)
+  n = osm_posix_sendto(fd.to_i32, buf, len.to_usize, 0, &addr, 16)
+  if n < 0
+    return -1
+  end
+  n.to_i32
+end
+
+@[cfg(not(windows))]
+@[nogc]
+priv def osm_net_sock_recvfrom(fd: I64, buf: Ptr[U8], cap: U32, out_ip_be: Ptr[U32], out_port_host: Ptr[U16]) -> I32
+  if fd < 0
+    return -1
+  end
+  addr = OsmNetSockAddrIn.zero()
+  addr_len: U32 = 16
+  n = osm_posix_recvfrom(fd.to_i32, buf, cap.to_usize, 0, &addr, &addr_len)
+  if n <= 0
+    return -1
+  end
+  out_ip_be.* = addr.sin_addr
+  out_port_host.* = osm_net_ntohs(addr.sin_port)
+  n.to_i32
+end
+
+@[cfg(windows)]
+@[nogc]
+priv def osm_net_sock_open_bind(port: U16, out_local_port: Ptr[U16]) -> I64
+  if g_osm_net_wsa_ready == 0
+    wsadata = StaticArray[U8, 512].zero()
+    if osm_wsa_startup(0x0202, &wsadata[0]) != 0
+      return -1
+    end
+    g_osm_net_wsa_ready = 1
+  end
+  # AF_INET = 2, SOCK_DGRAM = 2, IPPROTO_UDP = 17
+  s = osm_wsa_socket(2, 2, 17)
+  inv: U64 = 0
+  if s == ~inv
+    return -1
+  end
+  # FIONBIO = 0x8004667E (-2147195266)
+  nb: U32 = 1
+  fionbio: I32 = -2147195266
+  if osm_wsa_ioctlsocket(s, fionbio, &nb) != 0
+    _ = osm_wsa_closesocket(s)
+    return -1
+  end
+  addr = OsmNetSockAddrIn.zero()
+  osm_net_sockaddr_init(&addr, 0, port)
+  if osm_wsa_bind(s, &addr, 16) != 0
+    _ = osm_wsa_closesocket(s)
+    return -1
+  end
+  bound = OsmNetSockAddrIn.zero()
+  bound_len: I32 = 16
+  if osm_wsa_getsockname(s, &bound, &bound_len) != 0
+    _ = osm_wsa_closesocket(s)
+    return -1
+  end
+  out_local_port.* = osm_net_ntohs(bound.sin_port)
+  s.to_i64
+end
+
+@[cfg(windows)]
+@[nogc]
+priv def osm_net_sock_close(fd: I64) -> Void
+  if fd >= 0
+    _ = osm_wsa_closesocket(fd.to_u64)
+  end
+end
+
+@[cfg(windows)]
+@[nogc]
+priv def osm_net_sock_sendto(fd: I64, buf: Ptr[U8], len: U32, ip_be: U32, port_host: U16) -> I32
+  if fd < 0
+    return -1
+  end
+  addr = OsmNetSockAddrIn.zero()
+  osm_net_sockaddr_init(&addr, ip_be, port_host)
+  osm_wsa_sendto(fd.to_u64, buf, len.to_i32, 0, &addr, 16)
+end
+
+@[cfg(windows)]
+@[nogc]
+priv def osm_net_sock_recvfrom(fd: I64, buf: Ptr[U8], cap: U32, out_ip_be: Ptr[U32], out_port_host: Ptr[U16]) -> I32
+  if fd < 0
+    return -1
+  end
+  addr = OsmNetSockAddrIn.zero()
+  addr_len: I32 = 16
+  n = osm_wsa_recvfrom(fd.to_u64, buf, cap.to_i32, 0, &addr, &addr_len)
+  if n <= 0
+    return -1
+  end
+  out_ip_be.* = addr.sin_addr
+  out_port_host.* = osm_net_ntohs(addr.sin_port)
+  n
+end
+
+# ---------------------------------------------------------------------------
+# Sequence comparison, RTT, and ring-buffer helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def osm_net_seq_diff(a: U16, b: U16) -> I32
+  d = ((a.to_u32 - b.to_u32) & 0xFFFF).to_i32
+  if d >= 32768
+    return d - 65536
+  end
+  d
+end
+
+@[nogc]
+priv def osm_net_record_rtt(peer: Ptr[OsmNetPeer], sample_ms: F32) -> Void
+  s = sample_ms
+  if s < 0.0.to_f32
+    s = 0.0.to_f32
+  end
+  if s > 10000.0.to_f32
+    s = 10000.0.to_f32
+  end
+  if peer.rtt_samples == 0
+    peer.rtt_ms = s
+  else
+    peer.rtt_ms = peer.rtt_ms * 0.8.to_f32 + s * 0.2.to_f32
+  end
+  peer.rtt_samples += 1
+end
+
+@[nogc]
+priv def osm_net_peer_clear(peer: Ptr[OsmNetPeer]) -> Void
+  _ = osm_net_memset(bitcast[Ptr[U8]](peer), 0, sizeof[OsmNetPeer]())
+end
+
+@[nogc]
+priv def osm_net_push_in_msg(sess: Ptr[OsmiumNetSession], peer_id: U32, channel: U8, data: Ptr[U8], len: U32) -> Void
+  if len == 0 or len > osm_net_max_payload
+    return
+  end
+  if sess.in_msg_count >= osm_net_in_msg_cap
+    # Drop oldest to stay bounded under burst
+    sess.in_msg_head = (sess.in_msg_head + 1) % osm_net_in_msg_cap
+    sess.in_msg_count -= 1
+  end
+  slot = &sess.in_msgs[sess.in_msg_tail.to_usize]
+  slot.peer_id = peer_id
+  slot.len = len
+  slot.channel = channel
+  _ = osm_net_memcpy(&slot.data[0], data, len.to_usize)
+  sess.in_msg_tail = (sess.in_msg_tail + 1) % osm_net_in_msg_cap
+  sess.in_msg_count += 1
+end
+
+@[nogc]
+priv def osm_net_push_in_entity(sess: Ptr[OsmiumNetSession], peer_id: U32, st: Ptr[OsmiumNetEntityState]) -> Void
+  if sess.in_entity_count >= osm_net_in_entity_cap
+    sess.in_entity_head = (sess.in_entity_head + 1) % osm_net_in_entity_cap
+    sess.in_entity_count -= 1
+  end
+  slot = &sess.in_entities[sess.in_entity_tail.to_usize]
+  slot.peer_id = peer_id
+  slot.state = st.*
+  sess.in_entity_tail = (sess.in_entity_tail + 1) % osm_net_in_entity_cap
+  sess.in_entity_count += 1
+end
+
+@[nogc]
+priv def osm_net_find_peer_by_addr(sess: Ptr[OsmiumNetSession], ip_be: U32, port_host: U16) -> Ptr[OsmNetPeer]?
+  i: U32 = 0
+  while i < osm_net_max_peers
+    p = &sess.peers[i.to_usize]
+    if p.state != osm_net_peer_free and p.addr_ip == ip_be and p.addr_port == port_host
+      return p
+    end
+    i += 1
+  end
+  nil
+end
+
+@[nogc]
+priv def osm_net_count_connected_peers(sess: Ptr[OsmiumNetSession]) -> U32
+  cnt: U32 = 0
+  i: U32 = 0
+  while i < osm_net_max_peers
+    p = &sess.peers[i.to_usize]
+    if p.state == osm_net_peer_connected
+      cnt += 1
+    end
+    i += 1
+  end
+  cnt
+end
+
+@[nogc]
+priv def osm_net_send_raw_packet(
+  sess: Ptr[OsmiumNetSession],
+  ip_be: U32,
+  port_host: U16,
+  msg_type: U8,
+  channel: U8,
+  flags: U16,
+  seq: U16,
+  ack: U16,
+  ack_bits: U32,
+  payload: Ptr[U8]?,
+  payload_len: U32
+) -> I32
+  if sess.sock_fd < 0 or payload_len > osm_net_max_payload
+    return 0
+  end
+  dgram = StaticArray[U8, 1216].zero()
+  buf = &dgram[0]
+  osm_net_put_u32_le(buf, 0, osm_net_magic)
+  buf[4] = msg_type
+  buf[5] = channel
+  osm_net_put_u16_le(buf, 6, flags)
+  osm_net_put_u16_le(buf, 8, seq)
+  osm_net_put_u16_le(buf, 10, ack)
+  osm_net_put_u32_le(buf, 12, ack_bits)
+  if payload_len > 0 and payload != nil
+    p: Ptr[U8] = payload
+    _ = osm_net_memcpy(&buf[osm_net_header_size.to_usize], p, payload_len.to_usize)
+  end
+  total_len = osm_net_header_size + payload_len
+  sent = osm_net_sock_sendto(sess.sock_fd, buf, total_len, ip_be, port_host)
+  if sent < 0
+    return 0
+  end
+  sess.packets_sent += 1
+  sess.bytes_sent += sent.to_u64
+  1
+end
+
+@[nogc]
+priv def osm_net_send_peer_packet(
+  sess: Ptr[OsmiumNetSession],
+  peer: Ptr[OsmNetPeer],
+  msg_type: U8,
+  channel: U8,
+  extra_flags: U16,
+  seq: U16,
+  payload: Ptr[U8]?,
+  payload_len: U32
+) -> I32
+  flags = extra_flags
+  ack: U16 = 0
+  ack_bits: U32 = 0
+  if peer.rel_recv_init != 0
+    flags = flags | osm_net_flag_has_ack
+    ack = peer.rel_recv_seq
+    ack_bits = peer.rel_recv_bits
+    peer.ack_dirty = 0
+  end
+  osm_net_send_raw_packet(
+    sess,
+    peer.addr_ip,
+    peer.addr_port,
+    msg_type,
+    channel,
+    flags,
+    seq,
+    ack,
+    ack_bits,
+    payload,
+    payload_len
+  )
+end
+
+@[nogc]
+priv def osm_net_process_acks(sess: Ptr[OsmiumNetSession], peer: Ptr[OsmNetPeer], ack: U16, ack_bits: U32, now_sec: F64) -> Void
+  _ = sess
+  j: U32 = 0
+  while j < osm_net_rel_window
+    slot = &peer.rel_out[j.to_usize]
+    if slot.active != 0
+      diff = osm_net_seq_diff(slot.seq, ack)
+      acked: I32 = 0
+      if diff == 0
+        acked = 1
+      elsif diff < 0
+        age = 0 - diff
+        if age >= 1 and age <= 32
+          bit = 1.to_u32 << (age - 1).to_u32
+          if (ack_bits & bit) != 0
+            acked = 1
+          end
+        end
+      end
+      if acked != 0
+        if now_sec >= slot.first_sent_sec
+          sample_ms = ((now_sec - slot.first_sent_sec) * 1000.0).to_f32
+          osm_net_record_rtt(peer, sample_ms)
+        end
+        slot.active = 0
+      end
+    end
+    j += 1
+  end
+end
+
+@[nogc]
+priv def osm_net_accept_reliable_seq(peer: Ptr[OsmNetPeer], seq: U16) -> I32
+  if peer.rel_recv_init == 0
+    peer.rel_recv_init = 1
+    peer.rel_recv_seq = seq
+    peer.rel_recv_bits = 0
+    peer.ack_dirty = 1
+    return 1
+  end
+  diff = osm_net_seq_diff(seq, peer.rel_recv_seq)
+  if diff == 0
+    peer.ack_dirty = 1
+    return 0
+  end
+  if diff > 0
+    if diff >= 33
+      peer.rel_recv_bits = 0
+    elsif diff == 32
+      peer.rel_recv_bits = 1.to_u32 << 31
+    else
+      peer.rel_recv_bits = (peer.rel_recv_bits << diff.to_u32) | (1.to_u32 << (diff - 1).to_u32)
+    end
+    peer.rel_recv_seq = seq
+    peer.ack_dirty = 1
+    return 1
+  end
+  age = 0 - diff
+  if age > 32
+    peer.ack_dirty = 1
+    return 0
+  end
+  bit = 1.to_u32 << (age - 1).to_u32
+  if (peer.rel_recv_bits & bit) != 0
+    peer.ack_dirty = 1
+    return 0
+  end
+  peer.rel_recv_bits = peer.rel_recv_bits | bit
+  peer.ack_dirty = 1
+  1
+end
+
+@[nogc]
+priv def osm_net_send_heartbeat_msg(sess: Ptr[OsmiumNetSession], peer: Ptr[OsmNetPeer], kind: U32, stamp_us: U64) -> Void
+  hb = StaticArray[U8, 12].zero()
+  osm_net_put_u64_le(&hb[0], 0, stamp_us)
+  osm_net_put_u32_le(&hb[0], 8, kind)
+  _ = osm_net_send_peer_packet(sess, peer, osm_net_msg_heartbeat, 0, 0, 0, &hb[0], 12)
+end
+
+@[nogc]
+priv def osm_net_handle_datagram(
+  sess: Ptr[OsmiumNetSession],
+  buf: Ptr[U8],
+  nbytes: U32,
+  src_ip: U32,
+  src_port: U16,
+  now_sec: F64
+) -> Void
+  if nbytes < osm_net_header_size
+    return
+  end
+  magic = osm_net_get_u32_le(buf, 0)
+  if magic != osm_net_magic
+    return
+  end
+  msg_type = buf[4]
+  channel = buf[5]
+  flags = osm_net_get_u16_le(buf, 6)
+  seq = osm_net_get_u16_le(buf, 8)
+  ack = osm_net_get_u16_le(buf, 10)
+  ack_bits = osm_net_get_u32_le(buf, 12)
+  payload = &buf[osm_net_header_size.to_usize]
+  payload_len = nbytes - osm_net_header_size
+
+  if msg_type == osm_net_msg_connect_req
+    if sess.role != osm_net_role_host
+      return
+    end
+    existing_opt = osm_net_find_peer_by_addr(sess, src_ip, src_port)
+    if existing_opt != nil
+      ep: Ptr[OsmNetPeer] = existing_opt
+      ep.last_recv_sec = now_sec
+      ack_pay = StaticArray[U8, 8].zero()
+      osm_net_put_u32_le(&ack_pay[0], 0, ep.peer_id)
+      osm_net_put_u32_le(&ack_pay[0], 4, osm_net_protocol_ver)
+      _ = osm_net_send_peer_packet(sess, ep, osm_net_msg_connect_ack, 0, 0, 0, &ack_pay[0], 8)
+      return
+    end
+    if osm_net_count_connected_peers(sess) >= sess.max_peers
+      return
+    end
+    slot_idx: U32 = 0
+    found: I32 = 0
+    while slot_idx < osm_net_max_peers
+      cand = &sess.peers[slot_idx.to_usize]
+      if cand.state == osm_net_peer_free
+        osm_net_peer_clear(cand)
+        cand.state = osm_net_peer_connected
+        cand.peer_id = slot_idx + 1
+        cand.addr_ip = src_ip
+        cand.addr_port = src_port
+        cand.rel_send_seq = 1
+        cand.timestamps_inited = 1
+        cand.connect_start_sec = now_sec
+        cand.last_recv_sec = now_sec
+        cand.last_hb_sec = now_sec
+        ack_pay = StaticArray[U8, 8].zero()
+        osm_net_put_u32_le(&ack_pay[0], 0, cand.peer_id)
+        osm_net_put_u32_le(&ack_pay[0], 4, osm_net_protocol_ver)
+        _ = osm_net_send_peer_packet(sess, cand, osm_net_msg_connect_ack, 0, 0, 0, &ack_pay[0], 8)
+        found = 1
+        break
+      end
+      slot_idx += 1
+    end
+    _ = found
+    return
+  end
+
+  if msg_type == osm_net_msg_connect_ack
+    if sess.role != osm_net_role_client or payload_len < 8
+      return
+    end
+    srv = &sess.peers[0]
+    if srv.state == osm_net_peer_free or srv.addr_ip != src_ip or srv.addr_port != src_port
+      return
+    end
+    assigned_id = osm_net_get_u32_le(payload, 0)
+    was_connecting = srv.state == osm_net_peer_connecting
+    srv.state = osm_net_peer_connected
+    srv.last_recv_sec = now_sec
+    if srv.timestamps_inited == 0
+      srv.timestamps_inited = 1
+      srv.connect_start_sec = now_sec
+      srv.last_hb_sec = now_sec
+    elsif was_connecting and now_sec >= srv.connect_start_sec
+      sample_ms = ((now_sec - srv.connect_start_sec) * 1000.0).to_f32
+      osm_net_record_rtt(srv, sample_ms)
+    end
+    sess.assigned_client_id = assigned_id
+    sess.connected = 1
+    return
+  end
+
+  peer_opt = osm_net_find_peer_by_addr(sess, src_ip, src_port)
+  if peer_opt == nil
+    return
+  end
+  peer: Ptr[OsmNetPeer] = peer_opt
+  if peer.state != osm_net_peer_connected
+    return
+  end
+  peer.last_recv_sec = now_sec
+
+  if (flags & osm_net_flag_has_ack) != 0
+    osm_net_process_acks(sess, peer, ack, ack_bits, now_sec)
+  end
+
+  if msg_type == osm_net_msg_disconnect
+    osm_net_peer_clear(peer)
+    if sess.role == osm_net_role_client
+      sess.connected = 0
+    end
+    return
+  end
+
+  if msg_type == osm_net_msg_heartbeat
+    if payload_len >= 12
+      stamp_us = osm_net_get_u64_le(payload, 0)
+      hb_kind = osm_net_get_u32_le(payload, 8)
+      if hb_kind == osm_net_hb_ping
+        osm_net_send_heartbeat_msg(sess, peer, osm_net_hb_pong, stamp_us)
+      elsif hb_kind == osm_net_hb_pong
+        now_us = (now_sec * 1000000.0).to_u64
+        if now_us >= stamp_us
+          sample_ms = ((now_us - stamp_us).to_f64 * 0.001).to_f32
+          osm_net_record_rtt(peer, sample_ms)
+        end
+      end
+    end
+    return
+  end
+
+  if msg_type == osm_net_msg_data_unreliable
+    if payload_len > 0
+      osm_net_push_in_msg(sess, peer.peer_id, channel, payload, payload_len)
+    end
+    return
+  end
+
+  if msg_type == osm_net_msg_data_reliable
+    if osm_net_accept_reliable_seq(peer, seq) != 0
+      if payload_len > 0
+        osm_net_push_in_msg(sess, peer.peer_id, channel, payload, payload_len)
+      end
+    end
+    return
+  end
+
+  if msg_type == osm_net_msg_entity_state
+    if payload_len >= osm_net_entity_wire_size
+      st = OsmiumNetEntityState.zero()
+      osm_net_decode_entity_state(payload, &st)
+      osm_net_push_in_entity(sess, peer.peer_id, &st)
+    end
+    return
+  end
+end
+
+@[nogc]
+priv def osm_net_reset_session_state(sess: Ptr[OsmiumNetSession]) -> Void
+  if sess.sock_fd >= 0
+    osm_net_sock_close(sess.sock_fd)
+    sess.sock_fd = -1
+  end
+  sess.role = osm_net_role_idle
+  sess.connected = 0
+  sess.max_peers = osm_net_max_peers
+  sess.assigned_client_id = 0
+  sess.local_port = 0
+  sess.has_clock = 0
+  sess.last_now_sec = 0.0
+  sess.timeout_sec = osm_net_default_timeout_sec
+  sess.packets_sent = 0
+  sess.packets_recv = 0
+  sess.bytes_sent = 0
+  sess.bytes_recv = 0
+  sess.rel_tx_total = 0
+  sess.rel_resend_total = 0
+  sess.in_msg_head = 0
+  sess.in_msg_tail = 0
+  sess.in_msg_count = 0
+  sess.in_entity_head = 0
+  sess.in_entity_tail = 0
+  sess.in_entity_count = 0
+  i: U32 = 0
+  while i < osm_net_max_peers
+    osm_net_peer_clear(&sess.peers[i.to_usize])
+    i += 1
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Exported C ABI functions
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export("osmium_net_create")]
+def osmium_net_create() -> Ptr[Void]?
+  raw_opt = osm_net_calloc(1, sizeof[OsmiumNetSession]())
+  if raw_opt == nil
+    return nil
+  end
+  sess = bitcast[Ptr[OsmiumNetSession]](raw_opt)
+  sess.sock_fd = -1
+  sess.max_peers = osm_net_max_peers
+  sess.timeout_sec = osm_net_default_timeout_sec
+  bitcast[Ptr[Void]?](sess)
+end
+
+@[nogc]
+@[export("osmium_net_destroy")]
+def osmium_net_destroy(s: Ptr[Void]?) -> Void
+  if s == nil
+    return
+  end
+  osmium_net_disconnect(s)
+  osm_net_free(bitcast[Ptr[U8]?](s))
+end
+
+@[nogc]
+@[export("osmium_net_host")]
+def osmium_net_host(s: Ptr[Void]?, port: U16, max_peers: U32) -> I32
+  if s == nil
+    return 0
+  end
+  sess = bitcast[Ptr[OsmiumNetSession]](s)
+  osmium_net_disconnect(s)
+
+  eff_max = max_peers
+  if eff_max == 0 or eff_max > osm_net_max_peers
+    eff_max = osm_net_max_peers
+  end
+
+  bound_port: U16 = 0
+  fd = osm_net_sock_open_bind(port, &bound_port)
+  if fd < 0
+    return 0
+  end
+  sess.sock_fd = fd
+  sess.role = osm_net_role_host
+  sess.connected = 1
+  sess.max_peers = eff_max
+  sess.local_port = bound_port
+  sess.timeout_sec = osm_net_default_timeout_sec
+  1
+end
+
+@[nogc]
+@[export("osmium_net_connect")]
+def osmium_net_connect(s: Ptr[Void]?, host_ipv4: Ptr[U8]?, port: U16) -> I32
+  if s == nil or host_ipv4 == nil or port == 0
+    return 0
+  end
+  ip_be: U32 = 0
+  if osm_net_parse_ipv4(host_ipv4, &ip_be) == 0
+    return 0
+  end
+  sess = bitcast[Ptr[OsmiumNetSession]](s)
+  osmium_net_disconnect(s)
+
+  bound_port: U16 = 0
+  fd = osm_net_sock_open_bind(0, &bound_port)
+  if fd < 0
+    return 0
+  end
+  sess.sock_fd = fd
+  sess.role = osm_net_role_client
+  sess.connected = 0
+  sess.max_peers = 1
+  sess.local_port = bound_port
+  sess.timeout_sec = osm_net_default_timeout_sec
+
+  srv = &sess.peers[0]
+  osm_net_peer_clear(srv)
+  srv.state = osm_net_peer_connecting
+  srv.peer_id = 1
+  srv.addr_ip = ip_be
+  srv.addr_port = port
+  srv.rel_send_seq = 1
+  srv.timestamps_inited = 0
+
+  # Send initial ConnectReq immediately
+  _ = osm_net_send_raw_packet(sess, ip_be, port, osm_net_msg_connect_req, 0, 0, 0, 0, 0, nil, 0)
+  1
+end
+
+@[nogc]
+@[export("osmium_net_disconnect")]
+def osmium_net_disconnect(s: Ptr[Void]?) -> Void
+  if s == nil
+    return
+  end
+  sess = bitcast[Ptr[OsmiumNetSession]](s)
+  if sess.sock_fd >= 0 and sess.role != osm_net_role_idle
+    i: U32 = 0
+    while i < osm_net_max_peers
+      p = &sess.peers[i.to_usize]
+      if p.state == osm_net_peer_connected
+        _ = osm_net_send_peer_packet(sess, p, osm_net_msg_disconnect, 0, 0, 0, nil, 0)
+      end
+      i += 1
+    end
+  end
+  osm_net_reset_session_state(sess)
+end
+
+@[nogc]
+@[export("osmium_net_poll")]
+def osmium_net_poll(s: Ptr[Void]?, now_sec: F64) -> U32
+  if s == nil
+    return 0
+  end
+  sess = bitcast[Ptr[OsmiumNetSession]](s)
+  if sess.sock_fd < 0 or sess.role == osm_net_role_idle
+    return sess.in_msg_count + sess.in_entity_count
+  end
+
+  sess.last_now_sec = now_sec
+  sess.has_clock = 1
+
+  # Initialize timestamps for any peers created before first poll
+  pi: U32 = 0
+  while pi < osm_net_max_peers
+    p = &sess.peers[pi.to_usize]
+    if p.state != osm_net_peer_free and p.timestamps_inited == 0
+      p.timestamps_inited = 1
+      p.connect_start_sec = now_sec
+      p.last_connect_req_sec = now_sec
+      p.last_recv_sec = now_sec
+      p.last_hb_sec = now_sec
+    end
+    pi += 1
+  end
+
+  # Drain incoming UDP datagrams (bounded per poll)
+  rx_buf = StaticArray[U8, 1216].zero()
+  rx_count: U32 = 0
+  while rx_count < 512
+    src_ip: U32 = 0
+    src_port: U16 = 0
+    n = osm_net_sock_recvfrom(sess.sock_fd, &rx_buf[0], osm_net_max_datagram, &src_ip, &src_port)
+    if n <= 0
+      break
+    end
+    sess.packets_recv += 1
+    sess.bytes_recv += n.to_u64
+    osm_net_handle_datagram(sess, &rx_buf[0], n.to_u32, src_ip, src_port, now_sec)
+    rx_count += 1
+  end
+
+  # Service timers: handshake retries, reliable resends, heartbeats, acks, timeouts
+  i: U32 = 0
+  while i < osm_net_max_peers
+    p = &sess.peers[i.to_usize]
+    if p.state == osm_net_peer_connecting
+      if now_sec - p.connect_start_sec >= sess.timeout_sec
+        osm_net_peer_clear(p)
+        if sess.role == osm_net_role_client
+          sess.connected = 0
+        end
+      elsif now_sec - p.last_connect_req_sec >= osm_net_connect_retry_sec
+        _ = osm_net_send_raw_packet(sess, p.addr_ip, p.addr_port, osm_net_msg_connect_req, 0, 0, 0, 0, 0, nil, 0)
+        p.last_connect_req_sec = now_sec
+      end
+    elsif p.state == osm_net_peer_connected
+      if now_sec - p.last_recv_sec >= sess.timeout_sec
+        osm_net_peer_clear(p)
+        if sess.role == osm_net_role_client
+          sess.connected = 0
+        end
+      else
+        # Reliable retransmission queue
+        timed_out_rel: I32 = 0
+        j: U32 = 0
+        while j < osm_net_rel_window
+          slot = &p.rel_out[j.to_usize]
+          if slot.active != 0
+            if now_sec - slot.first_sent_sec >= sess.timeout_sec
+              timed_out_rel = 1
+              break
+            end
+            if now_sec - slot.last_sent_sec >= osm_net_resend_interval_sec
+              ok = osm_net_send_peer_packet(
+                sess,
+                p,
+                osm_net_msg_data_reliable,
+                slot.channel,
+                osm_net_flag_reliable,
+                slot.seq,
+                &slot.payload[0],
+                slot.len
+              )
+              if ok != 0
+                slot.last_sent_sec = now_sec
+                slot.resend_count += 1
+                sess.rel_tx_total += 1
+                sess.rel_resend_total += 1
+              end
+            end
+          end
+          j += 1
+        end
+
+        if timed_out_rel != 0
+          osm_net_peer_clear(p)
+          if sess.role == osm_net_role_client
+            sess.connected = 0
+          end
+        else
+          # Periodic heartbeat ping (also piggybacks acks)
+          if now_sec - p.last_hb_sec >= osm_net_heartbeat_interval_sec
+            stamp_us = (now_sec * 1000000.0).to_u64
+            osm_net_send_heartbeat_msg(sess, p, osm_net_hb_ping, stamp_us)
+            p.last_hb_sec = now_sec
+          elsif p.ack_dirty != 0
+            # Flush pending reliable ack immediately
+            osm_net_send_heartbeat_msg(sess, p, osm_net_hb_ack_only, 0)
+          end
+        end
+      end
+    end
+    i += 1
+  end
+
+  sess.in_msg_count + sess.in_entity_count
+end
+
+@[nogc]
+@[export("osmium_net_send")]
+def osmium_net_send(s: Ptr[Void]?, peer_id: U32, channel: U8, reliable: I32, data: Ptr[U8]?, len: U32) -> I32
+  if s == nil or data == nil or len == 0 or len > osm_net_max_payload
+    return 0
+  end
+  if peer_id < 1 or peer_id > osm_net_max_peers
+    return 0
+  end
+  sess = bitcast[Ptr[OsmiumNetSession]](s)
+  if sess.sock_fd < 0 or sess.role == osm_net_role_idle
+    return 0
+  end
+  peer = &sess.peers[(peer_id - 1).to_usize]
+  if peer.state != osm_net_peer_connected
+    return 0
+  end
+
+  if reliable != 0
+    # Find free reliable slot
+    free_idx: I32 = -1
+    j: U32 = 0
+    while j < osm_net_rel_window
+      if peer.rel_out[j.to_usize].active == 0
+        free_idx = j.to_i32
+        break
+      end
+      j += 1
+    end
+    if free_idx < 0
+      return 0
+    end
+    slot = &peer.rel_out[free_idx.to_usize]
+    seq = peer.rel_send_seq
+    peer.rel_send_seq = ((peer.rel_send_seq.to_u32 + 1) & 0xFFFF).to_u16
+    slot.active = 1
+    slot.channel = channel
+    slot.seq = seq
+    slot.len = len
+    slot.first_sent_sec = sess.last_now_sec
+    slot.last_sent_sec = sess.last_now_sec
+    slot.resend_count = 0
+    _ = osm_net_memcpy(&slot.payload[0], data, len.to_usize)
+
+    ok = osm_net_send_peer_packet(
+      sess,
+      peer,
+      osm_net_msg_data_reliable,
+      channel,
+      osm_net_flag_reliable,
+      seq,
+      data,
+      len
+    )
+    if ok == 0
+      slot.active = 0
+      return 0
+    end
+    sess.rel_tx_total += 1
+    return 1
+  end
+
+  seq = peer.unrel_send_seq
+  peer.unrel_send_seq = ((peer.unrel_send_seq.to_u32 + 1) & 0xFFFF).to_u16
+  osm_net_send_peer_packet(sess, peer, osm_net_msg_data_unreliable, channel, 0, seq, data, len)
+end
+
+@[nogc]
+@[export("osmium_net_broadcast")]
+def osmium_net_broadcast(s: Ptr[Void]?, channel: U8, reliable: I32, data: Ptr[U8]?, len: U32) -> I32
+  if s == nil or data == nil or len == 0 or len > osm_net_max_payload
+    return 0
+  end
+  sess = bitcast[Ptr[OsmiumNetSession]](s)
+  if sess.sock_fd < 0 or sess.role == osm_net_role_idle
+    return 0
+  end
+  sent_peers: I32 = 0
+  i: U32 = 0
+  while i < osm_net_max_peers
+    p = &sess.peers[i.to_usize]
+    if p.state == osm_net_peer_connected
+      if osmium_net_send(s, p.peer_id, channel, reliable, data, len) != 0
+        sent_peers += 1
+      end
+    end
+    i += 1
+  end
+  sent_peers
+end
+
+@[nogc]
+@[export("osmium_net_recv")]
+def osmium_net_recv(s: Ptr[Void]?, out_peer: Ptr[U32]?, out_channel: Ptr[U8]?, out_buf: Ptr[U8]?, cap: U32) -> I32
+  if s == nil
+    return -1
+  end
+  sess = bitcast[Ptr[OsmiumNetSession]](s)
+  if sess.in_msg_count == 0
+    return 0
+  end
+  slot = &sess.in_msgs[sess.in_msg_head.to_usize]
+  if out_buf == nil or cap < slot.len
+    return -1
+  end
+  dst: Ptr[U8] = out_buf
+  _ = osm_net_memcpy(dst, &slot.data[0], slot.len.to_usize)
+  if out_peer != nil
+    op: Ptr[U32] = out_peer
+    op.* = slot.peer_id
+  end
+  if out_channel != nil
+    oc: Ptr[U8] = out_channel
+    oc.* = slot.channel
+  end
+  n = slot.len.to_i32
+  sess.in_msg_head = (sess.in_msg_head + 1) % osm_net_in_msg_cap
+  sess.in_msg_count -= 1
+  n
+end
+
+@[nogc]
+@[export("osmium_net_send_entity_state")]
+def osmium_net_send_entity_state(s: Ptr[Void]?, peer_id: U32, state: Ptr[OsmiumNetEntityState]?) -> I32
+  if s == nil or state == nil
+    return 0
+  end
+  sess = bitcast[Ptr[OsmiumNetSession]](s)
+  if sess.sock_fd < 0 or sess.role == osm_net_role_idle
+    return 0
+  end
+  wire = StaticArray[U8, 88].zero()
+  st: Ptr[OsmiumNetEntityState] = state
+  osm_net_encode_entity_state(&wire[0], st)
+
+  if peer_id == 0
+    sent_peers: I32 = 0
+    i: U32 = 0
+    while i < osm_net_max_peers
+      p = &sess.peers[i.to_usize]
+      if p.state == osm_net_peer_connected
+        seq = p.unrel_send_seq
+        p.unrel_send_seq = ((p.unrel_send_seq.to_u32 + 1) & 0xFFFF).to_u16
+        if osm_net_send_peer_packet(sess, p, osm_net_msg_entity_state, 0, 0, seq, &wire[0], osm_net_entity_wire_size) != 0
+          sent_peers += 1
+        end
+      end
+      i += 1
+    end
+    return sent_peers
+  end
+
+  if peer_id > osm_net_max_peers
+    return 0
+  end
+  peer = &sess.peers[(peer_id - 1).to_usize]
+  if peer.state != osm_net_peer_connected
+    return 0
+  end
+  seq = peer.unrel_send_seq
+  peer.unrel_send_seq = ((peer.unrel_send_seq.to_u32 + 1) & 0xFFFF).to_u16
+  osm_net_send_peer_packet(sess, peer, osm_net_msg_entity_state, 0, 0, seq, &wire[0], osm_net_entity_wire_size)
+end
+
+@[nogc]
+@[export("osmium_net_poll_entity_state")]
+def osmium_net_poll_entity_state(s: Ptr[Void]?, out_peer: Ptr[U32]?, out_state: Ptr[OsmiumNetEntityState]?) -> I32
+  if s == nil or out_state == nil
+    return 0
+  end
+  sess = bitcast[Ptr[OsmiumNetSession]](s)
+  if sess.in_entity_count == 0
+    return 0
+  end
+  slot = &sess.in_entities[sess.in_entity_head.to_usize]
+  os: Ptr[OsmiumNetEntityState] = out_state
+  os.* = slot.state
+  if out_peer != nil
+    op: Ptr[U32] = out_peer
+    op.* = slot.peer_id
+  end
+  sess.in_entity_head = (sess.in_entity_head + 1) % osm_net_in_entity_cap
+  sess.in_entity_count -= 1
+  1
+end
+
+@[nogc]
+@[export("osmium_net_get_stats")]
+def osmium_net_get_stats(s: Ptr[Void]?, out_stats: Ptr[OsmiumNetStats]?) -> I32
+  if s == nil or out_stats == nil
+    return 0
+  end
+  sess = bitcast[Ptr[OsmiumNetSession]](s)
+  st: Ptr[OsmiumNetStats] = out_stats
+  st.role = sess.role
+  st.connected = sess.connected
+  st.peer_count = osm_net_count_connected_peers(sess)
+  st.local_port = sess.local_port.to_u32
+  st.packets_sent = sess.packets_sent
+  st.packets_recv = sess.packets_recv
+  st.bytes_sent = sess.bytes_sent
+  st.bytes_recv = sess.bytes_recv
+
+  rtt_sum: F64 = 0.0
+  rtt_cnt: U32 = 0
+  i: U32 = 0
+  while i < osm_net_max_peers
+    p = &sess.peers[i.to_usize]
+    if p.state == osm_net_peer_connected and p.rtt_samples > 0
+      rtt_sum += p.rtt_ms.to_f64
+      rtt_cnt += 1
+    end
+    i += 1
+  end
+  if rtt_cnt > 0
+    st.rtt_ms = (rtt_sum / rtt_cnt.to_f64).to_f32
+  else
+    st.rtt_ms = 0.0.to_f32
+  end
+
+  if sess.rel_tx_total > 0
+    loss = sess.rel_resend_total.to_f64 / sess.rel_tx_total.to_f64
+    if loss > 1.0
+      loss = 1.0
+    end
+    st.packet_loss = loss.to_f32
+  else
+    st.packet_loss = 0.0.to_f32
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_net_local_port")]
+def osmium_net_local_port(s: Ptr[Void]?) -> U16
+  if s == nil
+    return 0
+  end
+  sess = bitcast[Ptr[OsmiumNetSession]](s)
+  sess.local_port
+end
+
+@[nogc]
+@[export("osmium_net_peer_count")]
+def osmium_net_peer_count(s: Ptr[Void]?) -> U32
+  if s == nil
+    return 0
+  end
+  sess = bitcast[Ptr[OsmiumNetSession]](s)
+  osm_net_count_connected_peers(sess)
+end

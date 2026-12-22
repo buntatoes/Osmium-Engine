@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Arena and fixed-stride pool allocators (replaces native/c_hal/mem_arena.c).
+
+extern "C" def osm_mem_malloc(size: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def osm_mem_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def osm_mem_free(ptr: Ptr[U8]?) -> Void = "free"
+extern "C" def osm_mem_memset(dst: Ptr[U8], ch: I32, n: Usize) -> Ptr[U8] = "memset"
+
+@[cfg(not(windows))]
+extern "C" def osm_posix_memalign(memptr: Ptr[Ptr[U8]?], alignment: Usize, size: Usize) -> I32 = "posix_memalign"
+
+@[cfg(windows)]
+extern "C" def osm_virtual_alloc(addr: Ptr[U8]?, size: Usize, alloc_type: U32, protect: U32) -> Ptr[U8]? = "VirtualAlloc"
+@[cfg(windows)]
+extern "C" def osm_virtual_free(addr: Ptr[U8], size: Usize, free_type: U32) -> I32 = "VirtualFree"
+
+@[repr(C)]
+struct OsmiumArena
+  base: Ptr[U8]?
+  capacity: Usize
+  offset: Usize
+  high_water: Usize
+  owns_virtual_mem: U8
+  reserved: StaticArray[U8, 7]
+end
+
+@[repr(C)]
+struct OsmiumPool
+  memory: Ptr[U8]?
+  free_indices: Ptr[U32]?
+  stride: Usize
+  capacity: U32
+  free_count: U32
+end
+
+@[nogc]
+def osm_align_up(value: Usize, alignment: Usize) -> Usize
+  a = alignment
+  if a == 0
+    a = 1
+  end
+  mask = a - 1
+  (value + mask) & (0.to_usize - 1 - mask)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_arena_alloc_backing(capacity_bytes: Usize, out_virtual: Ptr[U8]) -> Ptr[U8]?
+  # MEM_COMMIT | MEM_RESERVE = 0x3000, PAGE_READWRITE = 0x04
+  vp = osm_virtual_alloc(nil, capacity_bytes, 0x3000, 0x04)
+  if vp != nil
+    out_virtual.* = 1
+    return vp
+  end
+  out_virtual.* = 0
+  osm_mem_malloc(capacity_bytes)
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_arena_alloc_backing(capacity_bytes: Usize, out_virtual: Ptr[U8]) -> Ptr[U8]?
+  out_virtual.* = 0
+  p: Ptr[U8]? = nil
+  if osm_posix_memalign(&p, 64, capacity_bytes) == 0 and p != nil
+    return p
+  end
+  osm_mem_malloc(capacity_bytes)
+end
+
+@[cfg(windows)]
+@[nogc]
+def osm_arena_free_backing(base: Ptr[U8], owns_virtual: U8) -> Void
+  if owns_virtual != 0
+    # MEM_RELEASE = 0x8000
+    _ = osm_virtual_free(base, 0, 0x8000)
+  else
+    osm_mem_free(base)
+  end
+end
+
+@[cfg(not(windows))]
+@[nogc]
+def osm_arena_free_backing(base: Ptr[U8], owns_virtual: U8) -> Void
+  _ = owns_virtual
+  osm_mem_free(base)
+end
+
+@[nogc]
+@[export("osmium_arena_init")]
+def osmium_arena_init(arena: Ptr[OsmiumArena]?, capacity_bytes: Usize) -> I32
+  if arena == nil or capacity_bytes == 0
+    return 0
+  end
+  a: Ptr[OsmiumArena] = arena
+  _ = osm_mem_memset(bitcast[Ptr[U8]](a), 0, sizeof[OsmiumArena]())
+  owns_vm: U8 = 0
+  base_opt = osm_arena_alloc_backing(capacity_bytes, &owns_vm)
+  if base_opt == nil
+    return 0
+  end
+  a.base = base_opt
+  a.owns_virtual_mem = owns_vm
+  a.capacity = capacity_bytes
+  1
+end
+
+@[nogc]
+@[export("osmium_arena_destroy")]
+def osmium_arena_destroy(arena: Ptr[OsmiumArena]?) -> Void
+  if arena == nil
+    return
+  end
+  a: Ptr[OsmiumArena] = arena
+  base_opt = a.base
+  if base_opt == nil
+    return
+  end
+  osm_arena_free_backing(base_opt, a.owns_virtual_mem)
+  _ = osm_mem_memset(bitcast[Ptr[U8]](a), 0, sizeof[OsmiumArena]())
+end
+
+@[nogc]
+@[export("osmium_arena_alloc")]
+def osmium_arena_alloc(arena: Ptr[OsmiumArena]?, size: Usize, alignment: Usize) -> Ptr[U8]?
+  if arena == nil or size == 0
+    return nil
+  end
+  a: Ptr[OsmiumArena] = arena
+  base_opt = a.base
+  if base_opt == nil
+    return nil
+  end
+  base: Ptr[U8] = base_opt
+  eff_align = alignment
+  if eff_align == 0
+    eff_align = 8
+  end
+  aligned = osm_align_up(a.offset, eff_align)
+  if aligned > a.capacity or size > a.capacity - aligned
+    return nil
+  end
+  ptr = &base[aligned]
+  a.offset = aligned + size
+  if a.offset > a.high_water
+    a.high_water = a.offset
+  end
+  _ = osm_mem_memset(ptr, 0, size)
+  ptr
+end
+
+@[nogc]
+@[export("osmium_arena_reset")]
+def osmium_arena_reset(arena: Ptr[OsmiumArena]?) -> Void
+  if arena == nil
+    return
+  end
+  a: Ptr[OsmiumArena] = arena
+  a.offset = 0
+end
+
+@[nogc]
+@[export("osmium_pool_destroy")]
+def osmium_pool_destroy(pool: Ptr[OsmiumPool]?) -> Void
+  if pool == nil
+    return
+  end
+  p: Ptr[OsmiumPool] = pool
+  if p.memory != nil
+    osm_mem_free(p.memory)
+  end
+  if p.free_indices != nil
+    osm_mem_free(bitcast[Ptr[U8]?](p.free_indices))
+  end
+  _ = osm_mem_memset(bitcast[Ptr[U8]](p), 0, sizeof[OsmiumPool]())
+end
+
+@[nogc]
+@[export("osmium_pool_init")]
+def osmium_pool_init(pool: Ptr[OsmiumPool]?, item_stride: Usize, capacity: U32) -> I32
+  if pool == nil or item_stride == 0 or capacity == 0
+    return 0
+  end
+  p: Ptr[OsmiumPool] = pool
+  _ = osm_mem_memset(bitcast[Ptr[U8]](p), 0, sizeof[OsmiumPool]())
+  aligned_stride = osm_align_up(item_stride, 16)
+  mem_opt = osm_mem_calloc(capacity.to_usize, aligned_stride)
+  idx_opt = osm_mem_malloc(capacity.to_usize * 4)
+  if mem_opt == nil or idx_opt == nil
+    p.memory = mem_opt
+    if idx_opt != nil
+      p.free_indices = bitcast[Ptr[U32]](idx_opt)
+    end
+    osmium_pool_destroy(p)
+    return 0
+  end
+  p.memory = mem_opt
+  fi = bitcast[Ptr[U32]](idx_opt)
+  p.free_indices = fi
+  p.stride = aligned_stride
+  p.capacity = capacity
+  p.free_count = capacity
+  i: U32 = 0
+  while i < capacity
+    fi[i.to_usize] = (capacity - 1) - i
+    i += 1
+  end
+  1
+end
+
+@[nogc]
+@[export("osmium_pool_alloc")]
+def osmium_pool_alloc(pool: Ptr[OsmiumPool]?) -> Ptr[U8]?
+  if pool == nil
+    return nil
+  end
+  p: Ptr[OsmiumPool] = pool
+  if p.free_count == 0
+    return nil
+  end
+  mem_opt = p.memory
+  fi_opt = p.free_indices
+  if mem_opt == nil or fi_opt == nil
+    return nil
+  end
+  mem: Ptr[U8] = mem_opt
+  fi: Ptr[U32] = fi_opt
+  p.free_count = p.free_count - 1
+  idx = fi[p.free_count.to_usize]
+  slot = &mem[idx.to_usize * p.stride]
+  _ = osm_mem_memset(slot, 0, p.stride)
+  slot
+end
+
+@[nogc]
+@[export("osmium_pool_free")]
+def osmium_pool_free(pool: Ptr[OsmiumPool]?, ptr: Ptr[U8]?) -> Void
+  if pool == nil or ptr == nil
+    return
+  end
+  p: Ptr[OsmiumPool] = pool
+  mem_opt = p.memory
+  fi_opt = p.free_indices
+  if mem_opt == nil or fi_opt == nil or p.stride == 0
+    return
+  end
+  base_addr = bitcast[Usize](mem_opt)
+  ptr_addr = bitcast[Usize](ptr)
+  if ptr_addr < base_addr
+    return
+  end
+  diff = ptr_addr - base_addr
+  if (diff % p.stride) != 0
+    return
+  end
+  idx = (diff / p.stride).to_u32
+  if idx < p.capacity and p.free_count < p.capacity
+    fi: Ptr[U32] = fi_opt
+    fi[p.free_count.to_usize] = idx
+    p.free_count = p.free_count + 1
+  end
+end

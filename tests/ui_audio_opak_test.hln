@@ -1,0 +1,566 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit tests for Osmium Engine @[nogc] UI toolkit, audio mixer graph,
+# and deterministic .opak v1 export archive format.
+
+import "std/test" as t
+import "ui_toolkit" as ui
+import "audio_mixer" as amx
+import "opak_bundle" as opak
+
+extern "C" def t_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def t_free(ptr: Ptr[U8]?) -> Void = "free"
+
+@[nogc]
+def abs_f32(v: F32) -> F32
+  if v < 0.0.to_f32 return -v end
+  v
+end
+
+@[nogc]
+def near_f32(a: F32, b: F32, eps: F32) -> Bool
+  abs_f32(a - b) <= eps
+end
+
+@[nogc]
+def bytes_eq(a: Ptr[U8], b: Ptr[U8], len: U32) -> Bool
+  i: U32 = 0
+  while i < len
+    if a[i.to_usize] != b[i.to_usize] return false end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def fill_bytes(dst: Ptr[U8], len: U32, seed: U8) -> Void
+  i: U32 = 0
+  while i < len
+    dst[i.to_usize] = ((seed.to_u32 + i * 37) & 0xFF).to_u8
+    i += 1
+  end
+end
+
+@[nogc]
+def alloc_mixer() -> Ptr[amx.AmxMixer]?
+  raw = t_calloc(1, sizeof[amx.AmxMixer]())
+  if raw == nil return nil end
+  bitcast[Ptr[amx.AmxMixer]?](raw)
+end
+
+@[nogc]
+def free_mixer(p: Ptr[amx.AmxMixer]?) -> Void
+  if p != nil
+    t_free(bitcast[Ptr[U8]?](p))
+  end
+end
+
+@[nogc]
+def alloc_writer() -> Ptr[opak.OpakWriter]?
+  raw = t_calloc(1, sizeof[opak.OpakWriter]())
+  if raw == nil return nil end
+  bitcast[Ptr[opak.OpakWriter]?](raw)
+end
+
+@[nogc]
+def free_writer(p: Ptr[opak.OpakWriter]?) -> Void
+  if p != nil
+    t_free(bitcast[Ptr[U8]?](p))
+  end
+end
+
+# ---------------------------------------------------------------------------
+# UI Toolkit Tests
+# ---------------------------------------------------------------------------
+
+def test_ui_theme_dpi_snapping_and_seam_continuity() -> Void
+  theme = ui.uitk_theme_default(1.5.to_f32)
+  t.assert(near_f32(theme.dpi_scale, 1.5.to_f32, 0.001.to_f32), "theme stores DPI scale")
+  t.assert(near_f32(ui.uitk_dp_snap_px(11.0.to_f32, 1.5.to_f32), 17.0.to_f32, 0.001.to_f32), "snaps 11*1.5 to 17")
+  t.assert(near_f32(ui.uitk_clamp_dpi(0.0.to_f32), 1.0.to_f32, 0.001.to_f32), "zero dpi defaults to 1.0")
+  t.assert(near_f32(ui.uitk_clamp_dpi(10.0.to_f32), 4.0.to_f32, 0.001.to_f32), "excessive dpi clamps to 4.0")
+  t.assert(near_f32(ui.uitk_clamp_dpi(0.1.to_f32), 0.5.to_f32, 0.001.to_f32), "tiny dpi clamps to 0.5")
+
+  r1 = ui.uitk_snap_rect_px(ui.uitk_rect(0.0.to_f32, 0.0.to_f32, 11.0.to_f32, 7.0.to_f32), 1.5.to_f32)
+  r2 = ui.uitk_snap_rect_px(ui.uitk_rect(11.0.to_f32, 0.0.to_f32, 11.0.to_f32, 7.0.to_f32), 1.5.to_f32)
+  t.assert(near_f32(r1.x + r1.w, r2.x, 0.001.to_f32), "adjacent snapped rects share exact seam")
+  t.assert(near_f32(r1.h, r2.h, 0.001.to_f32), "adjacent snapped rects match height")
+
+  packed = ui.uitk_rgba_pack(ui.uitk_color(0x12, 0x34, 0x56, 0xFF))
+  unpacked = ui.uitk_rgba_unpack(packed)
+  t.assert(unpacked.r == 0x12 and unpacked.g == 0x34 and unpacked.b == 0x56 and unpacked.a == 0xFF, "rgba round trip")
+
+  hc = ui.uitk_theme_high_contrast(2.0.to_f32)
+  t.assert(hc.color_bg.r == 0 and hc.color_text.r == 255, "high contrast theme colors")
+  t.assert(hc.border_width >= theme.border_width, "high contrast thicker borders")
+end
+
+def test_ui_scroll_container_clamping_thumb_drag_and_scissor_clipping() -> Void
+  sc = ui.uitk_scroll_init(200.0.to_f32, 1000.0.to_f32, 50.0.to_f32, 24.0.to_f32)
+  t.assert(near_f32(ui.uitk_scroll_max_y(&sc), 800.0.to_f32, 0.01.to_f32), "max_y = 800")
+
+  # Wheel clamping both ends.
+  ui.uitk_scroll_apply_wheel_y(&sc, 3.0.to_f32)
+  t.assert(near_f32(sc.scroll_y, 150.0.to_f32, 0.01.to_f32), "wheel down 3 notches = 150")
+  ui.uitk_scroll_apply_wheel_y(&sc, -10.0.to_f32)
+  t.assert(near_f32(sc.scroll_y, 0.0.to_f32, 0.01.to_f32), "wheel up clamps to 0")
+  ui.uitk_scroll_apply_wheel_y(&sc, 100.0.to_f32)
+  t.assert(near_f32(sc.scroll_y, 800.0.to_f32, 0.01.to_f32), "wheel down clamps to max_y")
+
+  # Thumb math: 200 / 1000 = 20% of 200px track = 40px thumb.
+  track = ui.uitk_rect(190.0.to_f32, 10.0.to_f32, 10.0.to_f32, 200.0.to_f32)
+  thumb_bot = ui.uitk_scroll_v_thumb_rect(&sc, track)
+  t.assert(near_f32(thumb_bot.h, 40.0.to_f32, 0.01.to_f32), "thumb height proportional")
+  t.assert(near_f32(thumb_bot.y + thumb_bot.h, 210.0.to_f32, 0.01.to_f32), "thumb at bottom when scrolled to max")
+
+  # Drag thumb to top and midpoint.
+  t.assert(ui.uitk_scroll_v_drag_begin(&sc, track, 195.0.to_f32, thumb_bot.y + 10.0.to_f32), "drag starts on thumb")
+  ui.uitk_scroll_v_drag_update(&sc, track, 20.0.to_f32)
+  t.assert(near_f32(sc.scroll_y, 0.0.to_f32, 0.01.to_f32), "dragging thumb to top sets scroll_y=0")
+  ui.uitk_scroll_v_drag_update(&sc, track, 100.0.to_f32)
+  t.assert(near_f32(sc.scroll_y, 400.0.to_f32, 0.5.to_f32), "dragging thumb to center sets scroll_y=400")
+  ui.uitk_scroll_v_drag_end(&sc)
+
+  # Ensure visible helper.
+  ui.uitk_scroll_set_y(&sc, 100.0.to_f32)
+  ui.uitk_scroll_ensure_visible_y(&sc, 350.0.to_f32, 30.0.to_f32)
+  t.assert(near_f32(sc.scroll_y, 180.0.to_f32, 0.01.to_f32), "ensure visible scrolls down minimally")
+  t.assert(ui.uitk_scroll_child_visible_y(&sc, 350.0.to_f32, 30.0.to_f32), "child is now visible")
+  t.assert(!ui.uitk_scroll_child_visible_y(&sc, 0.0.to_f32, 20.0.to_f32), "offscreen child not visible")
+
+  # Content smaller than viewport hides thumb and clamps offset to 0.
+  ui.uitk_scroll_set_extents(&sc, 400.0.to_f32, 250.0.to_f32)
+  t.assert(near_f32(sc.scroll_y, 0.0.to_f32, 0.01.to_f32), "scroll clamped to 0 when content fits")
+  t.assert(ui.uitk_rect_is_empty(ui.uitk_scroll_v_thumb_rect(&sc, track)), "empty thumb when content fits")
+
+  # Minimum thumb clamp for huge content.
+  ui.uitk_scroll_set_extents(&sc, 100.0.to_f32, 100000.0.to_f32)
+  tiny_thumb = ui.uitk_scroll_v_thumb_rect(&sc, track)
+  t.assert(near_f32(tiny_thumb.h, 24.0.to_f32, 0.01.to_f32), "thumb respects min_thumb_px")
+
+  # Scissor clip intersection.
+  parent = ui.UitkClipRect { x: 10, y: 10, w: 100, h: 100 }
+  clipped = ui.uitk_scroll_push_clip(parent, ui.uitk_rect(50.2.to_f32, 60.4.to_f32, 90.0.to_f32, 80.0.to_f32))
+  t.assert(clipped.x == 50 and clipped.y == 60 and clipped.w == 60 and clipped.h == 50, "scissor clip intersects accurately")
+  disjoint = ui.uitk_scroll_push_clip(parent, ui.uitk_rect(500.0.to_f32, 500.0.to_f32, 20.0.to_f32, 20.0.to_f32))
+  t.assert(ui.uitk_clip_is_empty(disjoint), "disjoint scissor clip is empty")
+end
+
+def test_ui_focus_tab_order_and_directional_navigation_skip_disabled() -> Void
+  fg = ui.UitkFocusGroup.zero()
+  # Layout 2x2 grid + disabled middle node on top row:
+  #   [id=1 tab=20]  [id=2 disabled tab=10]  [id=3 tab=5]
+  #   [id=4 tab=30]                          [id=5 tab=40]
+  ui.uitk_focus_add(&fg, 1, ui.uitk_rect(0.0.to_f32, 0.0.to_f32, 80.0.to_f32, 40.0.to_f32), 20, true, true)
+  ui.uitk_focus_add(&fg, 2, ui.uitk_rect(100.0.to_f32, 0.0.to_f32, 80.0.to_f32, 40.0.to_f32), 10, false, true)
+  ui.uitk_focus_add(&fg, 3, ui.uitk_rect(200.0.to_f32, 0.0.to_f32, 80.0.to_f32, 40.0.to_f32), 5, true, true)
+  ui.uitk_focus_add(&fg, 4, ui.uitk_rect(0.0.to_f32, 60.0.to_f32, 80.0.to_f32, 40.0.to_f32), 30, true, true)
+  ui.uitk_focus_add(&fg, 5, ui.uitk_rect(200.0.to_f32, 60.0.to_f32, 80.0.to_f32, 40.0.to_f32), 40, true, true)
+
+  t.assert(!ui.uitk_focus_set(&fg, 2), "cannot focus disabled node")
+  t.assert(ui.uitk_focus_first(&fg) == 3, "lowest enabled tab_index is id=3")
+
+  # Tab order: 3 -> 1 -> 4 -> 5 -> 3 (wrapping).
+  t.assert(ui.uitk_focus_tab(&fg, 1) == 3, "first tab picks id=3")
+  t.assert(ui.uitk_focus_tab(&fg, 1) == 1, "tab skips disabled id=2 to id=1")
+  t.assert(ui.uitk_focus_tab(&fg, 1) == 4, "tab moves to id=4")
+  t.assert(ui.uitk_focus_tab(&fg, 1) == 5, "tab moves to id=5")
+  t.assert(ui.uitk_focus_tab(&fg, 1) == 3, "tab wraps back to id=3")
+  t.assert(ui.uitk_focus_tab(&fg, -1) == 5, "shift-tab wraps back to id=5")
+
+  # Directional navigation from id=1.
+  t.assert(ui.uitk_focus_set(&fg, 1), "set focus to id=1")
+  t.assert(ui.uitk_focus_move_dir(&fg, ui.uitk_nav_right()) == 3, "right skips disabled id=2 to id=3")
+  t.assert(ui.uitk_focus_move_dir(&fg, ui.uitk_nav_down()) == 5, "down moves from id=3 to id=5")
+  t.assert(ui.uitk_focus_move_dir(&fg, ui.uitk_nav_left()) == 4, "left moves from id=5 to id=4")
+  t.assert(ui.uitk_focus_move_dir(&fg, ui.uitk_nav_up()) == 1, "up moves from id=4 to id=1")
+
+  # Disabling currently focused node triggers valid fallback.
+  ui.uitk_focus_set_enabled(&fg, 1, false)
+  t.assert(ui.uitk_focus_ensure_valid(&fg) == 3, "fallback moves focus off newly disabled node")
+end
+
+def test_ui_utf8_text_editing_selection_and_capacity_clamp() -> Void
+  ti = ui.UitkTextInput.zero()
+  ui.uitk_text_init(&ti, 12)
+
+  # "aé中😀" = 1 + 2 + 3 + 4 = 10 bytes, 4 codepoints.
+  sample: StaticArray[U8, 10] = StaticArray[U8, 10].zero()
+  sample[0] = 0x61 # 'a'
+  sample[1] = 0xC3
+  sample[2] = 0xA9 # 'é'
+  sample[3] = 0xE4
+  sample[4] = 0xB8
+  sample[5] = 0xAD # '中'
+  sample[6] = 0xF0
+  sample[7] = 0x9F
+  sample[8] = 0x98
+  sample[9] = 0x80 # '😀'
+
+  ins = ui.uitk_text_insert_bytes(&ti, &sample[0], 10)
+  t.assert(ins == 10 and ti.len == 10 and ti.cursor == 10, "inserted 10 UTF-8 bytes")
+  t.assert(ui.uitk_utf8_codepoint_count(&ti.buf[0], ti.len) == 4, "4 UTF-8 codepoints")
+
+  # Cursor left hops entire multi-byte codepoints: 10 -> 6 -> 3 -> 1 -> 0.
+  t.assert(ui.uitk_text_move_left(&ti, false) == 6, "left over 4-byte emoji")
+  t.assert(ui.uitk_text_move_left(&ti, false) == 3, "left over 3-byte CJK")
+  t.assert(ui.uitk_text_move_left(&ti, false) == 1, "left over 2-byte latin")
+  t.assert(ui.uitk_text_move_left(&ti, false) == 0, "left over ASCII")
+
+  # Mid-sequence cursor clamp snaps back to codepoint lead byte.
+  t.assert(ui.uitk_text_set_cursor(&ti, 8, false) == 6, "mid-emoji cursor clamps to byte 6")
+
+  # Backspace deletes full 3-byte '中' (bytes 3..6).
+  t.assert(ui.uitk_text_backspace(&ti), "backspace removes CJK codepoint")
+  t.assert(ti.len == 7 and ti.cursor == 3, "length 7 after deleting 3-byte codepoint")
+  t.assert(ui.uitk_utf8_codepoint_count(&ti.buf[0], ti.len) == 3, "3 codepoints remain")
+
+  # Forward delete removes full 4-byte emoji.
+  t.assert(ui.uitk_text_delete_forward(&ti), "delete forward removes emoji")
+  t.assert(ti.len == 3 and ti.cursor == 3, "length 3 remains ('aé')")
+
+  # Attempt to insert 4-byte emoji when only 9 bytes free fits; then try another when 5 free.
+  t.assert(ui.uitk_text_insert_bytes(&ti, &sample[6], 4) == 4, "fits 4-byte emoji (len=7)")
+  t.assert(ui.uitk_text_insert_bytes(&ti, &sample[6], 4) == 4, "fits second 4-byte emoji (len=11)")
+  # Only 1 byte remaining in cap=12: inserting 2-byte 'é' must insert 0 bytes (never split!).
+  t.assert(ui.uitk_text_insert_bytes(&ti, &sample[1], 2) == 0, "never splits UTF-8 sequence at cap")
+  t.assert(ti.len == 11, "buffer stayed intact at 11 bytes")
+
+  # Selection replace.
+  ui.uitk_text_move_home(&ti, false)
+  ui.uitk_text_move_right(&ti, true)
+  ui.uitk_text_move_right(&ti, true)
+  lo: U32 = 0
+  hi: U32 = 0
+  t.assert(ui.uitk_text_sel_range(&ti, &lo, &hi) and lo == 0 and hi == 3, "selected 'aé'")
+  ui.uitk_text_insert_bytes(&ti, "OK", 2)
+  t.assert(ti.len == 10 and ti.buf[0] == 79 and ti.buf[1] == 75, "replaced selection with 'OK'")
+  t.assert(ti.buf[ti.len.to_usize] == 0, "buffer remains NUL-terminated")
+
+  # Hybrid widget click & slider.
+  ws = ui.UitkWidgetState.zero()
+  ui.uitk_widget_init(&ws)
+  btn = ui.uitk_rect(10.0.to_f32, 10.0.to_f32, 100.0.to_f32, 30.0.to_f32)
+  ui.uitk_widget_begin_frame(&ws, 20.0.to_f32, 20.0.to_f32, true)
+  t.assert(!ui.uitk_widget_button(&ws, 1, btn, 0, true), "press does not fire click yet")
+  ui.uitk_widget_end_frame(&ws)
+  ui.uitk_widget_begin_frame(&ws, 20.0.to_f32, 20.0.to_f32, false)
+  t.assert(ui.uitk_widget_button(&ws, 1, btn, 0, true), "release inside fires click")
+  ui.uitk_widget_end_frame(&ws)
+end
+
+# ---------------------------------------------------------------------------
+# Audio Mixer & DSP Tests
+# ---------------------------------------------------------------------------
+
+def test_audio_biquad_stability_and_frequency_response() -> Void
+  sr: F32 = 48000.0.to_f32
+  lpf = amx.amx_biquad_lpf(1000.0.to_f32, sr, 0.7071.to_f32)
+  hpf = amx.amx_biquad_hpf(1000.0.to_f32, sr, 0.7071.to_f32)
+  pk_boost = amx.amx_biquad_peaking_eq(2000.0.to_f32, sr, 1.5.to_f32, 6.0.to_f32)
+  pk_cut = amx.amx_biquad_peaking_eq(2000.0.to_f32, sr, 1.5.to_f32, -6.0.to_f32)
+
+  t.assert(amx.amx_biquad_is_stable(&lpf), "LPF stable")
+  t.assert(amx.amx_biquad_is_stable(&hpf), "HPF stable")
+  t.assert(amx.amx_biquad_is_stable(&pk_boost), "Peaking boost stable")
+  t.assert(amx.amx_biquad_is_stable(&pk_cut), "Peaking cut stable")
+
+  # LPF passes low freq, attenuates high freq, -3 dB at cutoff.
+  t.assert(near_f32(amx.amx_biquad_magnitude_db(&lpf, 100.0.to_f32, sr), 0.0.to_f32, 0.2.to_f32), "LPF passband ~0 dB")
+  t.assert(near_f32(amx.amx_biquad_magnitude_db(&lpf, 1000.0.to_f32, sr), -3.01.to_f32, 0.25.to_f32), "LPF cutoff ~-3 dB")
+  t.assert(amx.amx_biquad_magnitude_db(&lpf, 8000.0.to_f32, sr) < -30.0.to_f32, "LPF stopband attenuated")
+
+  # HPF attenuates low freq, passes high freq, -3 dB at cutoff.
+  t.assert(amx.amx_biquad_magnitude_db(&hpf, 100.0.to_f32, sr) < -30.0.to_f32, "HPF stopband attenuated")
+  t.assert(near_f32(amx.amx_biquad_magnitude_db(&hpf, 1000.0.to_f32, sr), -3.01.to_f32, 0.25.to_f32), "HPF cutoff ~-3 dB")
+  t.assert(near_f32(amx.amx_biquad_magnitude_db(&hpf, 10000.0.to_f32, sr), 0.0.to_f32, 0.2.to_f32), "HPF passband ~0 dB")
+
+  # Peaking EQ hits +6 / -6 dB at center, ~0 dB far away.
+  t.assert(near_f32(amx.amx_biquad_magnitude_db(&pk_boost, 2000.0.to_f32, sr), 6.0.to_f32, 0.2.to_f32), "EQ boost +6 dB")
+  t.assert(near_f32(amx.amx_biquad_magnitude_db(&pk_cut, 2000.0.to_f32, sr), -6.0.to_f32, 0.2.to_f32), "EQ cut -6 dB")
+  t.assert(near_f32(amx.amx_biquad_magnitude_db(&pk_boost, 100.0.to_f32, sr), 0.0.to_f32, 0.2.to_f32), "EQ flat far below")
+
+  # Unstable synthetic coeffs rejected.
+  bad = amx.AmxBiquadCoeffs { b0: 1.0.to_f32, b1: 0.0.to_f32, b2: 0.0.to_f32, a1: 0.0.to_f32, a2: 1.5.to_f32 }
+  t.assert(!amx.amx_biquad_is_stable(&bad), "unstable pole rejected")
+
+  # Process DC burst through LPF and verify finite settled output near 1.0.
+  st = amx.AmxBiquadState.zero()
+  buf: StaticArray[F32, 128] = StaticArray[F32, 128].zero()
+  b: U32 = 0
+  while b < 10
+    i: Usize = 0
+    while i < 128
+      buf[i] = 1.0.to_f32
+      i += 1
+    end
+    amx.amx_biquad_process_stereo(&st, &lpf, &buf[0], 64)
+    b += 1
+  end
+  t.assert(near_f32(buf[126], 1.0.to_f32, 0.01.to_f32), "LPF passes DC at unity gain")
+end
+
+def test_audio_compressor_limiter_sidechain_ducking_doppler_and_occlusion() -> Void
+  # Soft-knee continuity check at T=-12, R=4, W=6.
+  t.assert(near_f32(amx.amx_compute_compressor_gr_db(-16.0.to_f32, -12.0.to_f32, 4.0.to_f32, 6.0.to_f32), 0.0.to_f32, 0.001.to_f32), "below knee = 0 dB GR")
+  t.assert(near_f32(amx.amx_compute_compressor_gr_db(-9.0.to_f32, -12.0.to_f32, 4.0.to_f32, 6.0.to_f32), -2.25.to_f32, 0.01.to_f32), "top of knee matches linear")
+  t.assert(near_f32(amx.amx_compute_compressor_gr_db(-4.0.to_f32, -12.0.to_f32, 4.0.to_f32, 6.0.to_f32), -6.0.to_f32, 0.01.to_f32), "above knee 4:1 gives -6 dB at +8 dB over")
+  knee_mid = amx.amx_compute_compressor_gr_db(-12.0.to_f32, -12.0.to_f32, 4.0.to_f32, 6.0.to_f32)
+  t.assert(knee_mid < -0.5.to_f32 and knee_mid > -1.5.to_f32, "soft knee smoothly bends at threshold")
+
+  # Brickwall limiter never exceeds ceiling even under huge hot input.
+  dyn = amx.AmxDynamics.zero()
+  amx.amx_dynamics_init(&dyn, 48000.0.to_f32)
+  amx.amx_dynamics_set_params(&dyn, amx.amx_dyn_peak(), -12.0.to_f32, 4.0.to_f32, 4.0.to_f32, 1.0.to_f32, 50.0.to_f32, 6.0.to_f32, true, -3.0.to_f32, 20.0.to_f32, 48000.0.to_f32)
+  ceiling = amx.amx_db_to_gain(-3.0.to_f32)
+  hot: StaticArray[F32, 128] = StaticArray[F32, 128].zero()
+  i: Usize = 0
+  while i < 128
+    hot[i] = 4.0.to_f32
+    i += 1
+  end
+  amx.amx_dynamics_process_stereo(&dyn, &hot[0], 64)
+  j: Usize = 0
+  while j < 128
+    t.assert(amx.amx_is_finite_f32(hot[j]), "limiter output finite")
+    t.assert(abs_f32(hot[j]) <= ceiling + 0.0001.to_f32, "brickwall limiter obeys ceiling")
+    j += 1
+  end
+  t.assert(dyn.gain_reduction_db < -1.0.to_f32, "compressor applied gain reduction")
+
+  # RMS mode sanity.
+  amx.amx_dynamics_set_params(&dyn, amx.amx_dyn_rms(), -12.0.to_f32, 4.0.to_f32, 0.0.to_f32, 1.0.to_f32, 50.0.to_f32, 0.0.to_f32, true, -1.0.to_f32, 20.0.to_f32, 48000.0.to_f32)
+  amx.amx_dynamics_reset(&dyn)
+  i = 0
+  while i < 128
+    hot[i] = 0.8.to_f32
+    i += 1
+  end
+  amx.amx_dynamics_process_stereo(&dyn, &hot[0], 64)
+  t.assert(dyn.gain_reduction_db < 0.0.to_f32, "RMS compressor reacts to loud signal")
+
+  # Sidechain ducking: music ducked when voice exceeds threshold, recovers after release.
+  dk = amx.AmxSidechainDucker.zero()
+  amx.amx_ducker_init(&dk, -20.0.to_f32, 12.0.to_f32, 1.0.to_f32, 5.0.to_f32, 20.0.to_f32, 48000.0.to_f32)
+  sc_buf: StaticArray[F32, 128] = StaticArray[F32, 128].zero()
+  mus_buf: StaticArray[F32, 128] = StaticArray[F32, 128].zero()
+  blk: U32 = 0
+  while blk < 10
+    k: Usize = 0
+    while k < 128
+      sc_buf[k] = 0.5.to_f32
+      mus_buf[k] = 1.0.to_f32
+      k += 1
+    end
+    amx.amx_ducker_process_stereo(&dk, &sc_buf[0], &mus_buf[0], 64)
+    blk += 1
+  end
+  t.assert(dk.duck_db > 10.0.to_f32, "sidechain ducker engaged near full depth")
+  t.assert(mus_buf[126] < 0.35.to_f32, "music attenuated under voice")
+
+  # Silence sidechain for enough blocks to hold + release.
+  blk = 0
+  while blk < 80
+    k: Usize = 0
+    while k < 128
+      sc_buf[k] = 0.0.to_f32
+      mus_buf[k] = 1.0.to_f32
+      k += 1
+    end
+    amx.amx_ducker_process_stereo(&dk, &sc_buf[0], &mus_buf[0], 64)
+    blk += 1
+  end
+  t.assert(dk.duck_db < 1.0.to_f32, "sidechain ducker released back near unity")
+
+  # Doppler pitch-rate factor and supersonic clamping.
+  r_approach = amx.amx_doppler_factor(34.3.to_f32, 0.0.to_f32, 343.0.to_f32, 0.25.to_f32, 4.0.to_f32)
+  r_recede = amx.amx_doppler_factor(-34.3.to_f32, 0.0.to_f32, 343.0.to_f32, 0.25.to_f32, 4.0.to_f32)
+  t.assert(r_approach > 1.05.to_f32, "approaching source pitches up")
+  t.assert(r_recede < 0.95.to_f32, "receding source pitches down")
+  r_super = amx.amx_doppler_factor(500.0.to_f32, 100.0.to_f32, 343.0.to_f32, 0.25.to_f32, 4.0.to_f32)
+  t.assert(amx.amx_is_finite_f32(r_super) and r_super <= 4.0.to_f32, "supersonic source safely clamped")
+  sp = amx.AmxVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  sv = amx.AmxVec3 { x: 20.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  lp = amx.AmxVec3 { x: 10.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  lv = amx.AmxVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  t.assert(amx.amx_doppler_from_vectors(sp, sv, lp, lv, 343.0.to_f32, 0.25.to_f32, 4.0.to_f32) > 1.04.to_f32, "vector doppler approaches listener")
+
+  # Occlusion cutoff mapping (log-frequency curve).
+  fc_open = amx.amx_occlusion_to_cutoff_hz(0.0.to_f32, 16000.0.to_f32, 400.0.to_f32)
+  fc_mid = amx.amx_occlusion_to_cutoff_hz(0.5.to_f32, 16000.0.to_f32, 400.0.to_f32)
+  fc_closed = amx.amx_occlusion_to_cutoff_hz(1.0.to_f32, 16000.0.to_f32, 400.0.to_f32)
+  t.assert(near_f32(fc_open, 16000.0.to_f32, 2.0.to_f32), "occ=0 maps to open_hz")
+  t.assert(near_f32(fc_closed, 400.0.to_f32, 2.0.to_f32), "occ=1 maps to closed_hz")
+  t.assert(fc_mid > 2200.0.to_f32 and fc_mid < 2800.0.to_f32, "occ=0.5 near geometric mean 2530 Hz")
+end
+
+def test_audio_mixer_graph_routing_sends_solo_and_cycle_guard() -> Void
+  mx_opt = alloc_mixer()
+  t.assert(mx_opt != nil, "allocated mixer")
+  if mx_opt == nil return end
+  mx: Ptr[amx.AmxMixer] = mx_opt
+  defer free_mixer(mx)
+
+  amx.amx_mixer_init(mx, 48000.0.to_f32)
+  t.assert(amx.amx_mixer_activate_bus(mx, 1, 0), "bus 1 (SFX) -> master 0")
+  t.assert(amx.amx_mixer_activate_bus(mx, 2, 0), "bus 2 (Music) -> master 0")
+  t.assert(amx.amx_mixer_activate_bus(mx, 3, 1), "bus 3 (Footsteps) -> SFX 1")
+  t.assert(amx.amx_mixer_activate_bus(mx, 4, 0), "bus 4 (Reverb Aux) -> master 0")
+
+  # Cycle guards: self-parent, ancestor->descendant parent, cyclic send.
+  t.assert(!amx.amx_mixer_set_parent(mx, 1, 1), "self-parent rejected")
+  t.assert(!amx.amx_mixer_set_parent(mx, 1, 3), "parent cycle 1->3->1 rejected")
+  t.assert(!amx.amx_mixer_set_send(mx, 1, 0, 3, 0.5.to_f32, false), "send cycle 1->3->1 rejected")
+  t.assert(!amx.amx_mixer_set_send(mx, 4, 0, 4, 0.5.to_f32, false), "self-send rejected")
+  t.assert(amx.amx_mixer_set_send(mx, 3, 0, 4, 0.5.to_f32, false), "valid send 3->4 accepted")
+  t.assert(!amx.amx_mixer_set_parent(mx, 4, 3), "parent cycle through send 4->3->4 rejected")
+  t.assert(amx.amx_mixer_build_topo_order(mx), "acyclic graph builds topo order")
+
+  amx.amx_mixer_set_bus_gain_pan(mx, 3, 0.5.to_f32, 0.0.to_f32)
+  amx.amx_mixer_set_bus_gain_pan(mx, 2, 0.25.to_f32, 0.0.to_f32)
+
+  in_a: StaticArray[F32, 32] = StaticArray[F32, 32].zero()
+  in_b: StaticArray[F32, 32] = StaticArray[F32, 32].zero()
+  out: StaticArray[F32, 32] = StaticArray[F32, 32].zero()
+  i: Usize = 0
+  while i < 32
+    in_a[i] = 1.0.to_f32
+    in_b[i] = 1.0.to_f32
+    i += 1
+  end
+
+  # Bus 3 (0.5) feeds Bus 1 (0.5) and sends 0.5 post-fader to Bus 4 (0.25).
+  # Bus 2 (0.25) feeds Master 0 directly. Expected Master = 0.5 + 0.25 + 0.25 = 1.0.
+  amx.amx_mixer_begin_block(mx)
+  amx.amx_mixer_write_bus(mx, 3, &in_a[0], 16, 1.0.to_f32)
+  amx.amx_mixer_write_bus(mx, 2, &in_b[0], 16, 1.0.to_f32)
+  t.assert(amx.amx_mixer_process_block(mx, &out[0], 16), "process block succeeds")
+  t.assert(near_f32(out[0], 1.0.to_f32, 0.001.to_f32), "summed parent+send routing exact")
+
+  # Solo bus 2 -> only bus 2 reaches master (0.25).
+  amx.amx_mixer_set_bus_mute_solo(mx, 2, false, true)
+  amx.amx_mixer_begin_block(mx)
+  amx.amx_mixer_write_bus(mx, 3, &in_a[0], 16, 1.0.to_f32)
+  amx.amx_mixer_write_bus(mx, 2, &in_b[0], 16, 1.0.to_f32)
+  t.assert(amx.amx_mixer_process_block(mx, &out[0], 16), "process block with solo succeeds")
+  t.assert(near_f32(out[0], 0.25.to_f32, 0.001.to_f32), "solo silences non-solo buses")
+end
+
+# ---------------------------------------------------------------------------
+# .opak Export Archive Tests
+# ---------------------------------------------------------------------------
+
+def test_opak_path_validation_rejects_traversal_and_absolute_paths() -> Void
+  t.assert(opak.opak_validate_virtual_path("meshes/hero.mesh", 16), "valid nested path")
+  t.assert(opak.opak_validate_virtual_path("audio/sfx.wav", 13), "valid audio path")
+  t.assert(!opak.opak_validate_virtual_path("", 0), "empty rejected")
+  t.assert(!opak.opak_validate_virtual_path("/etc/passwd", 11), "leading slash rejected")
+  t.assert(!opak.opak_validate_virtual_path("meshes\\hero.mesh", 16), "backslash rejected")
+  t.assert(!opak.opak_validate_virtual_path("C:/windows/win.ini", 18), "drive letter rejected")
+  t.assert(!opak.opak_validate_virtual_path("../secret.bin", 13), "leading .. rejected")
+  t.assert(!opak.opak_validate_virtual_path("a/../b.bin", 10), "inner .. rejected")
+  t.assert(!opak.opak_validate_virtual_path("a/..", 4), "trailing .. rejected")
+  t.assert(!opak.opak_validate_virtual_path("./file.bin", 10), "dot segment rejected")
+  t.assert(!opak.opak_validate_virtual_path("a//b.bin", 8), "double slash rejected")
+  t.assert(!opak.opak_validate_virtual_path("dir/", 4), "trailing slash rejected")
+end
+
+def test_opak_deterministic_roundtrip_alignment_tamper_detection_and_stripping() -> Void
+  w1_opt = alloc_writer()
+  w2_opt = alloc_writer()
+  t.assert(w1_opt != nil and w2_opt != nil, "allocated writers")
+  if w1_opt == nil or w2_opt == nil return end
+  w1: Ptr[opak.OpakWriter] = w1_opt
+  w2: Ptr[opak.OpakWriter] = w2_opt
+  defer free_writer(w1)
+  defer free_writer(w2)
+
+  payload_a: StaticArray[U8, 19] = StaticArray[U8, 19].zero()
+  payload_b: StaticArray[U8, 37] = StaticArray[U8, 37].zero()
+  payload_dbg: StaticArray[U8, 12] = StaticArray[U8, 12].zero()
+  fill_bytes(&payload_a[0], 19, 11)
+  fill_bytes(&payload_b[0], 37, 73)
+  fill_bytes(&payload_dbg[0], 12, 200)
+
+  t.assert(opak.opak_writer_init(w1, 16, 0) == opak.opak_ok(), "init w1")
+  t.assert(opak.opak_writer_init(w2, 16, 0) == opak.opak_ok(), "init w2")
+
+  # Add same entries in opposite order -> archives MUST be byte-identical.
+  t.assert(opak.opak_writer_add(w1, "textures/albedo.bin", 19, &payload_a[0], 19, 0) == opak.opak_ok(), "w1 add a")
+  t.assert(opak.opak_writer_add(w1, "audio/theme.bin", 15, &payload_b[0], 37, 0) == opak.opak_ok(), "w1 add b")
+  t.assert(opak.opak_writer_add(w1, "textures/albedo.bin", 19, &payload_a[0], 19, 0) == opak.opak_err_duplicate(), "duplicate rejected")
+  t.assert(opak.opak_writer_add(w1, "../escape.bin", 13, &payload_a[0], 19, 0) == opak.opak_err_bad_path(), "traversal rejected on write")
+
+  t.assert(opak.opak_writer_add(w2, "audio/theme.bin", 15, &payload_b[0], 37, 0) == opak.opak_ok(), "w2 add b")
+  t.assert(opak.opak_writer_add(w2, "textures/albedo.bin", 19, &payload_a[0], 19, 0) == opak.opak_ok(), "w2 add a")
+
+  # Shipping strip mode drops debug/editor/source assets and sets stripped flag.
+  kept = true
+  t.assert(opak.opak_writer_add_filtered(w2, "editor/tools.bin", 16, &payload_dbg[0], 12, opak.opak_flag_editor_only(), opak.opak_strip_shipping(), &kept) == opak.opak_ok(), "filtered editor asset ok")
+  t.assert(!kept, "editor asset stripped in shipping mode")
+  kept2 = true
+  t.assert(opak.opak_writer_add_filtered(w2, "art/hero.blend", 14, &payload_dbg[0], 12, 0, opak.opak_strip_shipping(), &kept2) == opak.opak_ok(), "filtered blend asset ok")
+  t.assert(!kept2, ".blend source asset stripped in shipping mode")
+  kept3 = true
+  t.assert(opak.opak_writer_add_filtered(w2, "debug/symbols.pdb", 17, &payload_dbg[0], 12, 0, opak.opak_strip_shipping(), &kept3) == opak.opak_ok(), "filtered pdb asset ok")
+  t.assert(!kept3, ".pdb stripped in shipping mode")
+
+  # Essential flag overrides path stripping pattern.
+  t.assert(opak.opak_should_strip_asset("debug/needed.bin", 16, opak.opak_flag_essential(), opak.opak_strip_shipping()) == false, "essential flag prevents strip")
+
+  # Write both archives.
+  buf1: StaticArray[U8, 1024] = StaticArray[U8, 1024].zero()
+  buf2: StaticArray[U8, 1024] = StaticArray[U8, 1024].zero()
+  sz1: U64 = 0
+  sz2: U64 = 0
+  t.assert(opak.opak_writer_write(w1, &buf1[0], 1024, &sz1) == opak.opak_ok(), "write w1")
+  t.assert(opak.opak_writer_write(w2, &buf2[0], 1024, &sz2) == opak.opak_ok(), "write w2")
+  t.assert(sz1 == sz2, "deterministic archive size matches regardless of insertion order")
+  # Header flags byte [6] differs only by stripped bit on w2; compare TOC+payloads byte-for-byte.
+  t.assert(bytes_eq(&buf1[64], &buf2[64], (sz1 - 64).to_u32), "TOC, path table, padding, and payloads are byte-identical")
+
+  # Read and verify everything.
+  rd = opak.OpakReader.zero()
+  t.assert(opak.opak_reader_open(&rd, &buf1[0], sz1) == opak.opak_ok(), "open archive")
+  t.assert(opak.opak_reader_entry_count(&rd) == 2, "2 entries present")
+  t.assert(opak.opak_reader_verify_all(&rd) == opak.opak_ok(), "all entry CRC32 + FNV-1a verified")
+
+  idx_b: U32 = 99
+  t.assert(opak.opak_reader_find(&rd, "audio/theme.bin", 15, &idx_b) == opak.opak_ok(), "find audio/theme.bin")
+  entry_b = opak.OpakTocEntry.zero()
+  t.assert(opak.opak_reader_get_entry(&rd, idx_b, &entry_b) == opak.opak_ok(), "get entry b")
+  t.assert((entry_b.data_offset & 15) == 0, "payload offset is 16-byte aligned")
+  t.assert(entry_b.data_size == 37, "payload size matches")
+
+  out_b: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+  read_len: U64 = 0
+  t.assert(opak.opak_reader_read_entry(&rd, idx_b, &out_b[0], 64, &read_len, true) == opak.opak_ok(), "read entry b verified")
+  t.assert(read_len == 37 and bytes_eq(&out_b[0], &payload_b[0], 37), "entry b payload bytes exact")
+
+  # Zero-copy slice view.
+  slice_ptr: Ptr[U8]? = nil
+  slice_len: U64 = 0
+  t.assert(opak.opak_reader_slice_entry(&rd, idx_b, &slice_ptr, &slice_len, true) == opak.opak_ok(), "slice entry b")
+  t.assert(slice_ptr != nil and slice_len == 37, "slice valid")
+
+  # Path traversal rejected on lookup too.
+  t.assert(opak.opak_reader_find(&rd, "../audio/theme.bin", 18, &idx_b) == opak.opak_err_bad_path(), "traversal rejected on find")
+
+  # Flip 1 bit in payload -> reader checksum verification MUST fail.
+  buf1[entry_b.data_offset.to_usize] = buf1[entry_b.data_offset.to_usize] ^ 0x01
+  t.assert(opak.opak_reader_verify_entry(&rd, idx_b) == opak.opak_err_checksum(), "tampered payload fails checksum")
+  t.assert(opak.opak_reader_read_entry(&rd, idx_b, &out_b[0], 64, &read_len, true) == opak.opak_err_checksum(), "verified read rejects tampered payload")
+  buf1[entry_b.data_offset.to_usize] = buf1[entry_b.data_offset.to_usize] ^ 0x01
+
+  # Flip 1 bit in header magic -> open rejects bad magic.
+  buf1[0] = 0x58
+  t.assert(opak.opak_reader_open(&rd, &buf1[0], sz1) == opak.opak_err_bad_magic(), "corrupt magic rejected")
+  buf1[0] = 0x4F
+
+  # Truncated buffer rejected.
+  t.assert(opak.opak_reader_open(&rd, &buf1[0], sz1 - 1) == opak.opak_err_bounds(), "truncated archive rejected")
+
+  # Corrupt TOC byte caught by header-protected TOC CRC32.
+  buf1[70] = buf1[70] ^ 0xFF
+  t.assert(opak.opak_reader_open(&rd, &buf1[0], sz1) == opak.opak_err_corrupt_toc(), "corrupt TOC rejected")
+end

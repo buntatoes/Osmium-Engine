@@ -1,0 +1,1105 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Pure-H @[nogc] continuous collision detection (swept sphere
+# vs plane, sphere, and AABB), fixed-timestep accumulator with render alpha,
+# sequential-impulse normal + Coulomb friction solver, and XPBD distance math.
+
+import "math_3d"
+
+@[nogc]
+def pccd_eps() -> F32
+  0.000001.to_f32
+end
+
+@[nogc]
+def pccd_v3(x: F32, y: F32, z: F32) -> OsmiumVec3
+  OsmiumVec3 { x: x, y: y, z: z }
+end
+
+@[nogc]
+def pccd_v3_add(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+def pccd_v3_sub(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+def pccd_v3_scale(a: OsmiumVec3, s: F32) -> OsmiumVec3
+  OsmiumVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+def pccd_v3_len2(a: OsmiumVec3) -> F32
+  osm_vec3_dot(a, a)
+end
+
+@[nogc]
+def pccd_v3_len(a: OsmiumVec3) -> F32
+  osm_sqrtf(osm_vec3_dot(a, a))
+end
+
+@[nogc]
+def pccd_v3_neg(a: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: -a.x, y: -a.y, z: -a.z }
+end
+
+@[nogc]
+def pccd_is_finite_f32(v: F32) -> Bool
+  v == v and (v - v) == 0.0.to_f32
+end
+
+@[nogc]
+def pccd_is_finite_f64(v: F64) -> Bool
+  v == v and (v - v) == 0.0
+end
+
+# ---------------------------------------------------------------------------
+# CCD Sweep Hit Result
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct PccdHit
+  hit: Bool
+  embedded: Bool
+  toi: F32
+  penetration: F32
+  point: OsmiumVec3
+  normal: OsmiumVec3
+end
+
+@[nogc]
+def pccd_hit_miss() -> PccdHit
+  PccdHit {
+    hit: false,
+    embedded: false,
+    toi: 1.0.to_f32,
+    penetration: 0.0.to_f32,
+    point: pccd_v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    normal: pccd_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  }
+end
+
+# Solves a*t^2 + 2*half_b*t + c = 0 for the earliest root in [0, 1].
+# Handles degenerate linear fallback and float-rounding tangent discriminants.
+@[nogc]
+def pccd_solve_unit_quadratic(a: F32, half_b: F32, c: F32, out_t: Ptr[F32]) -> Bool
+  eps = pccd_eps()
+  if c <= 0.0.to_f32
+    out_t.* = 0.0.to_f32
+    return true
+  end
+  if a <= eps
+    if half_b >= -eps
+      return false
+    end
+    t_lin = -c / (2.0.to_f32 * half_b)
+    if t_lin >= 0.0.to_f32 and t_lin <= 1.0.to_f32
+      out_t.* = t_lin
+      return true
+    end
+    return false
+  end
+  if half_b >= 0.0.to_f32
+    return false
+  end
+  disc = half_b * half_b - a * c
+  tan_eps = 0.00001.to_f32 * a * (1.0.to_f32 + c)
+  if disc < -tan_eps
+    return false
+  end
+  if disc < 0.0.to_f32
+    disc = 0.0.to_f32
+  end
+  root = osm_sqrtf(disc)
+  t = (-half_b - root) / a
+  if t < -eps
+    return false
+  end
+  if t < 0.0.to_f32
+    t = 0.0.to_f32
+  end
+  if t > 1.0.to_f32
+    return false
+  end
+  out_t.* = t
+  true
+end
+
+# ---------------------------------------------------------------------------
+# Swept Sphere vs Plane (plane equation: dot(normal, x) - dist == 0)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def pccd_sweep_sphere_plane(
+  start: OsmiumVec3,
+  disp: OsmiumVec3,
+  radius: F32,
+  plane_normal: OsmiumVec3,
+  plane_dist: F32,
+  two_sided: Bool
+) -> PccdHit
+  n = osm_vec3_normalize(plane_normal, pccd_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  s0 = osm_vec3_dot(n, start) - plane_dist
+  vn = osm_vec3_dot(n, disp)
+  eps = pccd_eps()
+  r = osm_f32_max(radius, 0.0.to_f32)
+
+  # Embedded or touching at t = 0
+  if s0 <= r and s0 >= -r
+    eff_n = n
+    pen = r - s0
+    signed_dist = s0
+    if two_sided and s0 < 0.0.to_f32
+      eff_n = pccd_v3_neg(n)
+      pen = r + s0
+      signed_dist = -s0
+    end
+    return PccdHit {
+      hit: true,
+      embedded: true,
+      toi: 0.0.to_f32,
+      penetration: osm_f32_max(pen, 0.0.to_f32),
+      point: pccd_v3_sub(start, pccd_v3_scale(eff_n, signed_dist)),
+      normal: eff_n
+    }
+  end
+
+  # Starting behind the plane
+  if s0 < -r
+    if not two_sided
+      return pccd_hit_miss()
+    end
+    if vn <= eps
+      return pccd_hit_miss()
+    end
+    t_back = (-r - s0) / vn
+    if t_back < 0.0.to_f32 or t_back > 1.0.to_f32
+      return pccd_hit_miss()
+    end
+    center_t = pccd_v3_add(start, pccd_v3_scale(disp, t_back))
+    eff_n = pccd_v3_neg(n)
+    return PccdHit {
+      hit: true,
+      embedded: false,
+      toi: t_back,
+      penetration: 0.0.to_f32,
+      point: pccd_v3_sub(center_t, pccd_v3_scale(eff_n, r)),
+      normal: eff_n
+    }
+  end
+
+  # Starting in front of the plane (s0 > r): parallel or receding misses
+  if vn >= -eps
+    return pccd_hit_miss()
+  end
+  t = (r - s0) / vn
+  if t < 0.0.to_f32 or t > 1.0.to_f32
+    return pccd_hit_miss()
+  end
+  center_t = pccd_v3_add(start, pccd_v3_scale(disp, t))
+  PccdHit {
+    hit: true,
+    embedded: false,
+    toi: t,
+    penetration: 0.0.to_f32,
+    point: pccd_v3_sub(center_t, pccd_v3_scale(n, r)),
+    normal: n
+  }
+end
+
+# ---------------------------------------------------------------------------
+# Swept Sphere vs Sphere (both moving, or static target via disp_b = 0)
+# Normal points from B toward A at time of impact.
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def pccd_sweep_sphere_sphere(
+  center_a: OsmiumVec3,
+  disp_a: OsmiumVec3,
+  radius_a: F32,
+  center_b: OsmiumVec3,
+  disp_b: OsmiumVec3,
+  radius_b: F32
+) -> PccdHit
+  ra = osm_f32_max(radius_a, 0.0.to_f32)
+  rb = osm_f32_max(radius_b, 0.0.to_f32)
+  r_sum = ra + rb
+  m = pccd_v3_sub(center_a, center_b)
+  v = pccd_v3_sub(disp_a, disp_b)
+  c = osm_vec3_dot(m, m) - r_sum * r_sum
+
+  # Embedded or already touching at t = 0
+  if c <= 0.0.to_f32
+    dist = pccd_v3_len(m)
+    fallback = pccd_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+    n = osm_vec3_normalize(m, fallback)
+    if dist <= pccd_eps()
+      vlen = pccd_v3_len(v)
+      if vlen > pccd_eps()
+        n = pccd_v3_scale(pccd_v3_neg(v), 1.0.to_f32 / vlen)
+      end
+    end
+    pt = pccd_v3_add(center_b, pccd_v3_scale(n, rb))
+    return PccdHit {
+      hit: true,
+      embedded: true,
+      toi: 0.0.to_f32,
+      penetration: osm_f32_max(r_sum - dist, 0.0.to_f32),
+      point: pt,
+      normal: n
+    }
+  end
+
+  a = osm_vec3_dot(v, v)
+  half_b = osm_vec3_dot(m, v)
+  t = 0.0.to_f32
+  if not pccd_solve_unit_quadratic(a, half_b, c, &t)
+    return pccd_hit_miss()
+  end
+
+  pa = pccd_v3_add(center_a, pccd_v3_scale(disp_a, t))
+  pb = pccd_v3_add(center_b, pccd_v3_scale(disp_b, t))
+  diff = pccd_v3_sub(pa, pb)
+  n = osm_vec3_normalize(diff, pccd_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  pt = pccd_v3_add(pb, pccd_v3_scale(n, rb))
+  PccdHit {
+    hit: true,
+    embedded: false,
+    toi: t,
+    penetration: 0.0.to_f32,
+    point: pt,
+    normal: n
+  }
+end
+
+@[nogc]
+def pccd_sweep_sphere_sphere_static(
+  start: OsmiumVec3,
+  disp: OsmiumVec3,
+  radius: F32,
+  target_center: OsmiumVec3,
+  target_radius: F32
+) -> PccdHit
+  pccd_sweep_sphere_sphere(
+    start, disp, radius,
+    target_center, pccd_v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), target_radius
+  )
+end
+
+# ---------------------------------------------------------------------------
+# Swept Sphere vs AABB (Minkowski slab early-out + exact face/edge/corner TOI)
+# ---------------------------------------------------------------------------
+
+# Internal helper: slab test of point ray against AABB returning entry t and face normal.
+@[nogc]
+def pccd_ray_aabb_slab(
+  origin: OsmiumVec3,
+  disp: OsmiumVec3,
+  bmin: OsmiumVec3,
+  bmax: OsmiumVec3,
+  out_t: Ptr[F32],
+  out_normal: Ptr[OsmiumVec3]
+) -> Bool
+  eps = pccd_eps()
+  tmin = 0.0.to_f32
+  tmax = 1.0.to_f32
+  hit_n = pccd_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+
+  # X slab
+  if osm_fabsf(disp.x) <= eps
+    if origin.x < bmin.x or origin.x > bmax.x
+      return false
+    end
+  else
+    inv = 1.0.to_f32 / disp.x
+    t1 = (bmin.x - origin.x) * inv
+    t2 = (bmax.x - origin.x) * inv
+    nx = -1.0.to_f32
+    if t1 > t2
+      tmp = t1
+      t1 = t2
+      t2 = tmp
+      nx = 1.0.to_f32
+    end
+    if t1 > tmin
+      tmin = t1
+      hit_n = pccd_v3(nx, 0.0.to_f32, 0.0.to_f32)
+    end
+    if t2 < tmax
+      tmax = t2
+    end
+    if tmin > tmax
+      return false
+    end
+  end
+
+  # Y slab
+  if osm_fabsf(disp.y) <= eps
+    if origin.y < bmin.y or origin.y > bmax.y
+      return false
+    end
+  else
+    inv = 1.0.to_f32 / disp.y
+    t1 = (bmin.y - origin.y) * inv
+    t2 = (bmax.y - origin.y) * inv
+    ny = -1.0.to_f32
+    if t1 > t2
+      tmp = t1
+      t1 = t2
+      t2 = tmp
+      ny = 1.0.to_f32
+    end
+    if t1 > tmin
+      tmin = t1
+      hit_n = pccd_v3(0.0.to_f32, ny, 0.0.to_f32)
+    end
+    if t2 < tmax
+      tmax = t2
+    end
+    if tmin > tmax
+      return false
+    end
+  end
+
+  # Z slab
+  if osm_fabsf(disp.z) <= eps
+    if origin.z < bmin.z or origin.z > bmax.z
+      return false
+    end
+  else
+    inv = 1.0.to_f32 / disp.z
+    t1 = (bmin.z - origin.z) * inv
+    t2 = (bmax.z - origin.z) * inv
+    nz = -1.0.to_f32
+    if t1 > t2
+      tmp = t1
+      t1 = t2
+      t2 = tmp
+      nz = 1.0.to_f32
+    end
+    if t1 > tmin
+      tmin = t1
+      hit_n = pccd_v3(0.0.to_f32, 0.0.to_f32, nz)
+    end
+    if t2 < tmax
+      tmax = t2
+    end
+    if tmin > tmax
+      return false
+    end
+  end
+
+  if tmin < 0.0.to_f32 or tmin > 1.0.to_f32
+    return false
+  end
+  out_t.* = tmin
+  out_normal.* = hit_n
+  true
+end
+
+# Internal helper: ray vs finite cylinder of radius r aligned with one axis.
+# axis = 0 (X), 1 (Y), 2 (Z). Returns earliest hit strictly in [0, best_t].
+@[nogc]
+def pccd_ray_edge_cylinder(
+  origin: OsmiumVec3,
+  disp: OsmiumVec3,
+  r: F32,
+  axis: U32,
+  c0: F32,
+  c1: F32,
+  lo_a: F32,
+  hi_a: F32,
+  best_t: Ptr[F32],
+  best_pt: Ptr[OsmiumVec3],
+  best_n: Ptr[OsmiumVec3],
+  found: Ptr[Bool]
+) -> Void
+  o0 = 0.0.to_f32
+  o1 = 0.0.to_f32
+  oa = 0.0.to_f32
+  d0 = 0.0.to_f32
+  d1 = 0.0.to_f32
+  da = 0.0.to_f32
+  if axis == 0
+    oa = origin.x
+    o0 = origin.y
+    o1 = origin.z
+    da = disp.x
+    d0 = disp.y
+    d1 = disp.z
+  elsif axis == 1
+    o0 = origin.x
+    oa = origin.y
+    o1 = origin.z
+    d0 = disp.x
+    da = disp.y
+    d1 = disp.z
+  else
+    o0 = origin.x
+    o1 = origin.y
+    oa = origin.z
+    d0 = disp.x
+    d1 = disp.y
+    da = disp.z
+  end
+
+  m0 = o0 - c0
+  m1 = o1 - c1
+  a = d0 * d0 + d1 * d1
+  half_b = m0 * d0 + m1 * d1
+  c = m0 * m0 + m1 * m1 - r * r
+  t = 0.0.to_f32
+  if not pccd_solve_unit_quadratic(a, half_b, c, &t)
+    return
+  end
+  if t > best_t.*
+    return
+  end
+  pa = oa + da * t
+  if pa < lo_a or pa > hi_a
+    return
+  end
+  p0 = o0 + d0 * t
+  p1 = o1 + d1 * t
+  n0 = p0 - c0
+  n1 = p1 - c1
+  nlen = osm_sqrtf(n0 * n0 + n1 * n1)
+  if nlen <= pccd_eps()
+    return
+  end
+  inv_n = 1.0.to_f32 / nlen
+  n0 = n0 * inv_n
+  n1 = n1 * inv_n
+  best_t.* = t
+  found.* = true
+  if axis == 0
+    best_pt.* = pccd_v3(pa, c0, c1)
+    best_n.* = pccd_v3(0.0.to_f32, n0, n1)
+  elsif axis == 1
+    best_pt.* = pccd_v3(c0, pa, c1)
+    best_n.* = pccd_v3(n0, 0.0.to_f32, n1)
+  else
+    best_pt.* = pccd_v3(c0, c1, pa)
+    best_n.* = pccd_v3(n0, n1, 0.0.to_f32)
+  end
+end
+
+@[nogc]
+def pccd_ray_corner_sphere(
+  origin: OsmiumVec3,
+  disp: OsmiumVec3,
+  r: F32,
+  corner: OsmiumVec3,
+  best_t: Ptr[F32],
+  best_pt: Ptr[OsmiumVec3],
+  best_n: Ptr[OsmiumVec3],
+  found: Ptr[Bool]
+) -> Void
+  m = pccd_v3_sub(origin, corner)
+  a = osm_vec3_dot(disp, disp)
+  half_b = osm_vec3_dot(m, disp)
+  c = osm_vec3_dot(m, m) - r * r
+  t = 0.0.to_f32
+  if not pccd_solve_unit_quadratic(a, half_b, c, &t)
+    return
+  end
+  if t > best_t.*
+    return
+  end
+  center_t = pccd_v3_add(origin, pccd_v3_scale(disp, t))
+  n = osm_vec3_normalize(pccd_v3_sub(center_t, corner), pccd_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  best_t.* = t
+  best_pt.* = corner
+  best_n.* = n
+  found.* = true
+end
+
+@[nogc]
+def pccd_sweep_sphere_aabb(
+  start: OsmiumVec3,
+  disp: OsmiumVec3,
+  radius: F32,
+  bmin: OsmiumVec3,
+  bmax: OsmiumVec3
+) -> PccdHit
+  r = osm_f32_max(radius, 0.0.to_f32)
+  eps = pccd_eps()
+
+  # Closest point on AABB to start center for embedded check
+  cx = osm_f32_clamp(start.x, bmin.x, bmax.x)
+  cy = osm_f32_clamp(start.y, bmin.y, bmax.y)
+  cz = osm_f32_clamp(start.z, bmin.z, bmax.z)
+  closest = pccd_v3(cx, cy, cz)
+  diff0 = pccd_v3_sub(start, closest)
+  d2 = osm_vec3_dot(diff0, diff0)
+
+  if d2 <= r * r
+    if d2 > eps * eps
+      dist = osm_sqrtf(d2)
+      n = pccd_v3_scale(diff0, 1.0.to_f32 / dist)
+      return PccdHit {
+        hit: true,
+        embedded: true,
+        toi: 0.0.to_f32,
+        penetration: r - dist,
+        point: closest,
+        normal: n
+      }
+    end
+    # Center is inside box: eject along minimum penetration face
+    dx_lo = start.x - bmin.x
+    dx_hi = bmax.x - start.x
+    dy_lo = start.y - bmin.y
+    dy_hi = bmax.y - start.y
+    dz_lo = start.z - bmin.z
+    dz_hi = bmax.z - start.z
+    min_d = dx_lo
+    n = pccd_v3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+    pt = pccd_v3(bmin.x, start.y, start.z)
+    if dx_hi < min_d
+      min_d = dx_hi
+      n = pccd_v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+      pt = pccd_v3(bmax.x, start.y, start.z)
+    end
+    if dy_lo < min_d
+      min_d = dy_lo
+      n = pccd_v3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32)
+      pt = pccd_v3(start.x, bmin.y, start.z)
+    end
+    if dy_hi < min_d
+      min_d = dy_hi
+      n = pccd_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+      pt = pccd_v3(start.x, bmax.y, start.z)
+    end
+    if dz_lo < min_d
+      min_d = dz_lo
+      n = pccd_v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+      pt = pccd_v3(start.x, start.y, bmin.z)
+    end
+    if dz_hi < min_d
+      min_d = dz_hi
+      n = pccd_v3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+      pt = pccd_v3(start.x, start.y, bmax.z)
+    end
+    return PccdHit {
+      hit: true,
+      embedded: true,
+      toi: 0.0.to_f32,
+      penetration: r + min_d,
+      point: pt,
+      normal: n
+    }
+  end
+
+  # Fast broadphase slab check against Minkowski-expanded AABB
+  emin = pccd_v3(bmin.x - r, bmin.y - r, bmin.z - r)
+  emax = pccd_v3(bmax.x + r, bmax.y + r, bmax.z + r)
+  t_slab = 0.0.to_f32
+  n_slab = pccd_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  if not pccd_ray_aabb_slab(start, disp, emin, emax, &t_slab, &n_slab)
+    return pccd_hit_miss()
+  end
+
+  # Check if expanded hit point lies directly in a face Voronoi region
+  q = pccd_v3_add(start, pccd_v3_scale(disp, t_slab))
+  out_bits = 0
+  if q.x < bmin.x - eps or q.x > bmax.x + eps
+    out_bits = out_bits + 1
+  end
+  if q.y < bmin.y - eps or q.y > bmax.y + eps
+    out_bits = out_bits + 1
+  end
+  if q.z < bmin.z - eps or q.z > bmax.z + eps
+    out_bits = out_bits + 1
+  end
+  if out_bits <= 1 or r <= eps
+    return PccdHit {
+      hit: true,
+      embedded: false,
+      toi: t_slab,
+      penetration: 0.0.to_f32,
+      point: pccd_v3_sub(q, pccd_v3_scale(n_slab, r)),
+      normal: n_slab
+    }
+  end
+
+  # Edge or corner Voronoi region: exact earliest TOI over 12 edge cylinders,
+  # 8 corner spheres, and 6 face quads.
+  best_t = 1.0.to_f32
+  best_pt = pccd_v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  best_n = n_slab
+  found = false
+
+  # 6 shifted face quads
+  # -X / +X
+  if osm_fabsf(disp.x) > eps
+    t_fx = (emin.x - start.x) / disp.x
+    if t_fx >= 0.0.to_f32 and t_fx <= best_t
+      py = start.y + disp.y * t_fx
+      pz = start.z + disp.z * t_fx
+      if py >= bmin.y and py <= bmax.y and pz >= bmin.z and pz <= bmax.z
+        best_t = t_fx
+        best_pt = pccd_v3(bmin.x, py, pz)
+        best_n = pccd_v3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+        found = true
+      end
+    end
+    t_fx2 = (emax.x - start.x) / disp.x
+    if t_fx2 >= 0.0.to_f32 and t_fx2 <= best_t
+      py = start.y + disp.y * t_fx2
+      pz = start.z + disp.z * t_fx2
+      if py >= bmin.y and py <= bmax.y and pz >= bmin.z and pz <= bmax.z
+        best_t = t_fx2
+        best_pt = pccd_v3(bmax.x, py, pz)
+        best_n = pccd_v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+        found = true
+      end
+    end
+  end
+  # -Y / +Y
+  if osm_fabsf(disp.y) > eps
+    t_fy = (emin.y - start.y) / disp.y
+    if t_fy >= 0.0.to_f32 and t_fy <= best_t
+      px = start.x + disp.x * t_fy
+      pz = start.z + disp.z * t_fy
+      if px >= bmin.x and px <= bmax.x and pz >= bmin.z and pz <= bmax.z
+        best_t = t_fy
+        best_pt = pccd_v3(px, bmin.y, pz)
+        best_n = pccd_v3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32)
+        found = true
+      end
+    end
+    t_fy2 = (emax.y - start.y) / disp.y
+    if t_fy2 >= 0.0.to_f32 and t_fy2 <= best_t
+      px = start.x + disp.x * t_fy2
+      pz = start.z + disp.z * t_fy2
+      if px >= bmin.x and px <= bmax.x and pz >= bmin.z and pz <= bmax.z
+        best_t = t_fy2
+        best_pt = pccd_v3(px, bmax.y, pz)
+        best_n = pccd_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+        found = true
+      end
+    end
+  end
+  # -Z / +Z
+  if osm_fabsf(disp.z) > eps
+    t_fz = (emin.z - start.z) / disp.z
+    if t_fz >= 0.0.to_f32 and t_fz <= best_t
+      px = start.x + disp.x * t_fz
+      py = start.y + disp.y * t_fz
+      if px >= bmin.x and px <= bmax.x and py >= bmin.y and py <= bmax.y
+        best_t = t_fz
+        best_pt = pccd_v3(px, py, bmin.z)
+        best_n = pccd_v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+        found = true
+      end
+    end
+    t_fz2 = (emax.z - start.z) / disp.z
+    if t_fz2 >= 0.0.to_f32 and t_fz2 <= best_t
+      px = start.x + disp.x * t_fz2
+      py = start.y + disp.y * t_fz2
+      if px >= bmin.x and px <= bmax.x and py >= bmin.y and py <= bmax.y
+        best_t = t_fz2
+        best_pt = pccd_v3(px, py, bmax.z)
+        best_n = pccd_v3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+        found = true
+      end
+    end
+  end
+
+  # 12 edge cylinders
+  pccd_ray_edge_cylinder(start, disp, r, 0, bmin.y, bmin.z, bmin.x, bmax.x, &best_t, &best_pt, &best_n, &found)
+  pccd_ray_edge_cylinder(start, disp, r, 0, bmax.y, bmin.z, bmin.x, bmax.x, &best_t, &best_pt, &best_n, &found)
+  pccd_ray_edge_cylinder(start, disp, r, 0, bmin.y, bmax.z, bmin.x, bmax.x, &best_t, &best_pt, &best_n, &found)
+  pccd_ray_edge_cylinder(start, disp, r, 0, bmax.y, bmax.z, bmin.x, bmax.x, &best_t, &best_pt, &best_n, &found)
+  pccd_ray_edge_cylinder(start, disp, r, 1, bmin.x, bmin.z, bmin.y, bmax.y, &best_t, &best_pt, &best_n, &found)
+  pccd_ray_edge_cylinder(start, disp, r, 1, bmax.x, bmin.z, bmin.y, bmax.y, &best_t, &best_pt, &best_n, &found)
+  pccd_ray_edge_cylinder(start, disp, r, 1, bmin.x, bmax.z, bmin.y, bmax.y, &best_t, &best_pt, &best_n, &found)
+  pccd_ray_edge_cylinder(start, disp, r, 1, bmax.x, bmax.z, bmin.y, bmax.y, &best_t, &best_pt, &best_n, &found)
+  pccd_ray_edge_cylinder(start, disp, r, 2, bmin.x, bmin.y, bmin.z, bmax.z, &best_t, &best_pt, &best_n, &found)
+  pccd_ray_edge_cylinder(start, disp, r, 2, bmax.x, bmin.y, bmin.z, bmax.z, &best_t, &best_pt, &best_n, &found)
+  pccd_ray_edge_cylinder(start, disp, r, 2, bmin.x, bmax.y, bmin.z, bmax.z, &best_t, &best_pt, &best_n, &found)
+  pccd_ray_edge_cylinder(start, disp, r, 2, bmax.x, bmax.y, bmin.z, bmax.z, &best_t, &best_pt, &best_n, &found)
+
+  # 8 corner spheres
+  pccd_ray_corner_sphere(start, disp, r, pccd_v3(bmin.x, bmin.y, bmin.z), &best_t, &best_pt, &best_n, &found)
+  pccd_ray_corner_sphere(start, disp, r, pccd_v3(bmax.x, bmin.y, bmin.z), &best_t, &best_pt, &best_n, &found)
+  pccd_ray_corner_sphere(start, disp, r, pccd_v3(bmin.x, bmax.y, bmin.z), &best_t, &best_pt, &best_n, &found)
+  pccd_ray_corner_sphere(start, disp, r, pccd_v3(bmax.x, bmax.y, bmin.z), &best_t, &best_pt, &best_n, &found)
+  pccd_ray_corner_sphere(start, disp, r, pccd_v3(bmin.x, bmin.y, bmax.z), &best_t, &best_pt, &best_n, &found)
+  pccd_ray_corner_sphere(start, disp, r, pccd_v3(bmax.x, bmin.y, bmax.z), &best_t, &best_pt, &best_n, &found)
+  pccd_ray_corner_sphere(start, disp, r, pccd_v3(bmin.x, bmax.y, bmax.z), &best_t, &best_pt, &best_n, &found)
+  pccd_ray_corner_sphere(start, disp, r, pccd_v3(bmax.x, bmax.y, bmax.z), &best_t, &best_pt, &best_n, &found)
+
+  if not found
+    return pccd_hit_miss()
+  end
+  PccdHit {
+    hit: true,
+    embedded: false,
+    toi: best_t,
+    penetration: 0.0.to_f32,
+    point: best_pt,
+    normal: best_n
+  }
+end
+
+# ---------------------------------------------------------------------------
+# Fixed-Timestep Accumulator & Render Interpolation Helpers
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct PccdFixedClock
+  step_dt: F64
+  accumulator: F64
+  max_frame_dt: F64
+  max_substeps: U32
+  alpha: F32
+  pad0: U32
+  total_steps: U64
+  dropped_time: F64
+end
+
+@[nogc]
+def pccd_clock_init(step_dt: F64, max_frame_dt: F64, max_substeps: U32) -> PccdFixedClock
+  dt = step_dt
+  if (not pccd_is_finite_f64(dt)) or dt <= 0.0
+    dt = 1.0 / 60.0
+  end
+  mf = max_frame_dt
+  if (not pccd_is_finite_f64(mf)) or mf < dt
+    mf = dt * 4.0
+  end
+  ms = max_substeps
+  if ms == 0
+    ms = 1
+  end
+  PccdFixedClock {
+    step_dt: dt,
+    accumulator: 0.0,
+    max_frame_dt: mf,
+    max_substeps: ms,
+    alpha: 0.0.to_f32,
+    pad0: 0,
+    total_steps: 0,
+    dropped_time: 0.0
+  }
+end
+
+@[nogc]
+def pccd_clock_reset(clock: Ptr[PccdFixedClock]) -> Void
+  clock.*.accumulator = 0.0
+  clock.*.alpha = 0.0.to_f32
+  clock.*.dropped_time = 0.0
+end
+
+# Advances the fixed-timestep accumulator, returning clamped substep count to run.
+# Updates clock.alpha in [0, 1] for rendering interpolation between prev/curr state.
+@[nogc]
+def pccd_clock_advance(clock: Ptr[PccdFixedClock], frame_dt: F64) -> U32
+  dt = frame_dt
+  if (not pccd_is_finite_f64(dt)) or dt <= 0.0
+    dt = 0.0
+  end
+  if dt > clock.*.max_frame_dt
+    clock.*.dropped_time = clock.*.dropped_time + (dt - clock.*.max_frame_dt)
+    dt = clock.*.max_frame_dt
+  end
+  clock.*.accumulator = clock.*.accumulator + dt
+
+  steps: U32 = 0
+  step_dt = clock.*.step_dt
+  while clock.*.accumulator >= step_dt and steps < clock.*.max_substeps
+    clock.*.accumulator = clock.*.accumulator - step_dt
+    steps = steps + 1
+  end
+  # Drop unconsumed excess when hitting max_substeps to prevent spiral of death.
+  if steps >= clock.*.max_substeps and clock.*.accumulator >= step_dt
+    clock.*.dropped_time = clock.*.dropped_time + clock.*.accumulator
+    clock.*.accumulator = 0.0
+  end
+
+  clock.*.total_steps = clock.*.total_steps + steps.to_u64
+  raw_alpha = (clock.*.accumulator / step_dt).to_f32
+  clock.*.alpha = osm_f32_clamp(raw_alpha, 0.0.to_f32, 1.0.to_f32)
+  steps
+end
+
+@[nogc]
+def pccd_clock_lerp_f32(prev: F32, curr: F32, alpha: F32) -> F32
+  a = osm_f32_clamp(alpha, 0.0.to_f32, 1.0.to_f32)
+  prev + (curr - prev) * a
+end
+
+@[nogc]
+def pccd_clock_lerp_vec3(prev: OsmiumVec3, curr: OsmiumVec3, alpha: F32) -> OsmiumVec3
+  a = osm_f32_clamp(alpha, 0.0.to_f32, 1.0.to_f32)
+  OsmiumVec3 {
+    x: prev.x + (curr.x - prev.x) * a,
+    y: prev.y + (curr.y - prev.y) * a,
+    z: prev.z + (curr.z - prev.z) * a
+  }
+end
+
+@[nogc]
+def pccd_clock_lerp_vec3d(prev: OsmiumVec3d, curr: OsmiumVec3d, alpha: F32) -> OsmiumVec3d
+  a = osm_f32_clamp(alpha, 0.0.to_f32, 1.0.to_f32).to_f64
+  OsmiumVec3d {
+    x: prev.x + (curr.x - prev.x) * a,
+    y: prev.y + (curr.y - prev.y) * a,
+    z: prev.z + (curr.z - prev.z) * a
+  }
+end
+
+# ---------------------------------------------------------------------------
+# Sequential-Impulse Normal + Coulomb Friction Contact Solver & XPBD Helper
+# (Erin Catto sequential impulses with accumulated clamping & Baumgarte slop)
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct PccdBodyState
+  pos: OsmiumVec3
+  vel: OsmiumVec3
+  inv_mass: F32
+  restitution: F32
+  friction: F32
+end
+
+@[repr(C)]
+struct PccdContact
+  body_a: U32
+  body_b: U32
+  normal: OsmiumVec3
+  tangent_u: OsmiumVec3
+  tangent_v: OsmiumVec3
+  penetration: F32
+  restitution: F32
+  friction: F32
+  normal_impulse: F32
+  tangent_impulse_u: F32
+  tangent_impulse_v: F32
+  target_vn: F32
+  target_ready: Bool
+end
+
+@[nogc]
+def pccd_build_orthonormal_basis(
+  n: OsmiumVec3,
+  out_u: Ptr[OsmiumVec3],
+  out_v: Ptr[OsmiumVec3]
+) -> Void
+  ref_axis = pccd_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  if osm_fabsf(n.y) > 0.9.to_f32
+    ref_axis = pccd_v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  end
+  u = osm_vec3_normalize(osm_vec3_cross(n, ref_axis), pccd_v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  v = osm_vec3_normalize(osm_vec3_cross(n, u), pccd_v3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32))
+  out_u.* = u
+  out_v.* = v
+end
+
+# Initializes a contact with unit normal pointing from body A toward body B.
+@[nogc]
+def pccd_contact_init(
+  body_a: U32,
+  body_b: U32,
+  normal: OsmiumVec3,
+  penetration: F32,
+  restitution: F32,
+  friction: F32
+) -> PccdContact
+  n = osm_vec3_normalize(normal, pccd_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  u = pccd_v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  v = pccd_v3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+  pccd_build_orthonormal_basis(n, &u, &v)
+  PccdContact {
+    body_a: body_a,
+    body_b: body_b,
+    normal: n,
+    tangent_u: u,
+    tangent_v: v,
+    penetration: osm_f32_max(penetration, 0.0.to_f32),
+    restitution: osm_f32_clamp(restitution, 0.0.to_f32, 1.0.to_f32),
+    friction: osm_f32_max(friction, 0.0.to_f32),
+    normal_impulse: 0.0.to_f32,
+    tangent_impulse_u: 0.0.to_f32,
+    tangent_impulse_v: 0.0.to_f32,
+    target_vn: 0.0.to_f32,
+    target_ready: false
+  }
+end
+
+# Solves normal + isotropic Coulomb friction velocity impulses for one contact.
+# Captures restitution bias once from initial closing velocity so multi-iteration
+# sequential impulses converge to vn >= -e * vn0 without undoing bounce.
+@[nogc]
+def pccd_solve_contact_velocity(
+  a: Ptr[PccdBodyState],
+  b: Ptr[PccdBodyState],
+  c: Ptr[PccdContact],
+  restitution_slop: F32
+) -> Void
+  inv_mass_sum = a.*.inv_mass + b.*.inv_mass
+  if inv_mass_sum <= pccd_eps()
+    return
+  end
+  inv_eff = 1.0.to_f32 / inv_mass_sum
+  n = c.*.normal
+
+  # Normal impulse with accumulated clamping (j_n >= 0)
+  rv = pccd_v3_sub(b.*.vel, a.*.vel)
+  vn = osm_vec3_dot(rv, n)
+  if not c.*.target_ready
+    if -vn > restitution_slop
+      c.*.target_vn = -c.*.restitution * vn
+    else
+      c.*.target_vn = 0.0.to_f32
+    end
+    c.*.target_ready = true
+  end
+  djn = (c.*.target_vn - vn) * inv_eff
+  old_jn = c.*.normal_impulse
+  new_jn = osm_f32_max(old_jn + djn, 0.0.to_f32)
+  applied_jn = new_jn - old_jn
+  c.*.normal_impulse = new_jn
+
+  pn = pccd_v3_scale(n, applied_jn)
+  a.*.vel = pccd_v3_sub(a.*.vel, pccd_v3_scale(pn, a.*.inv_mass))
+  b.*.vel = pccd_v3_add(b.*.vel, pccd_v3_scale(pn, b.*.inv_mass))
+
+  # Isotropic Coulomb friction cone across orthogonal tangents u, v
+  rv2 = pccd_v3_sub(b.*.vel, a.*.vel)
+  vu = osm_vec3_dot(rv2, c.*.tangent_u)
+  vv = osm_vec3_dot(rv2, c.*.tangent_v)
+  dju = -vu * inv_eff
+  djv = -vv * inv_eff
+
+  old_ju = c.*.tangent_impulse_u
+  old_jv = c.*.tangent_impulse_v
+  cand_u = old_ju + dju
+  cand_v = old_jv + djv
+  max_f = c.*.friction * c.*.normal_impulse
+  cand_len2 = cand_u * cand_u + cand_v * cand_v
+  if cand_len2 > max_f * max_f
+    cand_len = osm_sqrtf(cand_len2)
+    if cand_len > pccd_eps()
+      scale = max_f / cand_len
+      cand_u = cand_u * scale
+      cand_v = cand_v * scale
+    else
+      cand_u = 0.0.to_f32
+      cand_v = 0.0.to_f32
+    end
+  end
+  applied_ju = cand_u - old_ju
+  applied_jv = cand_v - old_jv
+  c.*.tangent_impulse_u = cand_u
+  c.*.tangent_impulse_v = cand_v
+
+  pt = pccd_v3_add(pccd_v3_scale(c.*.tangent_u, applied_ju), pccd_v3_scale(c.*.tangent_v, applied_jv))
+  a.*.vel = pccd_v3_sub(a.*.vel, pccd_v3_scale(pt, a.*.inv_mass))
+  b.*.vel = pccd_v3_add(b.*.vel, pccd_v3_scale(pt, b.*.inv_mass))
+end
+
+# Applies Baumgarte positional correction with penetration slop & clamp.
+@[nogc]
+def pccd_solve_contact_position(
+  a: Ptr[PccdBodyState],
+  b: Ptr[PccdBodyState],
+  c: Ptr[PccdContact],
+  baumgarte: F32,
+  slop: F32,
+  max_correction: F32
+) -> Void
+  inv_mass_sum = a.*.inv_mass + b.*.inv_mass
+  if inv_mass_sum <= pccd_eps()
+    return
+  end
+  excess = osm_f32_max(c.*.penetration - slop, 0.0.to_f32)
+  if excess <= 0.0.to_f32
+    return
+  end
+  mag = osm_f32_min(excess * baumgarte, max_correction) / inv_mass_sum
+  corr = pccd_v3_scale(c.*.normal, mag)
+  a.*.pos = pccd_v3_sub(a.*.pos, pccd_v3_scale(corr, a.*.inv_mass))
+  b.*.pos = pccd_v3_add(b.*.pos, pccd_v3_scale(corr, b.*.inv_mass))
+end
+
+# Runs velocity iterations followed by positional correction over a contact batch.
+@[nogc]
+def pccd_solve_contact_batch(
+  bodies: Ptr[PccdBodyState],
+  body_count: U32,
+  contacts: Ptr[PccdContact],
+  contact_count: U32,
+  vel_iters: U32,
+  restitution_slop: F32,
+  baumgarte: F32,
+  slop: F32,
+  max_correction: F32
+) -> Void
+  it: U32 = 0
+  while it < vel_iters
+    ci: U32 = 0
+    while ci < contact_count
+      c_ptr = &contacts[ci.to_usize]
+      ia = c_ptr.*.body_a
+      ib = c_ptr.*.body_b
+      if ia < body_count and ib < body_count
+        pccd_solve_contact_velocity(&bodies[ia.to_usize], &bodies[ib.to_usize], c_ptr, restitution_slop)
+      end
+      ci = ci + 1
+    end
+    it = it + 1
+  end
+
+  ci: U32 = 0
+  while ci < contact_count
+    c_ptr = &contacts[ci.to_usize]
+    ia = c_ptr.*.body_a
+    ib = c_ptr.*.body_b
+    if ia < body_count and ib < body_count
+      pccd_solve_contact_position(&bodies[ia.to_usize], &bodies[ib.to_usize], c_ptr, baumgarte, slop, max_correction)
+    end
+    ci = ci + 1
+  end
+end
+
+# XPBD distance constraint solve (Macklin et al. 2016):
+# C(x) = |x_b - x_a| - rest_len, alpha = compliance / dt^2.
+@[nogc]
+def pccd_xpbd_solve_distance(
+  pos_a: Ptr[OsmiumVec3],
+  pos_b: Ptr[OsmiumVec3],
+  inv_mass_a: F32,
+  inv_mass_b: F32,
+  rest_len: F32,
+  compliance: F32,
+  dt: F32,
+  lambda_accum: Ptr[F32]
+) -> F32
+  w_sum = inv_mass_a + inv_mass_b
+  if w_sum <= pccd_eps() or dt <= pccd_eps()
+    return 0.0.to_f32
+  end
+  delta = pccd_v3_sub(pos_b.*, pos_a.*)
+  dist = pccd_v3_len(delta)
+  if dist <= pccd_eps()
+    return 0.0.to_f32
+  end
+  c_val = dist - rest_len
+  alpha = compliance / (dt * dt)
+  denom = w_sum + alpha
+  if denom <= pccd_eps()
+    return 0.0.to_f32
+  end
+  dlambda = (-c_val - alpha * lambda_accum.*) / denom
+  lambda_accum.* = lambda_accum.* + dlambda
+  n = pccd_v3_scale(delta, 1.0.to_f32 / dist)
+  pos_a.* = pccd_v3_sub(pos_a.*, pccd_v3_scale(n, inv_mass_a * dlambda))
+  pos_b.* = pccd_v3_add(pos_b.*, pccd_v3_scale(n, inv_mass_b * dlambda))
+  c_val
+end

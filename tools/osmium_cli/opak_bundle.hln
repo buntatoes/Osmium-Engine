@@ -1,0 +1,989 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - deterministic .opak v1 export bundle format.
+# Provides little-endian header/TOC serialization, IEEE CRC32 and FNV-1a 64-bit
+# checksums, strict overflow/bounds verification, path-traversal rejection,
+# aligned payload layout, and shipping strip-mode asset filtering.
+# Zero heap allocations, zero external C/libc dependencies.
+
+# ---------------------------------------------------------------------------
+# Constants & Public Getters
+# ---------------------------------------------------------------------------
+
+const opak_version_v: U16 = 1
+const opak_header_size_v: U32 = 64
+const opak_toc_entry_size_v: U32 = 48
+const opak_default_align_v: U32 = 16
+const opak_max_align_v: U32 = 4096
+const opak_max_entries_v: Usize = 128
+const opak_max_path_bytes_v: U32 = 255
+const opak_path_buf_cap_v: Usize = 4096
+const opak_max_u64: U64 = 0xFFFFFFFFFFFFFFFF
+
+const opak_hdr_flag_stripped_v: U16 = 1
+const opak_hdr_flag_deterministic_v: U16 = 2
+
+const opak_asset_compressed_v: U32 = 1
+const opak_asset_debug_only_v: U32 = 2
+const opak_asset_editor_only_v: U32 = 4
+const opak_asset_source_asset_v: U32 = 8
+const opak_asset_test_only_v: U32 = 16
+const opak_asset_essential_v: U32 = 32
+
+const opak_strip_none_v: U32 = 0
+const opak_strip_shipping_v: U32 = 1
+const opak_strip_minimal_v: U32 = 2
+
+const opak_ok_v: I32 = 0
+const opak_err_null_v: I32 = -1
+const opak_err_bad_magic_v: I32 = -2
+const opak_err_bad_version_v: I32 = -3
+const opak_err_corrupt_header_v: I32 = -4
+const opak_err_corrupt_toc_v: I32 = -5
+const opak_err_bounds_v: I32 = -6
+const opak_err_overflow_v: I32 = -7
+const opak_err_bad_path_v: I32 = -8
+const opak_err_duplicate_v: I32 = -9
+const opak_err_full_v: I32 = -10
+const opak_err_checksum_v: I32 = -11
+const opak_err_not_found_v: I32 = -12
+const opak_err_unsorted_v: I32 = -13
+const opak_err_bad_align_v: I32 = -14
+const opak_err_buf_small_v: I32 = -15
+
+@[nogc] def opak_version() -> U16 opak_version_v end
+@[nogc] def opak_header_size() -> U32 opak_header_size_v end
+@[nogc] def opak_toc_entry_size() -> U32 opak_toc_entry_size_v end
+@[nogc] def opak_default_align() -> U32 opak_default_align_v end
+@[nogc] def opak_max_entries() -> U32 opak_max_entries_v.to_u32 end
+
+@[nogc] def opak_hdr_flag_stripped() -> U16 opak_hdr_flag_stripped_v end
+@[nogc] def opak_hdr_flag_deterministic() -> U16 opak_hdr_flag_deterministic_v end
+
+@[nogc] def opak_flag_compressed() -> U32 opak_asset_compressed_v end
+@[nogc] def opak_flag_debug_only() -> U32 opak_asset_debug_only_v end
+@[nogc] def opak_flag_editor_only() -> U32 opak_asset_editor_only_v end
+@[nogc] def opak_flag_source_asset() -> U32 opak_asset_source_asset_v end
+@[nogc] def opak_flag_test_only() -> U32 opak_asset_test_only_v end
+@[nogc] def opak_flag_essential() -> U32 opak_asset_essential_v end
+
+@[nogc] def opak_strip_none() -> U32 opak_strip_none_v end
+@[nogc] def opak_strip_shipping() -> U32 opak_strip_shipping_v end
+@[nogc] def opak_strip_minimal() -> U32 opak_strip_minimal_v end
+
+@[nogc] def opak_ok() -> I32 opak_ok_v end
+@[nogc] def opak_err_null() -> I32 opak_err_null_v end
+@[nogc] def opak_err_bad_magic() -> I32 opak_err_bad_magic_v end
+@[nogc] def opak_err_bad_version() -> I32 opak_err_bad_version_v end
+@[nogc] def opak_err_corrupt_header() -> I32 opak_err_corrupt_header_v end
+@[nogc] def opak_err_corrupt_toc() -> I32 opak_err_corrupt_toc_v end
+@[nogc] def opak_err_bounds() -> I32 opak_err_bounds_v end
+@[nogc] def opak_err_overflow() -> I32 opak_err_overflow_v end
+@[nogc] def opak_err_bad_path() -> I32 opak_err_bad_path_v end
+@[nogc] def opak_err_duplicate() -> I32 opak_err_duplicate_v end
+@[nogc] def opak_err_full() -> I32 opak_err_full_v end
+@[nogc] def opak_err_checksum() -> I32 opak_err_checksum_v end
+@[nogc] def opak_err_not_found() -> I32 opak_err_not_found_v end
+@[nogc] def opak_err_unsorted() -> I32 opak_err_unsorted_v end
+@[nogc] def opak_err_bad_align() -> I32 opak_err_bad_align_v end
+@[nogc] def opak_err_buf_small() -> I32 opak_err_buf_small_v end
+
+# ---------------------------------------------------------------------------
+# Checked Arithmetic & Little-Endian Serialization Helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def opak_is_pow2_u32(v: U32) -> Bool
+  v != 0 and (v & (v - 1)) == 0
+end
+
+@[nogc]
+def opak_checked_add_u64(a: U64, b: U64, out: Ptr[U64]) -> Bool
+  if a > (opak_max_u64 - b) return false end
+  out.* = a + b
+  true
+end
+
+@[nogc]
+def opak_checked_mul_u64(a: U64, b: U64, out: Ptr[U64]) -> Bool
+  if b != 0 and a > (opak_max_u64 / b) return false end
+  out.* = a * b
+  true
+end
+
+@[nogc]
+def opak_checked_align_up_u64(v: U64, align: U64, out: Ptr[U64]) -> Bool
+  if align == 0 return false end
+  mask = align - 1
+  rem = v & mask
+  if rem == 0
+    out.* = v
+    return true
+  end
+  pad = align - rem
+  opak_checked_add_u64(v, pad, out)
+end
+
+@[nogc]
+def opak_put_u16_le(dst: Ptr[U8], off: Usize, v: U16) -> Void
+  dst[off] = (v & 0xFF).to_u8
+  dst[off + 1] = ((v >> 8) & 0xFF).to_u8
+end
+
+@[nogc]
+def opak_put_u32_le(dst: Ptr[U8], off: Usize, v: U32) -> Void
+  dst[off] = (v & 0xFF).to_u8
+  dst[off + 1] = ((v >> 8) & 0xFF).to_u8
+  dst[off + 2] = ((v >> 16) & 0xFF).to_u8
+  dst[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+def opak_put_u64_le(dst: Ptr[U8], off: Usize, v: U64) -> Void
+  opak_put_u32_le(dst, off, (v & 0xFFFFFFFF).to_u32)
+  opak_put_u32_le(dst, off + 4, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+@[nogc]
+def opak_get_u16_le(src: Ptr[U8], off: Usize) -> U16
+  src[off].to_u16 | (src[off + 1].to_u16 << 8)
+end
+
+@[nogc]
+def opak_get_u32_le(src: Ptr[U8], off: Usize) -> U32
+  b0 = src[off].to_u32
+  b1 = src[off + 1].to_u32 << 8
+  b2 = src[off + 2].to_u32 << 16
+  b3 = src[off + 3].to_u32 << 24
+  b0 | b1 | b2 | b3
+end
+
+@[nogc]
+def opak_get_u64_le(src: Ptr[U8], off: Usize) -> U64
+  lo = opak_get_u32_le(src, off).to_u64
+  hi = opak_get_u32_le(src, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+# ---------------------------------------------------------------------------
+# Checksums: IEEE CRC32 & FNV-1a 64-bit
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def opak_crc32_update(crc_in: U32, data: Ptr[U8]?, len: U64) -> U32
+  if data == nil or len == 0 return crc_in end
+  p: Ptr[U8] = data
+  crc = crc_in
+  i: U64 = 0
+  while i < len
+    crc = crc ^ p[i.to_usize].to_u32
+    b: U32 = 0
+    while b < 8
+      if (crc & 1) != 0
+        crc = (crc >> 1) ^ 0xEDB88320
+      else
+        crc = crc >> 1
+      end
+      b += 1
+    end
+    i += 1
+  end
+  crc
+end
+
+@[nogc]
+def opak_crc32(data: Ptr[U8]?, len: U64) -> U32
+  opak_crc32_update(0xFFFFFFFF, data, len) ^ 0xFFFFFFFF
+end
+
+@[nogc]
+def opak_fnv1a_64_update(hash_in: U64, data: Ptr[U8]?, len: U64) -> U64
+  if data == nil or len == 0 return hash_in end
+  p: Ptr[U8] = data
+  h = hash_in
+  i: U64 = 0
+  while i < len
+    h = h ^ p[i.to_usize].to_u64
+    h = h * 0x00000100000001B3
+    i += 1
+  end
+  h
+end
+
+@[nogc]
+def opak_fnv1a_64(data: Ptr[U8]?, len: U64) -> U64
+  opak_fnv1a_64_update(0xCBF29CE484222325, data, len)
+end
+
+# ---------------------------------------------------------------------------
+# Virtual Path Validation & Shipping Strip-Mode Filter
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def opak_ascii_lower(c: U8) -> U8
+  if c >= 65 and c <= 90 return c + 32 end
+  c
+end
+
+@[nogc]
+def opak_is_ascii_alpha(c: U8) -> Bool
+  (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+end
+
+# Strict archive virtual path rules:
+# - non-empty, <= 255 bytes
+# - no leading '/', no trailing '/', no backslashes '\\', no drive prefix 'C:'
+# - no control characters (< 0x20 or 0x7F)
+# - no empty ('//'), '.', or '..' path segments
+@[nogc]
+def opak_validate_virtual_path(path: Ptr[U8]?, path_len: U32) -> Bool
+  if path == nil or path_len == 0 or path_len > opak_max_path_bytes_v
+    return false
+  end
+  p: Ptr[U8] = path
+  if p[0] == 47 or p[0] == 92 return false end
+  if p[(path_len - 1).to_usize] == 47 return false end
+  if path_len >= 2 and opak_is_ascii_alpha(p[0]) and p[1] == 58
+    return false
+  end
+  seg_start: U32 = 0
+  i: U32 = 0
+  while i <= path_len
+    at_end = i == path_len
+    is_sep = true
+    if !at_end
+      is_sep = p[i.to_usize] == 47
+    end
+    if !at_end
+      c = p[i.to_usize]
+      if c < 32 or c == 127 or c == 92 return false end
+    end
+    if is_sep
+      seg_len = i - seg_start
+      if seg_len == 0 return false end
+      if seg_len == 1 and p[seg_start.to_usize] == 46 return false end
+      if seg_len == 2 and p[seg_start.to_usize] == 46 and p[(seg_start + 1).to_usize] == 46
+        return false
+      end
+      seg_start = i + 1
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def opak_bytes_cmp(a: Ptr[U8], a_len: U32, b: Ptr[U8], b_len: U32) -> I32
+  min_len = a_len
+  if b_len < min_len
+    min_len = b_len
+  end
+  i: U32 = 0
+  while i < min_len
+    ca = a[i.to_usize]
+    cb = b[i.to_usize]
+    if ca < cb return -1 end
+    if ca > cb return 1 end
+    i += 1
+  end
+  if a_len < b_len return -1 end
+  if a_len > b_len return 1 end
+  0
+end
+
+@[nogc]
+def opak_compare_keys(ha: U64, pa: Ptr[U8], la: U32, hb: U64, pb: Ptr[U8], lb: U32) -> I32
+  if ha < hb return -1 end
+  if ha > hb return 1 end
+  opak_bytes_cmp(pa, la, pb, lb)
+end
+
+@[nogc]
+def opak_ends_with_ci(path: Ptr[U8], len: U32, suffix: Ptr[U8], suf_len: U32) -> Bool
+  if suf_len > len return false end
+  off = len - suf_len
+  i: U32 = 0
+  while i < suf_len
+    if opak_ascii_lower(path[(off + i).to_usize]) != opak_ascii_lower(suffix[i.to_usize])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def opak_starts_with_ci(path: Ptr[U8], len: U32, prefix: Ptr[U8], pre_len: U32) -> Bool
+  if pre_len > len return false end
+  i: U32 = 0
+  while i < pre_len
+    if opak_ascii_lower(path[i.to_usize]) != opak_ascii_lower(prefix[i.to_usize])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def opak_is_basename_ci(path: Ptr[U8], len: U32, name: Ptr[U8], name_len: U32) -> Bool
+  start: U32 = 0
+  i: U32 = 0
+  while i < len
+    if path[i.to_usize] == 47
+      start = i + 1
+    end
+    i += 1
+  end
+  blen = len - start
+  if blen != name_len return false end
+  j: U32 = 0
+  while j < name_len
+    if opak_ascii_lower(path[(start + j).to_usize]) != opak_ascii_lower(name[j.to_usize])
+      return false
+    end
+    j += 1
+  end
+  true
+end
+
+# Determines whether an asset should be stripped under the requested build mode.
+@[nogc]
+def opak_should_strip_asset(path: Ptr[U8]?, path_len: U32, flags: U32, strip_mode: U32) -> Bool
+  if strip_mode == opak_strip_none_v return false end
+  if (flags & opak_asset_essential_v) != 0 return false end
+  dev_flags = opak_asset_debug_only_v | opak_asset_editor_only_v | opak_asset_test_only_v
+  if (flags & dev_flags) != 0 return true end
+  if strip_mode == opak_strip_shipping_v
+    if (flags & opak_asset_source_asset_v) != 0 return true end
+  end
+  if path == nil or path_len == 0 return false end
+  p: Ptr[U8] = path
+  if opak_starts_with_ci(p, path_len, "debug/", 6) or opak_starts_with_ci(p, path_len, "editor/", 7) or opak_starts_with_ci(p, path_len, "tests/", 6) or opak_starts_with_ci(p, path_len, ".git/", 5)
+    return true
+  end
+  if opak_is_basename_ci(p, path_len, ".ds_store", 9) or opak_is_basename_ci(p, path_len, "thumbs.db", 9)
+    return true
+  end
+  if opak_ends_with_ci(p, path_len, ".pdb", 4) or opak_ends_with_ci(p, path_len, ".sym", 4)
+    return true
+  end
+  if strip_mode == opak_strip_shipping_v
+    if opak_ends_with_ci(p, path_len, ".blend", 6) or opak_ends_with_ci(p, path_len, ".psd", 4) or opak_ends_with_ci(p, path_len, ".xcf", 4) or opak_ends_with_ci(p, path_len, ".map", 4)
+      return true
+    end
+  end
+  false
+end
+
+# ---------------------------------------------------------------------------
+# Public Archive Entry & Writer / Reader Structs
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct OpakTocEntry
+  path_hash: U64
+  data_offset: U64
+  data_size: U64
+  crc32: U32
+  flags: U32
+  path_offset: U32
+  path_len: U32
+  fnv1a_64: U64
+end
+
+@[repr(C)]
+struct OpakStagedEntry
+  path_hash: U64
+  data_ptr: Ptr[U8]?
+  data_size: U64
+  crc32: U32
+  flags: U32
+  path_offset: U32
+  path_len: U32
+  fnv1a_64: U64
+end
+
+@[repr(C)]
+struct OpakWriter
+  entries: StaticArray[OpakStagedEntry, 128]
+  entry_count: U32
+  payload_align: U32
+  hdr_flags: U16
+  path_buf: StaticArray[U8, 4096]
+  path_len: U32
+end
+
+@[repr(C)]
+struct OpakReader
+  buf: Ptr[U8]?
+  buf_len: U64
+  version: U16
+  hdr_flags: U16
+  entry_count: U32
+  payload_align: U32
+  toc_offset: U64
+  path_table_offset: U64
+  path_table_size: U64
+  payload_start: U64
+  total_size: U64
+end
+
+# ---------------------------------------------------------------------------
+# Writer API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def opak_writer_init(w: Ptr[OpakWriter]?, payload_align: U32, hdr_flags: U16) -> I32
+  if w == nil return opak_err_null_v end
+  align = payload_align
+  if align == 0
+    align = opak_default_align_v
+  end
+  if align > opak_max_align_v or !opak_is_pow2_u32(align)
+    return opak_err_bad_align_v
+  end
+  wr: Ptr[OpakWriter] = w
+  wr.entry_count = 0
+  wr.payload_align = align
+  wr.hdr_flags = hdr_flags | opak_hdr_flag_deterministic_v
+  wr.path_len = 0
+  opak_ok_v
+end
+
+@[nogc]
+def opak_writer_add(
+  w: Ptr[OpakWriter]?,
+  path: Ptr[U8]?,
+  path_len: U32,
+  data: Ptr[U8]?,
+  data_size: U64,
+  flags: U32
+) -> I32
+  if w == nil or path == nil return opak_err_null_v end
+  if data_size > 0 and data == nil return opak_err_null_v end
+  p: Ptr[U8] = path
+  if !opak_validate_virtual_path(p, path_len) return opak_err_bad_path_v end
+  wr: Ptr[OpakWriter] = w
+  if wr.entry_count.to_usize >= opak_max_entries_v return opak_err_full_v end
+  if (wr.path_len.to_usize + path_len.to_usize) > opak_path_buf_cap_v
+    return opak_err_full_v
+  end
+  ph = opak_fnv1a_64(p, path_len.to_u64)
+  # Check duplicate and locate sorted insertion index.
+  ins_idx = wr.entry_count
+  i: U32 = 0
+  while i < wr.entry_count
+    e = &wr.entries[i.to_usize]
+    cmp = opak_compare_keys(ph, p, path_len, e.path_hash, &wr.path_buf[e.path_offset.to_usize], e.path_len)
+    if cmp == 0 return opak_err_duplicate_v end
+    if cmp < 0 and ins_idx == wr.entry_count
+      ins_idx = i
+    end
+    i += 1
+  end
+  # Copy normalized virtual path bytes into writer's path buffer.
+  p_off = wr.path_len
+  j: U32 = 0
+  while j < path_len
+    wr.path_buf[(p_off + j).to_usize] = p[j.to_usize]
+    j += 1
+  end
+  wr.path_len += path_len
+  # Shift entries right to keep TOC strictly sorted deterministically.
+  k = wr.entry_count
+  while k > ins_idx
+    wr.entries[k.to_usize] = wr.entries[(k - 1).to_usize]
+    k -= 1
+  end
+  slot = &wr.entries[ins_idx.to_usize]
+  slot.path_hash = ph
+  slot.data_ptr = data
+  slot.data_size = data_size
+  slot.crc32 = opak_crc32(data, data_size)
+  slot.flags = flags
+  slot.path_offset = p_off
+  slot.path_len = path_len
+  slot.fnv1a_64 = opak_fnv1a_64(data, data_size)
+  wr.entry_count += 1
+  opak_ok_v
+end
+
+@[nogc]
+def opak_writer_add_filtered(
+  w: Ptr[OpakWriter]?,
+  path: Ptr[U8]?,
+  path_len: U32,
+  data: Ptr[U8]?,
+  data_size: U64,
+  flags: U32,
+  strip_mode: U32,
+  out_kept: Ptr[Bool]?
+) -> I32
+  if w == nil return opak_err_null_v end
+  if !opak_validate_virtual_path(path, path_len) return opak_err_bad_path_v end
+  if opak_should_strip_asset(path, path_len, flags, strip_mode)
+    wr: Ptr[OpakWriter] = w
+    wr.hdr_flags = wr.hdr_flags | opak_hdr_flag_stripped_v
+    if out_kept != nil
+      kp: Ptr[Bool] = out_kept
+      kp.* = false
+    end
+    return opak_ok_v
+  end
+  rc = opak_writer_add(w, path, path_len, data, data_size, flags)
+  if out_kept != nil
+    kp: Ptr[Bool] = out_kept
+    kp.* = rc == opak_ok_v
+  end
+  rc
+end
+
+@[nogc]
+def opak_writer_compute_size(w: Ptr[OpakWriter]?, out_total: Ptr[U64]?) -> I32
+  if w == nil or out_total == nil return opak_err_null_v end
+  wr: Ptr[OpakWriter] = w
+  toc_bytes: U64 = 0
+  if !opak_checked_mul_u64(wr.entry_count.to_u64, opak_toc_entry_size_v.to_u64, &toc_bytes)
+    return opak_err_overflow_v
+  end
+  path_off: U64 = 0
+  if !opak_checked_add_u64(opak_header_size_v.to_u64, toc_bytes, &path_off)
+    return opak_err_overflow_v
+  end
+  raw_end: U64 = 0
+  if !opak_checked_add_u64(path_off, wr.path_len.to_u64, &raw_end)
+    return opak_err_overflow_v
+  end
+  cursor: U64 = 0
+  align64 = wr.payload_align.to_u64
+  if !opak_checked_align_up_u64(raw_end, align64, &cursor)
+    return opak_err_overflow_v
+  end
+  i: U32 = 0
+  while i < wr.entry_count
+    if !opak_checked_align_up_u64(cursor, align64, &cursor)
+      return opak_err_overflow_v
+    end
+    if !opak_checked_add_u64(cursor, wr.entries[i.to_usize].data_size, &cursor)
+      return opak_err_overflow_v
+    end
+    i += 1
+  end
+  tot: Ptr[U64] = out_total
+  tot.* = cursor
+  opak_ok_v
+end
+
+@[nogc]
+def opak_writer_write(w: Ptr[OpakWriter]?, out_buf: Ptr[U8]?, out_cap: U64, out_written: Ptr[U64]?) -> I32
+  if w == nil or out_buf == nil return opak_err_null_v end
+  wr: Ptr[OpakWriter] = w
+  total_size: U64 = 0
+  rc = opak_writer_compute_size(wr, &total_size)
+  if rc != opak_ok_v return rc end
+  if out_cap < total_size return opak_err_buf_small_v end
+  dst: Ptr[U8] = out_buf
+  # Zero entire output range first for deterministic padding bytes.
+  zi: U64 = 0
+  while zi < total_size
+    dst[zi.to_usize] = 0
+    zi += 1
+  end
+  toc_off: U64 = opak_header_size_v.to_u64
+  toc_bytes = wr.entry_count.to_u64 * opak_toc_entry_size_v.to_u64
+  path_off = toc_off + toc_bytes
+  # Write path table and sorted TOC entries in deterministic sorted order.
+  path_cursor: U32 = 0
+  cursor = path_off + wr.path_len.to_u64
+  align64 = wr.payload_align.to_u64
+  i: U32 = 0
+  while i < wr.entry_count
+    e = &wr.entries[i.to_usize]
+    # Emit path bytes in sorted TOC order so insertion order never affects output bytes.
+    out_path_off = path_cursor
+    pi: U32 = 0
+    while pi < e.path_len
+      dst[(path_off + out_path_off.to_u64 + pi.to_u64).to_usize] = wr.path_buf[(e.path_offset + pi).to_usize]
+      pi += 1
+    end
+    path_cursor += e.path_len
+    if !opak_checked_align_up_u64(cursor, align64, &cursor)
+      return opak_err_overflow_v
+    end
+    entry_data_off = cursor
+    if e.data_size > 0
+      dp_opt = e.data_ptr
+      if dp_opt == nil return opak_err_null_v end
+      src: Ptr[U8] = dp_opt
+      bi: U64 = 0
+      while bi < e.data_size
+        dst[(entry_data_off + bi).to_usize] = src[bi.to_usize]
+        bi += 1
+      end
+    end
+    cursor = entry_data_off + e.data_size
+    t_pos = (toc_off + i.to_u64 * opak_toc_entry_size_v.to_u64).to_usize
+    opak_put_u64_le(dst, t_pos, e.path_hash)
+    opak_put_u64_le(dst, t_pos + 8, entry_data_off)
+    opak_put_u64_le(dst, t_pos + 16, e.data_size)
+    opak_put_u32_le(dst, t_pos + 24, e.crc32)
+    opak_put_u32_le(dst, t_pos + 28, e.flags)
+    opak_put_u32_le(dst, t_pos + 32, out_path_off)
+    opak_put_u32_le(dst, t_pos + 36, e.path_len)
+    opak_put_u64_le(dst, t_pos + 40, e.fnv1a_64)
+    i += 1
+  end
+  toc_and_paths_crc = opak_crc32(&dst[toc_off.to_usize], toc_bytes + wr.path_len.to_u64)
+  # Header layout (64 bytes, little-endian):
+  #  [0..4]   magic "OPAK"
+  #  [4..6]   version (1)
+  #  [6..8]   hdr_flags
+  #  [8..12]  header_size (64)
+  #  [12..16] entry_count
+  #  [16..20] payload_align
+  #  [20..24] toc_paths_crc32
+  #  [24..32] toc_offset
+  #  [32..40] path_table_offset
+  #  [40..48] path_table_size
+  #  [48..56] total_size
+  #  [56..60] header_crc32 (over bytes [0..56])
+  #  [60..64] reserved (0)
+  dst[0] = 0x4F
+  dst[1] = 0x50
+  dst[2] = 0x41
+  dst[3] = 0x4B
+  opak_put_u16_le(dst, 4, opak_version_v)
+  opak_put_u16_le(dst, 6, wr.hdr_flags)
+  opak_put_u32_le(dst, 8, opak_header_size_v)
+  opak_put_u32_le(dst, 12, wr.entry_count)
+  opak_put_u32_le(dst, 16, wr.payload_align)
+  opak_put_u32_le(dst, 20, toc_and_paths_crc)
+  opak_put_u64_le(dst, 24, toc_off)
+  opak_put_u64_le(dst, 32, path_off)
+  opak_put_u64_le(dst, 40, wr.path_len.to_u64)
+  opak_put_u64_le(dst, 48, total_size)
+  hdr_crc = opak_crc32(dst, 56)
+  opak_put_u32_le(dst, 56, hdr_crc)
+  opak_put_u32_le(dst, 60, 0)
+  if out_written != nil
+    ow: Ptr[U64] = out_written
+    ow.* = total_size
+  end
+  opak_ok_v
+end
+
+# ---------------------------------------------------------------------------
+# Reader API (Strict Verification, Zero Heap, Zero Copy)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def opak_decode_toc_entry(src: Ptr[U8], off: Usize) -> OpakTocEntry
+  OpakTocEntry {
+    path_hash: opak_get_u64_le(src, off),
+    data_offset: opak_get_u64_le(src, off + 8),
+    data_size: opak_get_u64_le(src, off + 16),
+    crc32: opak_get_u32_le(src, off + 24),
+    flags: opak_get_u32_le(src, off + 28),
+    path_offset: opak_get_u32_le(src, off + 32),
+    path_len: opak_get_u32_le(src, off + 36),
+    fnv1a_64: opak_get_u64_le(src, off + 40)
+  }
+end
+
+@[nogc]
+def opak_reader_open(r: Ptr[OpakReader]?, buf: Ptr[U8]?, buf_len: U64) -> I32
+  if r == nil or buf == nil return opak_err_null_v end
+  if buf_len < opak_header_size_v.to_u64 return opak_err_bounds_v end
+  src: Ptr[U8] = buf
+  if src[0] != 0x4F or src[1] != 0x50 or src[2] != 0x41 or src[3] != 0x4B
+    return opak_err_bad_magic_v
+  end
+  ver = opak_get_u16_le(src, 4)
+  if ver != opak_version_v return opak_err_bad_version_v end
+  hdr_flags = opak_get_u16_le(src, 6)
+  hdr_size = opak_get_u32_le(src, 8)
+  if hdr_size != opak_header_size_v return opak_err_corrupt_header_v end
+  stored_hdr_crc = opak_get_u32_le(src, 56)
+  calc_hdr_crc = opak_crc32(src, 56)
+  if stored_hdr_crc != calc_hdr_crc return opak_err_corrupt_header_v end
+  reserved = opak_get_u32_le(src, 60)
+  if reserved != 0 return opak_err_corrupt_header_v end
+
+  entry_count = opak_get_u32_le(src, 12)
+  align = opak_get_u32_le(src, 16)
+  if align == 0 or align > opak_max_align_v or !opak_is_pow2_u32(align)
+    return opak_err_bad_align_v
+  end
+  stored_toc_crc = opak_get_u32_le(src, 20)
+  toc_off = opak_get_u64_le(src, 24)
+  path_off = opak_get_u64_le(src, 32)
+  path_size = opak_get_u64_le(src, 40)
+  total_size = opak_get_u64_le(src, 48)
+
+  if total_size > buf_len or total_size < opak_header_size_v.to_u64
+    return opak_err_bounds_v
+  end
+  if toc_off != opak_header_size_v.to_u64 return opak_err_corrupt_header_v end
+  toc_bytes: U64 = 0
+  if !opak_checked_mul_u64(entry_count.to_u64, opak_toc_entry_size_v.to_u64, &toc_bytes)
+    return opak_err_overflow_v
+  end
+  expected_path_off: U64 = 0
+  if !opak_checked_add_u64(toc_off, toc_bytes, &expected_path_off)
+    return opak_err_overflow_v
+  end
+  if path_off != expected_path_off return opak_err_corrupt_header_v end
+  raw_meta_end: U64 = 0
+  if !opak_checked_add_u64(path_off, path_size, &raw_meta_end)
+    return opak_err_overflow_v
+  end
+  if raw_meta_end > total_size return opak_err_bounds_v end
+  align64 = align.to_u64
+  payload_start: U64 = 0
+  if !opak_checked_align_up_u64(raw_meta_end, align64, &payload_start)
+    return opak_err_overflow_v
+  end
+  if payload_start > total_size return opak_err_bounds_v end
+  meta_span: U64 = 0
+  if !opak_checked_add_u64(toc_bytes, path_size, &meta_span)
+    return opak_err_overflow_v
+  end
+  calc_toc_crc = opak_crc32(&src[toc_off.to_usize], meta_span)
+  if calc_toc_crc != stored_toc_crc return opak_err_corrupt_toc_v end
+
+  # Validate every TOC entry: path safety, sort order, alignment, bounds, and non-overlap.
+  prev_hash: U64 = 0
+  prev_path_off: U32 = 0
+  prev_path_len: U32 = 0
+  prev_payload_end = payload_start
+  i: U32 = 0
+  while i < entry_count
+    e = opak_decode_toc_entry(src, (toc_off + i.to_u64 * opak_toc_entry_size_v.to_u64).to_usize)
+    p_end: U64 = 0
+    if !opak_checked_add_u64(e.path_offset.to_u64, e.path_len.to_u64, &p_end)
+      return opak_err_overflow_v
+    end
+    if p_end > path_size return opak_err_bounds_v end
+    entry_path = &src[(path_off + e.path_offset.to_u64).to_usize]
+    if !opak_validate_virtual_path(entry_path, e.path_len)
+      return opak_err_bad_path_v
+    end
+    calc_ph = opak_fnv1a_64(entry_path, e.path_len.to_u64)
+    if calc_ph != e.path_hash return opak_err_corrupt_toc_v end
+    if i > 0
+      prev_path = &src[(path_off + prev_path_off.to_u64).to_usize]
+      cmp = opak_compare_keys(prev_hash, prev_path, prev_path_len, e.path_hash, entry_path, e.path_len)
+      if cmp == 0 return opak_err_duplicate_v end
+      if cmp > 0 return opak_err_unsorted_v end
+    end
+    if (e.data_offset & (align64 - 1)) != 0 return opak_err_bad_align_v end
+    if e.data_offset < prev_payload_end return opak_err_bounds_v end
+    d_end: U64 = 0
+    if !opak_checked_add_u64(e.data_offset, e.data_size, &d_end)
+      return opak_err_overflow_v
+    end
+    if d_end > total_size return opak_err_bounds_v end
+    prev_hash = e.path_hash
+    prev_path_off = e.path_offset
+    prev_path_len = e.path_len
+    prev_payload_end = d_end
+    i += 1
+  end
+
+  rd: Ptr[OpakReader] = r
+  rd.buf = src
+  rd.buf_len = buf_len
+  rd.version = ver
+  rd.hdr_flags = hdr_flags
+  rd.entry_count = entry_count
+  rd.payload_align = align
+  rd.toc_offset = toc_off
+  rd.path_table_offset = path_off
+  rd.path_table_size = path_size
+  rd.payload_start = payload_start
+  rd.total_size = total_size
+  opak_ok_v
+end
+
+@[nogc]
+def opak_reader_entry_count(r: Ptr[OpakReader]?) -> U32
+  if r == nil return 0 end
+  rd: Ptr[OpakReader] = r
+  rd.entry_count
+end
+
+@[nogc]
+def opak_reader_get_entry(r: Ptr[OpakReader]?, index: U32, out_entry: Ptr[OpakTocEntry]?) -> I32
+  if r == nil or out_entry == nil return opak_err_null_v end
+  rd: Ptr[OpakReader] = r
+  if index >= rd.entry_count return opak_err_bounds_v end
+  buf_opt = rd.buf
+  if buf_opt == nil return opak_err_null_v end
+  src: Ptr[U8] = buf_opt
+  oe: Ptr[OpakTocEntry] = out_entry
+  oe.* = opak_decode_toc_entry(src, (rd.toc_offset + index.to_u64 * opak_toc_entry_size_v.to_u64).to_usize)
+  opak_ok_v
+end
+
+@[nogc]
+def opak_reader_get_path(
+  r: Ptr[OpakReader]?,
+  index: U32,
+  out_buf: Ptr[U8]?,
+  out_cap: U32,
+  out_len: Ptr[U32]?
+) -> I32
+  if r == nil or out_buf == nil return opak_err_null_v end
+  e = OpakTocEntry.zero()
+  rc = opak_reader_get_entry(r, index, &e)
+  if rc != opak_ok_v return rc end
+  if out_cap < e.path_len return opak_err_buf_small_v end
+  rd: Ptr[OpakReader] = r
+  buf_opt = rd.buf
+  if buf_opt == nil return opak_err_null_v end
+  src: Ptr[U8] = buf_opt
+  dst: Ptr[U8] = out_buf
+  p_start = (rd.path_table_offset + e.path_offset.to_u64).to_usize
+  i: U32 = 0
+  while i < e.path_len
+    dst[i.to_usize] = src[p_start + i.to_usize]
+    i += 1
+  end
+  if out_len != nil
+    ol: Ptr[U32] = out_len
+    ol.* = e.path_len
+  end
+  opak_ok_v
+end
+
+# Binary search over the deterministically sorted TOC.
+@[nogc]
+def opak_reader_find(r: Ptr[OpakReader]?, path: Ptr[U8]?, path_len: U32, out_index: Ptr[U32]?) -> I32
+  if r == nil or path == nil return opak_err_null_v end
+  if !opak_validate_virtual_path(path, path_len) return opak_err_bad_path_v end
+  rd: Ptr[OpakReader] = r
+  if rd.entry_count == 0 return opak_err_not_found_v end
+  buf_opt = rd.buf
+  if buf_opt == nil return opak_err_null_v end
+  src: Ptr[U8] = buf_opt
+  p: Ptr[U8] = path
+  target_hash = opak_fnv1a_64(p, path_len.to_u64)
+  lo: U32 = 0
+  hi = rd.entry_count
+  while lo < hi
+    mid = lo + (hi - lo) / 2
+    e = opak_decode_toc_entry(src, (rd.toc_offset + mid.to_u64 * opak_toc_entry_size_v.to_u64).to_usize)
+    ep = &src[(rd.path_table_offset + e.path_offset.to_u64).to_usize]
+    cmp = opak_compare_keys(target_hash, p, path_len, e.path_hash, ep, e.path_len)
+    if cmp == 0
+      if out_index != nil
+        oi: Ptr[U32] = out_index
+        oi.* = mid
+      end
+      return opak_ok_v
+    elsif cmp < 0
+      hi = mid
+    else
+      lo = mid + 1
+    end
+  end
+  opak_err_not_found_v
+end
+
+@[nogc]
+def opak_reader_verify_entry(r: Ptr[OpakReader]?, index: U32) -> I32
+  if r == nil return opak_err_null_v end
+  e = OpakTocEntry.zero()
+  rc = opak_reader_get_entry(r, index, &e)
+  if rc != opak_ok_v return rc end
+  rd: Ptr[OpakReader] = r
+  buf_opt = rd.buf
+  if buf_opt == nil return opak_err_null_v end
+  src: Ptr[U8] = buf_opt
+  payload = &src[e.data_offset.to_usize]
+  if opak_crc32(payload, e.data_size) != e.crc32
+    return opak_err_checksum_v
+  end
+  if opak_fnv1a_64(payload, e.data_size) != e.fnv1a_64
+    return opak_err_checksum_v
+  end
+  opak_ok_v
+end
+
+@[nogc]
+def opak_reader_verify_all(r: Ptr[OpakReader]?) -> I32
+  if r == nil return opak_err_null_v end
+  rd: Ptr[OpakReader] = r
+  i: U32 = 0
+  while i < rd.entry_count
+    rc = opak_reader_verify_entry(rd, i)
+    if rc != opak_ok_v return rc end
+    i += 1
+  end
+  opak_ok_v
+end
+
+@[nogc]
+def opak_reader_slice_entry(
+  r: Ptr[OpakReader]?,
+  index: U32,
+  out_ptr: Ptr[Ptr[U8]?]?,
+  out_len: Ptr[U64]?,
+  verify_checksum: Bool
+) -> I32
+  if r == nil or out_ptr == nil return opak_err_null_v end
+  e = OpakTocEntry.zero()
+  rc = opak_reader_get_entry(r, index, &e)
+  if rc != opak_ok_v return rc end
+  if verify_checksum
+    vrc = opak_reader_verify_entry(r, index)
+    if vrc != opak_ok_v return vrc end
+  end
+  rd: Ptr[OpakReader] = r
+  buf_opt = rd.buf
+  if buf_opt == nil return opak_err_null_v end
+  src: Ptr[U8] = buf_opt
+  op: Ptr[Ptr[U8]?] = out_ptr
+  op.* = &src[e.data_offset.to_usize]
+  if out_len != nil
+    ol: Ptr[U64] = out_len
+    ol.* = e.data_size
+  end
+  opak_ok_v
+end
+
+@[nogc]
+def opak_reader_read_entry(
+  r: Ptr[OpakReader]?,
+  index: U32,
+  out_buf: Ptr[U8]?,
+  out_cap: U64,
+  out_len: Ptr[U64]?,
+  verify_checksum: Bool
+) -> I32
+  if r == nil or out_buf == nil return opak_err_null_v end
+  e = OpakTocEntry.zero()
+  rc = opak_reader_get_entry(r, index, &e)
+  if rc != opak_ok_v return rc end
+  if out_cap < e.data_size return opak_err_buf_small_v end
+  if verify_checksum
+    vrc = opak_reader_verify_entry(r, index)
+    if vrc != opak_ok_v return vrc end
+  end
+  rd: Ptr[OpakReader] = r
+  buf_opt = rd.buf
+  if buf_opt == nil return opak_err_null_v end
+  src: Ptr[U8] = buf_opt
+  dst: Ptr[U8] = out_buf
+  i: U64 = 0
+  while i < e.data_size
+    dst[i.to_usize] = src[(e.data_offset + i).to_usize]
+    i += 1
+  end
+  if out_len != nil
+    ol: Ptr[U64] = out_len
+    ol.* = e.data_size
+  end
+  opak_ok_v
+end

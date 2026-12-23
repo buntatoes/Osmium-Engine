@@ -1,0 +1,438 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit tests for tools/osmium_cli/ktx2_codec.hln (KTX2 container validation,
+# KVD lookup, format/mip sizing for R8G8B8A8/BC7/ETC2/ASTC) and
+# tools/osmium_cli/audio_import_ext.hln (Ogg/Vorbis/Opus/FLAC headers & CRC-32).
+
+import "std/test" as t
+import "ktx2_codec" as kx
+import "audio_import_ext" as ax
+
+def push_u16_le(buf: Array[U8], v: U16) -> Void
+  u = v.to_u32
+  buf.push((u & 0xFF).to_u8)
+  buf.push(((u >> 8) & 0xFF).to_u8)
+end
+
+def push_u32_le(buf: Array[U8], v: U32) -> Void
+  buf.push((v & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+  buf.push(((v >> 16) & 0xFF).to_u8)
+  buf.push(((v >> 24) & 0xFF).to_u8)
+end
+
+def push_u64_le(buf: Array[U8], v: U64) -> Void
+  push_u32_le(buf, (v & 0xFFFFFFFF).to_u32)
+  push_u32_le(buf, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+def push_u16_be(buf: Array[U8], v: U16) -> Void
+  u = v.to_u32
+  buf.push(((u >> 8) & 0xFF).to_u8)
+  buf.push((u & 0xFF).to_u8)
+end
+
+def push_u24_be(buf: Array[U8], v: U32) -> Void
+  buf.push(((v >> 16) & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+  buf.push((v & 0xFF).to_u8)
+end
+
+def push_u32_be(buf: Array[U8], v: U32) -> Void
+  buf.push(((v >> 24) & 0xFF).to_u8)
+  buf.push(((v >> 16) & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+  buf.push((v & 0xFF).to_u8)
+end
+
+def write_u32_le_at(buf: Array[U8], off: Usize, v: U32) -> Void
+  buf[off + 0] = (v & 0xFF).to_u8
+  buf[off + 1] = ((v >> 8) & 0xFF).to_u8
+  buf[off + 2] = ((v >> 16) & 0xFF).to_u8
+  buf[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+def push_str(buf: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len buf.push(s[i]); i += 1 end
+end
+
+def push_kvd_entry(kvd: Array[U8], key: String, val: String) -> Void
+  kv_len = key.len + 1 + val.len
+  push_u32_le(kvd, kv_len.to_u32)
+  push_str(kvd, key)
+  kvd.push(0)
+  push_str(kvd, val)
+  while (kvd.len % 4) != 0 kvd.push(0) end
+end
+
+def build_ogg_page(
+  htype: U8,
+  granule: U64,
+  serial: U32,
+  seq: U32,
+  body: Array[U8]
+) -> Array[U8]
+  pg = Array[U8].new()
+  push_str(pg, "OggS")
+  pg.push(0) # version
+  pg.push(htype)
+  push_u64_le(pg, granule)
+  push_u32_le(pg, serial)
+  push_u32_le(pg, seq)
+  push_u32_le(pg, 0) # placeholder CRC
+
+  # Segment lacing table (handle payloads up to 254 bytes in 1 segment, or split)
+  rem = body.len
+  segs = Array[U8].new()
+  while rem >= 255
+    segs.push(255)
+    rem -= 255
+  end
+  segs.push(rem.to_u8)
+  pg.push(segs.len.to_u8)
+  i: Usize = 0
+  while i < segs.len pg.push(segs[i]); i += 1 end
+  i = 0
+  while i < body.len pg.push(body[i]); i += 1 end
+
+  crc = ax.ogg_crc32_page(pg.as_slice.ptr, pg.len, 0, pg.len)
+  write_u32_le_at(pg, 22, crc)
+  pg
+end
+
+# ---------------------------------------------------------------------------
+# KTX2 tests
+# ---------------------------------------------------------------------------
+
+def test_ktx2_write_and_parse_roundtrip() -> Void
+  px = Array[U8].new()
+  i: Usize = 0
+  while i < 16 px.push((i * 15).to_u8); i += 1 end # 2x2 RGBA8
+
+  out = Array[U8].new()
+  i = 0
+  while i < 256 out.push(0); i += 1 end
+  written: Usize = 0
+  rc = kx.ktx2_write_simple(43, 2, 2, px.as_slice.ptr, px.len, out.as_slice.ptr, out.len, &written) # R8G8B8A8_SRGB
+  t.assert_eq_i64(rc.to_i64, 0, "ktx2_write_simple RGBA8_SRGB ok")
+  t.assert_eq_i64(written.to_i64, 164, "148 header/index/dfd + 16 payload")
+
+  hdr = kx.Ktx2Header.zero()
+  rc = kx.ktx2_parse_header(out.as_slice.ptr, written, &hdr)
+  t.assert_eq_i64(rc.to_i64, 0, "ktx2_parse_header ok")
+  t.assert_eq_i64(hdr.vk_format.to_i64, 43, "vk_format R8G8B8A8_SRGB")
+  t.assert_eq_i64(hdr.type_size.to_i64, 1, "type_size == 1")
+  t.assert_eq_i64(hdr.pixel_width.to_i64, 2, "width 2")
+  t.assert_eq_i64(hdr.pixel_height.to_i64, 2, "height 2")
+  t.assert_eq_i64(hdr.face_count.to_i64, 1, "face_count 1")
+  t.assert_eq_i64(hdr.level_count.to_i64, 1, "level_count 1")
+  t.assert_eq_i64(hdr.supercompression_scheme.to_i64, 0, "no supercompression")
+  t.assert_eq_i64(hdr.dfd_byte_length.to_i64, 44, "DFD length 44")
+
+  lv = kx.Ktx2LevelInfo.zero()
+  t.assert_eq_i64(kx.ktx2_read_level(out.as_slice.ptr, written, &hdr, 0, &lv).to_i64, 0, "read level 0")
+  t.assert_eq_i64(lv.byte_offset.to_i64, 148, "level 0 offset 148")
+  t.assert_eq_i64(lv.byte_length.to_i64, 16, "level 0 length 16")
+  t.assert_eq_i64(out[lv.byte_offset.to_usize + 3].to_i64, 45, "payload byte verified")
+
+  # Verify float format typeSize values
+  f16_px = Array[U8].new()
+  i = 0
+  while i < 8 f16_px.push(0); i += 1 end
+  t.assert_eq_i64(kx.ktx2_write_simple(97, 1, 1, f16_px.as_slice.ptr, 8, out.as_slice.ptr, out.len, &written).to_i64, 0, "RGBA16F write")
+  t.assert_eq_i64(kx.ktx2_parse_header(out.as_slice.ptr, written, &hdr).to_i64, 0, "RGBA16F parse")
+  t.assert_eq_i64(hdr.type_size.to_i64, 2, "RGBA16F type_size == 2")
+
+  f32_px = Array[U8].new()
+  i = 0
+  while i < 16 f32_px.push(0); i += 1 end
+  t.assert_eq_i64(kx.ktx2_write_simple(109, 1, 1, f32_px.as_slice.ptr, 16, out.as_slice.ptr, out.len, &written).to_i64, 0, "RGBA32F write")
+  t.assert_eq_i64(kx.ktx2_parse_header(out.as_slice.ptr, written, &hdr).to_i64, 0, "RGBA32F parse")
+  t.assert_eq_i64(hdr.type_size.to_i64, 4, "RGBA32F type_size == 4")
+end
+
+def test_ktx2_format_sizes_and_mip_math() -> Void
+  fi = kx.Ktx2FormatInfo.zero()
+  t.assert_eq_i64(kx.ktx2_get_format_info(37, &fi).to_i64, 0, "R8G8B8A8_UNORM")
+  t.assert_eq_i64(fi.bytes_per_block.to_i64, 4, "RGBA8 4B/px")
+  t.assert_eq_i64(fi.is_compressed.to_i64, 0, "RGBA8 uncompressed")
+
+  t.assert_eq_i64(kx.ktx2_get_format_info(146, &fi).to_i64, 0, "BC7_SRGB")
+  t.assert_eq_i64(fi.block_width.to_i64, 4, "BC7 bw=4")
+  t.assert_eq_i64(fi.bytes_per_block.to_i64, 16, "BC7 16B/block")
+  t.assert_eq_i64(fi.is_compressed.to_i64, 1, "BC7 compressed")
+  t.assert_eq_i64(fi.is_srgb.to_i64, 1, "BC7_SRGB srgb flag")
+
+  t.assert_eq_i64(kx.ktx2_get_format_info(147, &fi).to_i64, 0, "ETC2_RGB")
+  t.assert_eq_i64(fi.bytes_per_block.to_i64, 8, "ETC2_RGB 8B/block")
+
+  t.assert_eq_i64(kx.ktx2_get_format_info(151, &fi).to_i64, 0, "ETC2_RGBA8")
+  t.assert_eq_i64(fi.bytes_per_block.to_i64, 16, "ETC2_RGBA8 16B/block")
+
+  t.assert_eq_i64(kx.ktx2_get_format_info(165, &fi).to_i64, 0, "ASTC_6x6_UNORM")
+  t.assert_eq_i64(fi.block_width.to_i64, 6, "ASTC 6x6 bw=6")
+  t.assert_eq_i64(fi.block_height.to_i64, 6, "ASTC 6x6 bh=6")
+  t.assert_eq_i64(fi.is_srgb.to_i64, 0, "ASTC_6x6_UNORM not srgb")
+
+  t.assert_eq_i64(kx.ktx2_get_format_info(184, &fi).to_i64, 0, "ASTC_12x12_SRGB")
+  t.assert_eq_i64(fi.block_width.to_i64, 12, "ASTC 12x12 bw=12")
+  t.assert_eq_i64(fi.block_height.to_i64, 12, "ASTC 12x12 bh=12")
+  t.assert_eq_i64(fi.is_srgb.to_i64, 1, "ASTC_12x12_SRGB is srgb")
+
+  t.assert_eq_i64(kx.ktx2_get_format_info(99999, &fi).to_i64, kx.ktx2_err_unsupported().to_i64, "unknown vkFormat")
+
+  # Mip extents & max levels
+  t.assert_eq_i64(kx.ktx2_max_mip_levels(1024, 512, 0).to_i64, 11, "1024x512 -> 11 mips")
+  mw: U32 = 0; mh: U32 = 0; md: U32 = 0
+  t.assert_eq_i64(kx.ktx2_mip_extent(10, 5, 0, 2, &mw, &mh, &md).to_i64, 0, "mip extent 10x5 lv2")
+  t.assert_eq_i64(mw.to_i64, 2, "mw=2")
+  t.assert_eq_i64(mh.to_i64, 1, "mh=1")
+  t.assert_eq_i64(md.to_i64, 0, "md stays 0 for 2D")
+
+  # Block byte sizes
+  sz: U64 = 0
+  # BC7 10x10 -> ceil(10/4)*ceil(10/4)*16 = 3*3*16 = 144
+  t.assert_eq_i64(kx.ktx2_mip_byte_size(145, 10, 10, 0, 1, 1, 0, &sz).to_i64, 0, "BC7 10x10")
+  t.assert_eq_i64(sz.to_i64, 144, "BC7 10x10 == 144B")
+  # BC7 10x10 mip 2 -> 2x2 -> 1 block = 16B * 6 faces = 96B
+  t.assert_eq_i64(kx.ktx2_mip_byte_size(145, 10, 10, 0, 1, 6, 2, &sz).to_i64, 0, "BC7 cubemap mip2")
+  t.assert_eq_i64(sz.to_i64, 96, "BC7 2x2x6 == 96B")
+  # ASTC 6x6 13x7 -> ceil(13/6)*ceil(7/6)*16 = 3*2*16 = 96B
+  t.assert_eq_i64(kx.ktx2_mip_byte_size(165, 13, 7, 0, 2, 1, 0, &sz).to_i64, 0, "ASTC 6x6 2 layers")
+  t.assert_eq_i64(sz.to_i64, 192, "ASTC 6x6 13x7x2 == 192B")
+  # Overflow check
+  t.assert_eq_i64(kx.ktx2_mip_byte_size(37, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 1, 1, 0, &sz).to_i64, kx.ktx2_err_overflow().to_i64, "64-bit size overflow caught")
+end
+
+def test_ktx2_kvd_and_supercompression() -> Void
+  kvd = Array[U8].new()
+  push_kvd_entry(kvd, "KTXwriter", "osmium")
+  push_kvd_entry(kvd, "tag", "albedo")
+
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < 104 buf.push(0); i += 1 end # 80B header + 24B 1 level entry
+  kx.ktx2_write_identifier(buf.as_slice.ptr)
+  write_u32_le_at(buf, 12, 0) # vkFormat=0 (supercompressed)
+  write_u32_le_at(buf, 16, 1) # typeSize=1
+  write_u32_le_at(buf, 20, 64) # w
+  write_u32_le_at(buf, 24, 64) # h
+  write_u32_le_at(buf, 36, 1) # faces
+  write_u32_le_at(buf, 40, 0) # levelCount=0 -> effective 1
+  write_u32_le_at(buf, 44, kx.ktx2_sc_zstd()) # Zstd
+  kvd_off = buf.len
+  write_u32_le_at(buf, 56, kvd_off.to_u32)
+  write_u32_le_at(buf, 60, kvd.len.to_u32)
+  i = 0
+  while i < kvd.len buf.push(kvd[i]); i += 1 end
+  lv_off = buf.len
+  i = 0
+  while i < 12 buf.push(0xAA); i += 1 end
+  # Level 0: compressed 12 bytes, uncompressed 16384 bytes (allowed with Zstd)
+  lv_ptr = buf.as_slice.ptr
+  write_u32_le_at(buf, 80, lv_off.to_u32)
+  write_u32_le_at(buf, 88, 12)
+  write_u32_le_at(buf, 96, 16384)
+  _ = lv_ptr
+
+  hdr = kx.Ktx2Header.zero()
+  t.assert_eq_i64(kx.ktx2_parse_header(buf.as_slice.ptr, buf.len, &hdr).to_i64, 0, "Zstd KTX2 with KVD parses")
+  t.assert_eq_i64(hdr.effective_levels.to_i64, 1, "level_count 0 -> effective 1")
+  cnt: U32 = 0
+  t.assert_eq_i64(kx.ktx2_kvd_count(buf.as_slice.ptr, buf.len, &hdr, &cnt).to_i64, 0, "kvd count ok")
+  t.assert_eq_i64(cnt.to_i64, 2, "2 KVD entries")
+
+  voff: Usize = 0; vlen: Usize = 0
+  t.assert_eq_i64(kx.ktx2_kvd_find(buf.as_slice.ptr, buf.len, &hdr, "KTXwriter".cstr, 9, &voff, &vlen).to_i64, 0, "found KTXwriter")
+  t.assert_eq_i64(vlen.to_i64, 6, "value len == 6")
+  t.assert(buf[voff] == 111 and buf[voff + 5] == 109, "value == osmium")
+  t.assert_eq_i64(kx.ktx2_kvd_find(buf.as_slice.ptr, buf.len, &hdr, "missing".cstr, 7, &voff, &vlen).to_i64, kx.ktx2_err_not_found().to_i64, "missing key")
+end
+
+def test_ktx2_rejects_malformed() -> Void
+  hdr = kx.Ktx2Header.zero()
+  t.assert_eq_i64(kx.ktx2_parse_header(nil, 0, &hdr).to_i64, kx.ktx2_err_null().to_i64, "null ptr")
+
+  px = Array[U8].new()
+  i: Usize = 0
+  while i < 16 px.push(0); i += 1 end
+  buf = Array[U8].new()
+  i = 0
+  while i < 200 buf.push(0); i += 1 end
+  written: Usize = 0
+  _ = kx.ktx2_write_simple(37, 2, 2, px.as_slice.ptr, 16, buf.as_slice.ptr, 200, &written)
+
+  t.assert_eq_i64(kx.ktx2_parse_header(buf.as_slice.ptr, 40, &hdr).to_i64, kx.ktx2_err_truncated().to_i64, "truncated < 80")
+
+  bad = Array[U8].new()
+  i = 0
+  while i < written bad.push(buf[i]); i += 1 end
+  bad[1] = 0
+  t.assert_eq_i64(kx.ktx2_parse_header(bad.as_slice.ptr, bad.len, &hdr).to_i64, kx.ktx2_err_bad_magic().to_i64, "bad KTX2 magic")
+
+  # Invalid face count
+  bad[1] = 0x4B
+  write_u32_le_at(bad, 36, 3)
+  t.assert_eq_i64(kx.ktx2_parse_header(bad.as_slice.ptr, bad.len, &hdr).to_i64, kx.ktx2_err_bad_header().to_i64, "bad face_count=3")
+
+  # Non-square cubemap
+  write_u32_le_at(bad, 36, 6)
+  write_u32_le_at(bad, 20, 4)
+  write_u32_le_at(bad, 24, 2)
+  t.assert_eq_i64(kx.ktx2_parse_header(bad.as_slice.ptr, bad.len, &hdr).to_i64, kx.ktx2_err_bad_header().to_i64, "non-square cubemap")
+
+  # Uncompressed byte_length != uncompressed_byte_length
+  write_u32_le_at(bad, 36, 1)
+  write_u32_le_at(bad, 20, 2)
+  write_u32_le_at(bad, 24, 2)
+  write_u32_le_at(bad, 96, 99)
+  t.assert_eq_i64(kx.ktx2_parse_header(bad.as_slice.ptr, bad.len, &hdr).to_i64, kx.ktx2_err_bad_level().to_i64, "uncompressed size mismatch")
+
+  # Level offset overflow
+  write_u32_le_at(bad, 96, 16)
+  write_u32_le_at(bad, 84, 0xFFFFFFFF)
+  t.assert_eq_i64(kx.ktx2_parse_header(bad.as_slice.ptr, bad.len, &hdr).to_i64, kx.ktx2_err_overflow().to_i64, "level offset overflow")
+
+  # Bad DFD totalSize
+  write_u32_le_at(bad, 84, 0)
+  write_u32_le_at(bad, 104, 1234)
+  t.assert_eq_i64(kx.ktx2_parse_header(bad.as_slice.ptr, bad.len, &hdr).to_i64, kx.ktx2_err_bad_dfd().to_i64, "bad DFD totalSize")
+end
+
+# ---------------------------------------------------------------------------
+# Ogg / Vorbis / Opus / FLAC tests (audio_import_ext.hln)
+# ---------------------------------------------------------------------------
+
+def test_ogg_vorbis_header_and_crc() -> Void
+  # Vorbis identification packet (30 bytes)
+  vpkt = Array[U8].new()
+  vpkt.push(1)
+  push_str(vpkt, "vorbis")
+  push_u32_le(vpkt, 0) # version
+  vpkt.push(2) # channels
+  push_u32_le(vpkt, 44100) # sample_rate
+  push_u32_le(vpkt, 192000) # bitrate_max
+  push_u32_le(vpkt, 128000) # bitrate_nominal
+  push_u32_le(vpkt, 64000) # bitrate_min
+  vpkt.push((11 << 4) | 8) # bs0=256, bs1=2048
+  vpkt.push(1) # framing bit
+
+  p0 = build_ogg_page(0x02, 0, 0x11223344, 0, vpkt)
+  empty = Array[U8].new()
+  p1 = build_ogg_page(0x04, 88200, 0x11223344, 1, empty)
+  stream = Array[U8].new()
+  i: Usize = 0
+  while i < p0.len stream.push(p0[i]); i += 1 end
+  i = 0
+  while i < p1.len stream.push(p1[i]); i += 1 end
+
+  pg = ax.OggPageHeader.zero()
+  t.assert_eq_i64(ax.ogg_parse_page(stream.as_slice.ptr, stream.len, 0, &pg).to_i64, 0, "parse page 0")
+  t.assert_eq_i64(pg.is_bos.to_i64, 1, "page 0 BOS")
+  t.assert_eq_i64(ax.ogg_verify_page_crc(stream.as_slice.ptr, stream.len, 0, &pg).to_i64, 0, "page 0 CRC valid")
+
+  info = ax.OggStreamInfo.zero()
+  t.assert_eq_i64(ax.ogg_parse_stream_info(stream.as_slice.ptr, stream.len, &info).to_i64, 0, "parse vorbis stream")
+  t.assert_eq_i64(info.codec.to_i64, ax.aext_fmt_ogg_vorbis().to_i64, "detected Vorbis")
+  t.assert_eq_i64(info.channels.to_i64, 2, "2 channels")
+  t.assert_eq_i64(info.sample_rate.to_i64, 44100, "44100 Hz")
+  t.assert_eq_i64(info.bitrate_nominal.to_i64, 128000, "128 kbps nominal")
+  t.assert_eq_i64(info.blocksize_0.to_i64, 256, "bs0=256")
+  t.assert_eq_i64(info.blocksize_1.to_i64, 2048, "bs1=2048")
+  t.assert_eq_i64(info.eos_flag.to_i64, 1, "EOS observed")
+  t.assert_eq_i64(info.page_count.to_i64, 2, "2 pages")
+  t.assert_eq_i64(ax.ogg_compute_duration_samples(&info).to_i64, 88200, "2s duration samples")
+  t.assert_eq_i64(ax.audio_ext_detect_format(stream.as_slice.ptr, stream.len).to_i64, ax.aext_fmt_ogg_vorbis().to_i64, "sniff vorbis")
+
+  # Flip a byte and verify CRC mismatch
+  stream[30] = stream[30] ^ 0xFF
+  t.assert_eq_i64(ax.ogg_verify_page_crc(stream.as_slice.ptr, stream.len, 0, &pg).to_i64, ax.aext_err_bad_crc().to_i64, "CRC mismatch caught")
+end
+
+def test_ogg_opus_header_and_preskip() -> Void
+  opkt = Array[U8].new()
+  push_str(opkt, "OpusHead")
+  opkt.push(1) # version 1
+  opkt.push(2) # 2 channels
+  push_u16_le(opkt, 312) # pre_skip
+  push_u32_le(opkt, 44100) # input_sample_rate
+  push_u16_le(opkt, 0xFE00) # output_gain = -512 (-2 dB in Q7.8)
+  opkt.push(0) # mapping_family 0
+
+  p0 = build_ogg_page(0x02 | 0x04, 48312, 0x55667788, 0, opkt)
+  info = ax.OggStreamInfo.zero()
+  t.assert_eq_i64(ax.ogg_parse_stream_info(p0.as_slice.ptr, p0.len, &info).to_i64, 0, "parse opus stream")
+  t.assert_eq_i64(info.codec.to_i64, ax.aext_fmt_ogg_opus().to_i64, "detected Opus")
+  t.assert_eq_i64(info.opus_version.to_i64, 1, "opus version 1")
+  t.assert_eq_i64(info.channels.to_i64, 2, "2 channels")
+  t.assert_eq_i64(info.pre_skip.to_i64, 312, "pre_skip=312")
+  t.assert_eq_i64(info.sample_rate.to_i64, 44100, "input_sr=44100")
+  t.assert_eq_i64(info.decoded_sample_rate.to_i64, 48000, "decoded_sr=48000")
+  t.assert_eq_i64(info.output_gain_q8.to_i64, -512, "output_gain=-512")
+  t.assert_eq_i64(ax.ogg_compute_duration_samples(&info).to_i64, 48000, "duration subtracts pre_skip")
+  t.assert_eq_i64(ax.audio_ext_detect_format(p0.as_slice.ptr, p0.len).to_i64, ax.aext_fmt_ogg_opus().to_i64, "sniff opus")
+
+  # Reject Opus mapping_family=1 with truncated channel mapping table
+  bad_op = Array[U8].new()
+  i: Usize = 0
+  while i < opkt.len bad_op.push(opkt[i]); i += 1 end
+  bad_op[18] = 1
+  t.assert_eq_i64(ax.ogg_parse_opus_id(bad_op.as_slice.ptr, bad_op.len, &info).to_i64, ax.aext_err_truncated().to_i64, "rejects truncated mapping table")
+end
+
+def test_flac_streaminfo_and_rejects_malformed() -> Void
+  flac = Array[U8].new()
+  push_str(flac, "fLaC")
+  flac.push(0) # STREAMINFO (0), is_last = 0
+  push_u24_be(flac, 34)
+  push_u16_be(flac, 4096) # min_block_size
+  push_u16_be(flac, 4096) # max_block_size
+  push_u24_be(flac, 128) # min_frame_size
+  push_u24_be(flac, 8192) # max_frame_size
+  # Packed 64-bit: sr=48000 (20b), ch-1=1 (3b -> 2ch), bps-1=23 (5b -> 24bps), total=96000 (36b)
+  packed: U64 = (48000.to_u64 << 44) | (1.to_u64 << 41) | (23.to_u64 << 36) | 96000.to_u64
+  push_u32_be(flac, ((packed >> 32) & 0xFFFFFFFF).to_u32)
+  push_u32_be(flac, (packed & 0xFFFFFFFF).to_u32)
+  # 16-byte MD5 signature
+  i: Usize = 0
+  while i < 16 flac.push((i + 1).to_u8); i += 1 end
+  # Secondary PADDING block (type 1, is_last = 1, length 4)
+  flac.push(0x81)
+  push_u24_be(flac, 4)
+  flac.push(0); flac.push(0); flac.push(0); flac.push(0)
+  # Fake audio frame byte
+  flac.push(0xFF)
+
+  fi = ax.FlacStreamInfo.zero()
+  t.assert_eq_i64(ax.flac_parse_header(flac.as_slice.ptr, flac.len, &fi).to_i64, 0, "flac header valid")
+  t.assert_eq_i64(fi.min_block_size.to_i64, 4096, "min_bs=4096")
+  t.assert_eq_i64(fi.sample_rate.to_i64, 48000, "sr=48000")
+  t.assert_eq_i64(fi.channels.to_i64, 2, "2 channels")
+  t.assert_eq_i64(fi.bits_per_sample.to_i64, 24, "24 bps")
+  t.assert_eq_i64(fi.total_samples.to_i64, 96000, "total_samples=96000")
+  t.assert_eq_i64(fi.md5_sig[0].to_i64, 1, "md5[0]=1")
+  t.assert_eq_i64(fi.md5_sig[15].to_i64, 16, "md5[15]=16")
+  t.assert_eq_i64(fi.metadata_blocks.to_i64, 2, "2 metadata blocks")
+  t.assert_eq_i64(fi.audio_data_offset.to_i64, 50, "audio_data_offset=50")
+  t.assert_eq_i64(ax.audio_ext_detect_format(flac.as_slice.ptr, flac.len).to_i64, ax.aext_fmt_flac().to_i64, "sniff flac")
+
+  # Malformed checks
+  t.assert_eq_i64(ax.flac_parse_header(flac.as_slice.ptr, 20, &fi).to_i64, ax.aext_err_truncated().to_i64, "flac truncated")
+  bad_f = Array[U8].new()
+  i = 0
+  while i < flac.len bad_f.push(flac[i]); i += 1 end
+  bad_f[0] = 88
+  t.assert_eq_i64(ax.flac_parse_header(bad_f.as_slice.ptr, bad_f.len, &fi).to_i64, ax.aext_err_bad_magic().to_i64, "flac bad magic")
+  bad_f[0] = 102
+  bad_f[7] = 33 # wrong STREAMINFO length
+  t.assert_eq_i64(ax.flac_parse_header(bad_f.as_slice.ptr, bad_f.len, &fi).to_i64, ax.aext_err_bad_header().to_i64, "flac bad STREAMINFO len")
+  bad_f[7] = 34
+  bad_f[42] = 0xFF # reserved block type 127
+  t.assert_eq_i64(ax.flac_parse_header(bad_f.as_slice.ptr, bad_f.len, &fi).to_i64, ax.aext_err_bad_header().to_i64, "flac reserved block type")
+
+  # Bad OggS magic / truncated page
+  pg = ax.OggPageHeader.zero()
+  t.assert_eq_i64(ax.ogg_parse_page(flac.as_slice.ptr, flac.len, 0, &pg).to_i64, ax.aext_err_bad_magic().to_i64, "not OggS")
+  t.assert_eq_i64(ax.audio_ext_detect_format("WAVE".cstr, 4).to_i64, ax.aext_fmt_unknown().to_i64, "unknown format")
+end

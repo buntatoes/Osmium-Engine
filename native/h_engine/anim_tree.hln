@@ -1,0 +1,937 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Pure-H @[nogc] animation state machine, 1D/2D blend spaces,
+# and one-shot action controller with rig_blend_ik pose evaluation helpers.
+# State machine transition semantics (immediate/sync/at_end, auto/condition
+# advance, priority), 1D/2D blend space barycentric interpolation, and one-shot
+# fade/retrigger behavior are adapted in clean pure H from Godot Engine 4
+# (MIT License; see THIRD_PARTY_LICENSES.md).
+
+import "math_3d" as m3
+import "rig_blend_ik" as rbi
+
+const at_max_states_v: Usize = 24
+const at_max_transitions_v: Usize = 48
+const at_max_params_v: Usize = 16
+const at_max_bs_points_v: Usize = 16
+const at_max_bs_tris_v: Usize = 32
+const at_invalid_idx_v: I32 = -1
+
+const at_switch_immediate_v: U32 = 0
+const at_switch_sync_v: U32 = 1
+const at_switch_at_end_v: U32 = 2
+
+const at_adv_disabled_v: U32 = 0
+const at_adv_auto_v: U32 = 1
+const at_adv_condition_v: U32 = 2
+
+const at_param_bool_v: U32 = 0
+const at_param_float_v: U32 = 1
+const at_param_trigger_v: U32 = 2
+
+const at_oneshot_blend_v: U32 = 0
+const at_oneshot_additive_v: U32 = 1
+
+@[nogc] def at_max_states() -> U32 at_max_states_v.to_u32 end
+@[nogc] def at_max_transitions() -> U32 at_max_transitions_v.to_u32 end
+@[nogc] def at_max_params() -> U32 at_max_params_v.to_u32 end
+@[nogc] def at_max_bs_points() -> U32 at_max_bs_points_v.to_u32 end
+@[nogc] def at_max_bs_tris() -> U32 at_max_bs_tris_v.to_u32 end
+@[nogc] def at_invalid_idx() -> I32 at_invalid_idx_v end
+@[nogc] def at_switch_immediate() -> U32 at_switch_immediate_v end
+@[nogc] def at_switch_sync() -> U32 at_switch_sync_v end
+@[nogc] def at_switch_at_end() -> U32 at_switch_at_end_v end
+@[nogc] def at_adv_disabled() -> U32 at_adv_disabled_v end
+@[nogc] def at_adv_auto() -> U32 at_adv_auto_v end
+@[nogc] def at_adv_condition() -> U32 at_adv_condition_v end
+@[nogc] def at_param_bool() -> U32 at_param_bool_v end
+@[nogc] def at_param_float() -> U32 at_param_float_v end
+@[nogc] def at_param_trigger() -> U32 at_param_trigger_v end
+@[nogc] def at_oneshot_blend() -> U32 at_oneshot_blend_v end
+@[nogc] def at_oneshot_additive() -> U32 at_oneshot_additive_v end
+
+# ---------------------------------------------------------------------------
+# Scalar helpers (zero heap / zero libc)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def at_is_finite_f32(x: F32) -> Bool
+  x == x and (x - x) == 0.0.to_f32
+end
+
+@[nogc]
+def at_fabs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+@[nogc]
+def at_clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  if !at_is_finite_f32(x) return lo end
+  if x < lo return lo end
+  if x > hi return hi end
+  x
+end
+
+@[nogc]
+priv def at_sel_f32(cond: Bool, a: F32, b: F32) -> F32
+  if cond return a end
+  b
+end
+
+@[nogc]
+priv def at_sel_u8(cond: Bool, a: U8, b: U8) -> U8
+  if cond return a end
+  b
+end
+
+@[nogc]
+def at_wrap_time(t: F32, dur: F32, looping: Bool) -> F32
+  if dur <= 0.00001.to_f32 or !at_is_finite_f32(dur)
+    return 0.0.to_f32
+  end
+  if !at_is_finite_f32(t) or t <= 0.0.to_f32
+    return 0.0.to_f32
+  end
+  if looping
+    q = (t / dur).to_i32.to_f32
+    w = t - q * dur
+    if w < 0.0.to_f32
+      w = w + dur
+    elsif w >= dur
+      w = w - dur
+    end
+    return at_clamp_f32(w, 0.0.to_f32, dur)
+  end
+  if t > dur return dur end
+  t
+end
+
+# ---------------------------------------------------------------------------
+# 1D Blend Space (sorted scalar points -> linear pair weight)
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct AnimBs1DPoint
+  pos: F32
+  clip_id: U32
+end
+
+@[repr(C)]
+struct AnimBs1DResult
+  clip_a: U32
+  clip_b: U32
+  weight_b: F32
+  valid: U8
+  pad0: StaticArray[U8, 3]
+end
+
+@[repr(C)]
+struct AnimBlendSpace1D
+  min_pos: F32
+  max_pos: F32
+  count: U32
+  sorted: U8
+  pad0: StaticArray[U8, 3]
+  points: StaticArray[AnimBs1DPoint, 16]
+end
+
+@[nogc]
+def at_bs1d_init(bs: Ptr[AnimBlendSpace1D], min_pos: F32, max_pos: F32) -> Void
+  bs.min_pos = min_pos
+  bs.max_pos = max_pos
+  bs.count = 0
+  bs.sorted = 1
+  i: Usize = 0
+  while i < at_max_bs_points_v
+    bs.points[i] = AnimBs1DPoint { pos: 0.0.to_f32, clip_id: 0 }
+    i += 1
+  end
+end
+
+@[nogc]
+def at_bs1d_add_point(bs: Ptr[AnimBlendSpace1D], pos: F32, clip_id: U32) -> Bool
+  if !at_is_finite_f32(pos) or bs.count.to_usize >= at_max_bs_points_v
+    return false
+  end
+  idx = bs.count.to_usize
+  bs.points[idx] = AnimBs1DPoint { pos: pos, clip_id: clip_id }
+  bs.count += 1
+  bs.sorted = 0
+  true
+end
+
+@[nogc]
+def at_bs1d_sort(bs: Ptr[AnimBlendSpace1D]) -> Void
+  n = bs.count.to_usize
+  i: Usize = 1
+  while i < n
+    key = bs.points[i]
+    j = i
+    while j > 0 and bs.points[j - 1].pos > key.pos
+      bs.points[j] = bs.points[j - 1]
+      j -= 1
+    end
+    bs.points[j] = key
+    i += 1
+  end
+  bs.sorted = 1
+end
+
+@[nogc]
+def at_bs1d_sample(bs: Ptr[AnimBlendSpace1D], raw_pos: F32) -> AnimBs1DResult
+  if bs.count == 0
+    return AnimBs1DResult { clip_a: 0, clip_b: 0, weight_b: 0.0.to_f32, valid: 0, pad0: StaticArray[U8, 3].zero() }
+  end
+  if bs.sorted == 0
+    at_bs1d_sort(bs)
+  end
+  n = bs.count.to_usize
+  if n == 1
+    c0 = bs.points[0].clip_id
+    return AnimBs1DResult { clip_a: c0, clip_b: c0, weight_b: 0.0.to_f32, valid: 1, pad0: StaticArray[U8, 3].zero() }
+  end
+  lo = bs.min_pos
+  hi = bs.max_pos
+  if hi < lo
+    tmp = lo
+    lo = hi
+    hi = tmp
+  end
+  pos = at_clamp_f32(raw_pos, lo, hi)
+  if pos <= bs.points[0].pos
+    c0 = bs.points[0].clip_id
+    return AnimBs1DResult { clip_a: c0, clip_b: c0, weight_b: 0.0.to_f32, valid: 1, pad0: StaticArray[U8, 3].zero() }
+  end
+  if pos >= bs.points[n - 1].pos
+    cn = bs.points[n - 1].clip_id
+    return AnimBs1DResult { clip_a: cn, clip_b: cn, weight_b: 0.0.to_f32, valid: 1, pad0: StaticArray[U8, 3].zero() }
+  end
+  i: Usize = 0
+  while i + 1 < n
+    p0 = bs.points[i]
+    p1 = bs.points[i + 1]
+    if pos >= p0.pos and pos <= p1.pos
+      span = p1.pos - p0.pos
+      w: F32 = 0.0.to_f32
+      if span > 0.00001.to_f32
+        w = at_clamp_f32((pos - p0.pos) / span, 0.0.to_f32, 1.0.to_f32)
+      end
+      return AnimBs1DResult { clip_a: p0.clip_id, clip_b: p1.clip_id, weight_b: w, valid: 1, pad0: StaticArray[U8, 3].zero() }
+    end
+    i += 1
+  end
+  c_last = bs.points[n - 1].clip_id
+  AnimBs1DResult { clip_a: c_last, clip_b: c_last, weight_b: 0.0.to_f32, valid: 1, pad0: StaticArray[U8, 3].zero() }
+end
+
+# ---------------------------------------------------------------------------
+# 2D Blend Space (triangulated barycentric interpolation + hull edge clamp)
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct AnimBs2DPoint
+  x: F32
+  y: F32
+  clip_id: U32
+end
+
+@[repr(C)]
+struct AnimBs2DTri
+  i0: U16
+  i1: U16
+  i2: U16
+  pad0: U16
+end
+
+@[repr(C)]
+struct AnimBs2DResult
+  clip_0: U32
+  clip_1: U32
+  clip_2: U32
+  w0: F32
+  w1: F32
+  w2: F32
+  inside_tri: U8
+  valid: U8
+  pad0: StaticArray[U8, 2]
+end
+
+@[repr(C)]
+struct AnimBlendSpace2D
+  point_count: U32
+  tri_count: U32
+  points: StaticArray[AnimBs2DPoint, 16]
+  tris: StaticArray[AnimBs2DTri, 32]
+end
+
+@[nogc]
+def at_bs2d_init(bs: Ptr[AnimBlendSpace2D]) -> Void
+  bs.point_count = 0
+  bs.tri_count = 0
+  i: Usize = 0
+  while i < at_max_bs_points_v
+    bs.points[i] = AnimBs2DPoint { x: 0.0.to_f32, y: 0.0.to_f32, clip_id: 0 }
+    i += 1
+  end
+  ti: Usize = 0
+  while ti < at_max_bs_tris_v
+    bs.tris[ti] = AnimBs2DTri { i0: 0, i1: 0, i2: 0, pad0: 0 }
+    ti += 1
+  end
+end
+
+@[nogc]
+def at_bs2d_add_point(bs: Ptr[AnimBlendSpace2D], x: F32, y: F32, clip_id: U32) -> I32
+  if !at_is_finite_f32(x) or !at_is_finite_f32(y) or bs.point_count.to_usize >= at_max_bs_points_v
+    return at_invalid_idx_v
+  end
+  idx = bs.point_count.to_usize
+  bs.points[idx] = AnimBs2DPoint { x: x, y: y, clip_id: clip_id }
+  bs.point_count += 1
+  idx.to_i32
+end
+
+@[nogc]
+def at_bs2d_add_triangle(bs: Ptr[AnimBlendSpace2D], i0: U32, i1: U32, i2: U32) -> Bool
+  if bs.tri_count.to_usize >= at_max_bs_tris_v
+    return false
+  end
+  if i0 >= bs.point_count or i1 >= bs.point_count or i2 >= bs.point_count
+    return false
+  end
+  if i0 == i1 or i1 == i2 or i0 == i2
+    return false
+  end
+  ti = bs.tri_count.to_usize
+  bs.tris[ti] = AnimBs2DTri { i0: i0.to_u16, i1: i1.to_u16, i2: i2.to_u16, pad0: 0 }
+  bs.tri_count += 1
+  true
+end
+
+@[nogc]
+priv def at_closest_point_seg_2d(
+  px: F32, py: F32,
+  ax: F32, ay: F32,
+  bx: F32, by: F32,
+  out_t: Ptr[F32]
+) -> F32
+  abx = bx - ax
+  aby = by - ay
+  len2 = abx * abx + aby * aby
+  t: F32 = 0.0.to_f32
+  if len2 > 0.0000001.to_f32
+    t = at_clamp_f32(((px - ax) * abx + (py - ay) * aby) / len2, 0.0.to_f32, 1.0.to_f32)
+  end
+  out_t[0] = t
+  dx = px - (ax + abx * t)
+  dy = py - (ay + aby * t)
+  dx * dx + dy * dy
+end
+
+@[nogc]
+def at_bs2d_sample(bs: Ptr[AnimBlendSpace2D], raw_x: F32, raw_y: F32) -> AnimBs2DResult
+  if bs.point_count == 0
+    return AnimBs2DResult {
+      clip_0: 0, clip_1: 0, clip_2: 0,
+      w0: 0.0.to_f32, w1: 0.0.to_f32, w2: 0.0.to_f32,
+      inside_tri: 0, valid: 0, pad0: StaticArray[U8, 2].zero()
+    }
+  end
+  px = at_sel_f32(at_is_finite_f32(raw_x), raw_x, 0.0.to_f32)
+  py = at_sel_f32(at_is_finite_f32(raw_y), raw_y, 0.0.to_f32)
+  if bs.point_count == 1
+    c0 = bs.points[0].clip_id
+    return AnimBs2DResult {
+      clip_0: c0, clip_1: c0, clip_2: c0,
+      w0: 1.0.to_f32, w1: 0.0.to_f32, w2: 0.0.to_f32,
+      inside_tri: 1, valid: 1, pad0: StaticArray[U8, 2].zero()
+    }
+  end
+
+  # Check explicit triangles for exact barycentric containment first.
+  best_edge_d2: F32 = 1000000000000000000.0.to_f32
+  best_a: Usize = 0
+  best_b: Usize = 0
+  best_t: F32 = 0.0.to_f32
+  found_edge = false
+  edge_t: F32 = 0.0.to_f32
+  eps: F32 = 0.0001.to_f32
+
+  ti: Usize = 0
+  while ti < bs.tri_count.to_usize
+    tri = bs.tris[ti]
+    a_i = tri.i0.to_usize
+    b_i = tri.i1.to_usize
+    c_i = tri.i2.to_usize
+    a = bs.points[a_i]
+    b = bs.points[b_i]
+    c = bs.points[c_i]
+    denom = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y)
+    if at_fabs_f32(denom) > 0.000001.to_f32
+      u = ((b.y - c.y) * (px - c.x) + (c.x - b.x) * (py - c.y)) / denom
+      v = ((c.y - a.y) * (px - c.x) + (a.x - c.x) * (py - c.y)) / denom
+      w = 1.0.to_f32 - u - v
+      if u >= -eps and v >= -eps and w >= -eps
+        cu = at_clamp_f32(u, 0.0.to_f32, 1.0.to_f32)
+        cv = at_clamp_f32(v, 0.0.to_f32, 1.0.to_f32)
+        cw = at_clamp_f32(w, 0.0.to_f32, 1.0.to_f32)
+        inv = 1.0.to_f32 / (cu + cv + cw)
+        return AnimBs2DResult {
+          clip_0: a.clip_id, clip_1: b.clip_id, clip_2: c.clip_id,
+          w0: cu * inv, w1: cv * inv, w2: cw * inv,
+          inside_tri: 1, valid: 1, pad0: StaticArray[U8, 2].zero()
+        }
+      end
+      d0 = at_closest_point_seg_2d(px, py, a.x, a.y, b.x, b.y, &edge_t)
+      if d0 < best_edge_d2
+        best_edge_d2 = d0
+        best_a = a_i
+        best_b = b_i
+        best_t = edge_t
+        found_edge = true
+      end
+      d1 = at_closest_point_seg_2d(px, py, b.x, b.y, c.x, c.y, &edge_t)
+      if d1 < best_edge_d2
+        best_edge_d2 = d1
+        best_a = b_i
+        best_b = c_i
+        best_t = edge_t
+        found_edge = true
+      end
+      d2 = at_closest_point_seg_2d(px, py, c.x, c.y, a.x, a.y, &edge_t)
+      if d2 < best_edge_d2
+        best_edge_d2 = d2
+        best_a = c_i
+        best_b = a_i
+        best_t = edge_t
+        found_edge = true
+      end
+    end
+    ti += 1
+  end
+
+  if found_edge
+    pa = bs.points[best_a]
+    pb = bs.points[best_b]
+    return AnimBs2DResult {
+      clip_0: pa.clip_id, clip_1: pb.clip_id, clip_2: pa.clip_id,
+      w0: 1.0.to_f32 - best_t, w1: best_t, w2: 0.0.to_f32,
+      inside_tri: 0, valid: 1, pad0: StaticArray[U8, 2].zero()
+    }
+  end
+
+  # Fallback when no valid triangles are defined: top-2 inverse-distance blend.
+  i_near: Usize = 0
+  i_sec: Usize = 1
+  d_near: F32 = 1000000000000000000.0.to_f32
+  d_sec: F32 = 1000000000000000000.0.to_f32
+  pi: Usize = 0
+  while pi < bs.point_count.to_usize
+    dx = px - bs.points[pi].x
+    dy = py - bs.points[pi].y
+    d2 = dx * dx + dy * dy
+    if d2 < d_near
+      d_sec = d_near
+      i_sec = i_near
+      d_near = d2
+      i_near = pi
+    elsif d2 < d_sec
+      d_sec = d2
+      i_sec = pi
+    end
+    pi += 1
+  end
+  if d_near < 0.0000001.to_f32
+    cn = bs.points[i_near].clip_id
+    return AnimBs2DResult {
+      clip_0: cn, clip_1: cn, clip_2: cn,
+      w0: 1.0.to_f32, w1: 0.0.to_f32, w2: 0.0.to_f32,
+      inside_tri: 0, valid: 1, pad0: StaticArray[U8, 2].zero()
+    }
+  end
+  inv_a = 1.0.to_f32 / d_near
+  inv_b = 1.0.to_f32 / d_sec
+  sum_w = inv_a + inv_b
+  AnimBs2DResult {
+    clip_0: bs.points[i_near].clip_id,
+    clip_1: bs.points[i_sec].clip_id,
+    clip_2: bs.points[i_near].clip_id,
+    w0: inv_a / sum_w,
+    w1: inv_b / sum_w,
+    w2: 0.0.to_f32,
+    inside_tri: 0,
+    valid: 1,
+    pad0: StaticArray[U8, 2].zero()
+  }
+end
+
+# ---------------------------------------------------------------------------
+# Animation State Machine (states, transitions, parameters, crossfade)
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct AnimSmState
+  clip_id: U32
+  duration: F32
+  speed: F32
+  looping: U8
+  active: U8
+  pad0: StaticArray[U8, 2]
+end
+
+@[repr(C)]
+struct AnimSmTransition
+  from_state: I32
+  to_state: I32
+  switch_mode: U32
+  advance_mode: U32
+  cond_param: I32
+  priority: I32
+  xfade_time: F32
+  reset_dest: U8
+  active: U8
+  pad0: StaticArray[U8, 2]
+end
+
+@[repr(C)]
+struct AnimSmParam
+  kind: U32
+  float_val: F32
+  bool_val: U8
+  pad0: StaticArray[U8, 3]
+end
+
+@[repr(C)]
+struct AnimSmEval
+  cur_state: I32
+  cur_clip: U32
+  cur_time: F32
+  prev_state: I32
+  prev_clip: U32
+  prev_time: F32
+  xfade_weight: F32
+  transitioning: U8
+  just_transitioned: U8
+  pad0: StaticArray[U8, 2]
+end
+
+@[repr(C)]
+struct AnimStateMachine
+  state_count: U32
+  trans_count: U32
+  cur_state: I32
+  prev_state: I32
+  cur_time: F32
+  prev_time: F32
+  xfade_elapsed: F32
+  xfade_duration: F32
+  xfading: U8
+  just_transitioned: U8
+  pad0: StaticArray[U8, 2]
+  states: StaticArray[AnimSmState, 24]
+  transitions: StaticArray[AnimSmTransition, 48]
+  params: StaticArray[AnimSmParam, 16]
+end
+
+@[nogc]
+def at_sm_init(sm: Ptr[AnimStateMachine]) -> Void
+  sm.state_count = 0
+  sm.trans_count = 0
+  sm.cur_state = at_invalid_idx_v
+  sm.prev_state = at_invalid_idx_v
+  sm.cur_time = 0.0.to_f32
+  sm.prev_time = 0.0.to_f32
+  sm.xfade_elapsed = 0.0.to_f32
+  sm.xfade_duration = 0.0.to_f32
+  sm.xfading = 0
+  sm.just_transitioned = 0
+  sm.pad0 = StaticArray[U8, 2].zero()
+  i: Usize = 0
+  while i < at_max_states_v
+    sm.states[i] = AnimSmState {
+      clip_id: 0, duration: 1.0.to_f32, speed: 1.0.to_f32,
+      looping: 1, active: 0, pad0: StaticArray[U8, 2].zero()
+    }
+    i += 1
+  end
+  ti: Usize = 0
+  while ti < at_max_transitions_v
+    sm.transitions[ti] = AnimSmTransition {
+      from_state: at_invalid_idx_v, to_state: at_invalid_idx_v,
+      switch_mode: at_switch_immediate_v, advance_mode: at_adv_disabled_v,
+      cond_param: at_invalid_idx_v, priority: 0, xfade_time: 0.0.to_f32,
+      reset_dest: 1, active: 0, pad0: StaticArray[U8, 2].zero()
+    }
+    ti += 1
+  end
+  pi: Usize = 0
+  while pi < at_max_params_v
+    sm.params[pi] = AnimSmParam {
+      kind: at_param_bool_v, float_val: 0.0.to_f32, bool_val: 0,
+      pad0: StaticArray[U8, 3].zero()
+    }
+    pi += 1
+  end
+end
+
+@[nogc]
+def at_sm_add_state(
+  sm: Ptr[AnimStateMachine],
+  clip_id: U32,
+  duration: F32,
+  speed: F32,
+  looping: Bool
+) -> I32
+  if sm.state_count.to_usize >= at_max_states_v
+    return at_invalid_idx_v
+  end
+  dur = at_sel_f32(at_is_finite_f32(duration) and duration > 0.00001.to_f32, duration, 1.0.to_f32)
+  spd = at_sel_f32(at_is_finite_f32(speed) and speed >= 0.0.to_f32, speed, 1.0.to_f32)
+  idx = sm.state_count.to_usize
+  sm.states[idx] = AnimSmState {
+    clip_id: clip_id, duration: dur, speed: spd,
+    looping: at_sel_u8(looping, 1, 0),
+    active: 1, pad0: StaticArray[U8, 2].zero()
+  }
+  sm.state_count += 1
+  if sm.cur_state == at_invalid_idx_v
+    sm.cur_state = idx.to_i32
+  end
+  idx.to_i32
+end
+
+@[nogc]
+def at_sm_add_transition(
+  sm: Ptr[AnimStateMachine],
+  from_state: I32,
+  to_state: I32,
+  switch_mode: U32,
+  advance_mode: U32,
+  cond_param: I32,
+  xfade_time: F32,
+  priority: I32,
+  reset_dest: Bool
+) -> Bool
+  if sm.trans_count.to_usize >= at_max_transitions_v
+    return false
+  end
+  if from_state < 0 or from_state >= sm.state_count.to_i32
+    return false
+  end
+  if to_state < 0 or to_state >= sm.state_count.to_i32
+    return false
+  end
+  if cond_param >= at_max_params_v.to_i32
+    return false
+  end
+  xf = at_sel_f32(at_is_finite_f32(xfade_time) and xfade_time > 0.0.to_f32, xfade_time, 0.0.to_f32)
+  ti = sm.trans_count.to_usize
+  sm.transitions[ti] = AnimSmTransition {
+    from_state: from_state, to_state: to_state,
+    switch_mode: switch_mode, advance_mode: advance_mode,
+    cond_param: cond_param, priority: priority, xfade_time: xf,
+    reset_dest: at_sel_u8(reset_dest, 1, 0),
+    active: 1, pad0: StaticArray[U8, 2].zero()
+  }
+  sm.trans_count += 1
+  true
+end
+
+@[nogc]
+def at_sm_set_bool(sm: Ptr[AnimStateMachine], param_idx: I32, val: Bool) -> Void
+  if param_idx < 0 or param_idx >= at_max_params_v.to_i32 return end
+  sm.params[param_idx.to_usize] = AnimSmParam {
+    kind: at_param_bool_v, float_val: 0.0.to_f32,
+    bool_val: at_sel_u8(val, 1, 0),
+    pad0: StaticArray[U8, 3].zero()
+  }
+end
+
+@[nogc]
+def at_sm_set_trigger(sm: Ptr[AnimStateMachine], param_idx: I32) -> Void
+  if param_idx < 0 or param_idx >= at_max_params_v.to_i32 return end
+  sm.params[param_idx.to_usize] = AnimSmParam {
+    kind: at_param_trigger_v, float_val: 0.0.to_f32, bool_val: 1,
+    pad0: StaticArray[U8, 3].zero()
+  }
+end
+
+@[nogc]
+def at_sm_set_float(sm: Ptr[AnimStateMachine], param_idx: I32, val: F32) -> Void
+  if param_idx < 0 or param_idx >= at_max_params_v.to_i32 return end
+  sm.params[param_idx.to_usize] = AnimSmParam {
+    kind: at_param_float_v,
+    float_val: at_sel_f32(at_is_finite_f32(val), val, 0.0.to_f32),
+    bool_val: 0, pad0: StaticArray[U8, 3].zero()
+  }
+end
+
+@[nogc]
+def at_sm_travel(sm: Ptr[AnimStateMachine], target_state: I32, xfade_time: F32, reset_dest: Bool) -> Bool
+  if target_state < 0 or target_state >= sm.state_count.to_i32
+    return false
+  end
+  if target_state == sm.cur_state
+    return true
+  end
+  sm.prev_state = sm.cur_state
+  sm.prev_time = sm.cur_time
+  sm.cur_state = target_state
+  if reset_dest
+    sm.cur_time = 0.0.to_f32
+  end
+  xf = at_sel_f32(at_is_finite_f32(xfade_time) and xfade_time > 0.0.to_f32, xfade_time, 0.0.to_f32)
+  if sm.prev_state >= 0 and xf > 0.00001.to_f32
+    sm.xfade_elapsed = 0.0.to_f32
+    sm.xfade_duration = xf
+    sm.xfading = 1
+  else
+    sm.xfade_elapsed = 0.0.to_f32
+    sm.xfade_duration = 0.0.to_f32
+    sm.xfading = 0
+  end
+  sm.just_transitioned = 1
+  true
+end
+
+@[nogc]
+def at_sm_step(sm: Ptr[AnimStateMachine], raw_dt: F32) -> AnimSmEval
+  sm.just_transitioned = 0
+  if sm.cur_state < 0 or sm.cur_state >= sm.state_count.to_i32
+    return AnimSmEval {
+      cur_state: at_invalid_idx_v, cur_clip: 0, cur_time: 0.0.to_f32,
+      prev_state: at_invalid_idx_v, prev_clip: 0, prev_time: 0.0.to_f32,
+      xfade_weight: 1.0.to_f32, transitioning: 0, just_transitioned: 0,
+      pad0: StaticArray[U8, 2].zero()
+    }
+  end
+
+  dt = at_sel_f32(at_is_finite_f32(raw_dt) and raw_dt > 0.0.to_f32, raw_dt, 0.0.to_f32)
+  cur_st = sm.states[sm.cur_state.to_usize]
+  next_t = sm.cur_time + dt * cur_st.speed
+  reached_end = next_t >= cur_st.duration - 0.00001.to_f32
+  sm.cur_time = at_wrap_time(next_t, cur_st.duration, cur_st.looping != 0)
+
+  if sm.xfading != 0 and sm.prev_state >= 0
+    prev_st = sm.states[sm.prev_state.to_usize]
+    sm.prev_time = at_wrap_time(sm.prev_time + dt * prev_st.speed, prev_st.duration, prev_st.looping != 0)
+    sm.xfade_elapsed += dt
+    if sm.xfade_elapsed >= sm.xfade_duration
+      sm.xfading = 0
+      sm.xfade_elapsed = sm.xfade_duration
+    end
+  end
+
+  # Pick highest-priority satisfied outgoing transition (lowest priority integer wins).
+  best_ti: I32 = at_invalid_idx_v
+  best_pri: I32 = 2147483647
+  ti: Usize = 0
+  while ti < sm.trans_count.to_usize
+    tr = sm.transitions[ti]
+    if tr.active != 0 and tr.from_state == sm.cur_state and tr.advance_mode != at_adv_disabled_v
+      timing_ok = true
+      if tr.switch_mode == at_switch_at_end_v and !reached_end
+        timing_ok = false
+      end
+      cond_ok = false
+      if tr.advance_mode == at_adv_auto_v
+        cond_ok = reached_end or tr.switch_mode == at_switch_immediate_v
+      elsif tr.advance_mode == at_adv_condition_v
+        if tr.cond_param >= 0 and tr.cond_param < at_max_params_v.to_i32
+          p = sm.params[tr.cond_param.to_usize]
+          if p.kind == at_param_bool_v or p.kind == at_param_trigger_v
+            cond_ok = p.bool_val != 0
+          else
+            cond_ok = p.float_val > 0.0.to_f32
+          end
+        end
+      end
+      if timing_ok and cond_ok and tr.priority < best_pri
+        best_pri = tr.priority
+        best_ti = ti.to_i32
+      end
+    end
+    ti += 1
+  end
+
+  if best_ti >= 0
+    tr = sm.transitions[best_ti.to_usize]
+    # Auto-consume trigger parameters when fired.
+    if tr.advance_mode == at_adv_condition_v and tr.cond_param >= 0 and tr.cond_param < at_max_params_v.to_i32
+      if sm.params[tr.cond_param.to_usize].kind == at_param_trigger_v
+        sm.params[tr.cond_param.to_usize].bool_val = 0
+      end
+    end
+    old_norm: F32 = 0.0.to_f32
+    if cur_st.duration > 0.00001.to_f32
+      old_norm = at_clamp_f32(sm.cur_time / cur_st.duration, 0.0.to_f32, 1.0.to_f32)
+    end
+    _ = at_sm_travel(sm, tr.to_state, tr.xfade_time, tr.reset_dest != 0 and tr.switch_mode != at_switch_sync_v)
+    if tr.switch_mode == at_switch_sync_v
+      dest_st = sm.states[tr.to_state.to_usize]
+      sm.cur_time = old_norm * dest_st.duration
+    end
+  end
+
+  cur_out = sm.states[sm.cur_state.to_usize]
+  prev_clip: U32 = 0
+  if sm.prev_state >= 0 and sm.prev_state < sm.state_count.to_i32
+    prev_clip = sm.states[sm.prev_state.to_usize].clip_id
+  end
+  w: F32 = 1.0.to_f32
+  if sm.xfading != 0 and sm.xfade_duration > 0.00001.to_f32
+    w = at_clamp_f32(sm.xfade_elapsed / sm.xfade_duration, 0.0.to_f32, 1.0.to_f32)
+  end
+  AnimSmEval {
+    cur_state: sm.cur_state,
+    cur_clip: cur_out.clip_id,
+    cur_time: sm.cur_time,
+    prev_state: sm.prev_state,
+    prev_clip: prev_clip,
+    prev_time: sm.prev_time,
+    xfade_weight: w,
+    transitioning: sm.xfading,
+    just_transitioned: sm.just_transitioned,
+    pad0: StaticArray[U8, 2].zero()
+  }
+end
+
+# ---------------------------------------------------------------------------
+# One-Shot Action Node (attack / dodge / parry / hitstun interrupt)
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct AnimOneShot
+  clip_id: U32
+  duration: F32
+  fade_in: F32
+  fade_out: F32
+  elapsed: F32
+  mix_mode: U32
+  autorestart: U8
+  active: U8
+  just_finished: U8
+  pad0: U8
+end
+
+@[repr(C)]
+struct AnimOneShotEval
+  clip_id: U32
+  clip_time: F32
+  weight: F32
+  mix_mode: U32
+  active: U8
+  just_finished: U8
+  pad0: StaticArray[U8, 2]
+end
+
+@[nogc]
+def at_oneshot_init(
+  os: Ptr[AnimOneShot],
+  clip_id: U32,
+  duration: F32,
+  fade_in: F32,
+  fade_out: F32,
+  mix_mode: U32,
+  autorestart: Bool
+) -> Void
+  os.clip_id = clip_id
+  os.duration = at_sel_f32(at_is_finite_f32(duration) and duration > 0.00001.to_f32, duration, 0.25.to_f32)
+  os.fade_in = at_sel_f32(at_is_finite_f32(fade_in) and fade_in >= 0.0.to_f32, fade_in, 0.0.to_f32)
+  os.fade_out = at_sel_f32(at_is_finite_f32(fade_out) and fade_out >= 0.0.to_f32, fade_out, 0.0.to_f32)
+  os.elapsed = 0.0.to_f32
+  os.mix_mode = mix_mode
+  os.autorestart = at_sel_u8(autorestart, 1, 0)
+  os.active = 0
+  os.just_finished = 0
+  os.pad0 = 0
+end
+
+@[nogc]
+def at_oneshot_fire(os: Ptr[AnimOneShot]) -> Void
+  if os.active != 0 and os.autorestart == 0
+    return
+  end
+  os.active = 1
+  os.elapsed = 0.0.to_f32
+  os.just_finished = 0
+end
+
+@[nogc]
+def at_oneshot_abort(os: Ptr[AnimOneShot]) -> Void
+  os.active = 0
+  os.elapsed = 0.0.to_f32
+  os.just_finished = 0
+end
+
+@[nogc]
+def at_oneshot_step(os: Ptr[AnimOneShot], raw_dt: F32) -> AnimOneShotEval
+  os.just_finished = 0
+  if os.active == 0
+    return AnimOneShotEval {
+      clip_id: os.clip_id, clip_time: 0.0.to_f32, weight: 0.0.to_f32,
+      mix_mode: os.mix_mode, active: 0, just_finished: 0,
+      pad0: StaticArray[U8, 2].zero()
+    }
+  end
+  dt = at_sel_f32(at_is_finite_f32(raw_dt) and raw_dt > 0.0.to_f32, raw_dt, 0.0.to_f32)
+  os.elapsed += dt
+  if os.elapsed >= os.duration
+    os.active = 0
+    os.just_finished = 1
+    return AnimOneShotEval {
+      clip_id: os.clip_id, clip_time: os.duration, weight: 0.0.to_f32,
+      mix_mode: os.mix_mode, active: 0, just_finished: 1,
+      pad0: StaticArray[U8, 2].zero()
+    }
+  end
+
+  w: F32 = 1.0.to_f32
+  if os.fade_in > 0.00001.to_f32 and os.elapsed < os.fade_in
+    w = at_clamp_f32(os.elapsed / os.fade_in, 0.0.to_f32, 1.0.to_f32)
+  end
+  rem = os.duration - os.elapsed
+  if os.fade_out > 0.00001.to_f32 and rem < os.fade_out
+    w_out = at_clamp_f32(rem / os.fade_out, 0.0.to_f32, 1.0.to_f32)
+    if w_out < w
+      w = w_out
+    end
+  end
+  AnimOneShotEval {
+    clip_id: os.clip_id, clip_time: os.elapsed, weight: w,
+    mix_mode: os.mix_mode, active: 1, just_finished: 0,
+    pad0: StaticArray[U8, 2].zero()
+  }
+end
+
+# ---------------------------------------------------------------------------
+# Bridge to rig_blend_ik poses
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def at_compose_locomotion_and_oneshot(
+  skel: Ptr[rbi.RbiSkeleton],
+  prev_pose: Ptr[rbi.RbiPose],
+  cur_pose: Ptr[rbi.RbiPose],
+  xfade_weight: F32,
+  oneshot_pose: Ptr[rbi.RbiPose]?,
+  oneshot_weight: F32,
+  upper_mask: Ptr[rbi.RbiMask]?,
+  out_pose: Ptr[rbi.RbiPose]
+) -> I32
+  rc = rbi.rbi_blend_poses_nlerp(prev_pose, cur_pose, at_clamp_f32(xfade_weight, 0.0.to_f32, 1.0.to_f32), out_pose)
+  if rc != rbi.rbi_err_none
+    return rc
+  end
+  if oneshot_pose != nil and oneshot_weight > 0.0001.to_f32
+    w = at_clamp_f32(oneshot_weight, 0.0.to_f32, 1.0.to_f32)
+    if upper_mask != nil
+      rc = rbi.rbi_apply_masked_upper_body(out_pose, oneshot_pose, upper_mask, w, out_pose)
+    else
+      rc = rbi.rbi_blend_poses_nlerp(out_pose, oneshot_pose, w, out_pose)
+    end
+  end
+  _ = skel
+  rc
+end

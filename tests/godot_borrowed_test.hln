@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit tests for anim_tree.hln and character_motion_ext.hln.
+
+import "std/test" as t
+import "math_3d" as m3
+import "rig_blend_ik" as rbi
+import "anim_tree" as at
+import "character_motion_ext" as cm
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+def v3(x: F32, y: F32, z: F32) -> m3.OsmiumVec3
+  m3.OsmiumVec3 { x: x, y: y, z: z }
+end
+
+def v3_len(v: m3.OsmiumVec3) -> F32
+  m3.osm_sqrtf(v.x * v.x + v.y * v.y + v.z * v.z)
+end
+
+def test_blend_space_1d() -> Void
+  bs1 = at.AnimBlendSpace1D.zero()
+  at.at_bs1d_init(&bs1, 0.0.to_f32, 10.0.to_f32)
+  t.assert(at.at_bs1d_add_point(&bs1, 10.0.to_f32, 30), "bs1d add run")
+  t.assert(at.at_bs1d_add_point(&bs1, 0.0.to_f32, 10), "bs1d add idle")
+  t.assert(at.at_bs1d_add_point(&bs1, 4.0.to_f32, 20), "bs1d add walk")
+
+  r_lo = at.at_bs1d_sample(&bs1, -5.0.to_f32)
+  t.assert_eq_i64(r_lo.valid.to_i64, 1, "bs1d lo valid")
+  t.assert_eq_i64(r_lo.clip_a.to_i64, 10, "bs1d lo clamps to idle")
+
+  r_mid = at.at_bs1d_sample(&bs1, 2.0.to_f32)
+  t.assert_eq_i64(r_mid.clip_a.to_i64, 10, "bs1d mid clip_a")
+  t.assert_eq_i64(r_mid.clip_b.to_i64, 20, "bs1d mid clip_b")
+  t.assert(abs_f32(r_mid.weight_b - 0.5.to_f32) < 0.001.to_f32, "bs1d mid weight 0.5")
+
+  r_hi = at.at_bs1d_sample(&bs1, 99.0.to_f32)
+  t.assert_eq_i64(r_hi.clip_a.to_i64, 30, "bs1d hi clamps to run")
+end
+
+def test_blend_space_2d() -> Void
+  bs2 = at.AnimBlendSpace2D.zero()
+  at.at_bs2d_init(&bs2)
+  i0 = at.at_bs2d_add_point(&bs2, 0.0.to_f32, 0.0.to_f32, 100)
+  i1 = at.at_bs2d_add_point(&bs2, 1.0.to_f32, 0.0.to_f32, 101)
+  i2 = at.at_bs2d_add_point(&bs2, 0.0.to_f32, 1.0.to_f32, 102)
+  t.assert(at.at_bs2d_add_triangle(&bs2, i0.to_u32, i1.to_u32, i2.to_u32), "bs2d add tri")
+
+  r2_in = at.at_bs2d_sample(&bs2, 0.25.to_f32, 0.25.to_f32)
+  t.assert_eq_i64(r2_in.inside_tri.to_i64, 1, "bs2d inside flag")
+  t.assert(abs_f32(r2_in.w0 - 0.5.to_f32) < 0.001.to_f32, "bs2d centroid w0")
+  t.assert(abs_f32(r2_in.w1 - 0.25.to_f32) < 0.001.to_f32, "bs2d centroid w1")
+  t.assert(abs_f32(r2_in.w2 - 0.25.to_f32) < 0.001.to_f32, "bs2d centroid w2")
+
+  r2_out = at.at_bs2d_sample(&bs2, 0.5.to_f32, -2.0.to_f32)
+  t.assert_eq_i64(r2_out.inside_tri.to_i64, 0, "bs2d outside flag")
+  t.assert(abs_f32((r2_out.w0 + r2_out.w1 + r2_out.w2) - 1.0.to_f32) < 0.001.to_f32, "bs2d edge weights sum to 1")
+  t.assert(abs_f32(r2_out.w0 - 0.5.to_f32) < 0.01.to_f32, "bs2d edge clamps midpoint")
+end
+
+def test_state_machine_and_oneshot() -> Void
+  sm = at.AnimStateMachine.zero()
+  at.at_sm_init(&sm)
+  s_idle = at.at_sm_add_state(&sm, 1, 1.0.to_f32, 1.0.to_f32, true)
+  s_run = at.at_sm_add_state(&sm, 2, 0.8.to_f32, 1.0.to_f32, true)
+  s_atk = at.at_sm_add_state(&sm, 3, 0.4.to_f32, 1.0.to_f32, false)
+  t.assert(at.at_sm_add_transition(&sm, s_idle, s_run, at.at_switch_immediate(), at.at_adv_condition(), 0, 0.2.to_f32, 10, true), "sm idle->run")
+  t.assert(at.at_sm_add_transition(&sm, s_idle, s_atk, at.at_switch_immediate(), at.at_adv_condition(), 1, 0.1.to_f32, 1, true), "sm idle->atk high priority")
+  t.assert(at.at_sm_add_transition(&sm, s_atk, s_idle, at.at_switch_at_end(), at.at_adv_auto(), at.at_invalid_idx(), 0.1.to_f32, 5, true), "sm atk->idle at_end")
+
+  at.at_sm_set_bool(&sm, 0, true)
+  at.at_sm_set_trigger(&sm, 1)
+  ev0 = at.at_sm_step(&sm, 0.05.to_f32)
+  t.assert_eq_i64(ev0.cur_state.to_i64, s_atk.to_i64, "sm priority picks atk over run")
+  t.assert_eq_i64(ev0.just_transitioned.to_i64, 1, "sm just transitioned")
+  t.assert_eq_i64(sm.params[1].bool_val.to_i64, 0, "sm trigger consumed")
+
+  ev1 = at.at_sm_step(&sm, 0.05.to_f32)
+  t.assert(ev1.transitioning != 0 and abs_f32(ev1.xfade_weight - 0.5.to_f32) < 0.01.to_f32, "sm xfade halfway")
+  t.assert_eq_i64(ev1.cur_state.to_i64, s_atk.to_i64, "sm stays in atk before end")
+
+  ev2 = at.at_sm_step(&sm, 0.4.to_f32)
+  t.assert_eq_i64(ev2.cur_state.to_i64, s_idle.to_i64, "sm auto advances atk->idle at end")
+
+  os = at.AnimOneShot.zero()
+  at.at_oneshot_init(&os, 42, 0.5.to_f32, 0.1.to_f32, 0.1.to_f32, at.at_oneshot_blend(), false)
+  at.at_oneshot_fire(&os)
+  oe1 = at.at_oneshot_step(&os, 0.05.to_f32)
+  t.assert(oe1.active != 0 and abs_f32(oe1.weight - 0.5.to_f32) < 0.01.to_f32, "oneshot fade in 0.5")
+  oe2 = at.at_oneshot_step(&os, 0.2.to_f32)
+  t.assert(abs_f32(oe2.weight - 1.0.to_f32) < 0.01.to_f32, "oneshot hold 1.0")
+  oe3 = at.at_oneshot_step(&os, 0.2.to_f32)
+  t.assert(abs_f32(oe3.weight - 0.5.to_f32) < 0.01.to_f32, "oneshot fade out 0.5")
+  oe4 = at.at_oneshot_step(&os, 0.1.to_f32)
+  t.assert(oe4.active == 0 and oe4.just_finished != 0, "oneshot completes cleanly")
+end
+
+def test_rig_blend_ik_bridge() -> Void
+  skel = rbi.RbiSkeleton.zero()
+  rbi.rbi_skeleton_init(&skel)
+  rest_t = rbi.rbi_trs_identity()
+  _ = rbi.rbi_skeleton_add_bone(&skel, -1, rest_t, 1.0.to_f32, "root")
+  _ = rbi.rbi_skeleton_add_bone(&skel, 0, rest_t, 1.0.to_f32, "spine")
+  t.assert_eq_i64(rbi.rbi_validate_skeleton(&skel).to_i64, rbi.rbi_err_none.to_i64, "rbi skel valid")
+
+  p_a = rbi.RbiPose.zero()
+  p_b = rbi.RbiPose.zero()
+  p_ov = rbi.RbiPose.zero()
+  p_out = rbi.RbiPose.zero()
+  _ = rbi.rbi_pose_set_rest(&skel, &p_a)
+  _ = rbi.rbi_pose_set_rest(&skel, &p_b)
+  _ = rbi.rbi_pose_set_rest(&skel, &p_ov)
+  p_b.locals[0].pos.x = 2.0.to_f32
+  p_ov.locals[1].pos.y = 4.0.to_f32
+
+  mask = rbi.RbiMask.zero()
+  _ = rbi.rbi_mask_init(&mask, 2, 0.0.to_f32)
+  _ = rbi.rbi_mask_set_subtree(&skel, 1, 1.0.to_f32, &mask)
+  rc = at.at_compose_locomotion_and_oneshot(&skel, &p_a, &p_b, 0.5.to_f32, &p_ov, 0.5.to_f32, &mask, &p_out)
+  t.assert_eq_i64(rc.to_i64, rbi.rbi_err_none.to_i64, "anim_tree pose bridge rc")
+  t.assert(abs_f32(p_out.locals[0].pos.x - 1.0.to_f32) < 0.001.to_f32, "root blended x=1")
+  t.assert(abs_f32(p_out.locals[1].pos.y - 2.0.to_f32) < 0.001.to_f32, "spine masked oneshot y=2")
+end
+
+def test_character_motion_ext() -> Void
+  pol = cm.cm_policy_default()
+  up = v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  slope_n = m3.osm_vec3_normalize(v3(0.4.to_f32, 0.9165.to_f32, 0.0.to_f32), up)
+  v_slope = cm.cm_project_floor_constant_speed(v3(6.0.to_f32, 0.0.to_f32, 0.0.to_f32), slope_n, up, pol)
+  t.assert(abs_f32(v3_len(v_slope) - 6.0.to_f32) < 0.01.to_f32, "floor constant speed keeps magnitude")
+  t.assert(v_slope.y < 0.0.to_f32, "floor constant speed projects downhill cleanly")
+
+  wall_n = v3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  v_head = cm.cm_resolve_wall_slide(v3(5.0.to_f32, 0.0.to_f32, 0.2.to_f32), wall_n, up, true, pol)
+  t.assert(v3_len(v_head) < 0.001.to_f32, "wall min slide angle stops shallow jitter")
+
+  v_glanc = cm.cm_resolve_wall_slide(v3(2.0.to_f32, 0.0.to_f32, 5.0.to_f32), wall_n, up, true, pol)
+  t.assert(abs_f32(v_glanc.z - 5.0.to_f32) < 0.01.to_f32 and abs_f32(v_glanc.x) < 0.001.to_f32, "glancing wall contact slides along z")
+
+  p_add = cm.cm_platform_leave_velocity(v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), v3(3.0.to_f32, 4.0.to_f32, 0.0.to_f32), up, cm.cm_plat_add_velocity())
+  t.assert(abs_f32(p_add.x - 4.0.to_f32) < 0.001.to_f32 and abs_f32(p_add.y - 4.0.to_f32) < 0.001.to_f32, "platform leave add all")
+  p_up = cm.cm_platform_leave_velocity(v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), v3(3.0.to_f32, 4.0.to_f32, 0.0.to_f32), up, cm.cm_plat_add_upward())
+  t.assert(abs_f32(p_up.x - 1.0.to_f32) < 0.001.to_f32 and abs_f32(p_up.y - 4.0.to_f32) < 0.001.to_f32, "platform leave upward only")
+  p_none = cm.cm_platform_leave_velocity(v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), v3(3.0.to_f32, 4.0.to_f32, 0.0.to_f32), up, cm.cm_plat_do_nothing())
+  t.assert(abs_f32(p_none.x - 1.0.to_f32) < 0.001.to_f32 and abs_f32(p_none.y) < 0.001.to_f32, "platform leave do nothing")
+
+  fl = cm.cm_flags_empty(up)
+  cm.cm_classify_normal(&fl, wall_n, up, pol)
+  t.assert(fl.on_wall_only != 0 and fl.on_floor == 0, "flags wall_only")
+  cm.cm_classify_normal(&fl, up, up, pol)
+  t.assert(fl.on_floor != 0 and fl.on_wall != 0 and fl.on_wall_only == 0, "flags floor+wall clears wall_only")
+
+  cf = cm.cm_combat_init(10.0.to_f32, 2.0.to_f32)
+  cm.cm_combat_add_knockback(&cf, v3(10.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  cm.cm_combat_trigger_hitstop(&cf, 0.08.to_f32)
+  frozen = cm.cm_combat_step(&cf, 0.05.to_f32, true, 0.1.to_f32, true, 0.12.to_f32, true, 0.15.to_f32, false, 0.1.to_f32)
+  t.assert(frozen, "hitstop freezes physics step")
+  t.assert(abs_f32(cf.knockback.x - 10.0.to_f32) < 0.001.to_f32, "knockback frozen during hitstop")
+  t.assert(cm.cm_combat_consume_attack(&cf), "buffered attack stays responsive during hitstop")
+  t.assert(cm.cm_combat_consume_jump(&cf), "buffered jump with coyote consumes")
+
+  _ = cm.cm_combat_step(&cf, 0.05.to_f32, true, 0.1.to_f32, false, 0.12.to_f32, false, 0.15.to_f32, false, 0.1.to_f32)
+  frozen2 = cm.cm_combat_step(&cf, 0.05.to_f32, true, 0.1.to_f32, false, 0.12.to_f32, false, 0.15.to_f32, false, 0.1.to_f32)
+  t.assert(!frozen2, "hitstop expires")
+  t.assert(cf.knockback.x < 10.0.to_f32, "knockback decays after hitstop")
+end

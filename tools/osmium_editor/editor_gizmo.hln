@@ -1,0 +1,734 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# 3D transform gizmo math: Translate/Rotate/Scale in World or Local space,
+# ray-axis closest-point picking, ray-plane drag projection, handle hit testing,
+# grid/angle/scale snapping, and multi-selection pivot/centroid deltas.
+
+import "std/math" as math
+
+struct Vec3
+  x: F32
+  y: F32
+  z: F32
+end
+
+struct Ray3
+  origin: Vec3
+  dir: Vec3
+end
+
+enum GizmoMode
+  translate
+  rotate
+  scale
+end
+
+enum GizmoSpace
+  world
+  local
+end
+
+enum GizmoHandle
+  none
+  axis_x
+  axis_y
+  axis_z
+  plane_xy
+  plane_xz
+  plane_yz
+  center
+end
+
+struct GizmoSnap
+  enabled: Bool
+  grid_step: F32
+  angle_step_deg: F32
+  scale_step: F32
+end
+
+struct GizmoBasis
+  origin: Vec3
+  axis_x: Vec3
+  axis_y: Vec3
+  axis_z: Vec3
+end
+
+struct RayAxisClosest
+  valid: Bool
+  ray_t: F32
+  axis_t: F32
+  dist: F32
+  ray_pt: Vec3
+  axis_pt: Vec3
+end
+
+struct RayPlaneHit
+  valid: Bool
+  ray_t: F32
+  point: Vec3
+end
+
+struct GizmoHit
+  handle: GizmoHandle
+  distance: F32
+  ray_t: F32
+  axis_t: F32
+end
+
+struct TransformSample
+  pos: Vec3
+  rot_deg: Vec3
+  scale: Vec3
+end
+
+@[nogc]
+def vec3(x: F32, y: F32, z: F32) -> Vec3
+  Vec3 { x: x, y: y, z: z }
+end
+
+@[nogc]
+def vec3_zero() -> Vec3
+  Vec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+end
+
+@[nogc]
+def vec3_one() -> Vec3
+  Vec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+end
+
+@[nogc]
+def vec3_add(a: Vec3, b: Vec3) -> Vec3
+  Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+def vec3_sub(a: Vec3, b: Vec3) -> Vec3
+  Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+def vec3_scale(a: Vec3, s: F32) -> Vec3
+  Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+def vec3_mul(a: Vec3, b: Vec3) -> Vec3
+  Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+end
+
+@[nogc]
+def vec3_dot(a: Vec3, b: Vec3) -> F32
+  a.x * b.x + a.y * b.y + a.z * b.z
+end
+
+@[nogc]
+def vec3_cross(a: Vec3, b: Vec3) -> Vec3
+  Vec3 {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x
+  }
+end
+
+@[nogc]
+def vec3_len_sq(a: Vec3) -> F32
+  vec3_dot(a, a)
+end
+
+@[nogc]
+def vec3_len(a: Vec3) -> F32
+  math.sqrt_f32(vec3_len_sq(a))
+end
+
+@[nogc]
+def vec3_normalize(a: Vec3) -> Vec3
+  l = vec3_len(a)
+  if !(l == l) or l <= 0.000001.to_f32
+    return Vec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  end
+  inv = 1.0.to_f32 / l
+  vec3_scale(a, inv)
+end
+
+@[nogc]
+def vec3_lerp(a: Vec3, b: Vec3, t: F32) -> Vec3
+  Vec3 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t }
+end
+
+@[nogc]
+def rotate_vec3_around_axis(v: Vec3, axis_in: Vec3, angle_deg: F32) -> Vec3
+  axis = vec3_normalize(axis_in)
+  if vec3_len_sq(axis) <= 0.000001.to_f32
+    return v
+  end
+  rad = math.deg_to_rad_f32(angle_deg)
+  c = math.cos_f32(rad)
+  s = math.sin_f32(rad)
+  kxv = vec3_cross(axis, v)
+  kdv = vec3_dot(axis, v)
+  term1 = vec3_scale(v, c)
+  term2 = vec3_scale(kxv, s)
+  term3 = vec3_scale(axis, kdv * (1.0.to_f32 - c))
+  vec3_add(vec3_add(term1, term2), term3)
+end
+
+@[nogc]
+def rotate_vec3_euler_xyz(v: Vec3, rot_deg: Vec3) -> Vec3
+  r1 = rotate_vec3_around_axis(v, vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), rot_deg.x)
+  r2 = rotate_vec3_around_axis(r1, vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), rot_deg.y)
+  rotate_vec3_around_axis(r2, vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), rot_deg.z)
+end
+
+@[nogc]
+def ray3(origin: Vec3, dir: Vec3) -> Ray3
+  Ray3 { origin: origin, dir: dir }
+end
+
+@[nogc]
+def transform_sample(pos: Vec3, rot_deg: Vec3, scale: Vec3) -> TransformSample
+  TransformSample { pos: pos, rot_deg: rot_deg, scale: scale }
+end
+
+@[nogc]
+def default_gizmo_snap() -> GizmoSnap
+  GizmoSnap { enabled: false, grid_step: 0.5.to_f32, angle_step_deg: 15.0.to_f32, scale_step: 0.25.to_f32 }
+end
+
+@[nogc]
+def build_gizmo_basis(origin: Vec3, euler_deg: Vec3, space: GizmoSpace) -> GizmoBasis
+  match space
+  when .world
+    GizmoBasis {
+      origin: origin,
+      axis_x: vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+      axis_y: vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32),
+      axis_z: vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+    }
+  when .local
+    ax = vec3_normalize(rotate_vec3_euler_xyz(vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), euler_deg))
+    ay = vec3_normalize(rotate_vec3_euler_xyz(vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), euler_deg))
+    az = vec3_normalize(rotate_vec3_euler_xyz(vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), euler_deg))
+    GizmoBasis { origin: origin, axis_x: ax, axis_y: ay, axis_z: az }
+  end
+end
+
+@[nogc]
+def handle_axis_dir(basis: GizmoBasis, handle: GizmoHandle) -> Vec3
+  match handle
+  when .axis_x
+    basis.axis_x
+  when .axis_y
+    basis.axis_y
+  when .axis_z
+    basis.axis_z
+  when .plane_xy
+    basis.axis_z
+  when .plane_xz
+    basis.axis_y
+  when .plane_yz
+    basis.axis_x
+  else
+    vec3_zero()
+  end
+end
+
+@[nogc]
+def ray_axis_closest(ray: Ray3, axis_origin: Vec3, axis_dir_in: Vec3) -> RayAxisClosest
+  d1 = vec3_normalize(ray.dir)
+  d2 = vec3_normalize(axis_dir_in)
+  if vec3_len_sq(d1) <= 0.000001.to_f32 or vec3_len_sq(d2) <= 0.000001.to_f32
+    return RayAxisClosest { valid: false, ray_t: 0.0.to_f32, axis_t: 0.0.to_f32, dist: 0.0.to_f32, ray_pt: ray.origin, axis_pt: axis_origin }
+  end
+  r = vec3_sub(ray.origin, axis_origin)
+  b = vec3_dot(d1, d2)
+  c = vec3_dot(d1, r)
+  f = vec3_dot(d2, r)
+  denom = 1.0.to_f32 - b * b
+
+  ray_t: F32 = 0.0.to_f32
+  axis_t: F32 = 0.0.to_f32
+  if denom > 0.00001.to_f32
+    ray_t = (b * f - c) / denom
+    axis_t = (f - b * c) / denom
+  else
+    # Nearly parallel lines: project axis origin onto ray.
+    ray_t = 0.0.to_f32 - c
+    axis_t = f + b * ray_t
+  end
+
+  ray_pt = vec3_add(ray.origin, vec3_scale(d1, ray_t))
+  axis_pt = vec3_add(axis_origin, vec3_scale(d2, axis_t))
+  dist = vec3_len(vec3_sub(ray_pt, axis_pt))
+  RayAxisClosest { valid: true, ray_t: ray_t, axis_t: axis_t, dist: dist, ray_pt: ray_pt, axis_pt: axis_pt }
+end
+
+@[nogc]
+def ray_plane_intersect(ray: Ray3, plane_origin: Vec3, plane_normal_in: Vec3) -> RayPlaneHit
+  d = vec3_normalize(ray.dir)
+  n = vec3_normalize(plane_normal_in)
+  denom = vec3_dot(n, d)
+  if math.abs_f32(denom) <= 0.00001.to_f32
+    return RayPlaneHit { valid: false, ray_t: 0.0.to_f32, point: vec3_zero() }
+  end
+  ray_t = vec3_dot(vec3_sub(plane_origin, ray.origin), n) / denom
+  if ray_t < 0.0.to_f32
+    return RayPlaneHit { valid: false, ray_t: ray_t, point: vec3_zero() }
+  end
+  pt = vec3_add(ray.origin, vec3_scale(d, ray_t))
+  RayPlaneHit { valid: true, ray_t: ray_t, point: pt }
+end
+
+@[nogc]
+def choose_axis_drag_plane(axis_dir_in: Vec3, view_dir_in: Vec3) -> Vec3
+  a = vec3_normalize(axis_dir_in)
+  v = vec3_normalize(view_dir_in)
+  # Build a plane that contains `a` and faces the camera as squarely as possible.
+  side = vec3_cross(a, v)
+  if vec3_len_sq(side) <= 0.0001.to_f32
+    alt = vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+    if math.abs_f32(vec3_dot(a, alt)) > 0.9.to_f32
+      alt = vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+    end
+    side = vec3_cross(a, alt)
+  end
+  vec3_normalize(vec3_cross(side, a))
+end
+
+@[nogc]
+def project_drag_delta(
+    ray: Ray3,
+    drag_origin: Vec3,
+    handle: GizmoHandle,
+    basis: GizmoBasis,
+    view_dir: Vec3,
+    start_offset: Vec3
+  ) -> Vec3
+  match handle
+  when .axis_x
+    pn = choose_axis_drag_plane(basis.axis_x, view_dir)
+    hit = ray_plane_intersect(ray, drag_origin, pn)
+    if !hit.valid
+      return vec3_zero()
+    end
+    rel = vec3_sub(vec3_sub(hit.point, drag_origin), start_offset)
+    proj = vec3_dot(rel, basis.axis_x)
+    vec3_scale(basis.axis_x, proj)
+  when .axis_y
+    pn = choose_axis_drag_plane(basis.axis_y, view_dir)
+    hit = ray_plane_intersect(ray, drag_origin, pn)
+    if !hit.valid
+      return vec3_zero()
+    end
+    rel = vec3_sub(vec3_sub(hit.point, drag_origin), start_offset)
+    proj = vec3_dot(rel, basis.axis_y)
+    vec3_scale(basis.axis_y, proj)
+  when .axis_z
+    pn = choose_axis_drag_plane(basis.axis_z, view_dir)
+    hit = ray_plane_intersect(ray, drag_origin, pn)
+    if !hit.valid
+      return vec3_zero()
+    end
+    rel = vec3_sub(vec3_sub(hit.point, drag_origin), start_offset)
+    proj = vec3_dot(rel, basis.axis_z)
+    vec3_scale(basis.axis_z, proj)
+  when .plane_xy
+    hit = ray_plane_intersect(ray, drag_origin, basis.axis_z)
+    if !hit.valid
+      return vec3_zero()
+    end
+    vec3_sub(vec3_sub(hit.point, drag_origin), start_offset)
+  when .plane_xz
+    hit = ray_plane_intersect(ray, drag_origin, basis.axis_y)
+    if !hit.valid
+      return vec3_zero()
+    end
+    vec3_sub(vec3_sub(hit.point, drag_origin), start_offset)
+  when .plane_yz
+    hit = ray_plane_intersect(ray, drag_origin, basis.axis_x)
+    if !hit.valid
+      return vec3_zero()
+    end
+    vec3_sub(vec3_sub(hit.point, drag_origin), start_offset)
+  when .center
+    hit = ray_plane_intersect(ray, drag_origin, vec3_scale(view_dir, -1.0.to_f32))
+    if !hit.valid
+      return vec3_zero()
+    end
+    vec3_sub(vec3_sub(hit.point, drag_origin), start_offset)
+  when .none
+    vec3_zero()
+  end
+end
+
+@[nogc]
+priv def test_plane_handle(
+    ray: Ray3,
+    origin: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    normal: Vec3,
+    min_uv: F32,
+    max_uv: F32
+  ) -> RayPlaneHit
+  hit = ray_plane_intersect(ray, origin, normal)
+  if !hit.valid
+    return RayPlaneHit { valid: false, ray_t: 0.0.to_f32, point: vec3_zero() }
+  end
+  rel = vec3_sub(hit.point, origin)
+  u = vec3_dot(rel, u_axis)
+  v = vec3_dot(rel, v_axis)
+  if u >= min_uv and u <= max_uv and v >= min_uv and v <= max_uv
+    return hit
+  end
+  RayPlaneHit { valid: false, ray_t: hit.ray_t, point: hit.point }
+end
+
+@[nogc]
+priv def test_axis_shaft(
+    ray: Ray3,
+    origin: Vec3,
+    axis_dir: Vec3,
+    gizmo_size: F32,
+    pick_radius: F32
+  ) -> RayAxisClosest
+  c = ray_axis_closest(ray, origin, axis_dir)
+  if !c.valid or c.ray_t < 0.0.to_f32
+    return RayAxisClosest { valid: false, ray_t: 0.0.to_f32, axis_t: 0.0.to_f32, dist: 999999.0.to_f32, ray_pt: vec3_zero(), axis_pt: vec3_zero() }
+  end
+  if c.axis_t >= 0.0.to_f32 and c.axis_t <= gizmo_size and c.dist <= pick_radius
+    return c
+  end
+  RayAxisClosest { valid: false, ray_t: c.ray_t, axis_t: c.axis_t, dist: c.dist, ray_pt: c.ray_pt, axis_pt: c.axis_pt }
+end
+
+@[nogc]
+priv def test_rotation_ring(
+    ray: Ray3,
+    origin: Vec3,
+    ring_normal: Vec3,
+    ring_radius: F32,
+    pick_radius: F32
+  ) -> GizmoHit
+  hit = ray_plane_intersect(ray, origin, ring_normal)
+  if !hit.valid
+    return GizmoHit { handle: GizmoHandle.none, distance: 999999.0.to_f32, ray_t: 0.0.to_f32, axis_t: 0.0.to_f32 }
+  end
+  radial = vec3_len(vec3_sub(hit.point, origin))
+  edge_dist = math.abs_f32(radial - ring_radius)
+  if edge_dist <= pick_radius
+    return GizmoHit { handle: GizmoHandle.axis_x, distance: edge_dist, ray_t: hit.ray_t, axis_t: radial }
+  end
+  GizmoHit { handle: GizmoHandle.none, distance: edge_dist, ray_t: hit.ray_t, axis_t: radial }
+end
+
+# Hit-tests ray against gizmo handles.
+# Priority for Translate/Scale: center > planar quad > axis shaft.
+# For Rotate: closest orthogonal ring within pick_radius.
+@[nogc]
+def pick_gizmo_handle(
+    ray: Ray3,
+    basis: GizmoBasis,
+    mode: GizmoMode,
+    gizmo_size: F32,
+    pick_radius: F32
+  ) -> GizmoHit
+  no_hit = GizmoHit { handle: GizmoHandle.none, distance: 999999.0.to_f32, ray_t: 0.0.to_f32, axis_t: 0.0.to_f32 }
+  if gizmo_size <= 0.0001.to_f32 or pick_radius <= 0.0001.to_f32
+    return no_hit
+  end
+
+  match mode
+  when .rotate
+    best = no_hit
+    hx = test_rotation_ring(ray, basis.origin, basis.axis_x, gizmo_size, pick_radius)
+    match hx.handle
+    when .none
+      # skip
+    else
+      if hx.distance < best.distance
+        best = GizmoHit { handle: GizmoHandle.axis_x, distance: hx.distance, ray_t: hx.ray_t, axis_t: hx.axis_t }
+      end
+    end
+    hy = test_rotation_ring(ray, basis.origin, basis.axis_y, gizmo_size, pick_radius)
+    match hy.handle
+    when .none
+      # skip
+    else
+      if hy.distance < best.distance
+        best = GizmoHit { handle: GizmoHandle.axis_y, distance: hy.distance, ray_t: hy.ray_t, axis_t: hy.axis_t }
+      end
+    end
+    hz = test_rotation_ring(ray, basis.origin, basis.axis_z, gizmo_size, pick_radius)
+    match hz.handle
+    when .none
+      # skip
+    else
+      if hz.distance < best.distance
+        best = GizmoHit { handle: GizmoHandle.axis_z, distance: hz.distance, ray_t: hz.ray_t, axis_t: hz.axis_t }
+      end
+    end
+    return best
+  else
+    # 1. Center handle sphere check
+    center_hit = ray_axis_closest(ray, basis.origin, ray.dir)
+    if center_hit.valid
+      to_o = vec3_sub(basis.origin, ray.origin)
+      d_norm = vec3_normalize(ray.dir)
+      proj = vec3_dot(to_o, d_norm)
+      if proj >= 0.0.to_f32
+        closest = vec3_add(ray.origin, vec3_scale(d_norm, proj))
+        cdist = vec3_len(vec3_sub(closest, basis.origin))
+        if cdist <= pick_radius * 0.9.to_f32
+          return GizmoHit { handle: GizmoHandle.center, distance: cdist, ray_t: proj, axis_t: 0.0.to_f32 }
+        end
+      end
+    end
+
+    # 2. Planar quad handles
+    p_min = gizmo_size * 0.25.to_f32
+    p_max = gizmo_size * 0.55.to_f32
+    best_p = no_hit
+
+    pxy = test_plane_handle(ray, basis.origin, basis.axis_x, basis.axis_y, basis.axis_z, p_min, p_max)
+    if pxy.valid and (best_p.handle == GizmoHandle.none or pxy.ray_t < best_p.ray_t)
+      best_p = GizmoHit { handle: GizmoHandle.plane_xy, distance: 0.0.to_f32, ray_t: pxy.ray_t, axis_t: 0.0.to_f32 }
+    end
+    pxz = test_plane_handle(ray, basis.origin, basis.axis_x, basis.axis_z, basis.axis_y, p_min, p_max)
+    if pxz.valid and (best_p.handle == GizmoHandle.none or pxz.ray_t < best_p.ray_t)
+      best_p = GizmoHit { handle: GizmoHandle.plane_xz, distance: 0.0.to_f32, ray_t: pxz.ray_t, axis_t: 0.0.to_f32 }
+    end
+    pyz = test_plane_handle(ray, basis.origin, basis.axis_y, basis.axis_z, basis.axis_x, p_min, p_max)
+    if pyz.valid and (best_p.handle == GizmoHandle.none or pyz.ray_t < best_p.ray_t)
+      best_p = GizmoHit { handle: GizmoHandle.plane_yz, distance: 0.0.to_f32, ray_t: pyz.ray_t, axis_t: 0.0.to_f32 }
+    end
+    if best_p.handle != GizmoHandle.none
+      return best_p
+    end
+
+    # 3. Axis shafts
+    best_a = no_hit
+    ax = test_axis_shaft(ray, basis.origin, basis.axis_x, gizmo_size, pick_radius)
+    if ax.valid and ax.dist < best_a.distance
+      best_a = GizmoHit { handle: GizmoHandle.axis_x, distance: ax.dist, ray_t: ax.ray_t, axis_t: ax.axis_t }
+    end
+    ay = test_axis_shaft(ray, basis.origin, basis.axis_y, gizmo_size, pick_radius)
+    if ay.valid and ay.dist < best_a.distance
+      best_a = GizmoHit { handle: GizmoHandle.axis_y, distance: ay.dist, ray_t: ay.ray_t, axis_t: ay.axis_t }
+    end
+    az = test_axis_shaft(ray, basis.origin, basis.axis_z, gizmo_size, pick_radius)
+    if az.valid and az.dist < best_a.distance
+      best_a = GizmoHit { handle: GizmoHandle.axis_z, distance: az.dist, ray_t: az.ray_t, axis_t: az.axis_t }
+    end
+    return best_a
+  end
+end
+
+@[nogc]
+def snap_scalar(val: F32, step: F32) -> F32
+  if !math.is_finite_f32(val) or !math.is_finite_f32(step) or step <= 0.0001.to_f32
+    return val
+  end
+  math.round_f32(val / step) * step
+end
+
+@[nogc]
+def snap_vec3(v: Vec3, step: F32) -> Vec3
+  vec3(snap_scalar(v.x, step), snap_scalar(v.y, step), snap_scalar(v.z, step))
+end
+
+@[nogc]
+def snap_translate_delta(delta: Vec3, snap: GizmoSnap) -> Vec3
+  if !snap.enabled
+    return delta
+  end
+  snap_vec3(delta, snap.grid_step)
+end
+
+@[nogc]
+def snap_angle_deg(angle_deg: F32, snap: GizmoSnap) -> F32
+  if !snap.enabled
+    return angle_deg
+  end
+  snap_scalar(angle_deg, snap.angle_step_deg)
+end
+
+@[nogc]
+def snap_scale_value(s: F32, snap: GizmoSnap, min_scale: F32) -> F32
+  out = s
+  if snap.enabled
+    out = snap_scalar(out, snap.scale_step)
+  end
+  if out < min_scale
+    return min_scale
+  end
+  out
+end
+
+@[nogc]
+def snap_scale_vec3(s: Vec3, snap: GizmoSnap, min_scale: F32) -> Vec3
+  vec3(
+    snap_scale_value(s.x, snap, min_scale),
+    snap_scale_value(s.y, snap, min_scale),
+    snap_scale_value(s.z, snap, min_scale)
+  )
+end
+
+@[nogc]
+def compute_rotation_angle_deg(start_vec: Vec3, cur_vec: Vec3, axis_in: Vec3) -> F32
+  a = vec3_normalize(start_vec)
+  b = vec3_normalize(cur_vec)
+  axis = vec3_normalize(axis_in)
+  if vec3_len_sq(a) <= 0.000001.to_f32 or vec3_len_sq(b) <= 0.000001.to_f32 or vec3_len_sq(axis) <= 0.000001.to_f32
+    return 0.0.to_f32
+  end
+  sin_v = vec3_dot(vec3_cross(a, b), axis)
+  cos_v = vec3_dot(a, b)
+  math.rad_to_deg_f32(math.atan2_f32(sin_v, cos_v))
+end
+
+def compute_selection_centroid(positions: Array[Vec3]) -> Vec3
+  if positions.len == 0
+    return vec3_zero()
+  end
+  sx: F32 = 0.0.to_f32
+  sy: F32 = 0.0.to_f32
+  sz: F32 = 0.0.to_f32
+  i: Usize = 0
+  while i < positions.len
+    sx = sx + positions[i].x
+    sy = sy + positions[i].y
+    sz = sz + positions[i].z
+    i += 1
+  end
+  inv = 1.0.to_f32 / positions.len.to_f32
+  vec3(sx * inv, sy * inv, sz * inv)
+end
+
+def compute_samples_centroid(samples: Array[TransformSample]) -> Vec3
+  if samples.len == 0
+    return vec3_zero()
+  end
+  sx: F32 = 0.0.to_f32
+  sy: F32 = 0.0.to_f32
+  sz: F32 = 0.0.to_f32
+  i: Usize = 0
+  while i < samples.len
+    sx = sx + samples[i].pos.x
+    sy = sy + samples[i].pos.y
+    sz = sz + samples[i].pos.z
+    i += 1
+  end
+  inv = 1.0.to_f32 / samples.len.to_f32
+  vec3(sx * inv, sy * inv, sz * inv)
+end
+
+def apply_multi_translate_delta(samples: Array[TransformSample], delta: Vec3) -> Array[TransformSample]
+  out = Array[TransformSample].new()
+  i: Usize = 0
+  while i < samples.len
+    s = samples[i]
+    out.push(TransformSample { pos: vec3_add(s.pos, delta), rot_deg: s.rot_deg, scale: s.scale })
+    i += 1
+  end
+  out
+end
+
+def apply_multi_rotate_around_pivot(
+    samples: Array[TransformSample],
+    pivot: Vec3,
+    axis_in: Vec3,
+    angle_deg: F32
+  ) -> Array[TransformSample]
+  axis = vec3_normalize(axis_in)
+  out = Array[TransformSample].new()
+  i: Usize = 0
+  while i < samples.len
+    s = samples[i]
+    offset = vec3_sub(s.pos, pivot)
+    rot_off = rotate_vec3_around_axis(offset, axis, angle_deg)
+    new_pos = vec3_add(pivot, rot_off)
+    new_rot = vec3_add(s.rot_deg, vec3_scale(axis, angle_deg))
+    out.push(TransformSample { pos: new_pos, rot_deg: new_rot, scale: s.scale })
+    i += 1
+  end
+  out
+end
+
+def apply_multi_scale_around_pivot(
+    samples: Array[TransformSample],
+    pivot: Vec3,
+    scale_factors: Vec3,
+    min_scale: F32
+  ) -> Array[TransformSample]
+  out = Array[TransformSample].new()
+  i: Usize = 0
+  while i < samples.len
+    s = samples[i]
+    offset = vec3_sub(s.pos, pivot)
+    scaled_off = vec3_mul(offset, scale_factors)
+    new_pos = vec3_add(pivot, scaled_off)
+    nsx = s.scale.x * scale_factors.x
+    nsy = s.scale.y * scale_factors.y
+    nsz = s.scale.z * scale_factors.z
+    if nsx < min_scale nsx = min_scale end
+    if nsy < min_scale nsy = min_scale end
+    if nsz < min_scale nsz = min_scale end
+    out.push(TransformSample { pos: new_pos, rot_deg: s.rot_deg, scale: vec3(nsx, nsy, nsz) })
+    i += 1
+  end
+  out
+end
+
+class GizmoState
+  mode: GizmoMode
+  space: GizmoSpace
+  snap: GizmoSnap
+  active_handle: GizmoHandle
+  hovered_handle: GizmoHandle
+  dragging: Bool
+  drag_origin: Vec3
+  drag_basis: GizmoBasis
+  drag_start_offset: Vec3
+  drag_view_dir: Vec3
+  gizmo_size: F32
+  pick_radius: F32
+
+  def initialize()
+    @mode = GizmoMode.translate
+    @space = GizmoSpace.world
+    @snap = default_gizmo_snap()
+    @active_handle = GizmoHandle.none
+    @hovered_handle = GizmoHandle.none
+    @dragging = false
+    @drag_origin = vec3_zero()
+    @drag_basis = build_gizmo_basis(vec3_zero(), vec3_zero(), GizmoSpace.world)
+    @drag_start_offset = vec3_zero()
+    @drag_view_dir = vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+    @gizmo_size = 1.5.to_f32
+    @pick_radius = 0.2.to_f32
+  end
+
+  def begin_drag(handle: GizmoHandle, basis: GizmoBasis, view_dir: Vec3, start_ray: Ray3) -> Void
+    @active_handle = handle
+    @drag_basis = basis
+    @drag_origin = basis.origin
+    @drag_view_dir = vec3_normalize(view_dir)
+    @drag_start_offset = project_drag_delta(start_ray, basis.origin, handle, basis, @drag_view_dir, vec3_zero())
+    @dragging = (handle != GizmoHandle.none)
+  end
+
+  def update_drag(cur_ray: Ray3) -> Vec3
+    if !@dragging
+      return vec3_zero()
+    end
+    raw = project_drag_delta(cur_ray, @drag_origin, @active_handle, @drag_basis, @drag_view_dir, @drag_start_offset)
+    snap_translate_delta(raw, @snap)
+  end
+
+  def end_drag() -> Void
+    @dragging = false
+    @active_handle = GizmoHandle.none
+    @drag_start_offset = vec3_zero()
+  end
+end

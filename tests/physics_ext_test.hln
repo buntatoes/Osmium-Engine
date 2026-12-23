@@ -1,0 +1,653 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Deterministic test suite for physics_ccd.hln, bvh_mesh.hln,
+# and char_controller_3d.hln.
+
+import "std/test" as t
+import "math_3d" as m3
+import "physics_ccd" as pccd
+import "bvh_mesh" as bvhm
+import "char_controller_3d" as cc3d
+
+@[nogc]
+def pt(x: F32, y: F32, z: F32) -> m3.OsmiumVec3
+  m3.OsmiumVec3 { x: x, y: y, z: z }
+end
+
+@[nogc]
+def approx(a: F32, b: F32, eps: F32) -> Bool
+  m3.osm_fabsf(a - b) <= eps
+end
+
+@[nogc]
+def approx64(a: F64, b: F64, eps: F64) -> Bool
+  d = a - b
+  if d < 0.0
+    d = -d
+  end
+  d <= eps
+end
+
+@[nogc]
+def v3_approx(a: m3.OsmiumVec3, b: m3.OsmiumVec3, eps: F32) -> Bool
+  approx(a.x, b.x, eps) and approx(a.y, b.y, eps) and approx(a.z, b.z, eps)
+end
+
+@[nogc]
+def push_quad_tri(
+  tris: Ptr[bvhm.BvhmTri],
+  idx: Ptr[U32],
+  a: m3.OsmiumVec3,
+  b: m3.OsmiumVec3,
+  c: m3.OsmiumVec3,
+  d: m3.OsmiumVec3,
+  uid: U32
+) -> Void
+  i = idx.*
+  tris[i.to_usize] = bvhm.bvhm_tri_make(a, b, c, uid)
+  tris[(i + 1).to_usize] = bvhm.bvhm_tri_make(a, c, d, uid + 1)
+  idx.* = i + 2
+end
+
+@[nogc]
+def push_box_tris(
+  tris: Ptr[bvhm.BvhmTri],
+  idx: Ptr[U32],
+  lo: m3.OsmiumVec3,
+  hi: m3.OsmiumVec3,
+  uid_base: U32
+) -> Void
+  p000 = pt(lo.x, lo.y, lo.z)
+  p100 = pt(hi.x, lo.y, lo.z)
+  p110 = pt(hi.x, hi.y, lo.z)
+  p010 = pt(lo.x, hi.y, lo.z)
+  p001 = pt(lo.x, lo.y, hi.z)
+  p101 = pt(hi.x, lo.y, hi.z)
+  p111 = pt(hi.x, hi.y, hi.z)
+  p011 = pt(lo.x, hi.y, hi.z)
+  # Outward CCW winding
+  push_quad_tri(tris, idx, p001, p000, p010, p011, uid_base)
+  push_quad_tri(tris, idx, p100, p101, p111, p110, uid_base + 2)
+  push_quad_tri(tris, idx, p001, p101, p100, p000, uid_base + 4)
+  push_quad_tri(tris, idx, p010, p110, p111, p011, uid_base + 6)
+  push_quad_tri(tris, idx, p100, p000, p010, p110, uid_base + 8)
+  push_quad_tri(tris, idx, p001, p101, p111, p011, uid_base + 10)
+end
+
+@[nogc]
+def brute_raycast(
+  tris: Ptr[bvhm.BvhmTri],
+  tri_count: U32,
+  origin: m3.OsmiumVec3,
+  dir: m3.OsmiumVec3,
+  t_min: F32,
+  t_max: F32,
+  two_sided: Bool,
+  out_hit: Ptr[bvhm.BvhmRayHit]
+) -> Bool
+  out_hit.* = bvhm.bvhm_ray_hit_miss()
+  best_t = t_max
+  found = false
+  i: U32 = 0
+  while i < tri_count
+    tri = tris[i.to_usize]
+    ht = 0.0.to_f32
+    hu = 0.0.to_f32
+    hv = 0.0.to_f32
+    hn = pt(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+    if bvhm.bvhm_ray_tri_mt(origin, dir, tri, t_min, best_t, two_sided, &ht, &hu, &hv, &hn)
+      best_t = ht
+      found = true
+      out_hit.* = bvhm.BvhmRayHit {
+        hit: true,
+        t: ht,
+        u: hu,
+        v: hv,
+        tri_index: i,
+        user_id: tri.user_id,
+        position: pt(origin.x + dir.x * ht, origin.y + dir.y * ht, origin.z + dir.z * ht),
+        normal: hn
+      }
+    end
+    i = i + 1
+  end
+  found
+end
+
+# ---------------------------------------------------------------------------
+# 1. CCD Tests (Anti-Tunneling, Edge/Corner, Plane, Sphere, Timestep, Solver)
+# ---------------------------------------------------------------------------
+
+def test_ccd_high_speed_projectile_vs_thin_wall() -> Void
+  # Thin wall 0.05m thick at x in [5.0, 5.05], bullet radius 0.1m traveling 100m in one step.
+  bmin = pt(5.0.to_f32, -5.0.to_f32, -5.0.to_f32)
+  bmax = pt(5.05.to_f32, 5.0.to_f32, 5.0.to_f32)
+  h = pccd.pccd_sweep_sphere_aabb(
+    pt(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    pt(100.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    0.1.to_f32,
+    bmin,
+    bmax
+  )
+  t.assert(h.hit, "high-speed bullet must not tunnel thin wall")
+  t.assert(not h.embedded, "bullet starts well outside wall")
+  # Center hits at x = 5.0 - 0.1 = 4.9 => toi = 0.049
+  t.assert(approx(h.toi, 0.049.to_f32, 0.0005.to_f32), "exact thin-wall TOI")
+  t.assert(v3_approx(h.normal, pt(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "wall -X normal")
+  t.assert(approx(h.point.x, 5.0.to_f32, 0.001.to_f32), "contact point on -X face")
+
+  # Diagonal sweep hitting near the corner of a unit box [0..1]^3
+  cmin = pt(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  cmax = pt(1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
+  hc = pccd.pccd_sweep_sphere_aabb(
+    pt(-2.0.to_f32, -2.0.to_f32, -2.0.to_f32),
+    pt(4.0.to_f32, 4.0.to_f32, 4.0.to_f32),
+    0.5.to_f32,
+    cmin,
+    cmax
+  )
+  t.assert(hc.hit, "corner sweep hits box")
+  # Corner is (0,0,0), dist from (-2,-2,-2) is 2*sqrt(3)=3.4641, hit at 3.4641-0.5=2.9641 along length 4*sqrt(3)=6.9282
+  expected_t = (2.0.to_f32 * m3.osm_sqrtf(3.0.to_f32) - 0.5.to_f32) / (4.0.to_f32 * m3.osm_sqrtf(3.0.to_f32))
+  t.assert(approx(hc.toi, expected_t, 0.002.to_f32), "exact corner sphere TOI")
+  t.assert(hc.normal.x < -0.5.to_f32 and hc.normal.y < -0.5.to_f32 and hc.normal.z < -0.5.to_f32, "corner outward normal")
+
+  # Sweep that passes just outside corner Voronoi region of expanded box must miss.
+  hm = pccd.pccd_sweep_sphere_aabb(
+    pt(-1.0.to_f32, -0.45.to_f32, -0.45.to_f32),
+    pt(2.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    0.5.to_f32,
+    cmin,
+    cmax
+  )
+  # Distance from (0, -0.45, -0.45) to (0,0,0) is sqrt(0.405) = 0.636 > 0.5 => true miss!
+  t.assert(not hm.hit, "grazing corner expanded-box false-positive rejected")
+
+  # Embedded start (center strictly inside box)
+  he = pccd.pccd_sweep_sphere_aabb(
+    pt(0.2.to_f32, 0.5.to_f32, 0.5.to_f32),
+    pt(1.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    0.25.to_f32,
+    cmin,
+    cmax
+  )
+  t.assert(he.hit and he.embedded and he.toi == 0.0.to_f32, "embedded box hit")
+  t.assert(approx(he.penetration, 0.45.to_f32, 0.001.to_f32), "embedded box min-face penetration")
+  t.assert(v3_approx(he.normal, pt(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.001.to_f32), "embedded ejects along nearest -X face")
+end
+
+def test_ccd_swept_sphere_vs_plane_and_sphere() -> Void
+  up = pt(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  # Plane y = 0, sphere drops from y = 5 with disp = (0, -20, 0), radius = 1 => hits at y=1, t = 4/20 = 0.2
+  hp = pccd.pccd_sweep_sphere_plane(pt(0.0.to_f32, 5.0.to_f32, 0.0.to_f32), pt(0.0.to_f32, -20.0.to_f32, 0.0.to_f32), 1.0.to_f32, up, 0.0.to_f32, false)
+  t.assert(hp.hit and (not hp.embedded), "plane approach hit")
+  t.assert(approx(hp.toi, 0.2.to_f32, 0.0005.to_f32), "exact plane TOI")
+  t.assert(approx(hp.point.y, 0.0.to_f32, 0.0005.to_f32), "plane contact point on y=0")
+
+  # Parallel & receding miss
+  hpar = pccd.pccd_sweep_sphere_plane(pt(0.0.to_f32, 2.0.to_f32, 0.0.to_f32), pt(10.0.to_f32, 0.0.to_f32, 0.0.to_f32), 0.5.to_f32, up, 0.0.to_f32, true)
+  t.assert(not hpar.hit, "parallel plane sweep misses")
+  hrec = pccd.pccd_sweep_sphere_plane(pt(0.0.to_f32, 2.0.to_f32, 0.0.to_f32), pt(0.0.to_f32, 5.0.to_f32, 0.0.to_f32), 0.5.to_f32, up, 0.0.to_f32, true)
+  t.assert(not hrec.hit, "receding plane sweep misses")
+
+  # One-sided ignores approach from behind, two-sided hits
+  h1 = pccd.pccd_sweep_sphere_plane(pt(0.0.to_f32, -5.0.to_f32, 0.0.to_f32), pt(0.0.to_f32, 10.0.to_f32, 0.0.to_f32), 1.0.to_f32, up, 0.0.to_f32, false)
+  t.assert(not h1.hit, "one-sided ignores back approach")
+  h2 = pccd.pccd_sweep_sphere_plane(pt(0.0.to_f32, -5.0.to_f32, 0.0.to_f32), pt(0.0.to_f32, 10.0.to_f32, 0.0.to_f32), 1.0.to_f32, up, 0.0.to_f32, true)
+  t.assert(h2.hit and approx(h2.toi, 0.4.to_f32, 0.0005.to_f32), "two-sided hits from back")
+  t.assert(approx(h2.normal.y, -1.0.to_f32, 0.001.to_f32), "two-sided flips normal on back hit")
+
+  # Moving spheres head-on: A at x=-5 moving +10, B at x=5 moving -10, r=1 each => sum=2, sep=10, rel=20 => t=(10-2)/20=0.4
+  hs = pccd.pccd_sweep_sphere_sphere(
+    pt(-5.0.to_f32, 0.0.to_f32, 0.0.to_f32), pt(10.0.to_f32, 0.0.to_f32, 0.0.to_f32), 1.0.to_f32,
+    pt(5.0.to_f32, 0.0.to_f32, 0.0.to_f32), pt(-10.0.to_f32, 0.0.to_f32, 0.0.to_f32), 1.0.to_f32
+  )
+  t.assert(hs.hit and (not hs.embedded), "head-on spheres collide")
+  t.assert(approx(hs.toi, 0.4.to_f32, 0.0005.to_f32), "head-on sphere TOI")
+  t.assert(approx(hs.normal.x, -1.0.to_f32, 0.001.to_f32), "normal points from B to A")
+
+  # Tangent graze: B at (5, 2, 0), A sweeps (-5, 0, 0) -> (15, 0, 0), r_sum = 2 => tangent at x=5, t=0.5
+  htan = pccd.pccd_sweep_sphere_sphere_static(
+    pt(-5.0.to_f32, 0.0.to_f32, 0.0.to_f32), pt(20.0.to_f32, 0.0.to_f32, 0.0.to_f32), 1.0.to_f32,
+    pt(5.0.to_f32, 2.0.to_f32, 0.0.to_f32), 1.0.to_f32
+  )
+  t.assert(htan.hit and approx(htan.toi, 0.5.to_f32, 0.002.to_f32), "tangent sphere graze hits at t=0.5")
+
+  # Receding spheres miss
+  hsep = pccd.pccd_sweep_sphere_sphere_static(
+    pt(3.0.to_f32, 0.0.to_f32, 0.0.to_f32), pt(5.0.to_f32, 0.0.to_f32, 0.0.to_f32), 1.0.to_f32,
+    pt(0.0.to_f32, 0.0.to_f32, 0.0.to_f32), 1.0.to_f32
+  )
+  t.assert(not hsep.hit, "receding spheres miss")
+end
+
+def test_fixed_timestep_accumulator_and_alpha() -> Void
+  clk = pccd.pccd_clock_init(1.0 / 60.0, 0.25, 4)
+  s1 = pccd.pccd_clock_advance(&clk, 0.025)
+  t.assert(s1 == 1, "25ms runs 1 fixed 16.67ms step")
+  t.assert(approx(clk.alpha, 0.5.to_f32, 0.01.to_f32), "remaining 8.33ms yields alpha ~ 0.5")
+
+  # Clamping spiral-of-death spike
+  s2 = pccd.pccd_clock_advance(&clk, 5.0)
+  t.assert(s2 == 4, "huge spike clamped to max_substeps=4")
+  t.assert(clk.dropped_time > 4.0, "dropped excess time tracked")
+  t.assert(clk.total_steps == 5, "total_steps accumulated")
+  t.assert(approx(clk.alpha, 0.0.to_f32, 0.001.to_f32), "excess dropped so alpha resets")
+
+  # Negative dt ignored safely
+  s3 = pccd.pccd_clock_advance(&clk, -1.0)
+  t.assert(s3 == 0, "negative frame_dt produces zero steps")
+
+  # Interpolation helpers
+  lv = pccd.pccd_clock_lerp_vec3(pt(0.0.to_f32, 10.0.to_f32, 0.0.to_f32), pt(10.0.to_f32, 20.0.to_f32, 4.0.to_f32), 0.25.to_f32)
+  t.assert(v3_approx(lv, pt(2.5.to_f32, 12.5.to_f32, 1.0.to_f32), 0.0001.to_f32), "vec3 render lerp")
+  t.assert(approx(pccd.pccd_clock_lerp_f32(2.0.to_f32, 6.0.to_f32, 1.5.to_f32), 6.0.to_f32, 0.0001.to_f32), "lerp clamps alpha to 1")
+end
+
+def test_sequential_impulse_and_xpbd_solver() -> Void
+  bodies = StaticArray[pccd.PccdBodyState, 2].zero()
+  # Body 0: static ground (inv_mass = 0)
+  bodies[0] = pccd.PccdBodyState {
+    pos: pt(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    vel: pt(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    inv_mass: 0.0.to_f32,
+    restitution: 0.5.to_f32,
+    friction: 0.5.to_f32
+  }
+  # Body 1: dynamic ball falling at -10 m/s with lateral speed 4 m/s
+  bodies[1] = pccd.PccdBodyState {
+    pos: pt(0.0.to_f32, 0.9.to_f32, 0.0.to_f32),
+    vel: pt(4.0.to_f32, -10.0.to_f32, 0.0.to_f32),
+    inv_mass: 1.0.to_f32,
+    restitution: 0.5.to_f32,
+    friction: 0.25.to_f32
+  }
+  contacts = StaticArray[pccd.PccdContact, 1].zero()
+  contacts[0] = pccd.pccd_contact_init(0, 1, pt(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.1.to_f32, 0.5.to_f32, 0.25.to_f32)
+  pccd.pccd_solve_contact_batch(&bodies[0], 2, &contacts[0], 1, 6, 0.5.to_f32, 0.4.to_f32, 0.01.to_f32, 0.5.to_f32)
+
+  # Elastic rebound: v_y = +5.0, normal_impulse = 15.0, max friction = 0.25 * 15 = 3.75 => v_x = 4.0 - 3.75 = 0.25
+  t.assert(approx(bodies[1].vel.y, 5.0.to_f32, 0.01.to_f32), "normal impulse bounce velocity")
+  t.assert(approx(contacts[0].normal_impulse, 15.0.to_f32, 0.01.to_f32), "accumulated normal impulse")
+  t.assert(approx(bodies[1].vel.x, 0.25.to_f32, 0.01.to_f32), "Coulomb friction cone clamp")
+  # Positional correction: (0.1 - 0.01) * 0.4 = 0.036
+  t.assert(approx(bodies[1].pos.y, 0.936.to_f32, 0.002.to_f32), "Baumgarte positional slop correction")
+
+  # Resting contact with speed below restitution_slop does not bounce
+  bodies[1].vel = pt(0.0.to_f32, -0.2.to_f32, 0.0.to_f32)
+  contacts[0] = pccd.pccd_contact_init(0, 1, pt(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.005.to_f32, 0.9.to_f32, 0.5.to_f32)
+  pccd.pccd_solve_contact_velocity(&bodies[0], &bodies[1], &contacts[0], 0.5.to_f32)
+  t.assert(approx(bodies[1].vel.y, 0.0.to_f32, 0.001.to_f32), "resting contact suppresses bounce")
+
+  # XPBD distance constraint (zero compliance converges to exact rest length)
+  pa = pt(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  pb = pt(3.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  lam = 0.0.to_f32
+  pccd.pccd_xpbd_solve_distance(&pa, &pb, 1.0.to_f32, 1.0.to_f32, 1.0.to_f32, 0.0.to_f32, 0.016.to_f32, &lam)
+  t.assert(approx(pb.x - pa.x, 1.0.to_f32, 0.001.to_f32), "rigid XPBD constraint reaches exact rest length")
+  t.assert(approx(pa.x, 1.0.to_f32, 0.001.to_f32) and approx(pb.x, 2.0.to_f32, 0.001.to_f32), "equal-mass XPBD splits correction symmetrically")
+end
+
+# ---------------------------------------------------------------------------
+# 2. SAH BVH Mesh Tests (Parity vs Brute Force + AABB Overlap + Edge Cases)
+# ---------------------------------------------------------------------------
+
+def test_bvh_mesh_raycast_and_aabb_parity() -> Void
+  tris = StaticArray[bvhm.BvhmTri, 96].zero()
+  tri_indices = StaticArray[U32, 96].zero()
+  nodes = StaticArray[bvhm.BvhmNode, 192].zero()
+  tri_count: U32 = 0
+
+  # 6 boxes spread across space (72 triangles)
+  bi: I32 = 0
+  while bi < 6
+    ox = (bi.to_f32 - 2.5.to_f32) * 3.0.to_f32
+    oz = ((bi % 2).to_f32 - 0.5.to_f32) * 4.0.to_f32
+    lo = pt(ox - 0.7.to_f32, -0.7.to_f32, oz - 0.7.to_f32)
+    hi = pt(ox + 0.7.to_f32, 0.7.to_f32 + (bi % 3).to_f32 * 0.4.to_f32, oz + 0.7.to_f32)
+    push_box_tris(&tris[0], &tri_count, lo, hi, (bi * 12).to_u32)
+    bi = bi + 1
+  end
+
+  mesh = bvhm.BvhmMesh {
+    tris: &tris[0],
+    tri_count: tri_count,
+    tri_indices: &tri_indices[0],
+    nodes: &nodes[0],
+    node_cap: 192,
+    node_count: 0,
+    max_depth: 0,
+    leaf_size: 4
+  }
+  ok = bvhm.bvhm_build(&mesh, &tris[0], tri_count, &tri_indices[0], &nodes[0], 192, 4)
+  t.assert(ok, "SAH BVH build succeeds")
+  t.assert(mesh.node_count > 1 and mesh.node_count <= tri_count * 2, "BVH node count in bounds")
+
+  # Verify every triangle appears exactly once across leaf nodes
+  seen = StaticArray[U32, 96].zero()
+  ni: U32 = 0
+  total_in_leaves: U32 = 0
+  while ni < mesh.node_count
+    nd = mesh.nodes[ni.to_usize]
+    if bvhm.bvhm_node_is_leaf(nd)
+      k: U32 = 0
+      while k < nd.tri_count
+        ti = mesh.tri_indices[(nd.left_or_first + k).to_usize]
+        t.assert(ti < tri_count, "leaf tri index valid")
+        seen[ti.to_usize] = seen[ti.to_usize] + 1
+        total_in_leaves = total_in_leaves + 1
+        k = k + 1
+      end
+    end
+    ni = ni + 1
+  end
+  t.assert(total_in_leaves == tri_count, "leaf triangle total matches mesh")
+  ci: U32 = 0
+  while ci < tri_count
+    t.assert(seen[ci.to_usize] == 1, "each triangle referenced exactly once")
+    ci = ci + 1
+  end
+
+  # Compare BVH raycast against brute-force scan across 24 varied rays
+  bvh_hit = bvhm.bvhm_ray_hit_miss()
+  ref_hit = bvhm.bvhm_ray_hit_miss()
+  hits_seen: U32 = 0
+  ri: I32 = 0
+  while ri < 24
+    ang = ri.to_f32 * 0.261799.to_f32
+    ox = m3.osm_cosf(ang) * 14.0.to_f32
+    oz = m3.osm_sinf(ang) * 14.0.to_f32
+    oy = ((ri % 5).to_f32 - 2.0.to_f32) * 0.35.to_f32
+    origin = pt(ox, oy, oz)
+    target = pt(((ri % 3).to_f32 - 1.0.to_f32) * 2.5.to_f32, 0.2.to_f32, 0.0.to_f32)
+    dir = m3.osm_vec3_normalize(pt(target.x - origin.x, target.y - origin.y, target.z - origin.z), pt(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+
+    got_bvh = bvhm.bvhm_raycast(&mesh, origin, dir, 0.001.to_f32, 100.0.to_f32, true, &bvh_hit)
+    got_ref = brute_raycast(&tris[0], tri_count, origin, dir, 0.001.to_f32, 100.0.to_f32, true, &ref_hit)
+    t.assert(got_bvh == got_ref, "BVH hit/miss matches brute force")
+    if got_bvh
+      hits_seen = hits_seen + 1
+      t.assert(approx(bvh_hit.t, ref_hit.t, 0.0005.to_f32), "BVH hit distance matches brute force")
+      t.assert(v3_approx(bvh_hit.normal, ref_hit.normal, 0.001.to_f32), "BVH hit normal matches brute force")
+      # Verify barycentric reconstruction matches ray position
+      tri = tris[bvh_hit.tri_index.to_usize]
+      w = 1.0.to_f32 - bvh_hit.u - bvh_hit.v
+      bary_p = pt(
+        w * tri.v0.x + bvh_hit.u * tri.v1.x + bvh_hit.v * tri.v2.x,
+        w * tri.v0.y + bvh_hit.u * tri.v1.y + bvh_hit.v * tri.v2.y,
+        w * tri.v0.z + bvh_hit.u * tri.v1.z + bvh_hit.v * tri.v2.z
+      )
+      t.assert(v3_approx(bary_p, bvh_hit.position, 0.001.to_f32), "barycentric point matches hit position")
+    end
+    ri = ri + 1
+  end
+  t.assert(hits_seen >= 8, "raycast sweep exercised substantial hits")
+
+  # AABB overlap collector vs brute-force count
+  qbox = bvhm.BvhmAabb {
+    lo: pt(-2.5.to_f32, -2.0.to_f32, -4.0.to_f32),
+    hi: pt(2.5.to_f32, 2.0.to_f32, 4.0.to_f32)
+  }
+  out_ids = StaticArray[U32, 96].zero()
+  bvh_cnt = bvhm.bvhm_query_aabb(&mesh, qbox, &out_ids[0], 96)
+  ref_cnt: U32 = 0
+  ti: U32 = 0
+  while ti < tri_count
+    if bvhm.bvhm_aabb_overlap(bvhm.bvhm_tri_bounds(tris[ti.to_usize]), qbox)
+      ref_cnt = ref_cnt + 1
+    end
+    ti = ti + 1
+  end
+  t.assert(bvh_cnt == ref_cnt and bvh_cnt > 0, "BVH AABB overlap count matches brute force")
+
+  # Capped buffer must never overflow
+  capped_ids = StaticArray[U32, 4].zero()
+  cap_cnt = bvhm.bvhm_query_aabb(&mesh, qbox, &capped_ids[0], 4)
+  t.assert(cap_cnt == 4, "AABB query respects caller out_cap")
+end
+
+def test_bvh_mesh_degenerate_identical_centroids() -> Void
+  tris = StaticArray[bvhm.BvhmTri, 12].zero()
+  tri_indices = StaticArray[U32, 12].zero()
+  nodes = StaticArray[bvhm.BvhmNode, 24].zero()
+  i: U32 = 0
+  while i < 12
+    tris[i.to_usize] = bvhm.bvhm_tri_make(
+      pt(-1.0.to_f32, 0.0.to_f32, -1.0.to_f32),
+      pt(1.0.to_f32, 0.0.to_f32, -1.0.to_f32),
+      pt(0.0.to_f32, 0.0.to_f32, 2.0.to_f32),
+      i
+    )
+    i = i + 1
+  end
+  mesh = bvhm.BvhmMesh {
+    tris: &tris[0],
+    tri_count: 12,
+    tri_indices: &tri_indices[0],
+    nodes: &nodes[0],
+    node_cap: 24,
+    node_count: 0,
+    max_depth: 0,
+    leaf_size: 4
+  }
+  ok = bvhm.bvhm_build(&mesh, &tris[0], 12, &tri_indices[0], &nodes[0], 24, 4)
+  t.assert(ok and mesh.node_count == 1, "identical centroids collapse cleanly to one leaf")
+end
+
+# ---------------------------------------------------------------------------
+# 3. Kinematic 3D Capsule Character Controller Tests
+# ---------------------------------------------------------------------------
+
+def test_cc3d_landing_wall_slide_and_corner() -> Void
+  cfg = cc3d.cc3d_config_default()
+  planes = StaticArray[cc3d.Cc3dPlane, 3].zero()
+  planes[0] = cc3d.cc3d_plane_make(pt(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.0.to_f32)
+  # Corner walls at x = 2 (normal -X) and z = 2 (normal -Z)
+  planes[1] = cc3d.cc3d_plane_make(pt(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32), -2.0.to_f32)
+  planes[2] = cc3d.cc3d_plane_make(pt(0.0.to_f32, 0.0.to_f32, -1.0.to_f32), -2.0.to_f32)
+  world = cc3d.Cc3dWorld {
+    planes: &planes[0],
+    plane_count: 3,
+    aabbs: nil,
+    aabb_count: 0,
+    platform_deltas: nil,
+    platform_delta_count: 0
+  }
+
+  ctrl = cc3d.cc3d_init(pt(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  inp = cc3d.Cc3dMoveInput { wish_vel_x: 0.0.to_f32, wish_vel_z: 0.0.to_f32, jump_pressed: false, dt: 0.016.to_f32 }
+  st0 = cc3d.cc3d_step(&ctrl, inp, &cfg, &world)
+  t.assert(st0 == cc3d.cc3d_state_falling, "starts falling in mid-air")
+
+  # Fall until landing on y=0 plane
+  fi = 0
+  while fi < 40
+    cc3d.cc3d_step(&ctrl, inp, &cfg, &world)
+    fi = fi + 1
+  end
+  t.assert(ctrl.state == cc3d.cc3d_state_grounded and ctrl.is_grounded, "lands in grounded state")
+  t.assert(approx(ctrl.pos.y, 0.0.to_f32, 0.02.to_f32), "feet rest on y=0 plane")
+
+  # Drive diagonally into corner (x=2, z=2) — must stay bounded inside [x <= 2 - r, z <= 2 - r]
+  run_in = cc3d.Cc3dMoveInput { wish_vel_x: 8.0.to_f32, wish_vel_z: 8.0.to_f32, jump_pressed: false, dt: 0.016.to_f32 }
+  wi = 0
+  while wi < 40
+    cc3d.cc3d_step(&ctrl, run_in, &cfg, &world)
+    wi = wi + 1
+  end
+  t.assert(ctrl.hit_wall, "wall contact reported")
+  t.assert(ctrl.pos.x <= 2.0.to_f32 - cfg.radius + 0.02.to_f32, "did not penetrate X wall")
+  t.assert(ctrl.pos.z <= 2.0.to_f32 - cfg.radius + 0.02.to_f32, "did not penetrate Z wall")
+end
+
+def test_cc3d_walkable_vs_steep_slope() -> Void
+  cfg = cc3d.cc3d_config_default()
+  # Gentle 25-degree slope (walkable, < 45 deg)
+  gentle_rad = 25.0.to_f32 * 0.0174532925.to_f32
+  planes_g = StaticArray[cc3d.Cc3dPlane, 1].zero()
+  planes_g[0] = cc3d.cc3d_plane_make(pt(-m3.osm_sinf(gentle_rad), m3.osm_cosf(gentle_rad), 0.0.to_f32), 0.0.to_f32)
+  world_g = cc3d.Cc3dWorld {
+    planes: &planes_g[0], plane_count: 1,
+    aabbs: nil, aabb_count: 0,
+    platform_deltas: nil, platform_delta_count: 0
+  }
+  ctrl_g = cc3d.cc3d_init(pt(0.0.to_f32, 0.05.to_f32, 0.0.to_f32))
+  inp_g = cc3d.Cc3dMoveInput { wish_vel_x: 0.0.to_f32, wish_vel_z: 0.0.to_f32, jump_pressed: false, dt: 0.016.to_f32 }
+  i = 0
+  while i < 20
+    cc3d.cc3d_step(&ctrl_g, inp_g, &cfg, &world_g)
+    i = i + 1
+  end
+  t.assert(ctrl_g.state == cc3d.cc3d_state_grounded and (not ctrl_g.is_sliding), "25-deg slope is grounded/walkable")
+
+  # Steep 65-degree slope (non-walkable, > 45 deg) => must slide!
+  steep_rad = 65.0.to_f32 * 0.0174532925.to_f32
+  planes_s = StaticArray[cc3d.Cc3dPlane, 1].zero()
+  planes_s[0] = cc3d.cc3d_plane_make(pt(-m3.osm_sinf(steep_rad), m3.osm_cosf(steep_rad), 0.0.to_f32), 0.0.to_f32)
+  world_s = cc3d.Cc3dWorld {
+    planes: &planes_s[0], plane_count: 1,
+    aabbs: nil, aabb_count: 0,
+    platform_deltas: nil, platform_delta_count: 0
+  }
+  ctrl_s = cc3d.cc3d_init(pt(0.0.to_f32, 2.0.to_f32, 0.0.to_f32))
+  start_y = ctrl_s.pos.y
+  saw_slide = false
+  j = 0
+  while j < 30
+    st = cc3d.cc3d_step(&ctrl_s, inp_g, &cfg, &world_s)
+    if st == cc3d.cc3d_state_sliding
+      saw_slide = true
+    end
+    j = j + 1
+  end
+  t.assert(saw_slide, "65-deg slope triggers sliding state")
+  t.assert(ctrl_s.pos.y < start_y, "character slides down steep slope")
+end
+
+def test_cc3d_stairs_step_up_and_ceiling_check() -> Void
+  cfg = cc3d.cc3d_config_default()
+  planes = StaticArray[cc3d.Cc3dPlane, 1].zero()
+  planes[0] = cc3d.cc3d_plane_make(pt(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.0.to_f32)
+
+  # Two climbable stairs: +0.25m, +0.50m (each <= 0.35m step_height)
+  aabbs = StaticArray[cc3d.Cc3dAabb, 2].zero()
+  aabbs[0] = cc3d.cc3d_aabb_make(pt(1.0.to_f32, 0.0.to_f32, -2.0.to_f32), pt(2.2.to_f32, 0.25.to_f32, 2.0.to_f32), 0)
+  aabbs[1] = cc3d.cc3d_aabb_make(pt(2.2.to_f32, 0.0.to_f32, -2.0.to_f32), pt(4.0.to_f32, 0.50.to_f32, 2.0.to_f32), 0)
+  world = cc3d.Cc3dWorld {
+    planes: &planes[0], plane_count: 1,
+    aabbs: &aabbs[0], aabb_count: 2,
+    platform_deltas: nil, platform_delta_count: 0
+  }
+
+  ctrl = cc3d.cc3d_init(pt(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  idle = cc3d.Cc3dMoveInput { wish_vel_x: 0.0.to_f32, wish_vel_z: 0.0.to_f32, jump_pressed: false, dt: 0.016.to_f32 }
+  cc3d.cc3d_step(&ctrl, idle, &cfg, &world)
+  t.assert(ctrl.is_grounded, "grounded before stairs")
+
+  walk = cc3d.Cc3dMoveInput { wish_vel_x: 4.0.to_f32, wish_vel_z: 0.0.to_f32, jump_pressed: false, dt: 0.016.to_f32 }
+  stepped = false
+  si = 0
+  while si < 55
+    cc3d.cc3d_step(&ctrl, walk, &cfg, &world)
+    if ctrl.did_step_up
+      stepped = true
+    end
+    si = si + 1
+  end
+  t.assert(stepped, "did_step_up triggered on stairs")
+  t.assert(ctrl.pos.x > 2.4.to_f32, "progressed onto second stair")
+  t.assert(approx(ctrl.pos.y, 0.50.to_f32, 0.03.to_f32), "standing cleanly on top stair y=0.50")
+
+  # Low ceiling right above head prevents step-up onto a 0.30m ledge
+  aabbs_ceil = StaticArray[cc3d.Cc3dAabb, 2].zero()
+  aabbs_ceil[0] = cc3d.cc3d_aabb_make(pt(1.0.to_f32, 0.0.to_f32, -2.0.to_f32), pt(3.0.to_f32, 0.30.to_f32, 2.0.to_f32), 0)
+  aabbs_ceil[1] = cc3d.cc3d_aabb_make(pt(-2.0.to_f32, 1.85.to_f32, -2.0.to_f32), pt(3.0.to_f32, 2.5.to_f32, 2.0.to_f32), 0)
+  world_c = cc3d.Cc3dWorld {
+    planes: &planes[0], plane_count: 1,
+    aabbs: &aabbs_ceil[0], aabb_count: 2,
+    platform_deltas: nil, platform_delta_count: 0
+  }
+  ctrl_c = cc3d.cc3d_init(pt(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  cc3d.cc3d_step(&ctrl_c, idle, &cfg, &world_c)
+  ci = 0
+  while ci < 30
+    cc3d.cc3d_step(&ctrl_c, walk, &cfg, &world_c)
+    ci = ci + 1
+  end
+  t.assert(ctrl_c.pos.y < 0.1.to_f32, "low ceiling blocks step-up")
+  t.assert(ctrl_c.pos.x <= 1.0.to_f32 - cfg.radius + 0.03.to_f32, "stopped before ledge under low ceiling")
+end
+
+def test_cc3d_moving_platform_carry() -> Void
+  cfg = cc3d.cc3d_config_default()
+  aabbs = StaticArray[cc3d.Cc3dAabb, 1].zero()
+  aabbs[0] = cc3d.cc3d_aabb_make(pt(-2.0.to_f32, -0.5.to_f32, -2.0.to_f32), pt(2.0.to_f32, 0.0.to_f32, 2.0.to_f32), 7)
+  deltas = StaticArray[cc3d.Cc3dPlatformDelta, 1].zero()
+  deltas[0] = cc3d.Cc3dPlatformDelta { platform_id: 7, delta: pt(0.0.to_f32, 0.0.to_f32, 0.0.to_f32) }
+  world = cc3d.Cc3dWorld {
+    planes: nil, plane_count: 0,
+    aabbs: &aabbs[0], aabb_count: 1,
+    platform_deltas: &deltas[0], platform_delta_count: 1
+  }
+
+  ctrl = cc3d.cc3d_init(pt(0.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  idle = cc3d.Cc3dMoveInput { wish_vel_x: 0.0.to_f32, wish_vel_z: 0.0.to_f32, jump_pressed: false, dt: 0.016.to_f32 }
+  cc3d.cc3d_step(&ctrl, idle, &cfg, &world)
+  t.assert(ctrl.is_grounded and ctrl.ground_platform_id == 7, "attached to moving platform id 7")
+
+  step_d = pt(0.2.to_f32, 0.05.to_f32, 0.0.to_f32)
+  deltas[0].delta = step_d
+  ti = 0
+  while ti < 10
+    aabbs[0].lo = cc3d.cc3d_v3_add(aabbs[0].lo, step_d)
+    aabbs[0].hi = cc3d.cc3d_v3_add(aabbs[0].hi, step_d)
+    cc3d.cc3d_step(&ctrl, idle, &cfg, &world)
+    ti = ti + 1
+  end
+  t.assert(ctrl.is_grounded and ctrl.ground_platform_id == 7, "remains grounded on moving platform")
+  t.assert(approx(ctrl.pos.x, 2.0.to_f32, 0.03.to_f32), "carried laterally by platform")
+  t.assert(approx(ctrl.pos.y, 0.5.to_f32, 0.03.to_f32), "carried vertically by platform")
+end
+
+def test_cc3d_coyote_time_and_jump_buffer() -> Void
+  cfg = cc3d.cc3d_config_default()
+  # Single ledge ending at x = 1.0
+  aabbs = StaticArray[cc3d.Cc3dAabb, 1].zero()
+  aabbs[0] = cc3d.cc3d_aabb_make(pt(-2.0.to_f32, -0.5.to_f32, -2.0.to_f32), pt(1.0.to_f32, 0.0.to_f32, 2.0.to_f32), 0)
+  world = cc3d.Cc3dWorld {
+    planes: nil, plane_count: 0,
+    aabbs: &aabbs[0], aabb_count: 1,
+    platform_deltas: nil, platform_delta_count: 0
+  }
+
+  # Coyote jump: step off ledge, wait 3 frames (0.048s < 0.12s coyote_time), then jump!
+  ctrl = cc3d.cc3d_init(pt(1.5.to_f32, 0.0.to_f32, 0.0.to_f32))
+  # First ground directly on ledge at x=0.5
+  ctrl.pos = pt(0.5.to_f32, 0.0.to_f32, 0.0.to_f32)
+  idle = cc3d.Cc3dMoveInput { wish_vel_x: 0.0.to_f32, wish_vel_z: 0.0.to_f32, jump_pressed: false, dt: 0.016.to_f32 }
+  cc3d.cc3d_step(&ctrl, idle, &cfg, &world)
+  t.assert(ctrl.is_grounded, "grounded on ledge before coyote test")
+
+  # Move cleanly past ledge edge (capsule clears at x > 1.0 + radius)
+  ctrl.pos.x = 1.6.to_f32
+  cc3d.cc3d_step(&ctrl, idle, &cfg, &world)
+  t.assert(not ctrl.is_grounded, "now airborne past ledge")
+  cc3d.cc3d_step(&ctrl, idle, &cfg, &world)
+  jump_in = cc3d.Cc3dMoveInput { wish_vel_x: 0.0.to_f32, wish_vel_z: 0.0.to_f32, jump_pressed: true, dt: 0.016.to_f32 }
+  st_j = cc3d.cc3d_step(&ctrl, jump_in, &cfg, &world)
+  t.assert(ctrl.did_jump and st_j == cc3d.cc3d_state_rising, "coyote jump succeeds inside window")
+
+  # Jump buffer: press jump slightly above floor; fires automatically on landing
+  ctrl_b = cc3d.cc3d_init(pt(0.0.to_f32, 0.04.to_f32, 0.0.to_f32))
+  cc3d.cc3d_step(&ctrl_b, jump_in, &cfg, &world)
+  jumped_buf = ctrl_b.did_jump
+  k = 0
+  while k < 10 and (not jumped_buf)
+    cc3d.cc3d_step(&ctrl_b, idle, &cfg, &world)
+    if ctrl_b.did_jump
+      jumped_buf = true
+    end
+    k = k + 1
+  end
+  t.assert(jumped_buf, "buffered jump triggers automatically upon landing")
+end

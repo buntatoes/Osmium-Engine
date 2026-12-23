@@ -1,0 +1,1074 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Pure-H @[nogc] kinematic 3D capsule character controller
+# state machine (grounded, rising, falling, sliding) with collide-and-slide,
+# slope limit, automatic step-up with ceiling clearance, ground snap,
+# moving-platform delta carry, coyote time, and jump-buffer window.
+
+import "math_3d"
+
+const cc3d_state_grounded: U32 = 0
+const cc3d_state_rising: U32   = 1
+const cc3d_state_falling: U32  = 2
+const cc3d_state_sliding: U32  = 3
+
+@[nogc]
+def cc3d_eps() -> F32
+  0.00001.to_f32
+end
+
+@[nogc]
+def cc3d_v3(x: F32, y: F32, z: F32) -> OsmiumVec3
+  OsmiumVec3 { x: x, y: y, z: z }
+end
+
+@[nogc]
+def cc3d_v3_add(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+def cc3d_v3_sub(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+def cc3d_v3_scale(a: OsmiumVec3, s: F32) -> OsmiumVec3
+  OsmiumVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+def cc3d_v3_len2(a: OsmiumVec3) -> F32
+  osm_vec3_dot(a, a)
+end
+
+@[nogc]
+def cc3d_v3_len(a: OsmiumVec3) -> F32
+  osm_sqrtf(osm_vec3_dot(a, a))
+end
+
+@[nogc]
+def cc3d_deg_to_slope_cos(deg: F32) -> F32
+  rad = osm_f32_clamp(deg, 0.0.to_f32, 89.0.to_f32) * 0.017453292519943295.to_f32
+  osm_cosf(rad)
+end
+
+# ---------------------------------------------------------------------------
+# World Obstacles (caller-owned static buffers)
+# Plane open half-space is dot(normal, x) >= dist.
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct Cc3dPlane
+  normal: OsmiumVec3
+  dist: F32
+end
+
+@[repr(C)]
+struct Cc3dAabb
+  lo: OsmiumVec3
+  hi: OsmiumVec3
+  platform_id: U32
+end
+
+@[repr(C)]
+struct Cc3dPlatformDelta
+  platform_id: U32
+  delta: OsmiumVec3
+end
+
+struct Cc3dWorld
+  planes: Ptr[Cc3dPlane]?
+  plane_count: U32
+  aabbs: Ptr[Cc3dAabb]?
+  aabb_count: U32
+  platform_deltas: Ptr[Cc3dPlatformDelta]?
+  platform_delta_count: U32
+end
+
+@[nogc]
+def cc3d_plane_make(normal: OsmiumVec3, dist: F32) -> Cc3dPlane
+  n = osm_vec3_normalize(normal, cc3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  Cc3dPlane { normal: n, dist: dist }
+end
+
+@[nogc]
+def cc3d_aabb_make(lo: OsmiumVec3, hi: OsmiumVec3, platform_id: U32) -> Cc3dAabb
+  Cc3dAabb { lo: lo, hi: hi, platform_id: platform_id }
+end
+
+# ---------------------------------------------------------------------------
+# Controller Configuration, Input, and State
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct Cc3dConfig
+  radius: F32
+  height: F32
+  max_slope_cos: F32
+  step_height: F32
+  ground_snap_dist: F32
+  skin_width: F32
+  gravity: F32
+  jump_speed: F32
+  coyote_time: F32
+  jump_buffer_time: F32
+  max_slide_iters: U32
+  depen_iters: U32
+end
+
+@[nogc]
+def cc3d_config_default() -> Cc3dConfig
+  Cc3dConfig {
+    radius: 0.4.to_f32,
+    height: 1.8.to_f32,
+    max_slope_cos: cc3d_deg_to_slope_cos(45.0.to_f32),
+    step_height: 0.35.to_f32,
+    ground_snap_dist: 0.25.to_f32,
+    skin_width: 0.004.to_f32,
+    gravity: 20.0.to_f32,
+    jump_speed: 8.0.to_f32,
+    coyote_time: 0.12.to_f32,
+    jump_buffer_time: 0.12.to_f32,
+    max_slide_iters: 4,
+    depen_iters: 4
+  }
+end
+
+@[repr(C)]
+struct Cc3dMoveInput
+  wish_vel_x: F32
+  wish_vel_z: F32
+  jump_pressed: Bool
+  dt: F32
+end
+
+@[repr(C)]
+struct Cc3dController
+  pos: OsmiumVec3
+  vel: OsmiumVec3
+  ground_normal: OsmiumVec3
+  state: U32
+  is_grounded: Bool
+  is_sliding: Bool
+  coyote_timer: F32
+  jump_buffer_timer: F32
+  ground_aabb_idx: I32
+  ground_platform_id: U32
+  did_jump: Bool
+  did_step_up: Bool
+  hit_ceiling: Bool
+  hit_wall: Bool
+end
+
+@[nogc]
+def cc3d_init(start_feet_pos: OsmiumVec3) -> Cc3dController
+  Cc3dController {
+    pos: start_feet_pos,
+    vel: cc3d_v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    ground_normal: cc3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32),
+    state: cc3d_state_falling,
+    is_grounded: false,
+    is_sliding: false,
+    coyote_timer: 0.0.to_f32,
+    jump_buffer_timer: 0.0.to_f32,
+    ground_aabb_idx: -1,
+    ground_platform_id: 0,
+    did_jump: false,
+    did_step_up: false,
+    hit_ceiling: false,
+    hit_wall: false
+  }
+end
+
+# ---------------------------------------------------------------------------
+# Vertical Capsule Contact Queries (feet position at bottom of capsule)
+# ---------------------------------------------------------------------------
+
+struct Cc3dContact
+  hit: Bool
+  penetration: F32
+  normal: OsmiumVec3
+  aabb_idx: I32
+  platform_id: U32
+end
+
+@[nogc]
+def cc3d_capsule_plane_contact(
+  feet_pos: OsmiumVec3,
+  radius: F32,
+  height: F32,
+  plane: Cc3dPlane,
+  skin: F32,
+  out_c: Ptr[Cc3dContact]
+) -> Bool
+  h = osm_f32_max(height, radius * 2.0.to_f32)
+  p0 = cc3d_v3(feet_pos.x, feet_pos.y + radius, feet_pos.z)
+  p1 = cc3d_v3(feet_pos.x, feet_pos.y + (h - radius), feet_pos.z)
+  s0 = osm_vec3_dot(plane.normal, p0) - plane.dist
+  s1 = osm_vec3_dot(plane.normal, p1) - plane.dist
+  min_s = osm_f32_min(s0, s1)
+  if min_s < radius + skin
+    out_c.* = Cc3dContact {
+      hit: true,
+      penetration: radius - min_s,
+      normal: plane.normal,
+      aabb_idx: -1,
+      platform_id: 0
+    }
+    return true
+  end
+  false
+end
+
+@[nogc]
+def cc3d_capsule_aabb_contact(
+  feet_pos: OsmiumVec3,
+  radius: F32,
+  height: F32,
+  box: Cc3dAabb,
+  aabb_idx: I32,
+  skin: F32,
+  out_c: Ptr[Cc3dContact]
+) -> Bool
+  h = osm_f32_max(height, radius * 2.0.to_f32)
+  p0_y = feet_pos.y + radius
+  p1_y = feet_pos.y + (h - radius)
+
+  cx = osm_f32_clamp(feet_pos.x, box.lo.x, box.hi.x)
+  cz = osm_f32_clamp(feet_pos.z, box.lo.z, box.hi.z)
+  sy = p0_y
+  cy = box.lo.y
+  if p0_y > box.hi.y
+    sy = p0_y
+    cy = box.hi.y
+  elsif p1_y < box.lo.y
+    sy = p1_y
+    cy = box.lo.y
+  else
+    ov_lo = osm_f32_max(p0_y, box.lo.y)
+    ov_hi = osm_f32_min(p1_y, box.hi.y)
+    sy = 0.5.to_f32 * (ov_lo + ov_hi)
+    cy = sy
+  end
+
+  dv = cc3d_v3(feet_pos.x - cx, sy - cy, feet_pos.z - cz)
+  d2 = cc3d_v3_len2(dv)
+  reach = radius + skin
+  if d2 >= reach * reach
+    return false
+  end
+
+  eps = cc3d_eps()
+  if d2 > eps * eps
+    dist = osm_sqrtf(d2)
+    n = cc3d_v3_scale(dv, 1.0.to_f32 / dist)
+    out_c.* = Cc3dContact {
+      hit: true,
+      penetration: radius - dist,
+      normal: n,
+      aabb_idx: aabb_idx,
+      platform_id: box.platform_id
+    }
+    return true
+  end
+
+  # Capsule axis lies inside the AABB: push out along minimum face distance.
+  dx_lo = feet_pos.x - box.lo.x
+  dx_hi = box.hi.x - feet_pos.x
+  dy_lo = p1_y - box.lo.y
+  dy_hi = box.hi.y - p0_y
+  dz_lo = feet_pos.z - box.lo.z
+  dz_hi = box.hi.z - feet_pos.z
+
+  min_d = dx_lo
+  n = cc3d_v3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  if dx_hi < min_d
+    min_d = dx_hi
+    n = cc3d_v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  end
+  if dy_lo < min_d
+    min_d = dy_lo
+    n = cc3d_v3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32)
+  end
+  if dy_hi < min_d
+    min_d = dy_hi
+    n = cc3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  end
+  if dz_lo < min_d
+    min_d = dz_lo
+    n = cc3d_v3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+  end
+  if dz_hi < min_d
+    min_d = dz_hi
+    n = cc3d_v3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+  end
+
+  out_c.* = Cc3dContact {
+    hit: true,
+    penetration: radius + min_d,
+    normal: n,
+    aabb_idx: aabb_idx,
+    platform_id: box.platform_id
+  }
+  true
+end
+
+@[nogc]
+def cc3d_has_overlap(
+  feet_pos: OsmiumVec3,
+  radius: F32,
+  height: F32,
+  world: Ptr[Cc3dWorld],
+  skin: F32
+) -> Bool
+  c = Cc3dContact {
+    hit: false,
+    penetration: 0.0.to_f32,
+    normal: cc3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32),
+    aabb_idx: -1,
+    platform_id: 0
+  }
+  planes_opt = world.*.planes
+  if planes_opt != nil
+    i: U32 = 0
+    while i < world.*.plane_count
+      if cc3d_capsule_plane_contact(feet_pos, radius, height, planes_opt[i.to_usize], skin, &c)
+        if c.penetration > 0.0.to_f32
+          return true
+        end
+      end
+      i = i + 1
+    end
+  end
+  aabbs_opt = world.*.aabbs
+  if aabbs_opt != nil
+    i: U32 = 0
+    while i < world.*.aabb_count
+      if cc3d_capsule_aabb_contact(feet_pos, radius, height, aabbs_opt[i.to_usize], i.to_i32, skin, &c)
+        if c.penetration > 0.0.to_f32
+          return true
+        end
+      end
+      i = i + 1
+    end
+  end
+  false
+end
+
+# ---------------------------------------------------------------------------
+# Multi-Iteration Collide-and-Slide with 2-Plane Corner Crease Resolution
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def cc3d_clip_against_planes(
+  delta: OsmiumVec3,
+  n0: OsmiumVec3,
+  n1: OsmiumVec3,
+  plane_count: U32
+) -> OsmiumVec3
+  if plane_count == 0
+    return delta
+  end
+  out = delta
+  d0 = osm_vec3_dot(out, n0)
+  if d0 < 0.0.to_f32
+    out = cc3d_v3_sub(out, cc3d_v3_scale(n0, d0))
+  end
+  if plane_count >= 2
+    d1 = osm_vec3_dot(out, n1)
+    if d1 < 0.0.to_f32
+      crease = osm_vec3_cross(n0, n1)
+      c_len = cc3d_v3_len(crease)
+      if c_len > 0.001.to_f32
+        c_dir = cc3d_v3_scale(crease, 1.0.to_f32 / c_len)
+        out = cc3d_v3_scale(c_dir, osm_vec3_dot(delta, c_dir))
+      else
+        out = cc3d_v3_sub(out, cc3d_v3_scale(n1, d1))
+      end
+    end
+  end
+  out
+end
+
+struct Cc3dSlideStats
+  hit_wall: Bool
+  hit_ceiling: Bool
+  hit_ground: Bool
+  hit_steep: Bool
+  ground_normal: OsmiumVec3
+  ground_aabb_idx: I32
+  ground_platform_id: U32
+  steep_normal: OsmiumVec3
+end
+
+@[nogc]
+def cc3d_slide_stats_empty() -> Cc3dSlideStats
+  Cc3dSlideStats {
+    hit_wall: false,
+    hit_ceiling: false,
+    hit_ground: false,
+    hit_steep: false,
+    ground_normal: cc3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32),
+    ground_aabb_idx: -1,
+    ground_platform_id: 0,
+    steep_normal: cc3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  }
+end
+
+@[nogc]
+def cc3d_depenetrate(
+  pos: Ptr[OsmiumVec3],
+  cfg: Ptr[Cc3dConfig],
+  world: Ptr[Cc3dWorld],
+  rem_delta: Ptr[OsmiumVec3],
+  stats: Ptr[Cc3dSlideStats],
+  block_horiz_on_steep: Bool
+) -> U32
+  r = cfg.*.radius
+  h = cfg.*.height
+  skin = cfg.*.skin_width
+  iters = cfg.*.depen_iters
+  if iters == 0
+    iters = 1
+  end
+
+  plane_cnt: U32 = 0
+  n0 = cc3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  n1 = cc3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  c = Cc3dContact {
+    hit: false,
+    penetration: 0.0.to_f32,
+    normal: cc3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32),
+    aabb_idx: -1,
+    platform_id: 0
+  }
+
+  contacts_resolved: U32 = 0
+  it: U32 = 0
+  while it < iters
+    pushed_any = false
+    planes_opt = world.*.planes
+    if planes_opt != nil
+      pi: U32 = 0
+      while pi < world.*.plane_count
+        if cc3d_capsule_plane_contact(pos.*, r, h, planes_opt[pi.to_usize], skin, &c)
+          if c.penetration > 0.0.to_f32
+            pos.* = cc3d_v3_add(pos.*, cc3d_v3_scale(c.normal, c.penetration))
+            pushed_any = true
+            contacts_resolved = contacts_resolved + 1
+            if c.normal.y >= cfg.*.max_slope_cos
+              if (not stats.*.hit_ground) or c.normal.y > stats.*.ground_normal.y
+                stats.*.hit_ground = true
+                stats.*.ground_normal = c.normal
+                stats.*.ground_aabb_idx = -1
+                stats.*.ground_platform_id = 0
+              end
+            elsif c.normal.y < -0.5.to_f32
+              stats.*.hit_ceiling = true
+            elsif c.normal.y > 0.05.to_f32
+              stats.*.hit_steep = true
+              stats.*.steep_normal = c.normal
+              stats.*.hit_wall = true
+            else
+              stats.*.hit_wall = true
+            end
+            slide_n = c.normal
+            if block_horiz_on_steep and c.normal.y > 0.05.to_f32 and c.normal.y < cfg.*.max_slope_cos
+              h_len = osm_sqrtf(c.normal.x * c.normal.x + c.normal.z * c.normal.z)
+              if h_len > cc3d_eps()
+                slide_n = cc3d_v3(c.normal.x / h_len, 0.0.to_f32, c.normal.z / h_len)
+              end
+            end
+            if plane_cnt == 0
+              n0 = slide_n
+              plane_cnt = 1
+            elsif plane_cnt == 1 and osm_vec3_dot(n0, slide_n) < 0.99.to_f32
+              n1 = slide_n
+              plane_cnt = 2
+            end
+            rem_delta.* = cc3d_clip_against_planes(rem_delta.*, n0, n1, plane_cnt)
+          end
+        end
+        pi = pi + 1
+      end
+    end
+
+    aabbs_opt = world.*.aabbs
+    if aabbs_opt != nil
+      ai: U32 = 0
+      while ai < world.*.aabb_count
+        if cc3d_capsule_aabb_contact(pos.*, r, h, aabbs_opt[ai.to_usize], ai.to_i32, skin, &c)
+          if c.penetration > 0.0.to_f32
+            pos.* = cc3d_v3_add(pos.*, cc3d_v3_scale(c.normal, c.penetration))
+            pushed_any = true
+            contacts_resolved = contacts_resolved + 1
+            if c.normal.y >= cfg.*.max_slope_cos
+              if (not stats.*.hit_ground) or c.normal.y >= stats.*.ground_normal.y
+                stats.*.hit_ground = true
+                stats.*.ground_normal = c.normal
+                stats.*.ground_aabb_idx = c.aabb_idx
+                stats.*.ground_platform_id = c.platform_id
+              end
+            elsif c.normal.y < -0.5.to_f32
+              stats.*.hit_ceiling = true
+            elsif c.normal.y > 0.05.to_f32
+              stats.*.hit_steep = true
+              stats.*.steep_normal = c.normal
+              stats.*.hit_wall = true
+            else
+              stats.*.hit_wall = true
+            end
+            slide_n = c.normal
+            if block_horiz_on_steep and c.normal.y > 0.05.to_f32 and c.normal.y < cfg.*.max_slope_cos
+              h_len = osm_sqrtf(c.normal.x * c.normal.x + c.normal.z * c.normal.z)
+              if h_len > cc3d_eps()
+                slide_n = cc3d_v3(c.normal.x / h_len, 0.0.to_f32, c.normal.z / h_len)
+              end
+            end
+            if plane_cnt == 0
+              n0 = slide_n
+              plane_cnt = 1
+            elsif plane_cnt == 1 and osm_vec3_dot(n0, slide_n) < 0.99.to_f32
+              n1 = slide_n
+              plane_cnt = 2
+            end
+            rem_delta.* = cc3d_clip_against_planes(rem_delta.*, n0, n1, plane_cnt)
+          end
+        end
+        ai = ai + 1
+      end
+    end
+
+    if not pushed_any
+      break
+    end
+    it = it + 1
+  end
+  contacts_resolved
+end
+
+@[nogc]
+def cc3d_collide_and_slide(
+  start_pos: OsmiumVec3,
+  move_delta: OsmiumVec3,
+  cfg: Ptr[Cc3dConfig],
+  world: Ptr[Cc3dWorld],
+  block_horiz_on_steep: Bool,
+  out_stats: Ptr[Cc3dSlideStats]
+) -> OsmiumVec3
+  pos = start_pos
+  stats = cc3d_slide_stats_empty()
+  total_len = cc3d_v3_len(move_delta)
+  if total_len <= cc3d_eps()
+    out_stats.* = stats
+    return pos
+  end
+
+  # Subdivide large displacements to avoid tunneling past thin walls/ledges.
+  max_step = osm_f32_max(cfg.*.radius * 0.45.to_f32, 0.05.to_f32)
+  substeps_f = total_len / max_step
+  substeps = substeps_f.to_u32 + 1
+  if substeps > 16
+    substeps = 16
+  end
+  rem = move_delta
+  step_len = 1.0.to_f32 / substeps.to_f32
+
+  si: U32 = 0
+  while si < substeps
+    frac_left = (substeps - si).to_f32
+    step_d = cc3d_v3_scale(rem, 1.0.to_f32 / frac_left)
+    if step_len < 0.0.to_f32
+      break
+    end
+    pos = cc3d_v3_add(pos, step_d)
+    rem = cc3d_v3_sub(rem, step_d)
+    cc3d_depenetrate(&pos, cfg, world, &rem, &stats, block_horiz_on_steep)
+    if cc3d_v3_len2(rem) <= cc3d_eps() * cc3d_eps()
+      break
+    end
+    si = si + 1
+  end
+  out_stats.* = stats
+  pos
+end
+
+# ---------------------------------------------------------------------------
+# Ground Probe, Snap, Step-Up with Ceiling Clearance, and Platform Carry
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def cc3d_probe_ground(
+  feet_pos: OsmiumVec3,
+  probe_dist: F32,
+  cfg: Ptr[Cc3dConfig],
+  world: Ptr[Cc3dWorld],
+  out_contact: Ptr[Cc3dContact]
+) -> Bool
+  test_pos = cc3d_v3(feet_pos.x, feet_pos.y - probe_dist, feet_pos.z)
+  r = cfg.*.radius
+  h = cfg.*.height
+  skin = cfg.*.skin_width
+  found_walkable = false
+  found_steep = false
+  best_walk = Cc3dContact {
+    hit: false,
+    penetration: -1.0.to_f32,
+    normal: cc3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32),
+    aabb_idx: -1,
+    platform_id: 0
+  }
+  best_steep = best_walk
+  c = best_walk
+
+  planes_opt = world.*.planes
+  if planes_opt != nil
+    pi: U32 = 0
+    while pi < world.*.plane_count
+      if cc3d_capsule_plane_contact(test_pos, r, h, planes_opt[pi.to_usize], skin, &c)
+        if c.penetration >= 0.0.to_f32
+          if c.normal.y >= cfg.*.max_slope_cos
+            if (not found_walkable) or c.penetration > best_walk.penetration
+              best_walk = c
+              found_walkable = true
+            end
+          elsif c.normal.y > 0.05.to_f32
+            if (not found_steep) or c.penetration > best_steep.penetration
+              best_steep = c
+              found_steep = true
+            end
+          end
+        end
+      end
+      pi = pi + 1
+    end
+  end
+
+  aabbs_opt = world.*.aabbs
+  if aabbs_opt != nil
+    ai: U32 = 0
+    while ai < world.*.aabb_count
+      if cc3d_capsule_aabb_contact(test_pos, r, h, aabbs_opt[ai.to_usize], ai.to_i32, skin, &c)
+        if c.penetration >= 0.0.to_f32
+          if c.normal.y >= cfg.*.max_slope_cos
+            if (not found_walkable) or c.penetration > best_walk.penetration
+              best_walk = c
+              found_walkable = true
+            end
+          elsif c.normal.y > 0.05.to_f32
+            if (not found_steep) or c.penetration > best_steep.penetration
+              best_steep = c
+              found_steep = true
+            end
+          end
+        end
+      end
+      ai = ai + 1
+    end
+  end
+
+  if found_walkable
+    out_contact.* = best_walk
+    return true
+  end
+  if found_steep
+    out_contact.* = best_steep
+    return true
+  end
+  false
+end
+
+@[nogc]
+def cc3d_find_platform_delta(world: Ptr[Cc3dWorld], platform_id: U32) -> OsmiumVec3
+  zero = cc3d_v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  if platform_id == 0
+    return zero
+  end
+  deltas_opt = world.*.platform_deltas
+  if deltas_opt == nil
+    return zero
+  end
+  i: U32 = 0
+  while i < world.*.platform_delta_count
+    entry = deltas_opt[i.to_usize]
+    if entry.platform_id == platform_id
+      return entry.delta
+    end
+    i = i + 1
+  end
+  zero
+end
+
+# Checks vertical rise clearance so step-up never clips into a low ceiling.
+@[nogc]
+def cc3d_max_up_clearance(
+  start_pos: OsmiumVec3,
+  desired_up: F32,
+  cfg: Ptr[Cc3dConfig],
+  world: Ptr[Cc3dWorld]
+) -> F32
+  if desired_up <= cc3d_eps()
+    return 0.0.to_f32
+  end
+  hi_pos = cc3d_v3(start_pos.x, start_pos.y + desired_up, start_pos.z)
+  if not cc3d_has_overlap(hi_pos, cfg.*.radius, cfg.*.height, world, 0.0.to_f32)
+    return desired_up
+  end
+  # Binary search safe rise distance within ceiling clearance.
+  lo = 0.0.to_f32
+  hi = desired_up
+  it: U32 = 0
+  while it < 8
+    mid = 0.5.to_f32 * (lo + hi)
+    mp = cc3d_v3(start_pos.x, start_pos.y + mid, start_pos.z)
+    if cc3d_has_overlap(mp, cfg.*.radius, cfg.*.height, world, 0.0.to_f32)
+      hi = mid
+    else
+      lo = mid
+    end
+    it = it + 1
+  end
+  lo
+end
+
+# Descends vertically from start_pos by up to max_drop, returning the largest
+# unobstructed drop distance so stairs/ledges are never skipped through.
+@[nogc]
+def cc3d_find_safe_drop(
+  start_pos: OsmiumVec3,
+  max_drop: F32,
+  cfg: Ptr[Cc3dConfig],
+  world: Ptr[Cc3dWorld]
+) -> F32
+  if max_drop <= cc3d_eps()
+    return 0.0.to_f32
+  end
+  if not cc3d_has_overlap(cc3d_v3(start_pos.x, start_pos.y - max_drop, start_pos.z), cfg.*.radius, cfg.*.height, world, 0.0.to_f32)
+    return max_drop
+  end
+  lo_d = 0.0.to_f32
+  hi_d = max_drop
+  it: U32 = 0
+  while it < 12
+    mid_d = 0.5.to_f32 * (lo_d + hi_d)
+    mp = cc3d_v3(start_pos.x, start_pos.y - mid_d, start_pos.z)
+    if cc3d_has_overlap(mp, cfg.*.radius, cfg.*.height, world, 0.0.to_f32)
+      hi_d = mid_d
+    else
+      lo_d = mid_d
+    end
+    it = it + 1
+  end
+  lo_d
+end
+
+@[nogc]
+def cc3d_try_step_up(
+  base_pos: OsmiumVec3,
+  flat_pos: OsmiumVec3,
+  horiz_delta: OsmiumVec3,
+  cfg: Ptr[Cc3dConfig],
+  world: Ptr[Cc3dWorld],
+  out_pos: Ptr[OsmiumVec3],
+  out_ground: Ptr[Cc3dContact]
+) -> Bool
+  if cfg.*.step_height <= cc3d_eps()
+    return false
+  end
+  rise = cc3d_max_up_clearance(base_pos, cfg.*.step_height, cfg, world)
+  if rise <= 0.01.to_f32
+    return false
+  end
+
+  raised = cc3d_v3(base_pos.x, base_pos.y + rise, base_pos.z)
+  step_stats = cc3d_slide_stats_empty()
+  moved = cc3d_collide_and_slide(raised, horiz_delta, cfg, world, true, &step_stats)
+
+  # Compare horizontal progress against flat move.
+  flat_dx = flat_pos.x - base_pos.x
+  flat_dz = flat_pos.z - base_pos.z
+  flat_d2 = flat_dx * flat_dx + flat_dz * flat_dz
+
+  step_dx = moved.x - base_pos.x
+  step_dz = moved.z - base_pos.z
+  step_d2 = step_dx * step_dx + step_dz * step_dz
+  if step_d2 <= flat_d2 + 0.0001.to_f32
+    return false
+  end
+
+  # Descend from moved by binary searching the largest unobstructed drop so we
+  # stop on top of the stair/ledge rather than skipping down to a floor below.
+  drop_dist = rise + cfg.*.skin_width
+  safe_d = cc3d_find_safe_drop(moved, drop_dist, cfg, world)
+  landed = cc3d_v3(moved.x, moved.y - safe_d, moved.z)
+  if landed.y <= base_pos.y + 0.001.to_f32
+    return false
+  end
+
+  gc = Cc3dContact {
+    hit: false,
+    penetration: 0.0.to_f32,
+    normal: cc3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32),
+    aabb_idx: -1,
+    platform_id: 0
+  }
+  probe_d = osm_f32_max(cfg.*.skin_width * 4.0.to_f32, 0.02.to_f32)
+  if not cc3d_probe_ground(landed, probe_d, cfg, world, &gc)
+    return false
+  end
+
+  valid_landing = false
+  if gc.normal.y >= cfg.*.max_slope_cos
+    valid_landing = true
+  elsif gc.normal.y > 0.15.to_f32
+    # Rounded capsule hemisphere meeting a sharp box stair corner: verify the
+    # obstacle actually clears ahead at raised height (not a steep tall ramp).
+    h_len = osm_sqrtf(horiz_delta.x * horiz_delta.x + horiz_delta.z * horiz_delta.z)
+    if h_len > cc3d_eps()
+      ahead = cc3d_v3(
+        moved.x + (horiz_delta.x / h_len) * (cfg.*.radius * 0.5.to_f32),
+        raised.y,
+        moved.z + (horiz_delta.z / h_len) * (cfg.*.radius * 0.5.to_f32)
+      )
+      if not cc3d_has_overlap(ahead, cfg.*.radius, cfg.*.height, world, 0.0.to_f32)
+        valid_landing = true
+      end
+    end
+  end
+  if not valid_landing
+    return false
+  end
+
+  if cc3d_has_overlap(landed, cfg.*.radius, cfg.*.height, world, 0.0.to_f32)
+    return false
+  end
+  out_pos.* = landed
+  out_ground.* = gc
+  true
+end
+
+# ---------------------------------------------------------------------------
+# Full Character Controller Tick (State Machine Update)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def cc3d_step(
+  ctrl: Ptr[Cc3dController],
+  input: Cc3dMoveInput,
+  cfg: Ptr[Cc3dConfig],
+  world: Ptr[Cc3dWorld]
+) -> U32
+  dt = input.dt
+  if dt <= 0.0.to_f32
+    return ctrl.*.state
+  end
+
+  ctrl.*.did_jump = false
+  ctrl.*.did_step_up = false
+  ctrl.*.hit_ceiling = false
+  ctrl.*.hit_wall = false
+  was_grounded = ctrl.*.is_grounded
+
+  # 1. Moving-platform carry from previous tick's grounded platform
+  if was_grounded and ctrl.*.ground_platform_id != 0
+    carry = cc3d_find_platform_delta(world, ctrl.*.ground_platform_id)
+    if cc3d_v3_len2(carry) > cc3d_eps() * cc3d_eps()
+      carry_stats = cc3d_slide_stats_empty()
+      ctrl.*.pos = cc3d_collide_and_slide(ctrl.*.pos, carry, cfg, world, false, &carry_stats)
+      if carry_stats.hit_wall
+        ctrl.*.hit_wall = true
+      end
+      if carry_stats.hit_ceiling
+        ctrl.*.hit_ceiling = true
+      end
+    end
+  end
+
+  # 2. Update coyote time and jump-buffer windows
+  if was_grounded and (not ctrl.*.is_sliding)
+    ctrl.*.coyote_timer = cfg.*.coyote_time
+  else
+    ctrl.*.coyote_timer = osm_f32_max(ctrl.*.coyote_timer - dt, 0.0.to_f32)
+  end
+  if input.jump_pressed
+    ctrl.*.jump_buffer_timer = cfg.*.jump_buffer_time
+  else
+    ctrl.*.jump_buffer_timer = osm_f32_max(ctrl.*.jump_buffer_timer - dt, 0.0.to_f32)
+  end
+
+  # 3. Horizontal velocity and jump trigger
+  ctrl.*.vel.x = input.wish_vel_x
+  ctrl.*.vel.z = input.wish_vel_z
+
+  jumped_now = false
+  if ctrl.*.jump_buffer_timer > 0.0.to_f32 and ctrl.*.coyote_timer > 0.0.to_f32
+    ctrl.*.vel.y = cfg.*.jump_speed
+    ctrl.*.is_grounded = false
+    ctrl.*.is_sliding = false
+    ctrl.*.coyote_timer = 0.0.to_f32
+    ctrl.*.jump_buffer_timer = 0.0.to_f32
+    ctrl.*.ground_aabb_idx = -1
+    ctrl.*.ground_platform_id = 0
+    ctrl.*.did_jump = true
+    jumped_now = true
+  end
+
+  # 4. Gravity (projected along steep slope when sliding)
+  if ctrl.*.is_sliding and (not jumped_now)
+    gn = ctrl.*.ground_normal
+    grav_vec = cc3d_v3(0.0.to_f32, -cfg.*.gravity, 0.0.to_f32)
+    gn_dot = osm_vec3_dot(grav_vec, gn)
+    slope_accel = cc3d_v3_sub(grav_vec, cc3d_v3_scale(gn, gn_dot))
+    ctrl.*.vel = cc3d_v3_add(ctrl.*.vel, cc3d_v3_scale(slope_accel, dt))
+  elsif not was_grounded or jumped_now
+    ctrl.*.vel.y = ctrl.*.vel.y - cfg.*.gravity * dt
+  else
+    # Small downward bias keeps contact steady on gentle ramps.
+    ctrl.*.vel.y = osm_f32_min(ctrl.*.vel.y - cfg.*.gravity * dt, -0.5.to_f32)
+  end
+
+  # 5. Horizontal collide-and-slide (with optional step-up)
+  base_pos = ctrl.*.pos
+  horiz_delta = cc3d_v3(ctrl.*.vel.x * dt, 0.0.to_f32, ctrl.*.vel.z * dt)
+  horiz_stats = cc3d_slide_stats_empty()
+  flat_pos = cc3d_collide_and_slide(base_pos, horiz_delta, cfg, world, true, &horiz_stats)
+
+  if horiz_stats.hit_wall
+    ctrl.*.hit_wall = true
+  end
+  if horiz_stats.hit_ceiling
+    ctrl.*.hit_ceiling = true
+  end
+
+  if was_grounded and (not jumped_now) and horiz_stats.hit_wall
+    step_pos = flat_pos
+    step_gc = Cc3dContact {
+      hit: false,
+      penetration: 0.0.to_f32,
+      normal: cc3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32),
+      aabb_idx: -1,
+      platform_id: 0
+    }
+    if cc3d_try_step_up(base_pos, flat_pos, horiz_delta, cfg, world, &step_pos, &step_gc)
+      ctrl.*.pos = step_pos
+      ctrl.*.did_step_up = true
+      ctrl.*.is_grounded = true
+      ctrl.*.is_sliding = false
+      ctrl.*.ground_normal = step_gc.normal
+      ctrl.*.ground_aabb_idx = step_gc.aabb_idx
+      ctrl.*.ground_platform_id = step_gc.platform_id
+      ctrl.*.vel.y = 0.0.to_f32
+      ctrl.*.state = cc3d_state_grounded
+      return ctrl.*.state
+    end
+  end
+  ctrl.*.pos = flat_pos
+
+  # 6. Vertical collide-and-slide
+  vert_delta = cc3d_v3(0.0.to_f32, ctrl.*.vel.y * dt, 0.0.to_f32)
+  vert_stats = cc3d_slide_stats_empty()
+  ctrl.*.pos = cc3d_collide_and_slide(ctrl.*.pos, vert_delta, cfg, world, false, &vert_stats)
+
+  if vert_stats.hit_ceiling
+    ctrl.*.hit_ceiling = true
+    if ctrl.*.vel.y > 0.0.to_f32
+      ctrl.*.vel.y = 0.0.to_f32
+    end
+  end
+  if vert_stats.hit_wall
+    ctrl.*.hit_wall = true
+  end
+
+  # 7. Ground probe & snap
+  if jumped_now or ctrl.*.vel.y > 0.01.to_f32
+    ctrl.*.is_grounded = false
+    ctrl.*.is_sliding = false
+    ctrl.*.ground_aabb_idx = -1
+    ctrl.*.ground_platform_id = 0
+    ctrl.*.state = cc3d_state_rising
+    return ctrl.*.state
+  end
+
+  probe_dist = cfg.*.skin_width * 2.0.to_f32
+  if was_grounded and (not ctrl.*.is_sliding)
+    probe_dist = osm_f32_max(probe_dist, cfg.*.ground_snap_dist)
+  end
+  gc = Cc3dContact {
+    hit: false,
+    penetration: 0.0.to_f32,
+    normal: cc3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32),
+    aabb_idx: -1,
+    platform_id: 0
+  }
+  safe_drop = cc3d_find_safe_drop(ctrl.*.pos, probe_dist, cfg, world)
+  snap_base = cc3d_v3(ctrl.*.pos.x, ctrl.*.pos.y - safe_drop, ctrl.*.pos.z)
+  contact_probe = osm_f32_max(cfg.*.skin_width * 4.0.to_f32, 0.02.to_f32)
+  if safe_drop < probe_dist - cc3d_eps() and cc3d_probe_ground(snap_base, contact_probe, cfg, world, &gc)
+    if gc.normal.y >= cfg.*.max_slope_cos
+      ctrl.*.pos = snap_base
+      ctrl.*.is_grounded = true
+      ctrl.*.is_sliding = false
+      ctrl.*.ground_normal = gc.normal
+      ctrl.*.ground_aabb_idx = gc.aabb_idx
+      ctrl.*.ground_platform_id = gc.platform_id
+      if ctrl.*.vel.y < 0.0.to_f32
+        ctrl.*.vel.y = 0.0.to_f32
+      end
+      ctrl.*.state = cc3d_state_grounded
+      return ctrl.*.state
+    else
+      # Steep slope contact: slide down instead of grounding.
+      ctrl.*.is_grounded = false
+      ctrl.*.is_sliding = true
+      ctrl.*.ground_normal = gc.normal
+      ctrl.*.ground_aabb_idx = gc.aabb_idx
+      ctrl.*.ground_platform_id = gc.platform_id
+      ctrl.*.state = cc3d_state_sliding
+      return ctrl.*.state
+    end
+  elsif cc3d_probe_ground(ctrl.*.pos, probe_dist, cfg, world, &gc)
+    if gc.normal.y >= cfg.*.max_slope_cos
+      ctrl.*.pos = snap_base
+      ctrl.*.is_grounded = true
+      ctrl.*.is_sliding = false
+      ctrl.*.ground_normal = gc.normal
+      ctrl.*.ground_aabb_idx = gc.aabb_idx
+      ctrl.*.ground_platform_id = gc.platform_id
+      if ctrl.*.vel.y < 0.0.to_f32
+        ctrl.*.vel.y = 0.0.to_f32
+      end
+      ctrl.*.state = cc3d_state_grounded
+      return ctrl.*.state
+    else
+      ctrl.*.is_grounded = false
+      ctrl.*.is_sliding = true
+      ctrl.*.ground_normal = gc.normal
+      ctrl.*.ground_aabb_idx = gc.aabb_idx
+      ctrl.*.ground_platform_id = gc.platform_id
+      ctrl.*.state = cc3d_state_sliding
+      return ctrl.*.state
+    end
+  end
+
+  if vert_stats.hit_steep or horiz_stats.hit_steep
+    sn = vert_stats.steep_normal
+    if not vert_stats.hit_steep
+      sn = horiz_stats.steep_normal
+    end
+    ctrl.*.is_grounded = false
+    ctrl.*.is_sliding = true
+    ctrl.*.ground_normal = sn
+    ctrl.*.ground_aabb_idx = -1
+    ctrl.*.ground_platform_id = 0
+    ctrl.*.state = cc3d_state_sliding
+    return ctrl.*.state
+  end
+
+  ctrl.*.is_grounded = false
+  ctrl.*.is_sliding = false
+  ctrl.*.ground_aabb_idx = -1
+  ctrl.*.ground_platform_id = 0
+  ctrl.*.state = cc3d_state_falling
+  ctrl.*.state
+end

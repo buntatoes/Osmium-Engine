@@ -1,0 +1,393 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Unit tests for Osmium editor foundation modules:
+#   - editor_commands.hln (ring buffer, undo/redo, coalescing, dirty revision, truncation)
+#   - editor_gizmo.hln (ray-axis picking, ray-plane drag, handles, snapping, multi-select)
+#   - editor_prefab.hln (instantiation, diff, apply, revert, nested cycle detection)
+#   - editor_inspector.hln (field schemas, asset browser filter/sort/deps, reimport queue)
+
+import "std/json" as json
+import "std/math" as math
+import "std/test" as t
+import "scene_doc" as sd
+import "editor_commands" as ec
+import "editor_gizmo" as eg
+import "editor_prefab" as ep
+import "editor_inspector" as ei
+import "editor_app" as ea
+
+def approx_eq(a: F32, b: F32, eps: F32) -> Bool
+  math.abs_f32(a - b) <= eps
+end
+
+def test_commands_undo_redo_and_dirty_revision() -> Void
+  cs = ec.CommandStack.new(8)
+  t.assert(!cs.is_dirty(), "fresh stack is clean")
+  t.assert(!cs.can_undo(), "cannot undo empty stack")
+  t.assert(!cs.can_redo(), "cannot redo empty stack")
+  t.assert_eq_i64(cs.cap().to_i64, 8, "capacity reported")
+
+  _ = cs.push_edit("Move A", "Player", "pos.x", 0, "0", "1", 0, 0)
+  _ = cs.push_edit("Move B", "Player", "pos.x", 0, "1", "2", 0, 0)
+  t.assert(cs.is_dirty(), "dirty after edits")
+  t.assert_eq_i64(cs.undo_count().to_i64, 2, "two undo entries")
+  t.assert_eq_str(cs.undo_label(), "Move B", "top undo label")
+
+  cs.mark_saved()
+  t.assert(!cs.is_dirty(), "clean after mark_saved")
+
+  u1 = cs.undo()
+  t.assert(u1 != nil, "undo Move B returns command")
+  if u1 != nil
+    t.assert_eq_str(u1.before_payload, "1", "Move B before payload")
+  end
+  t.assert(cs.is_dirty(), "dirty after undoing past saved revision")
+  t.assert_eq_str(cs.redo_label(), "Move B", "top redo label")
+
+  r1 = cs.redo()
+  t.assert(r1 != nil, "redo Move B returns command")
+  t.assert(!cs.is_dirty(), "clean again after redoing back to saved revision")
+
+  _ = cs.undo()
+  _ = cs.undo()
+  t.assert_eq_i64(cs.undo_count().to_i64, 0, "at initial revision")
+  t.assert_eq_i64(cs.redo_count().to_i64, 2, "two redo entries available")
+
+  # New commit truncates redo branch.
+  merged = cs.push_edit("Branch Edit", "Crate", "rot.y", 0, "0", "45", 1, 1)
+  t.assert(!merged, "non-coalesced commit returns false")
+  t.assert_eq_i64(cs.redo_count().to_i64, 0, "redo truncated after new commit")
+  t.assert_eq_i64(cs.undo_count().to_i64, 1, "single branch edit on undo stack")
+  t.assert(cs.is_dirty(), "dirty on diverged branch")
+end
+
+def test_commands_coalescing_and_bounded_ring() -> Void
+  cs = ec.CommandStack.new(4)
+  gid = cs.begin_coalesce_group()
+  t.assert(gid > 0, "coalesce group id is positive")
+
+  m0 = cs.push_edit("Drag Metallic", "Car", "mesh3d.metallic", gid, "0.1", "0.3", 2, 2)
+  m1 = cs.push_edit("Drag Metallic", "Car", "mesh3d.metallic", gid, "0.3", "0.6", 2, 2)
+  m2 = cs.push_edit("Drag Metallic", "Car", "mesh3d.metallic", gid, "0.6", "0.9", 2, 2)
+  t.assert(!m0, "first drag sample inserts slot")
+  t.assert(m1, "second drag sample coalesces")
+  t.assert(m2, "third drag sample coalesces")
+  t.assert_eq_i64(cs.undo_count().to_i64, 1, "coalesced drag occupies one slot")
+
+  top = cs.peek_undo()
+  t.assert(top != nil, "peek top exists")
+  if top != nil
+    t.assert_eq_str(top.before_payload, "0.1", "coalesce keeps original before payload")
+    t.assert_eq_str(top.after_payload, "0.9", "coalesce keeps latest after payload")
+  end
+
+  # Mismatched property does not coalesce even with same merge_id.
+  m_diff_prop = cs.push_edit("Drag Roughness", "Car", "mesh3d.roughness", gid, "0.5", "0.8", 2, 2)
+  t.assert(!m_diff_prop, "different property breaks coalescing")
+  t.assert_eq_i64(cs.undo_count().to_i64, 2, "two slots after different property")
+
+  # Seal across save prevents merging into a saved state.
+  cs.mark_saved()
+  m_after_save = cs.push_edit("Drag Roughness 2", "Car", "mesh3d.roughness", gid, "0.8", "1.0", 2, 2)
+  t.assert(!m_after_save, "save boundary seals coalescing")
+  t.assert_eq_i64(cs.undo_count().to_i64, 3, "three slots after save boundary")
+
+  # Overflow ring buffer of capacity 4.
+  _ = cs.push_edit("E4", "X", "p", 0, "a", "b", 0, 0)
+  _ = cs.push_edit("E5", "X", "p", 0, "b", "c", 0, 0)
+  _ = cs.push_edit("E6", "X", "p", 0, "c", "d", 0, 0)
+  t.assert_eq_i64(cs.undo_count().to_i64, 4, "ring capped at capacity 4")
+  t.assert_eq_i64(cs.dropped_count, 2, "two oldest entries evicted")
+  t.assert(cs.is_saved_reachable(), "saved revision still reachable at oldest surviving before_rev")
+  labels = cs.history_labels()
+  t.assert_eq_i64(labels.len.to_i64, 4, "history_labels count")
+  t.assert_eq_str(labels[0], "Drag Roughness 2", "oldest surviving label")
+  t.assert_eq_str(labels[3], "E6", "newest surviving label")
+
+  # One more push evicts the command whose before_rev was saved_revision.
+  _ = cs.push_edit("E7", "X", "p", 0, "d", "e", 0, 0)
+  t.assert_eq_i64(cs.dropped_count, 3, "three oldest entries evicted")
+  t.assert(!cs.is_saved_reachable(), "saved revision evicted after boundary command dropped")
+end
+
+def test_gizmo_picking_dragging_and_snapping() -> Void
+  origin = eg.vec3_zero()
+  basis_w = eg.build_gizmo_basis(origin, eg.vec3(0.0.to_f32, 90.0.to_f32, 0.0.to_f32), eg.GizmoSpace.world)
+  basis_l = eg.build_gizmo_basis(origin, eg.vec3(0.0.to_f32, 90.0.to_f32, 0.0.to_f32), eg.GizmoSpace.local)
+  t.assert(approx_eq(basis_w.axis_x.x, 1.0.to_f32, 0.001.to_f32), "world basis X is (1,0,0)")
+  t.assert(approx_eq(basis_l.axis_x.z, -1.0.to_f32, 0.001.to_f32), "local yaw=90 rotates X toward -Z")
+
+  # Ray-axis closest point
+  ray_x = eg.ray3(eg.vec3(1.0.to_f32, 0.05.to_f32, 5.0.to_f32), eg.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  cl = eg.ray_axis_closest(ray_x, origin, basis_w.axis_x)
+  t.assert(cl.valid, "ray-axis closest valid")
+  t.assert(approx_eq(cl.axis_t, 1.0.to_f32, 0.01.to_f32), "axis_t hits near x=1.0")
+  t.assert(approx_eq(cl.dist, 0.05.to_f32, 0.01.to_f32), "closest distance is 0.05")
+
+  # Handle hit test: axis X shaft
+  hit_x = eg.pick_gizmo_handle(ray_x, basis_w, eg.GizmoMode.translate, 1.5.to_f32, 0.2.to_f32)
+  t.assert(hit_x.handle == eg.GizmoHandle.axis_x, "picks X axis handle")
+
+  # Handle hit test: XY planar quad
+  ray_xy = eg.ray3(eg.vec3(0.6.to_f32, 0.6.to_f32, 5.0.to_f32), eg.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  hit_xy = eg.pick_gizmo_handle(ray_xy, basis_w, eg.GizmoMode.translate, 1.5.to_f32, 0.2.to_f32)
+  t.assert(hit_xy.handle == eg.GizmoHandle.plane_xy, "picks XY plane handle")
+
+  # Handle hit test: center cube
+  ray_c = eg.ray3(eg.vec3(0.0.to_f32, 0.0.to_f32, 5.0.to_f32), eg.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  hit_c = eg.pick_gizmo_handle(ray_c, basis_w, eg.GizmoMode.scale, 1.5.to_f32, 0.25.to_f32)
+  t.assert(hit_c.handle == eg.GizmoHandle.center, "picks center handle")
+
+  # Handle hit test: rotate Z ring (in XY plane at radius 1.5)
+  ray_rz = eg.ray3(eg.vec3(1.5.to_f32, 0.0.to_f32, 5.0.to_f32), eg.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  hit_rz = eg.pick_gizmo_handle(ray_rz, basis_w, eg.GizmoMode.rotate, 1.5.to_f32, 0.2.to_f32)
+  t.assert(hit_rz.handle == eg.GizmoHandle.axis_z, "picks Z rotation ring")
+
+  # Interactive GizmoState drag + snapping
+  gs = eg.GizmoState.new()
+  gs.snap.enabled = true
+  gs.snap.grid_step = 0.5.to_f32
+  gs.snap.angle_step_deg = 15.0.to_f32
+  gs.snap.scale_step = 0.25.to_f32
+  view_dir = eg.vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+  gs.begin_drag(eg.GizmoHandle.axis_x, basis_w, view_dir, eg.ray3(eg.vec3(1.0.to_f32, 0.0.to_f32, 5.0.to_f32), view_dir))
+  delta = gs.update_drag(eg.ray3(eg.vec3(2.38.to_f32, 0.7.to_f32, 5.0.to_f32), view_dir))
+  t.assert(approx_eq(delta.x, 1.5.to_f32, 0.01.to_f32), "X drag delta snapped to 1.5")
+  t.assert(approx_eq(delta.y, 0.0.to_f32, 0.01.to_f32), "X drag keeps Y zero")
+  t.assert(approx_eq(delta.z, 0.0.to_f32, 0.01.to_f32), "X drag keeps Z zero")
+  gs.end_drag()
+  t.assert(!gs.dragging, "end_drag clears dragging flag")
+
+  t.assert(approx_eq(eg.snap_angle_deg(23.0.to_f32, gs.snap), 30.0.to_f32, 0.01.to_f32), "angle snaps to 30 deg")
+  t.assert(approx_eq(eg.snap_scale_value(0.01.to_f32, gs.snap, 0.05.to_f32), 0.05.to_f32, 0.001.to_f32), "scale clamps to min_scale")
+  t.assert(approx_eq(eg.compute_rotation_angle_deg(eg.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), eg.vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), eg.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)), 90.0.to_f32, 0.05.to_f32), "rotation angle helper computes 90 deg")
+end
+
+def test_gizmo_multi_selection_pivot() -> Void
+  samples = Array[eg.TransformSample].new()
+  samples.push(eg.transform_sample(eg.vec3(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32), eg.vec3_zero(), eg.vec3_one()))
+  samples.push(eg.transform_sample(eg.vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32), eg.vec3_zero(), eg.vec3_one()))
+  pivot = eg.compute_samples_centroid(samples)
+  t.assert(approx_eq(pivot.x, 0.0.to_f32, 0.001.to_f32), "centroid X is 0")
+
+  moved = eg.apply_multi_translate_delta(samples, eg.vec3(2.0.to_f32, 3.0.to_f32, 0.0.to_f32))
+  t.assert(approx_eq(moved[0].pos.x, 1.0.to_f32, 0.001.to_f32), "multi translate item 0")
+  t.assert(approx_eq(moved[1].pos.x, 3.0.to_f32, 0.001.to_f32), "multi translate item 1")
+
+  rotated = eg.apply_multi_rotate_around_pivot(samples, pivot, eg.vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32), 90.0.to_f32)
+  t.assert(approx_eq(rotated[0].pos.y, -1.0.to_f32, 0.01.to_f32), "rotate -X around +Z -> -Y")
+  t.assert(approx_eq(rotated[1].pos.y, 1.0.to_f32, 0.01.to_f32), "rotate +X around +Z -> +Y")
+  t.assert(approx_eq(rotated[0].rot_deg.z, 90.0.to_f32, 0.01.to_f32), "item rotation updated")
+
+  scaled = eg.apply_multi_scale_around_pivot(samples, pivot, eg.vec3(2.0.to_f32, 1.0.to_f32, 1.0.to_f32), 0.1.to_f32)
+  t.assert(approx_eq(scaled[0].pos.x, -2.0.to_f32, 0.001.to_f32), "scale pushes item 0 outward")
+  t.assert(approx_eq(scaled[1].pos.x, 2.0.to_f32, 0.001.to_f32), "scale pushes item 1 outward")
+  t.assert(approx_eq(scaled[0].scale.x, 2.0.to_f32, 0.001.to_f32), "item scale multiplied")
+end
+
+def test_prefab_overrides_apply_revert_and_cycles() -> Void
+  reg = ep.PrefabRegistry.new()
+
+  # Base prefab entity
+  crate = sd.SceneEntity.new("CrateBase")
+  crate.has_transform3d = true
+  crate.pos3d_x = 0.0.to_f32
+  crate.pos3d_y = 1.0.to_f32
+  crate.pos3d_z = 0.0.to_f32
+  crate.has_mesh3d = true
+  crate.mesh_metallic = 0.2.to_f32
+  crate.mesh_roughness = 0.6.to_f32
+
+  match reg.register_entity_prefab("prefabs/crate", crate, true, "")
+  when .err(e)
+    t.fail("register_entity_prefab failed: #{e}")
+  when .ok(ok)
+    t.assert(ok, "registered crate prefab")
+  end
+
+  # Instantiate and mutate two fields + add custom field
+  inst_json_res = reg.instantiate("prefabs/crate", "inst_1", "Crate_A")
+  match inst_json_res
+  when .err(e)
+    t.fail("instantiate failed: #{e}")
+    return
+  when .ok(inst_json)
+    mutated = ep.json_set_path(inst_json, "mesh3d.metallic", json.j_num(0.85))
+    mutated = ep.json_set_path(mutated, "mesh3d.roughness", json.j_num(0.15))
+    mutated = ep.json_set_path(mutated, "custom_tag", json.j_str("loot"))
+
+    match reg.compute_overrides("inst_1", mutated)
+    when .err(e)
+      t.fail("compute_overrides failed: #{e}")
+    when .ok(overs)
+      t.assert_eq_i64(overs.len.to_i64, 3, "detected 3 overrides (2 modified + 1 added)")
+    end
+
+    # Apply single override back to prefab
+    match reg.apply_override_to_prefab("inst_1", "mesh3d.metallic", mutated)
+    when .err(e)
+      t.fail("apply_override failed: #{e}")
+    when .ok(_)
+      pdef = reg.find_def("prefabs/crate")
+      t.assert(pdef != nil, "prefab def still present")
+      if pdef != nil
+        t.assert_eq_i64(pdef.version, 2, "prefab version bumped on apply")
+        mv = ep.json_get_path(pdef.root_data, "mesh3d.metallic")
+        t.assert(mv != nil and math.abs_f64((json.as_f64(mv) ?? 0.0) - 0.85) < 0.001, "metallic applied to prefab base")
+      end
+    end
+
+    # Revert single override
+    match reg.revert_override("inst_1", "mesh3d.roughness", mutated)
+    when .err(e)
+      t.fail("revert_override failed: #{e}")
+    when .ok(reverted)
+      rv = ep.json_get_path(reverted, "mesh3d.roughness")
+      t.assert(rv != nil and math.abs_f64((json.as_f64(rv) ?? 0.0) - 0.6) < 0.001, "roughness reverted to base 0.6")
+      # Only custom_tag remains overridden
+      match reg.compute_overrides("inst_1", reverted)
+      when .ok(rem)
+        t.assert_eq_i64(rem.len.to_i64, 1, "only 1 override remains after apply + revert")
+        t.assert_eq_str(rem[0].field_path, "custom_tag", "remaining override is custom_tag")
+      when .err(e)
+        t.fail("compute remaining overrides failed: #{e}")
+      end
+    end
+
+    # Revert all returns clean base with instance entity_name preserved
+    match reg.revert_all_to_prefab("inst_1")
+    when .err(e)
+      t.fail("revert_all failed: #{e}")
+    when .ok(clean)
+      t.assert_eq_str(json.obj_get_str(clean, "name") ?? "", "Crate_A", "instance name preserved on revert_all")
+      t.assert(ep.json_get_path(clean, "custom_tag") == nil, "added field removed on revert_all")
+    end
+  end
+
+  # Cycle detection: self-inheritance, direct child cycle, and indirect 3-node cycle
+  match reg.register_prefab("p/self", json.j_obj(Array[json.JsonField].new()), "p/self")
+  when .err(_)
+    t.assert(true, "self-inheriting prefab rejected")
+  when .ok(_)
+    t.fail("self-inheriting prefab must be rejected")
+  end
+
+  _ = reg.register_prefab("p/a", json.j_obj(Array[json.JsonField].new()), "")
+  _ = reg.register_prefab("p/b", json.j_obj(Array[json.JsonField].new()), "")
+  _ = reg.register_prefab("p/c", json.j_obj(Array[json.JsonField].new()), "")
+  match reg.add_child_ref("p/a", "p/b")
+  when .ok(_)
+    t.assert(true, "p/a -> p/b accepted")
+  when .err(e)
+    t.fail("p/a -> p/b failed: #{e}")
+  end
+  match reg.add_child_ref("p/b", "p/c")
+  when .ok(_)
+    t.assert(true, "p/b -> p/c accepted")
+  when .err(e)
+    t.fail("p/b -> p/c failed: #{e}")
+  end
+  match reg.add_child_ref("p/c", "p/a")
+  when .err(_)
+    t.assert(true, "p/c -> p/a cycle rejected")
+  when .ok(_)
+    t.fail("p/c -> p/a cycle must be rejected")
+  end
+end
+
+def test_inspector_schema_asset_catalog_and_reimport_queue() -> Void
+  reg = ei.InspectorRegistry.new()
+  reg.register_builtin_osmium_schemas()
+
+  mesh_sc = reg.find_schema("mesh3d")
+  t.assert(mesh_sc != nil, "mesh3d schema registered")
+  cats = reg.categories_for("mesh3d")
+  t.assert_eq_i64(cats.len.to_i64, 2, "mesh3d has Geometry and PBR Material categories")
+
+  met_f = reg.find_field("mesh3d", "metallic")
+  t.assert(met_f != nil, "metallic field descriptor found")
+  if met_f != nil
+    t.assert(approx_eq(reg.validate_f32(met_f, 1.8.to_f32), 1.0.to_f32, 0.001.to_f32), "metallic clamped to max 1.0")
+    t.assert(approx_eq(reg.validate_f32(met_f, -0.5.to_f32), 0.0.to_f32, 0.001.to_f32), "metallic clamped to min 0.0")
+  end
+
+  prim_f = reg.find_field("mesh3d", "primitive")
+  t.assert(prim_f != nil, "primitive enum descriptor found")
+  if prim_f != nil
+    t.assert_eq_i64(reg.validate_enum_index(prim_f, 99).to_i64, (prim_f.enum_options.len - 1).to_i64, "enum index clamped high")
+  end
+
+  asset_f = reg.find_field("mesh3d", "mesh")
+  t.assert(asset_f != nil, "mesh asset ref descriptor found")
+  if asset_f != nil
+    t.assert(reg.validate_asset_ref(asset_f, "Meshes"), "accepts Meshes asset")
+    t.assert(!reg.validate_asset_ref(asset_f, "Audio"), "rejects Audio asset for mesh ref")
+  end
+
+  # Asset browser catalog filtering, sorting, and dependency checks
+  cat = ei.AssetCatalog.new()
+  e_tex = ei.AssetBrowserEntry.new("/p/tex/rock.png", "tex/rock.png", "rock.png", "Textures", 4096, 100)
+  e_mesh = ei.AssetBrowserEntry.new("/p/msh/boulder.omesh", "msh/boulder.omesh", "boulder.omesh", "Meshes", 8192, 300)
+  e_mesh.dependencies.push("tex/rock.png")
+  e_miss = ei.AssetBrowserEntry.new("/p/scn/level.osmium.json", "scn/level.osmium.json", "level.osmium.json", "Scenes", 2048, 200)
+  e_miss.dependencies.push("msh/missing.omesh")
+  e_cyc_a = ei.AssetBrowserEntry.new("/p/pref/a.prefab.json", "pref/a.prefab.json", "a.prefab.json", "Prefabs", 512, 150)
+  e_cyc_a.dependencies.push("pref/b.prefab.json")
+  e_cyc_b = ei.AssetBrowserEntry.new("/p/pref/b.prefab.json", "pref/b.prefab.json", "b.prefab.json", "Prefabs", 512, 160)
+  e_cyc_b.dependencies.push("pref/a.prefab.json")
+
+  cat.upsert(e_tex)
+  cat.upsert(e_mesh)
+  cat.upsert(e_miss)
+  cat.upsert(e_cyc_a)
+  cat.upsert(e_cyc_b)
+
+  issues = cat.refresh_dependency_statuses()
+  t.assert_eq_i64(issues.to_i64, 3, "1 missing + 2 circular entries flagged")
+  t.assert(e_mesh.dep_status == ei.AssetDepStatus.ok, "boulder.omesh deps ok")
+  t.assert(e_miss.dep_status == ei.AssetDepStatus.missing_dep, "level flagged missing_dep")
+  t.assert(e_cyc_a.dep_status == ei.AssetDepStatus.circular_dep, "prefab a flagged circular_dep")
+
+  q_size = ei.AssetQuery { search_text: "", kind_filter: "", only_issues: false, sort_field: ei.AssetSortField.size_desc }
+  by_size = cat.query(q_size)
+  t.assert_eq_str(by_size[0].name, "boulder.omesh", "largest asset sorts first")
+
+  q_issues = ei.AssetQuery { search_text: "", kind_filter: "", only_issues: true, sort_field: ei.AssetSortField.status_asc }
+  only_iss = cat.query(q_issues)
+  t.assert_eq_i64(only_iss.len.to_i64, 3, "only_issues filters to 3 entries")
+  t.assert(only_iss[0].dep_status == ei.AssetDepStatus.circular_dep, "circular sorts ahead of missing")
+
+  q_search = ei.AssetQuery { search_text: "bould", kind_filter: "Meshes", only_issues: false, sort_field: ei.AssetSortField.name_asc }
+  hits = cat.query(q_search)
+  t.assert_eq_i64(hits.len.to_i64, 1, "search + kind filter matches boulder.omesh")
+
+  # Live reimport dirty queue: dedupe, priority ordering, FIFO tie-break
+  rq = ei.ReimportQueue.new()
+  t.assert(rq.is_empty(), "queue starts empty")
+  t.assert(rq.enqueue("tex/a.png", "modified", 1, 10), "enqueue a")
+  t.assert(rq.enqueue("tex/b.png", "modified", 1, 11), "enqueue b")
+  t.assert(rq.enqueue("msh/hero.omesh", "modified", 5, 12), "enqueue hero high priority")
+  t.assert(!rq.enqueue("tex/a.png", "saved again", 3, 20), "re-enqueue a deduplicates and raises priority")
+  t.assert_eq_i64(rq.len().to_i64, 3, "deduplicated queue length is 3")
+
+  p0 = rq.pop_next()
+  t.assert(p0 != nil and p0.asset_path == "msh/hero.omesh", "highest priority pops first")
+  p1 = rq.pop_next()
+  t.assert(p1 != nil and p1.asset_path == "tex/a.png" and p1.reason == "saved again", "upgraded priority a pops second")
+  p2 = rq.pop_next()
+  t.assert(p2 != nil and p2.asset_path == "tex/b.png", "lowest priority pops last")
+  t.assert(rq.is_empty(), "queue empty after draining")
+end
+
+def test_editor_app_foundation_wiring() -> Void
+  app = ea.EditorApp.new()
+  t.assert(app.inspector_registry.find_schema("transform3d") != nil, "EditorApp registers builtin inspector schemas")
+  t.assert(!app.cmd_stack.is_dirty(), "EditorApp cmd_stack starts clean")
+  app.add_preset_action("auto")
+  t.assert(app.cmd_stack.is_dirty(), "EditorApp cmd_stack dirty after add")
+  t.assert(app.undo_action(), "EditorApp undo succeeds")
+  t.assert(!app.cmd_stack.is_dirty(), "EditorApp cmd_stack clean after undo")
+  t.assert(app.redo_action(), "EditorApp redo succeeds")
+  t.assert(app.cmd_stack.is_dirty(), "EditorApp cmd_stack dirty after redo")
+end

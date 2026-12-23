@@ -1,0 +1,421 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit and invariant tests for CSM shadows, clustered forward+ lights,
+# hierarchical-Z occlusion culling, and Bayer 4x4 LOD cross-fade.
+
+import "std/test" as t
+import "csm_shadows" as csm
+import "clustered_lights" as cl
+import "hiz_occlusion" as hiz
+
+def approx_eq_f(a: F32, b: F32, eps: F32) -> Bool
+  diff = a - b
+  if diff < 0.0.to_f32 diff = -diff end
+  diff <= eps
+end
+
+def make_test_camera(pos: csm.CsmVec3, fwd: csm.CsmVec3, up: csm.CsmVec3) -> csm.CsmCameraBasis
+  fwd_n = csm.csm_v3_normalize(fwd, csm.csm_vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  rn = csm.csm_v3_normalize(csm.csm_v3_cross(fwd_n, up), csm.csm_vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  un = csm.csm_v3_cross(rn, fwd_n)
+  csm.CsmCameraBasis {
+    pos: pos,
+    fov_y_rad: 1.04719755.to_f32,
+    fwd: fwd_n,
+    aspect: 1.77777779.to_f32,
+    right: rn,
+    pad0: 0.0.to_f32,
+    up: un,
+    pad1: 0.0.to_f32
+  }
+end
+
+# ── CSM Tests ─────────────────────────────────────────────────────────────────
+
+def test_csm_struct_sizes() -> Void
+  t.assert(sizeof[csm.CsmVec2]() == 8.to_usize, "CsmVec2 size")
+  t.assert(sizeof[csm.CsmVec3]() == 12.to_usize, "CsmVec3 size")
+  t.assert(sizeof[csm.CsmMat4]() == 64.to_usize, "CsmMat4 size")
+  t.assert(sizeof[csm.CsmConfig]() == 32.to_usize, "CsmConfig size")
+  t.assert(sizeof[csm.CsmSplits]() == 24.to_usize, "CsmSplits size")
+  t.assert(sizeof[csm.CsmCameraBasis]() == 64.to_usize, "CsmCameraBasis size")
+  t.assert(sizeof[csm.CsmCascadeFit]() == 112.to_usize, "CsmCascadeFit size")
+  t.assert(sizeof[csm.CsmCascadeBlend]() == 24.to_usize, "CsmCascadeBlend size")
+end
+
+def test_csm_splits_practical_scheme() -> Void
+  cfg = csm.csm_default_config()
+  cfg.near_plane = 0.5.to_f32
+  cfg.far_plane = 100.5.to_f32
+  cfg.cascade_count = 4
+
+  # Pure uniform (lambda = 0)
+  cfg.split_lambda = 0.0.to_f32
+  sp_uni = csm.CsmSplits.zero()
+  t.assert(csm.csm_compute_splits(&cfg, &sp_uni), "uniform splits succeed")
+  t.assert(sp_uni.count == 4, "4 cascades")
+  t.assert(approx_eq_f(sp_uni.distances[0], 25.5.to_f32, 0.01.to_f32), "uni split 0")
+  t.assert(approx_eq_f(sp_uni.distances[1], 50.5.to_f32, 0.01.to_f32), "uni split 1")
+  t.assert(approx_eq_f(sp_uni.distances[2], 75.5.to_f32, 0.01.to_f32), "uni split 2")
+  t.assert(approx_eq_f(sp_uni.distances[3], 100.5.to_f32, 0.01.to_f32), "uni split 3")
+
+  # Pure logarithmic (lambda = 1) with near=1, far=16, 4 cascades -> 2, 4, 8, 16
+  cfg.near_plane = 1.0.to_f32
+  cfg.far_plane = 16.0.to_f32
+  cfg.split_lambda = 1.0.to_f32
+  sp_log = csm.CsmSplits.zero()
+  t.assert(csm.csm_compute_splits(&cfg, &sp_log), "log splits succeed")
+  t.assert(approx_eq_f(sp_log.distances[0], 2.0.to_f32, 0.01.to_f32), "log split 0")
+  t.assert(approx_eq_f(sp_log.distances[1], 4.0.to_f32, 0.01.to_f32), "log split 1")
+  t.assert(approx_eq_f(sp_log.distances[2], 8.0.to_f32, 0.01.to_f32), "log split 2")
+  t.assert(approx_eq_f(sp_log.distances[3], 16.0.to_f32, 0.01.to_f32), "log split 3")
+
+  # 3-cascade blended split strictly between log and uniform
+  cfg.cascade_count = 3
+  cfg.split_lambda = 0.5.to_f32
+  sp3 = csm.CsmSplits.zero()
+  t.assert(csm.csm_compute_splits(&cfg, &sp3), "3-cascade split succeed")
+  t.assert(sp3.count == 3, "3 cascades")
+  t.assert(sp3.distances[0] > 1.0.to_f32 and sp3.distances[0] < sp3.distances[1], "strict order 0<1")
+  t.assert(sp3.distances[1] < sp3.distances[2], "strict order 1<2")
+  t.assert(approx_eq_f(sp3.distances[2], 16.0.to_f32, 0.001.to_f32), "final split == far")
+
+  # Cascade count clamping [3, 4]
+  cfg.cascade_count = 1
+  sp_clamped = csm.CsmSplits.zero()
+  t.assert(csm.csm_compute_splits(&cfg, &sp_clamped), "clamped min succeed")
+  t.assert(sp_clamped.count == 3, "clamped min is 3")
+  cfg.cascade_count = 9
+  t.assert(csm.csm_compute_splits(&cfg, &sp_clamped), "clamped max succeed")
+  t.assert(sp_clamped.count == 4, "clamped max is 4")
+end
+
+def test_csm_texel_snapping_and_rotation_invariance() -> Void
+  cfg = csm.csm_default_config()
+  cfg.shadow_map_res = 1024
+  sun = csm.csm_v3_normalize(csm.csm_vec3(0.35.to_f32, 0.80.to_f32, 0.48.to_f32), csm.csm_vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  up = csm.csm_vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+
+  cam0 = make_test_camera(csm.csm_vec3(0.0.to_f32, 2.0.to_f32, 0.0.to_f32), csm.csm_vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32), up)
+  cam_rot = make_test_camera(csm.csm_vec3(0.0.to_f32, 2.0.to_f32, 0.0.to_f32), csm.csm_vec3(0.6.to_f32, -0.2.to_f32, -0.77.to_f32), up)
+
+  fit0 = csm.CsmCascadeFit.zero()
+  fit_rot = csm.CsmCascadeFit.zero()
+  t.assert(csm.csm_fit_cascade(&cfg, &cam0, sun, 0.1.to_f32, 15.0.to_f32, 25.0.to_f32, &fit0), "fit0 ok")
+  t.assert(csm.csm_fit_cascade(&cfg, &cam_rot, sun, 0.1.to_f32, 15.0.to_f32, 25.0.to_f32, &fit_rot), "fit_rot ok")
+
+  # Bounding-sphere radius and texel density are strictly invariant under camera rotation
+  t.assert(approx_eq_f(fit0.radius, fit_rot.radius, 0.0001.to_f32), "rotation preserves radius")
+  t.assert(approx_eq_f(fit0.world_texel_size, fit_rot.world_texel_size, 0.00001.to_f32), "rotation preserves texel size")
+
+  # Sub-texel camera translation leaves a fixed world anchor at the exact same shadow UV texel
+  l_r = csm.csm_vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  l_u = csm.csm_vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  l_f = csm.csm_vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  csm.csm_build_light_basis(sun, &l_r, &l_u, &l_f)
+
+  shift = csm.csm_v3_scale(l_r, fit0.world_texel_size * 0.25.to_f32)
+  cam_sub = make_test_camera(csm.csm_v3_add(cam0.pos, shift), cam0.fwd, up)
+  fit_sub = csm.CsmCascadeFit.zero()
+  t.assert(csm.csm_fit_cascade(&cfg, &cam_sub, sun, 0.1.to_f32, 15.0.to_f32, 25.0.to_f32, &fit_sub), "fit_sub ok")
+
+  anchor = csm.csm_vec3(1.5.to_f32, 0.0.to_f32, -8.0.to_f32)
+  p0 = csm.csm_project_point(&fit0.view_proj, anchor)
+  p1 = csm.csm_project_point(&fit_sub.view_proj, anchor)
+
+  tex_diff_x = (p0.x - p1.x) * cfg.shadow_map_res.to_f32
+  tex_diff_y = (p0.y - p1.y) * cfg.shadow_map_res.to_f32
+  t.assert(approx_eq_f(tex_diff_x, csm.csm_floorf(tex_diff_x + 0.5.to_f32), 0.01.to_f32), "snapped X is integer texel shift")
+  t.assert(approx_eq_f(tex_diff_y, csm.csm_floorf(tex_diff_y + 0.5.to_f32), 0.01.to_f32), "snapped Y is integer texel shift")
+  # Center inside Vulkan [0, 1] depth range
+  t.assert(p0.z >= 0.0.to_f32 and p0.z <= 1.0.to_f32, "anchor depth in [0, 1]")
+end
+
+def test_csm_blend_and_poisson_pcf() -> Void
+  cfg = csm.csm_default_config()
+  splits = csm.CsmSplits.zero()
+  t.assert(csm.csm_compute_splits(&cfg, &splits), "splits ok")
+
+  # Mid cascade 0 has full weight on 0 and global fade 1
+  b_mid = csm.csm_compute_cascade_blend(splits.distances[0] * 0.5.to_f32, &cfg, &splits)
+  t.assert(b_mid.primary_idx == 0, "mid cascade 0 primary")
+  t.assert(approx_eq_f(b_mid.primary_weight, 1.0.to_f32, 0.0001.to_f32), "full primary weight")
+  t.assert(approx_eq_f(b_mid.global_fade, 1.0.to_f32, 0.0001.to_f32), "full fade inside")
+
+  # Transition zone between cascade 0 and 1 blends smoothly and sums to 1
+  b_tr = csm.csm_compute_cascade_blend(splits.distances[0] * 0.96.to_f32, &cfg, &splits)
+  t.assert(b_tr.primary_idx == 0 and b_tr.secondary_idx == 1, "transition 0 -> 1")
+  t.assert(b_tr.secondary_weight > 0.0.to_f32 and b_tr.secondary_weight < 1.0.to_f32, "partial blend weight")
+  t.assert(approx_eq_f(b_tr.primary_weight + b_tr.secondary_weight, 1.0.to_f32, 0.0001.to_f32), "weights sum to 1")
+
+  # Past far plane fades out completely
+  b_far = csm.csm_compute_cascade_blend(cfg.far_plane + 10.0.to_f32, &cfg, &splits)
+  t.assert(approx_eq_f(b_far.global_fade, 0.0.to_f32, 0.0001.to_f32), "past far fades to 0")
+
+  # Rotated 4-tap Poisson preserves radius of each sample
+  ang = csm.csm_poisson_4tap_angle(17, 42)
+  t.assert(ang >= 0.0.to_f32 and ang <= 6.29.to_f32, "rotation angle in [0, 2pi]")
+  k: U32 = 0
+  while k < 4
+    p = csm.csm_poisson_4tap(k)
+    pr = csm.csm_poisson_4tap_rotated(k, ang)
+    r0 = csm.csm_sqrtf(p.x * p.x + p.y * p.y)
+    r1 = csm.csm_sqrtf(pr.x * pr.x + pr.y * pr.y)
+    t.assert(approx_eq_f(r0, r1, 0.001.to_f32), "rotation preserves sample radius")
+    t.assert(r0 <= 1.25.to_f32, "poisson tap inside unit-ish disk")
+    k += 1
+  end
+
+  # Slope bias increases monotonically at grazing angles
+  bias_norm = csm.csm_compute_depth_bias(1.0.to_f32, 2.0.to_f32, 0.05.to_f32, 100.0.to_f32, 1.0.to_f32)
+  bias_graz = csm.csm_compute_depth_bias(1.0.to_f32, 2.0.to_f32, 0.05.to_f32, 100.0.to_f32, 0.25.to_f32)
+  t.assert(bias_graz > bias_norm, "grazing slope increases depth bias")
+end
+
+# ── Clustered Lights Tests ────────────────────────────────────────────────────
+
+def test_clustered_struct_sizes_and_z_slices() -> Void
+  t.assert(sizeof[cl.ClVec3]() == 12.to_usize, "ClVec3 size")
+  t.assert(sizeof[cl.ClMat4]() == 64.to_usize, "ClMat4 size")
+  t.assert(sizeof[cl.ClAabb]() == 32.to_usize, "ClAabb size")
+  t.assert(sizeof[cl.ClGridConfig]() == 32.to_usize, "ClGridConfig size")
+  t.assert(sizeof[cl.ClClusterCell]() == 8.to_usize, "ClClusterCell size")
+  t.assert(sizeof[cl.ClPointLight]() == 16.to_usize, "ClPointLight size")
+  t.assert(sizeof[cl.ClSpotLight]() == 48.to_usize, "ClSpotLight size")
+  t.assert(sizeof[cl.ClBuildStats]() == 24.to_usize, "ClBuildStats size")
+
+  cfg = cl.cl_default_config()
+  cfg.near_z = 1.0.to_f32
+  cfg.far_z = 256.0.to_f32
+  cfg.slices_z = 8
+  # Each slice doubles depth: 1, 2, 4, 8, 16, 32, 64, 128, 256
+  t.assert(approx_eq_f(cl.cl_slice_depth(&cfg, 0), 1.0.to_f32, 0.01.to_f32), "slice 0 == near")
+  t.assert(approx_eq_f(cl.cl_slice_depth(&cfg, 4), 16.0.to_f32, 0.05.to_f32), "slice 4 == 16")
+  t.assert(approx_eq_f(cl.cl_slice_depth(&cfg, 8), 256.0.to_f32, 0.01.to_f32), "slice 8 == far")
+
+  # Round-trip depth -> slice across every slice midpoint
+  sz: U32 = 0
+  while sz < cfg.slices_z
+    zn = cl.cl_slice_depth(&cfg, sz)
+    zf = cl.cl_slice_depth(&cfg, sz + 1)
+    mid = cl.cl_sqrtf(zn * zf)
+    t.assert(cl.cl_depth_to_slice(&cfg, mid) == sz, "midpoint maps back to slice")
+    sz += 1
+  end
+  t.assert(cl.cl_depth_to_slice(&cfg, 0.1.to_f32) == 0, "below near clamps to 0")
+  t.assert(cl.cl_depth_to_slice(&cfg, 999.0.to_f32) == 7, "above far clamps to last")
+end
+
+def test_clustered_culling_and_overflow_bounds() -> Void
+  cfg = cl.ClGridConfig {
+    tiles_x: 4,
+    tiles_y: 4,
+    slices_z: 4,
+    max_lights_per_cluster: 2,
+    near_z: 1.0.to_f32,
+    far_z: 16.0.to_f32,
+    fov_y_rad: 1.57079633.to_f32, # 90 deg -> tan_half_y = 1.0
+    aspect: 1.0.to_f32
+  }
+  # 4 * 4 * 4 = 64 clusters
+  t.assert(cl.cl_total_clusters(&cfg) == 64, "64 clusters")
+
+  # Point lights: 0 inside near-center, 1 far right, 2 behind camera (culled), 3 overlapping 0
+  pts = StaticArray[cl.ClPointLight, 4].zero()
+  pts[0] = cl.ClPointLight { view_pos: cl.cl_vec3(-0.2.to_f32, 0.2.to_f32, -1.5.to_f32), radius: 0.4.to_f32 }
+  pts[1] = cl.ClPointLight { view_pos: cl.cl_vec3(10.0.to_f32, 10.0.to_f32, -12.0.to_f32), radius: 1.0.to_f32 }
+  pts[2] = cl.ClPointLight { view_pos: cl.cl_vec3(0.0.to_f32, 0.0.to_f32, 5.0.to_f32), radius: 1.0.to_f32 }
+  pts[3] = cl.ClPointLight { view_pos: cl.cl_vec3(-0.2.to_f32, 0.2.to_f32, -1.5.to_f32), radius: 0.5.to_f32 }
+
+  # Spot light aimed into the same cluster as point lights 0 & 3 -> forces per-cluster cap (2) overflow!
+  spots = StaticArray[cl.ClSpotLight, 1].zero()
+  spots[0] = cl.cl_make_spot_light(
+    cl.cl_vec3(-0.2.to_f32, 0.2.to_f32, -1.2.to_f32),
+    cl.cl_vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32),
+    1.5.to_f32,
+    0.8660254.to_f32 # 30 deg half angle
+  )
+
+  cells = StaticArray[cl.ClClusterCell, 64].zero()
+  indices = StaticArray[U32, 128].zero()
+  stats = cl.ClBuildStats.zero()
+
+  written = cl.cl_build_grid(&cfg, &pts[0], 4, &spots[0], 1, &cells[0], 64, &indices[0], 128, &stats)
+  t.assert(written == stats.total_refs, "written matches stats.total_refs")
+  t.assert(stats.active_clusters > 0, "at least one cluster active")
+  t.assert(stats.overflow_clusters > 0, "cap of 2 triggered overflow")
+  t.assert(stats.dropped_lights > 0, "dropped lights counted")
+
+  # Verify no cell exceeds max_lights_per_cluster or buffer capacity
+  ci: U32 = 0
+  while ci < 64
+    cell = cells[ci.to_usize]
+    t.assert(cell.count <= cfg.max_lights_per_cluster, "cluster count bounded")
+    t.assert((cell.offset + cell.count) <= 128, "index range bounded")
+    ci += 1
+  end
+
+  # Verify behind-camera point light #2 appears in ZERO clusters
+  ii: U32 = 0
+  while ii < written
+    e = indices[ii.to_usize]
+    if !cl.cl_entry_is_spot(e)
+      t.assert(cl.cl_entry_index(e) != 2, "behind-camera light culled")
+    end
+    ii += 1
+  end
+
+  # Tight global index_cap prevents any out-of-bounds write
+  tiny_idx = StaticArray[U32, 3].zero()
+  stats2 = cl.ClBuildStats.zero()
+  written2 = cl.cl_build_grid(&cfg, &pts[0], 4, &spots[0], 1, &cells[0], 64, &tiny_idx[0], 3, &stats2)
+  t.assert(written2 <= 3, "strictly respects tiny index_cap")
+end
+
+def test_clustered_inv_proj_matches_analytic() -> Void
+  cfg = cl.ClGridConfig {
+    tiles_x: 4,
+    tiles_y: 4,
+    slices_z: 4,
+    max_lights_per_cluster: 16,
+    near_z: 0.5.to_f32,
+    far_z: 50.0.to_f32,
+    fov_y_rad: 1.57079633.to_f32,
+    aspect: 1.5.to_f32
+  }
+  # Diagonal inverse projection for fov_y=90deg, aspect=1.5, Vulkan [0,1] depth (unflipped Y)
+  inv_p = cl.ClMat4.zero()
+  inv_p.m[0] = 1.5.to_f32
+  inv_p.m[5] = 1.0.to_f32
+  inv_p.m[11] = (cfg.near_z - cfg.far_z) / (cfg.far_z * cfg.near_z)
+  inv_p.m[14] = -1.0.to_f32
+  inv_p.m[15] = 1.0.to_f32 / cfg.near_z
+
+  a_ana = cl.ClAabb.zero()
+  a_inv = cl.ClAabb.zero()
+  t.assert(cl.cl_compute_cluster_aabb(&cfg, 1, 2, 2, &a_ana), "analytic ok")
+  t.assert(cl.cl_compute_cluster_aabb_inv_proj(&cfg, &inv_p, 1, 2, 2, &a_inv), "inv_proj ok")
+  t.assert(approx_eq_f(a_ana.min_pt.x, a_inv.min_pt.x, 0.01.to_f32), "min_x match")
+  t.assert(approx_eq_f(a_ana.max_pt.x, a_inv.max_pt.x, 0.01.to_f32), "max_x match")
+  t.assert(approx_eq_f(a_ana.min_pt.y, a_inv.min_pt.y, 0.01.to_f32), "min_y match")
+  t.assert(approx_eq_f(a_ana.max_pt.y, a_inv.max_pt.y, 0.01.to_f32), "max_y match")
+  t.assert(approx_eq_f(a_ana.min_pt.z, a_inv.min_pt.z, 0.01.to_f32), "min_z match")
+  t.assert(approx_eq_f(a_ana.max_pt.z, a_inv.max_pt.z, 0.01.to_f32), "max_z match")
+end
+
+# ── Hi-Z Occlusion & LOD Cross-Fade Tests ─────────────────────────────────────
+
+def test_hiz_dimensions_and_mip_selection() -> Void
+  t.assert(sizeof[hiz.HizPushConstants]() == 32.to_usize, "HizPushConstants size 32B")
+  t.assert(hiz.hiz_mip_count(1920, 1080) == 11, "1920x1080 mip count")
+  t.assert(hiz.hiz_mip_count(16, 16) == 5, "16x16 mip count")
+  t.assert(hiz.hiz_mip_count(0, 16) == 0, "0 width -> 0 mips")
+
+  e2 = hiz.hiz_mip_extent(15, 9, 1)
+  t.assert(e2.width == 7 and e2.height == 4, "odd mip extent floors to >= 1")
+
+  cfg = hiz.HizConfig { base_width: 64, base_height: 64, max_mips: 0, reversed_z: 0 }
+  q_small = hiz.hiz_select_mip(&cfg, 0.25.to_f32, 0.25.to_f32, 0.26.to_f32, 0.26.to_f32)
+  q_big = hiz.hiz_select_mip(&cfg, 0.1.to_f32, 0.1.to_f32, 0.9.to_f32, 0.9.to_f32)
+  t.assert(q_big.mip > q_small.mip, "larger footprint selects coarser mip")
+  t.assert(q_small.sample_count <= 4, "small query <= 2x2")
+  t.assert(q_big.sample_count <= 4, "big query <= 2x2")
+end
+
+def test_hiz_occlusion_standard_and_reversed_z() -> Void
+  # 5x5 odd base + 2x2 + 1x1 = 25 + 4 + 1 = 30 floats
+  offsets = StaticArray[U32, 3].zero()
+  offsets[0] = 0
+  offsets[1] = 25
+  offsets[2] = 29
+
+  # Standard-Z: occluder at 0.3 everywhere except a single deep hole (0.9) at odd edge x=4, y=2
+  std_buf = StaticArray[F32, 30].zero()
+  i: Usize = 0
+  while i < 25
+    std_buf[i] = 0.3.to_f32
+    i += 1
+  end
+  std_buf[2 * 5 + 4] = 0.9.to_f32
+
+  cfg_std = hiz.HizConfig { base_width: 5, base_height: 5, max_mips: 3, reversed_z: 0 }
+  built_std = hiz.hiz_build_cpu_pyramid(&cfg_std, &std_buf[0], &offsets[0], 30)
+  t.assert(built_std == 3, "built 3 standard-Z mips")
+  # Because of odd-dimension conservative tap, mip 2 must preserve 0.9 max depth!
+  t.assert(approx_eq_f(std_buf[29], 0.9.to_f32, 0.0001.to_f32), "odd tap preserved max depth 0.9")
+
+  # Object at 0.6 covers whole screen -> MUST stay visible because of the 0.9 hole
+  box_mid = hiz.HizScreenAabb {
+    uv_min_x: 0.0.to_f32, uv_min_y: 0.0.to_f32, uv_max_x: 1.0.to_f32, uv_max_y: 1.0.to_f32,
+    z_near: 0.6.to_f32, z_far: 0.7.to_f32
+  }
+  t.assert(hiz.hiz_test_aabb_visible(&cfg_std, &box_mid, &std_buf[0], &offsets[0], 30, 0.0.to_f32), "standard-Z keeps visible through odd hole")
+
+  # Object strictly behind 0.9 (0.95) -> occluded
+  box_far = hiz.HizScreenAabb {
+    uv_min_x: 0.0.to_f32, uv_min_y: 0.0.to_f32, uv_max_x: 1.0.to_f32, uv_max_y: 1.0.to_f32,
+    z_near: 0.95.to_f32, z_far: 0.99.to_f32
+  }
+  t.assert(!hiz.hiz_test_aabb_visible(&cfg_std, &box_far, &std_buf[0], &offsets[0], 30, 0.0.to_f32), "standard-Z culls behind max depth")
+
+  # Reversed-Z: occluder at 0.7 everywhere except deep hole (0.1) at odd edge x=4, y=2
+  rev_buf = StaticArray[F32, 30].zero()
+  i = 0
+  while i < 25
+    rev_buf[i] = 0.7.to_f32
+    i += 1
+  end
+  rev_buf[2 * 5 + 4] = 0.1.to_f32
+
+  cfg_rev = hiz.HizConfig { base_width: 5, base_height: 5, max_mips: 3, reversed_z: 1 }
+  built_rev = hiz.hiz_build_cpu_pyramid(&cfg_rev, &rev_buf[0], &offsets[0], 30)
+  t.assert(built_rev == 3, "built 3 reversed-Z mips")
+  t.assert(approx_eq_f(rev_buf[29], 0.1.to_f32, 0.0001.to_f32), "odd tap preserved min depth 0.1")
+
+  # Object with nearest depth 0.4 > 0.1 -> visible in reversed-Z
+  box_rev_vis = hiz.HizScreenAabb {
+    uv_min_x: 0.0.to_f32, uv_min_y: 0.0.to_f32, uv_max_x: 1.0.to_f32, uv_max_y: 1.0.to_f32,
+    z_near: 0.4.to_f32, z_far: 0.2.to_f32
+  }
+  t.assert(hiz.hiz_test_aabb_visible(&cfg_rev, &box_rev_vis, &rev_buf[0], &offsets[0], 30, 0.0.to_f32), "reversed-Z keeps visible through odd hole")
+
+  # Object with nearest depth 0.05 < 0.1 -> occluded in reversed-Z
+  box_rev_occ = hiz.HizScreenAabb {
+    uv_min_x: 0.0.to_f32, uv_min_y: 0.0.to_f32, uv_max_x: 1.0.to_f32, uv_max_y: 1.0.to_f32,
+    z_near: 0.05.to_f32, z_far: 0.01.to_f32
+  }
+  t.assert(!hiz.hiz_test_aabb_visible(&cfg_rev, &box_rev_occ, &rev_buf[0], &offsets[0], 30, 0.0.to_f32), "reversed-Z culls behind min depth")
+end
+
+def test_hiz_lod_crossfade_monotonic_and_complementary() -> Void
+  prev = hiz.hiz_lod_crossfade_factor(0.0.to_f32, 10.0.to_f32, 20.0.to_f32)
+  t.assert(approx_eq_f(prev, 0.0.to_f32, 0.0001.to_f32), "starts at 0")
+  step: U32 = 1
+  while step <= 40
+    d = step.to_f32 * 0.75.to_f32
+    f = hiz.hiz_lod_crossfade_factor(d, 10.0.to_f32, 20.0.to_f32)
+    t.assert(f >= prev, "crossfade factor monotonically non-decreasing")
+    t.assert(f >= 0.0.to_f32 and f <= 1.0.to_f32, "crossfade bounded [0,1]")
+    prev = f
+    step += 1
+  end
+  t.assert(approx_eq_f(prev, 1.0.to_f32, 0.0001.to_f32), "ends at 1")
+
+  # Every cell in the 4x4 Bayer tile is strictly complementary at mid-transition
+  y: U32 = 0
+  in_count: U32 = 0
+  while y < 4
+    x: U32 = 0
+    while x < 4
+      th = hiz.hiz_bayer_4x4(x, y)
+      t.assert(th > 0.0.to_f32 and th < 1.0.to_f32, "bayer threshold in (0,1)")
+      keep_out = hiz.hiz_lod_crossfade_keep(15.0.to_f32, 10.0.to_f32, 20.0.to_f32, x, y, true)
+      keep_in = hiz.hiz_lod_crossfade_keep(15.0.to_f32, 10.0.to_f32, 20.0.to_f32, x, y, false)
+      t.assert(keep_out != keep_in, "outgoing and incoming LOD strictly complementary")
+      if keep_in in_count += 1 end
+      x += 1
+    end
+    y += 1
+  end
+  t.assert(in_count == 8, "mid-transition covers exactly half of 4x4 Bayer tile")
+end

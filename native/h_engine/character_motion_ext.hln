@@ -1,0 +1,374 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Pure-H @[nogc] CharacterBody3D-style slide/floor/wall
+# motion policy helpers and combat-feel timers (hitstop, knockback decay,
+# coyote/jump/attack input buffers).
+# Floor constant-speed projection, wall minimum slide angle suppression,
+# platform-on-leave velocity modes, and floor/wall/ceiling flag classification
+# are adapted in clean pure H from Godot Engine 4 (MIT License; see
+# THIRD_PARTY_LICENSES.md).
+
+import "math_3d" as m3
+
+const cm_plat_add_velocity_v: U32 = 0
+const cm_plat_add_upward_v: U32 = 1
+const cm_plat_do_nothing_v: U32 = 2
+
+@[nogc] def cm_plat_add_velocity() -> U32 cm_plat_add_velocity_v end
+@[nogc] def cm_plat_add_upward() -> U32 cm_plat_add_upward_v end
+@[nogc] def cm_plat_do_nothing() -> U32 cm_plat_do_nothing_v end
+
+@[nogc]
+def cm_is_finite_f32(x: F32) -> Bool
+  x == x and (x - x) == 0.0.to_f32
+end
+
+@[nogc]
+def cm_clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  if !cm_is_finite_f32(x) return lo end
+  if x < lo return lo end
+  if x > hi return hi end
+  x
+end
+
+@[nogc]
+priv def cm_sel_f32(cond: Bool, a: F32, b: F32) -> F32
+  if cond return a end
+  b
+end
+
+@[nogc]
+priv def cm_sel_u8(cond: Bool, a: U8, b: U8) -> U8
+  if cond return a end
+  b
+end
+
+@[nogc]
+def cm_v3(x: F32, y: F32, z: F32) -> m3.OsmiumVec3
+  m3.OsmiumVec3 { x: x, y: y, z: z }
+end
+
+@[nogc]
+def cm_v3_add(a: m3.OsmiumVec3, b: m3.OsmiumVec3) -> m3.OsmiumVec3
+  m3.OsmiumVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+def cm_v3_sub(a: m3.OsmiumVec3, b: m3.OsmiumVec3) -> m3.OsmiumVec3
+  m3.OsmiumVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+def cm_v3_scale(a: m3.OsmiumVec3, s: F32) -> m3.OsmiumVec3
+  m3.OsmiumVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+def cm_v3_len(a: m3.OsmiumVec3) -> F32
+  m3.osm_sqrtf(m3.osm_vec3_dot(a, a))
+end
+
+# ---------------------------------------------------------------------------
+# Floor / Wall / Platform Policy
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct CmFloorWallPolicy
+  floor_max_angle_cos: F32
+  wall_min_slide_angle_cos: F32
+  safe_margin: F32
+  platform_on_leave: U32
+  floor_constant_speed: U8
+  floor_block_on_wall: U8
+  floor_stop_on_slope: U8
+  pad0: U8
+end
+
+@[nogc]
+def cm_policy_default() -> CmFloorWallPolicy
+  deg2rad = 0.017453292519943295.to_f32
+  CmFloorWallPolicy {
+    floor_max_angle_cos: m3.osm_cosf(45.0.to_f32 * deg2rad),
+    wall_min_slide_angle_cos: m3.osm_cosf(15.0.to_f32 * deg2rad),
+    safe_margin: 0.001.to_f32,
+    platform_on_leave: cm_plat_add_velocity_v,
+    floor_constant_speed: 1,
+    floor_block_on_wall: 1,
+    floor_stop_on_slope: 1,
+    pad0: 0
+  }
+end
+
+@[repr(C)]
+struct CmMotionFlags
+  on_floor: U8
+  on_wall: U8
+  on_ceiling: U8
+  on_floor_only: U8
+  on_wall_only: U8
+  on_ceiling_only: U8
+  pad0: StaticArray[U8, 2]
+  floor_normal: m3.OsmiumVec3
+  wall_normal: m3.OsmiumVec3
+  floor_angle_rad: F32
+  real_velocity: m3.OsmiumVec3
+end
+
+@[nogc]
+def cm_flags_empty(up_dir: m3.OsmiumVec3) -> CmMotionFlags
+  up = m3.osm_vec3_normalize(up_dir, cm_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  CmMotionFlags {
+    on_floor: 0, on_wall: 0, on_ceiling: 0,
+    on_floor_only: 0, on_wall_only: 0, on_ceiling_only: 0,
+    pad0: StaticArray[U8, 2].zero(),
+    floor_normal: up,
+    wall_normal: cm_v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    floor_angle_rad: 0.0.to_f32,
+    real_velocity: cm_v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  }
+end
+
+@[nogc]
+def cm_classify_normal(
+  flags: Ptr[CmMotionFlags],
+  raw_normal: m3.OsmiumVec3,
+  raw_up: m3.OsmiumVec3,
+  policy: CmFloorWallPolicy
+) -> Void
+  up = m3.osm_vec3_normalize(raw_up, cm_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  n = m3.osm_vec3_normalize(raw_normal, up)
+  dot_up = m3.osm_vec3_dot(n, up)
+  if dot_up >= policy.floor_max_angle_cos
+    flags.on_floor = 1
+    flags.floor_normal = n
+    flags.floor_angle_rad = m3.osm_acosf(cm_clamp_f32(dot_up, -1.0.to_f32, 1.0.to_f32))
+  elsif dot_up <= -policy.floor_max_angle_cos
+    flags.on_ceiling = 1
+  else
+    flags.on_wall = 1
+    flags.wall_normal = n
+  end
+  flags.on_floor_only = cm_sel_u8(flags.on_floor != 0 and flags.on_wall == 0 and flags.on_ceiling == 0, 1, 0)
+  flags.on_wall_only = cm_sel_u8(flags.on_wall != 0 and flags.on_floor == 0 and flags.on_ceiling == 0, 1, 0)
+  flags.on_ceiling_only = cm_sel_u8(flags.on_ceiling != 0 and flags.on_floor == 0 and flags.on_wall == 0, 1, 0)
+end
+
+# Projects a planar velocity onto a walkable slope while preserving horizontal speed magnitude.
+@[nogc]
+def cm_project_floor_constant_speed(
+  vel: m3.OsmiumVec3,
+  raw_floor_normal: m3.OsmiumVec3,
+  raw_up: m3.OsmiumVec3,
+  policy: CmFloorWallPolicy
+) -> m3.OsmiumVec3
+  up = m3.osm_vec3_normalize(raw_up, cm_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  n = m3.osm_vec3_normalize(raw_floor_normal, up)
+  up_comp = m3.osm_vec3_dot(vel, up)
+  horiz = cm_v3_sub(vel, cm_v3_scale(up, up_comp))
+  horiz_speed = cm_v3_len(horiz)
+  if horiz_speed <= 0.00001.to_f32
+    if policy.floor_stop_on_slope != 0
+      return cm_v3_scale(up, up_comp)
+    end
+    return vel
+  end
+  if policy.floor_constant_speed == 0
+    return vel
+  end
+  dn = m3.osm_vec3_dot(horiz, n)
+  tangent = cm_v3_sub(horiz, cm_v3_scale(n, dn))
+  t_len = cm_v3_len(tangent)
+  if t_len <= 0.00001.to_f32
+    return cm_v3_scale(up, up_comp)
+  end
+  scaled = cm_v3_scale(tangent, horiz_speed / t_len)
+  cm_v3_add(scaled, cm_v3_scale(up, up_comp))
+end
+
+# Resolves sliding against a wall while suppressing shallow jitter below wall_min_slide_angle.
+@[nogc]
+def cm_resolve_wall_slide(
+  vel: m3.OsmiumVec3,
+  raw_wall_normal: m3.OsmiumVec3,
+  raw_up: m3.OsmiumVec3,
+  on_floor: Bool,
+  policy: CmFloorWallPolicy
+) -> m3.OsmiumVec3
+  up = m3.osm_vec3_normalize(raw_up, cm_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  wn = m3.osm_vec3_normalize(raw_wall_normal, cm_v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  vn = m3.osm_vec3_dot(vel, wn)
+  if vn >= 0.0.to_f32
+    return vel
+  end
+  up_comp = m3.osm_vec3_dot(vel, up)
+  horiz = cm_v3_sub(vel, cm_v3_scale(up, up_comp))
+  h_len = cm_v3_len(horiz)
+  if h_len > 0.00001.to_f32
+    neg_wn = cm_v3_scale(wn, -1.0.to_f32)
+    h_dir = cm_v3_scale(horiz, 1.0.to_f32 / h_len)
+    cos_head_on = m3.osm_vec3_dot(h_dir, neg_wn)
+    if cos_head_on >= policy.wall_min_slide_angle_cos
+      if on_floor and policy.floor_block_on_wall != 0
+        return cm_v3_scale(up, up_comp)
+      end
+    end
+  end
+  slid = cm_v3_sub(vel, cm_v3_scale(wn, vn))
+  if on_floor and policy.floor_block_on_wall != 0
+    # Prevent wall sliding from pushing a grounded fighter upward up a vertical face.
+    s_up = m3.osm_vec3_dot(slid, up)
+    if s_up > up_comp
+      slid = cm_v3_sub(slid, cm_v3_scale(up, s_up - up_comp))
+    end
+  end
+  slid
+end
+
+@[nogc]
+def cm_platform_leave_velocity(
+  body_vel: m3.OsmiumVec3,
+  platform_vel: m3.OsmiumVec3,
+  raw_up: m3.OsmiumVec3,
+  mode: U32
+) -> m3.OsmiumVec3
+  if mode == cm_plat_do_nothing_v
+    return body_vel
+  end
+  if mode == cm_plat_add_upward_v
+    up = m3.osm_vec3_normalize(raw_up, cm_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+    pu = m3.osm_vec3_dot(platform_vel, up)
+    if pu > 0.0.to_f32
+      return cm_v3_add(body_vel, cm_v3_scale(up, pu))
+    end
+    return body_vel
+  end
+  cm_v3_add(body_vel, platform_vel)
+end
+
+@[nogc]
+def cm_real_velocity(prev_pos: m3.OsmiumVec3, cur_pos: m3.OsmiumVec3, dt: F32) -> m3.OsmiumVec3
+  if !cm_is_finite_f32(dt) or dt <= 0.00001.to_f32
+    return cm_v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  end
+  cm_v3_scale(cm_v3_sub(cur_pos, prev_pos), 1.0.to_f32 / dt)
+end
+
+# ---------------------------------------------------------------------------
+# Combat Feel Helpers (Hitstop, Input Buffers, Knockback Decay)
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct CmCombatFeel
+  hitstop_timer: F32
+  coyote_timer: F32
+  jump_buffer: F32
+  attack_buffer: F32
+  dodge_buffer: F32
+  knockback: m3.OsmiumVec3
+  ground_friction: F32
+  air_friction: F32
+end
+
+@[nogc]
+def cm_combat_init(ground_friction: F32, air_friction: F32) -> CmCombatFeel
+  gf = cm_sel_f32(cm_is_finite_f32(ground_friction) and ground_friction >= 0.0.to_f32, ground_friction, 14.0.to_f32)
+  af = cm_sel_f32(cm_is_finite_f32(air_friction) and air_friction >= 0.0.to_f32, air_friction, 3.5.to_f32)
+  CmCombatFeel {
+    hitstop_timer: 0.0.to_f32,
+    coyote_timer: 0.0.to_f32,
+    jump_buffer: 0.0.to_f32,
+    attack_buffer: 0.0.to_f32,
+    dodge_buffer: 0.0.to_f32,
+    knockback: cm_v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    ground_friction: gf,
+    air_friction: af
+  }
+end
+
+@[nogc]
+def cm_combat_trigger_hitstop(cf: Ptr[CmCombatFeel], duration_sec: F32) -> Void
+  d = cm_sel_f32(cm_is_finite_f32(duration_sec) and duration_sec > 0.0.to_f32, duration_sec, 0.0.to_f32)
+  if d > cf.hitstop_timer
+    cf.hitstop_timer = d
+  end
+end
+
+@[nogc]
+def cm_combat_add_knockback(cf: Ptr[CmCombatFeel], impulse: m3.OsmiumVec3) -> Void
+  cf.knockback = cm_v3_add(cf.knockback, impulse)
+end
+
+@[nogc]
+def cm_combat_step(
+  cf: Ptr[CmCombatFeel],
+  raw_dt: F32,
+  grounded: Bool,
+  coyote_window: F32,
+  jump_pressed: Bool,
+  jump_window: F32,
+  attack_pressed: Bool,
+  attack_window: F32,
+  dodge_pressed: Bool,
+  dodge_window: F32
+) -> Bool
+  dt = cm_sel_f32(cm_is_finite_f32(raw_dt) and raw_dt > 0.0.to_f32, raw_dt, 0.0.to_f32)
+  # Input buffers stay responsive even during hitstop freeze frames.
+  if grounded
+    cf.coyote_timer = cm_sel_f32(coyote_window > 0.0.to_f32, coyote_window, 0.0.to_f32)
+  else
+    cf.coyote_timer = cm_sel_f32(cf.coyote_timer > dt, cf.coyote_timer - dt, 0.0.to_f32)
+  end
+  if jump_pressed
+    cf.jump_buffer = cm_sel_f32(jump_window > 0.0.to_f32, jump_window, 0.0.to_f32)
+  else
+    cf.jump_buffer = cm_sel_f32(cf.jump_buffer > dt, cf.jump_buffer - dt, 0.0.to_f32)
+  end
+  if attack_pressed
+    cf.attack_buffer = cm_sel_f32(attack_window > 0.0.to_f32, attack_window, 0.0.to_f32)
+  else
+    cf.attack_buffer = cm_sel_f32(cf.attack_buffer > dt, cf.attack_buffer - dt, 0.0.to_f32)
+  end
+  if dodge_pressed
+    cf.dodge_buffer = cm_sel_f32(dodge_window > 0.0.to_f32, dodge_window, 0.0.to_f32)
+  else
+    cf.dodge_buffer = cm_sel_f32(cf.dodge_buffer > dt, cf.dodge_buffer - dt, 0.0.to_f32)
+  end
+
+  if cf.hitstop_timer > 0.0.to_f32
+    cf.hitstop_timer = cm_sel_f32(cf.hitstop_timer > dt, cf.hitstop_timer - dt, 0.0.to_f32)
+    return true
+  end
+
+  fric = cm_sel_f32(grounded, cf.ground_friction, cf.air_friction)
+  decay = cm_clamp_f32(1.0.to_f32 - fric * dt, 0.0.to_f32, 1.0.to_f32)
+  cf.knockback = cm_v3_scale(cf.knockback, decay)
+  false
+end
+
+@[nogc]
+def cm_combat_consume_jump(cf: Ptr[CmCombatFeel]) -> Bool
+  if cf.jump_buffer > 0.0.to_f32 and cf.coyote_timer > 0.0.to_f32
+    cf.jump_buffer = 0.0.to_f32
+    cf.coyote_timer = 0.0.to_f32
+    return true
+  end
+  false
+end
+
+@[nogc]
+def cm_combat_consume_attack(cf: Ptr[CmCombatFeel]) -> Bool
+  if cf.attack_buffer > 0.0.to_f32
+    cf.attack_buffer = 0.0.to_f32
+    return true
+  end
+  false
+end
+
+@[nogc]
+def cm_combat_consume_dodge(cf: Ptr[CmCombatFeel]) -> Bool
+  if cf.dodge_buffer > 0.0.to_f32
+    cf.dodge_buffer = 0.0.to_f32
+    return true
+  end
+  false
+end

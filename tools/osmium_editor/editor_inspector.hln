@@ -1,0 +1,766 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Schema-driven inspector field descriptor registry, asset browser entry
+# filter/sort/dependency-status model, and live reimport dirty queue.
+
+import "std/str" as str
+
+enum FieldKind
+  bool_field
+  i32_field
+  f32_field
+  vec3_field
+  color_field
+  enum_field
+  asset_ref_field
+  string_field
+end
+
+class FieldDescriptor
+  key: String
+  label: String
+  kind: FieldKind
+  category: String
+  tooltip: String
+  min_val: F32
+  max_val: F32
+  step_val: F32
+  has_range: Bool
+  enum_options: Array[String]
+  asset_filter: String
+  read_only: Bool
+
+  def initialize(key: String, label: String, kind: FieldKind, category: String, tooltip: String)
+    @key = key
+    @label = label
+    @kind = kind
+    @category = category
+    @tooltip = tooltip
+    @min_val = 0.0.to_f32
+    @max_val = 0.0.to_f32
+    @step_val = 0.1.to_f32
+    @has_range = false
+    @enum_options = Array[String].new()
+    @asset_filter = ""
+    @read_only = false
+  end
+end
+
+def field_range(
+    key: String,
+    label: String,
+    kind: FieldKind,
+    category: String,
+    tooltip: String,
+    min_v: F32,
+    max_v: F32,
+    step_v: F32
+  ) -> FieldDescriptor
+  d = FieldDescriptor.new(key, label, kind, category, tooltip)
+  d.min_val = min_v
+  d.max_val = max_v
+  d.step_val = step_v
+  d.has_range = true
+  d
+end
+
+def field_enum(
+    key: String,
+    label: String,
+    category: String,
+    tooltip: String,
+    options: Array[String]
+  ) -> FieldDescriptor
+  d = FieldDescriptor.new(key, label, FieldKind.enum_field, category, tooltip)
+  i: Usize = 0
+  while i < options.len
+    d.enum_options.push(options[i])
+    i += 1
+  end
+  d
+end
+
+def field_asset_ref(
+    key: String,
+    label: String,
+    category: String,
+    tooltip: String,
+    asset_filter: String
+  ) -> FieldDescriptor
+  d = FieldDescriptor.new(key, label, FieldKind.asset_ref_field, category, tooltip)
+  d.asset_filter = asset_filter
+  d
+end
+
+class ComponentSchema
+  component_id: String
+  display_name: String
+  fields: Array[FieldDescriptor]
+
+  def initialize(component_id: String, display_name: String)
+    @component_id = component_id
+    @display_name = display_name
+    @fields = Array[FieldDescriptor].new()
+  end
+end
+
+class InspectorRegistry
+  schemas: Array[ComponentSchema]
+
+  def initialize()
+    @schemas = Array[ComponentSchema].new()
+  end
+
+  def find_schema_index(component_id: String) -> I32
+    i: Usize = 0
+    while i < @schemas.len
+      if @schemas[i].component_id == component_id
+        return i.to_i32
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def find_schema(component_id: String) -> ComponentSchema?
+    idx = self.find_schema_index(component_id)
+    if idx < 0
+      return nil
+    end
+    @schemas[idx.to_usize]
+  end
+
+  def register_schema(component_id: String, display_name: String) -> ComponentSchema
+    existing = self.find_schema(component_id)
+    if existing != nil
+      existing.display_name = display_name
+      return existing
+    end
+    sc = ComponentSchema.new(component_id, display_name)
+    @schemas.push(sc)
+    sc
+  end
+
+  def add_field(component_id: String, desc: FieldDescriptor) -> Bool
+    sc = self.find_schema(component_id)
+    if sc == nil
+      return false
+    end
+    i: Usize = 0
+    while i < sc.fields.len
+      if sc.fields[i].key == desc.key
+        sc.fields[i] = desc
+        return true
+      end
+      i += 1
+    end
+    sc.fields.push(desc)
+    true
+  end
+
+  def find_field(component_id: String, field_key: String) -> FieldDescriptor?
+    sc = self.find_schema(component_id)
+    if sc == nil
+      return nil
+    end
+    i: Usize = 0
+    while i < sc.fields.len
+      if sc.fields[i].key == field_key
+        return sc.fields[i]
+      end
+      i += 1
+    end
+    nil
+  end
+
+  def categories_for(component_id: String) -> Array[String]
+    out = Array[String].new()
+    sc = self.find_schema(component_id)
+    if sc == nil
+      return out
+    end
+    i: Usize = 0
+    while i < sc.fields.len
+      cat = sc.fields[i].category
+      seen = false
+      ci: Usize = 0
+      while ci < out.len
+        if out[ci] == cat
+          seen = true
+          break
+        end
+        ci += 1
+      end
+      if !seen
+        out.push(cat)
+      end
+      i += 1
+    end
+    out
+  end
+
+  def fields_in_category(component_id: String, category: String) -> Array[FieldDescriptor]
+    out = Array[FieldDescriptor].new()
+    sc = self.find_schema(component_id)
+    if sc == nil
+      return out
+    end
+    i: Usize = 0
+    while i < sc.fields.len
+      if sc.fields[i].category == category
+        out.push(sc.fields[i])
+      end
+      i += 1
+    end
+    out
+  end
+
+  def validate_f32(desc: FieldDescriptor, val: F32) -> F32
+    if !(val == val)
+      if desc.has_range
+        return desc.min_val
+      end
+      return 0.0.to_f32
+    end
+    if !desc.has_range
+      return val
+    end
+    if val < desc.min_val
+      return desc.min_val
+    elsif val > desc.max_val
+      return desc.max_val
+    end
+    val
+  end
+
+  def validate_i32(desc: FieldDescriptor, val: I32) -> I32
+    if !desc.has_range
+      return val
+    end
+    lo = desc.min_val.to_i32
+    hi = desc.max_val.to_i32
+    if val < lo
+      return lo
+    elsif val > hi
+      return hi
+    end
+    val
+  end
+
+  def validate_enum_index(desc: FieldDescriptor, idx: I32) -> I32
+    if desc.enum_options.len == 0
+      return 0
+    end
+    if idx < 0
+      return 0
+    end
+    max_i = (desc.enum_options.len - 1).to_i32
+    if idx > max_i
+      return max_i
+    end
+    idx
+  end
+
+  def validate_asset_ref(desc: FieldDescriptor, asset_kind: String) -> Bool
+    if desc.asset_filter.len == 0 or desc.asset_filter == "All"
+      return true
+    end
+    str.equal_fold(desc.asset_filter, asset_kind)
+  end
+
+  def register_builtin_osmium_schemas() -> Void
+    _ = self.register_schema("transform3d", "Transform 3D")
+    _ = self.add_field("transform3d", field_range("pos", "Position", FieldKind.vec3_field, "Transform", "World/local XYZ position", -10000.0.to_f32, 10000.0.to_f32, 0.1.to_f32))
+    _ = self.add_field("transform3d", field_range("rot_deg", "Rotation (deg)", FieldKind.vec3_field, "Transform", "Euler XYZ rotation in degrees", -360.0.to_f32, 360.0.to_f32, 1.0.to_f32))
+    _ = self.add_field("transform3d", field_range("scale", "Scale", FieldKind.vec3_field, "Transform", "Local XYZ scale", 0.05.to_f32, 1000.0.to_f32, 0.05.to_f32))
+    _ = self.add_field("transform3d", FieldDescriptor.new("parent", "Parent Entity", FieldKind.string_field, "Hierarchy", "Optional parent entity name"))
+
+    _ = self.register_schema("mesh3d", "Mesh 3D & PBR Material")
+    prims: Array[String] = ["box", "sphere", "plane", "capsule", "cylinder", "ramp", "cone", "pyramid", "octahedron"]
+    _ = self.add_field("mesh3d", field_enum("primitive", "Primitive", "Geometry", "Fallback procedural primitive shape", prims))
+    _ = self.add_field("mesh3d", field_asset_ref("mesh", "Mesh Asset", "Geometry", "Path to .omesh or mesh asset", "Meshes"))
+    _ = self.add_field("mesh3d", FieldDescriptor.new("base_color", "Base Color", FieldKind.color_field, "PBR Material", "Albedo tint color"))
+    _ = self.add_field("mesh3d", field_range("metallic", "Metallic", FieldKind.f32_field, "PBR Material", "0 = dielectric, 1 = conductor", 0.0.to_f32, 1.0.to_f32, 0.02.to_f32))
+    _ = self.add_field("mesh3d", field_range("roughness", "Roughness", FieldKind.f32_field, "PBR Material", "Surface micro-roughness", 0.02.to_f32, 1.0.to_f32, 0.02.to_f32))
+
+    _ = self.register_schema("rigidbody3d", "Rigidbody / Collider 3D")
+    shapes: Array[String] = ["box", "sphere", "capsule", "mesh"]
+    motions: Array[String] = ["static", "kinematic", "dynamic"]
+    _ = self.add_field("rigidbody3d", field_enum("shape", "Collider Shape", "Collider", "Collision geometry type", shapes))
+    _ = self.add_field("rigidbody3d", field_enum("motion", "Motion Type", "Body", "Static, kinematic, or dynamic", motions))
+    _ = self.add_field("rigidbody3d", field_range("half_extents", "Half Extents", FieldKind.vec3_field, "Collider", "Box half-sizes", 0.05.to_f32, 500.0.to_f32, 0.05.to_f32))
+    _ = self.add_field("rigidbody3d", field_range("mass", "Mass (kg)", FieldKind.f32_field, "Body", "Body mass in kilograms", 0.1.to_f32, 50000.0.to_f32, 1.0.to_f32))
+    _ = self.add_field("rigidbody3d", FieldDescriptor.new("trigger", "Trigger Volume", FieldKind.bool_field, "Collider", "Sensor-only non-blocking volume"))
+
+    _ = self.register_schema("sprite2d", "Sprite 2D")
+    _ = self.add_field("sprite2d", field_range("width", "Width", FieldKind.f32_field, "Sprite", "World width", 0.05.to_f32, 500.0.to_f32, 0.05.to_f32))
+    _ = self.add_field("sprite2d", field_range("height", "Height", FieldKind.f32_field, "Sprite", "World height", 0.05.to_f32, 500.0.to_f32, 0.05.to_f32))
+    _ = self.add_field("sprite2d", field_range("sort_order", "Sort Order", FieldKind.i32_field, "Sprite", "Draw layer priority", -1000.0.to_f32, 1000.0.to_f32, 1.0.to_f32))
+    _ = self.add_field("sprite2d", field_asset_ref("atlas", "Atlas / Texture", "Sprite", "Texture atlas reference", "Textures"))
+    _ = self.add_field("sprite2d", FieldDescriptor.new("color", "Tint Color", FieldKind.color_field, "Sprite", "Sprite tint RGBA"))
+
+    _ = self.register_schema("audio", "Audio Source")
+    _ = self.add_field("audio", field_asset_ref("clip", "Audio Clip", "Playback", "Audio asset path", "Audio"))
+    _ = self.add_field("audio", FieldDescriptor.new("loop", "Loop", FieldKind.bool_field, "Playback", "Loop playback continuously"))
+    _ = self.add_field("audio", field_range("volume", "Volume", FieldKind.f32_field, "Playback", "Gain multiplier", 0.0.to_f32, 2.0.to_f32, 0.02.to_f32))
+
+    _ = self.register_schema("scripts", "Scripts & Bindings")
+    _ = self.add_field("scripts", field_asset_ref("script", "Script Class", "Bindings", "Managed/gameplay script binding", "Scripts"))
+    _ = self.add_field("scripts", FieldDescriptor.new("native_script", "Native H Script", FieldKind.string_field, "Bindings", "Compiled H module script symbol"))
+  end
+end
+
+enum AssetDepStatus
+  ok
+  needs_reimport
+  missing_dep
+  circular_dep
+  broken
+end
+
+enum AssetSortField
+  name_asc
+  name_desc
+  kind_asc
+  size_desc
+  mtime_desc
+  status_asc
+end
+
+class AssetBrowserEntry
+  path: String
+  rel_path: String
+  name: String
+  kind: String
+  size_bytes: I64
+  mtime_ns: I64
+  dependencies: Array[String]
+  dep_status: AssetDepStatus
+  dep_detail: String
+
+  def initialize(
+      path: String,
+      rel_path: String,
+      name: String,
+      kind: String,
+      size_bytes: I64,
+      mtime_ns: I64
+    )
+    @path = path
+    @rel_path = rel_path
+    @name = name
+    @kind = kind
+    @size_bytes = size_bytes
+    @mtime_ns = mtime_ns
+    @dependencies = Array[String].new()
+    @dep_status = AssetDepStatus.ok
+    @dep_detail = ""
+  end
+end
+
+struct AssetQuery
+  search_text: String
+  kind_filter: String
+  only_issues: Bool
+  sort_field: AssetSortField
+end
+
+def default_asset_query() -> AssetQuery
+  AssetQuery { search_text: "", kind_filter: "", only_issues: false, sort_field: AssetSortField.name_asc }
+end
+
+priv def dep_status_rank(s: AssetDepStatus) -> I32
+  match s
+  when .broken
+    0
+  when .circular_dep
+    1
+  when .missing_dep
+    2
+  when .needs_reimport
+    3
+  when .ok
+    4
+  end
+end
+
+priv def entry_matches_query(e: AssetBrowserEntry, q: AssetQuery, search_lc: String) -> Bool
+  if q.kind_filter.len > 0 and q.kind_filter != "All"
+    if !str.equal_fold(e.kind, q.kind_filter)
+      return false
+    end
+  end
+  if q.only_issues
+    match e.dep_status
+    when .ok
+      return false
+    else
+      # issue present
+    end
+  end
+  if search_lc.len > 0
+    in_name = str.contains(str.to_lower(e.name), search_lc)
+    in_rel = str.contains(str.to_lower(e.rel_path), search_lc)
+    if !in_name and !in_rel
+      return false
+    end
+  end
+  true
+end
+
+priv def compare_str_lex(a: String, b: String) -> I32
+  min_len = a.len
+  if b.len < min_len
+    min_len = b.len
+  end
+  i: Usize = 0
+  while i < min_len
+    ab = a[i]
+    bb = b[i]
+    if ab < bb
+      return -1
+    elsif ab > bb
+      return 1
+    end
+    i += 1
+  end
+  if a.len < b.len
+    return -1
+  elsif a.len > b.len
+    return 1
+  end
+  0
+end
+
+priv def entry_comes_before(a: AssetBrowserEntry, b: AssetBrowserEntry, field: AssetSortField) -> Bool
+  match field
+  when .name_asc
+    c = compare_str_lex(str.to_lower(a.name), str.to_lower(b.name))
+    if c != 0 return c < 0 end
+    compare_str_lex(a.rel_path, b.rel_path) < 0
+  when .name_desc
+    c = compare_str_lex(str.to_lower(a.name), str.to_lower(b.name))
+    if c != 0 return c > 0 end
+    compare_str_lex(a.rel_path, b.rel_path) > 0
+  when .kind_asc
+    c = compare_str_lex(str.to_lower(a.kind), str.to_lower(b.kind))
+    if c != 0 return c < 0 end
+    compare_str_lex(str.to_lower(a.name), str.to_lower(b.name)) < 0
+  when .size_desc
+    if a.size_bytes != b.size_bytes return a.size_bytes > b.size_bytes end
+    compare_str_lex(str.to_lower(a.name), str.to_lower(b.name)) < 0
+  when .mtime_desc
+    if a.mtime_ns != b.mtime_ns return a.mtime_ns > b.mtime_ns end
+    compare_str_lex(str.to_lower(a.name), str.to_lower(b.name)) < 0
+  when .status_asc
+    ra = dep_status_rank(a.dep_status)
+    rb = dep_status_rank(b.dep_status)
+    if ra != rb return ra < rb end
+    compare_str_lex(str.to_lower(a.name), str.to_lower(b.name)) < 0
+  end
+end
+
+priv def str_present(items: Array[String], needle: String) -> Bool
+  i: Usize = 0
+  while i < items.len
+    if items[i] == needle
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+class AssetCatalog
+  entries: Array[AssetBrowserEntry]
+
+  def initialize()
+    @entries = Array[AssetBrowserEntry].new()
+  end
+
+  def find_index(key: String) -> I32
+    i: Usize = 0
+    while i < @entries.len
+      if @entries[i].path == key or @entries[i].rel_path == key
+        return i.to_i32
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def find(key: String) -> AssetBrowserEntry?
+    idx = self.find_index(key)
+    if idx < 0
+      return nil
+    end
+    @entries[idx.to_usize]
+  end
+
+  def upsert(entry: AssetBrowserEntry) -> Void
+    idx = self.find_index(entry.path)
+    if idx < 0 and entry.rel_path.len > 0
+      idx = self.find_index(entry.rel_path)
+    end
+    if idx >= 0
+      @entries[idx.to_usize] = entry
+    else
+      @entries.push(entry)
+    end
+  end
+
+  def remove(key: String) -> Bool
+    idx = self.find_index(key)
+    if idx < 0
+      return false
+    end
+    next_list = Array[AssetBrowserEntry].new()
+    i: Usize = 0
+    while i < @entries.len
+      if i != idx.to_usize
+        next_list.push(@entries[i])
+      end
+      i += 1
+    end
+    @entries = next_list
+    true
+  end
+
+  priv def has_dep_cycle(entry_idx: Usize, stack: Array[String], depth: I32) -> Bool
+    if depth > 32
+      return true
+    end
+    e = @entries[entry_idx]
+    key = e.rel_path
+    if key.len == 0
+      key = e.path
+    end
+    if str_present(stack, key)
+      return true
+    end
+    next_stack = Array[String].new()
+    si: Usize = 0
+    while si < stack.len
+      next_stack.push(stack[si])
+      si += 1
+    end
+    next_stack.push(key)
+
+    di: Usize = 0
+    while di < e.dependencies.len
+      dep_key = e.dependencies[di]
+      d_idx = self.find_index(dep_key)
+      if d_idx >= 0
+        if self.has_dep_cycle(d_idx.to_usize, next_stack, depth + 1)
+          return true
+        end
+      end
+      di += 1
+    end
+    false
+  end
+
+  # Recomputes dependency health across catalog entries. Returns count of entries with issues.
+  def refresh_dependency_statuses() -> I32
+    issues: I32 = 0
+    i: Usize = 0
+    while i < @entries.len
+      e = @entries[i]
+      if e.dep_status == AssetDepStatus.broken
+        issues += 1
+      else
+        missing_name = ""
+        di: Usize = 0
+        while di < e.dependencies.len
+          if self.find_index(e.dependencies[di]) < 0
+            missing_name = e.dependencies[di]
+            break
+          end
+          di += 1
+        end
+        if missing_name.len > 0
+          e.dep_status = AssetDepStatus.missing_dep
+          e.dep_detail = "missing dependency: #{missing_name}"
+          issues += 1
+        elsif self.has_dep_cycle(i, Array[String].new(), 0)
+          e.dep_status = AssetDepStatus.circular_dep
+          e.dep_detail = "circular dependency detected"
+          issues += 1
+        elsif e.dep_status == AssetDepStatus.needs_reimport
+          issues += 1
+        else
+          e.dep_status = AssetDepStatus.ok
+          e.dep_detail = ""
+        end
+      end
+      i += 1
+    end
+    issues
+  end
+
+  def query(q: AssetQuery) -> Array[AssetBrowserEntry]
+    search_lc = str.to_lower(str.trim(q.search_text))
+    filtered = Array[AssetBrowserEntry].new()
+    i: Usize = 0
+    while i < @entries.len
+      if entry_matches_query(@entries[i], q, search_lc)
+        filtered.push(@entries[i])
+      end
+      i += 1
+    end
+    # Insertion sort for deterministic ordering across small-to-medium catalogs.
+    si: Usize = 1
+    while si < filtered.len
+      cur = filtered[si]
+      j = si
+      while j > 0 and entry_comes_before(cur, filtered[j - 1], q.sort_field)
+        filtered[j] = filtered[j - 1]
+        j -= 1
+      end
+      filtered[j] = cur
+      si += 1
+    end
+    filtered
+  end
+end
+
+class ReimportItem
+  asset_path: String
+  reason: String
+  priority: I32
+  seq: I64
+  mtime_ns: I64
+
+  def initialize(asset_path: String, reason: String, priority: I32, seq: I64, mtime_ns: I64)
+    @asset_path = asset_path
+    @reason = reason
+    @priority = priority
+    @seq = seq
+    @mtime_ns = mtime_ns
+  end
+end
+
+class ReimportQueue
+  items: Array[ReimportItem]
+  next_seq: I64
+
+  def initialize()
+    @items = Array[ReimportItem].new()
+    @next_seq = 1
+  end
+
+  def len() -> Usize
+    @items.len
+  end
+
+  def is_empty() -> Bool
+    @items.len == 0
+  end
+
+  def contains(asset_path: String) -> Bool
+    i: Usize = 0
+    while i < @items.len
+      if @items[i].asset_path == asset_path
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def enqueue(asset_path: String, reason: String, priority: I32, mtime_ns: I64) -> Bool
+    if asset_path.len == 0
+      return false
+    end
+    i: Usize = 0
+    while i < @items.len
+      if @items[i].asset_path == asset_path
+        @items[i].reason = reason
+        @items[i].mtime_ns = mtime_ns
+        if priority > @items[i].priority
+          @items[i].priority = priority
+        end
+        return false
+      end
+      i += 1
+    end
+    @items.push(ReimportItem.new(asset_path, reason, priority, @next_seq, mtime_ns))
+    @next_seq = @next_seq + 1
+    true
+  end
+
+  priv def best_index() -> I32
+    if @items.len == 0
+      return -1
+    end
+    best: Usize = 0
+    i: Usize = 1
+    while i < @items.len
+      a = @items[i]
+      b = @items[best]
+      if a.priority > b.priority or (a.priority == b.priority and a.seq < b.seq)
+        best = i
+      end
+      i += 1
+    end
+    best.to_i32
+  end
+
+  def peek_next() -> ReimportItem?
+    idx = self.best_index()
+    if idx < 0
+      return nil
+    end
+    @items[idx.to_usize]
+  end
+
+  def pop_next() -> ReimportItem?
+    idx = self.best_index()
+    if idx < 0
+      return nil
+    end
+    chosen = @items[idx.to_usize]
+    next_list = Array[ReimportItem].new()
+    i: Usize = 0
+    while i < @items.len
+      if i != idx.to_usize
+        next_list.push(@items[i])
+      end
+      i += 1
+    end
+    @items = next_list
+    chosen
+  end
+
+  def remove(asset_path: String) -> Bool
+    found = false
+    next_list = Array[ReimportItem].new()
+    i: Usize = 0
+    while i < @items.len
+      if @items[i].asset_path == asset_path
+        found = true
+      else
+        next_list.push(@items[i])
+      end
+      i += 1
+    end
+    @items = next_list
+    found
+  end
+
+  def drain_all() -> Array[ReimportItem]
+    out = Array[ReimportItem].new()
+    while @items.len > 0
+      it = self.pop_next()
+      if it != nil
+        out.push(it)
+      end
+    end
+    out
+  end
+
+  def clear() -> Void
+    @items = Array[ReimportItem].new()
+  end
+end

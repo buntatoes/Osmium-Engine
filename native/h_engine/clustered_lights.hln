@@ -1,0 +1,693 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# clustered_lights: pure-H @[nogc] view-space logarithmic Z-sliced cluster
+# grid builder, cluster AABB computation (from FOV/aspect or inverse
+# projection), sphere-vs-AABB point/cone-light culling, and bounded packed
+# offset+count index list writer.
+#
+# Convention: right-handed view space matching Osmium (camera looks along -Z;
+# visible depths d in [near_z, far_z] map to view_z = -d).
+# Reference: Olsson, Billeter, Assarsson (2012), "Clustered Deferred and
+# Forward Shading".
+# Zero heap allocations, zero libm/libc dependencies (--freestanding safe).
+
+priv const cl_ln2_f64: F64 = 0.6931471805599453
+priv const cl_spot_flag: U32 = 0x80000000
+priv const cl_index_mask: U32 = 0x7FFFFFFF
+priv const cl_inv_sqrt2: F32 = 0.70710678.to_f32
+priv const cl_eps: F32 = 0.00001.to_f32
+
+# ── C-ABI Types ───────────────────────────────────────────────────────────────
+
+@[repr(C)]
+struct ClVec3
+  x: F32
+  y: F32
+  z: F32
+end
+
+@[repr(C)]
+struct ClMat4
+  m: StaticArray[F32, 16]
+end
+
+@[repr(C)]
+struct ClAabb
+  min_pt: ClVec3
+  pad0: F32
+  max_pt: ClVec3
+  pad1: F32
+end
+
+@[repr(C)]
+struct ClGridConfig
+  tiles_x: U32
+  tiles_y: U32
+  slices_z: U32
+  max_lights_per_cluster: U32
+  near_z: F32
+  far_z: F32
+  fov_y_rad: F32
+  aspect: F32
+end
+
+@[repr(C)]
+struct ClClusterCell
+  offset: U32
+  count: U32
+end
+
+@[repr(C)]
+struct ClPointLight
+  view_pos: ClVec3
+  radius: F32
+end
+
+@[repr(C)]
+struct ClSpotLight
+  view_pos: ClVec3
+  range: F32
+  view_dir: ClVec3
+  cos_half_angle: F32
+  bound_center: ClVec3
+  bound_radius: F32
+end
+
+@[repr(C)]
+struct ClBuildStats
+  total_clusters: U32
+  active_clusters: U32
+  total_refs: U32
+  overflow_clusters: U32
+  dropped_lights: U32
+  out_of_bounds_cells: U32
+end
+
+static_assert(sizeof[ClVec3]() == 12, "ClVec3 must be 12 bytes")
+static_assert(sizeof[ClMat4]() == 64, "ClMat4 must be 64 bytes")
+static_assert(sizeof[ClAabb]() == 32, "ClAabb must be 32 bytes")
+static_assert(sizeof[ClGridConfig]() == 32, "ClGridConfig must be 32 bytes")
+static_assert(sizeof[ClClusterCell]() == 8, "ClClusterCell must be 8 bytes")
+static_assert(sizeof[ClPointLight]() == 16, "ClPointLight must be 16 bytes")
+static_assert(sizeof[ClSpotLight]() == 48, "ClSpotLight must be 48 bytes")
+static_assert(sizeof[ClBuildStats]() == 24, "ClBuildStats must be 24 bytes")
+
+# ── Pure-H Math Helpers (Zero libm) ───────────────────────────────────────────
+
+@[nogc]
+def cl_absf(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+@[nogc]
+def cl_minf(a: F32, b: F32) -> F32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+def cl_maxf(a: F32, b: F32) -> F32
+  if a > b return a end
+  b
+end
+
+@[nogc]
+def cl_clampf(x: F32, lo: F32, hi: F32) -> F32
+  if x < lo return lo end
+  if x > hi return hi end
+  x
+end
+
+@[nogc]
+def cl_floord(x: F64) -> F64
+  if x >= 9007199254740992.0 or x <= -9007199254740992.0 return x end
+  i = x.to_i64
+  f = i.to_f64
+  if f > x return f - 1.0 end
+  f
+end
+
+@[nogc]
+def cl_sqrtd(x: F64) -> F64
+  if x <= 0.0 return 0.0 end
+  s = 1.0
+  tmp = x
+  steps: U32 = 0
+  while tmp >= 4.0 and steps < 512
+    tmp = tmp * 0.25
+    s = s * 2.0
+    steps += 1
+  end
+  steps = 0
+  while tmp < 0.25 and steps < 512
+    tmp = tmp * 4.0
+    s = s * 0.5
+    steps += 1
+  end
+  g = s * (0.5 + 0.5 * tmp)
+  i: U32 = 0
+  while i < 8
+    g = 0.5 * (g + x / g)
+    i += 1
+  end
+  g
+end
+
+@[nogc]
+def cl_sqrtf(x: F32) -> F32
+  if x <= 0.0.to_f32 return 0.0.to_f32 end
+  cl_sqrtd(x.to_f64).to_f32
+end
+
+@[nogc]
+def cl_lnd(x: F64) -> F64
+  if x <= 0.0 return -1000000000000000.0 end
+  m = x
+  k: I64 = 0
+  while m >= 1099511627776.0 and k < 1024
+    m = m * (1.0 / 1099511627776.0)
+    k += 40
+  end
+  while m >= 2.0 and k < 1024
+    m = m * 0.5
+    k += 1
+  end
+  while m < (1.0 / 1099511627776.0) and k > -1024
+    m = m * 1099511627776.0
+    k -= 40
+  end
+  while m < 0.5 and k > -1024
+    m = m * 2.0
+    k -= 1
+  end
+  if m > 1.4142135623730951
+    m = m * 0.5
+    k += 1
+  end
+  t = (m - 1.0) / (m + 1.0)
+  t2 = t * t
+  term = t
+  sum = term
+  sum = sum + (term * t2) / 3.0
+  term = term * t2
+  sum = sum + (term * t2) / 5.0
+  term = term * t2
+  sum = sum + (term * t2) / 7.0
+  term = term * t2
+  sum = sum + (term * t2) / 9.0
+  term = term * t2
+  sum = sum + (term * t2) / 11.0
+  term = term * t2
+  sum = sum + (term * t2) / 13.0
+  2.0 * sum + k.to_f64 * cl_ln2_f64
+end
+
+@[nogc]
+def cl_expd(x: F64) -> F64
+  if x > 700.0 return 1000000000000000000.0 end
+  if x < -700.0 return 0.0 end
+  kd = cl_floord(x / cl_ln2_f64 + 0.5)
+  k = kd.to_i64
+  r = x - kd * cl_ln2_f64
+  p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r / 362880.0))))))))
+  scale = 1.0
+  if k > 0
+    rem = k
+    base = 2.0
+    while rem > 0
+      if (rem & 1) != 0 scale = scale * base end
+      base = base * base
+      rem = rem >> 1
+    end
+  elsif k < 0
+    rem = -k
+    base = 0.5
+    while rem > 0
+      if (rem & 1) != 0 scale = scale * base end
+      base = base * base
+      rem = rem >> 1
+    end
+  end
+  p * scale
+end
+
+@[nogc]
+def cl_powf(base: F32, exp: F32) -> F32
+  if base <= 0.0.to_f32 return 0.0.to_f32 end
+  if exp == 0.0.to_f32 return 1.0.to_f32 end
+  cl_expd(exp.to_f64 * cl_lnd(base.to_f64)).to_f32
+end
+
+@[nogc]
+def cl_tanf(rad: F32) -> F32
+  two_pi = 6.283185307179586
+  pi = 3.141592653589793
+  half_pi = 1.5707963267948966
+  a = rad.to_f64
+  a = a - cl_floord((a + pi) / two_pi) * two_pi
+  sign_c = 1.0
+  if a > half_pi
+    a = pi - a
+    sign_c = -1.0
+  elsif a < -half_pi
+    a = -pi - a
+    sign_c = -1.0
+  end
+  x2 = a * a
+  s = a * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 / 362880.0))))
+  c = (1.0 - x2 * (0.5 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0 - x2 * (1.0 / 40320.0 - x2 / 3628800.0))))) * sign_c
+  if c < 0.00001 and c > -0.00001
+    if s >= 0.0 return 100000.0.to_f32 end
+    return -100000.0.to_f32
+  end
+  (s / c).to_f32
+end
+
+# ── Grid Indexing & Packed Light Entry Helpers ────────────────────────────────
+
+@[nogc]
+def cl_vec3(x: F32, y: F32, z: F32) -> ClVec3
+  ClVec3 { x: x, y: y, z: z }
+end
+
+@[nogc]
+def cl_default_config() -> ClGridConfig
+  ClGridConfig {
+    tiles_x: 16,
+    tiles_y: 9,
+    slices_z: 24,
+    max_lights_per_cluster: 64,
+    near_z: 0.1.to_f32,
+    far_z: 200.0.to_f32,
+    fov_y_rad: 1.04719755.to_f32,
+    aspect: 1.77777779.to_f32
+  }
+end
+
+@[nogc]
+def cl_total_clusters(cfg: Ptr[ClGridConfig]?) -> U32
+  if cfg == nil return 0 end
+  c: Ptr[ClGridConfig] = cfg
+  if c.tiles_x == 0 or c.tiles_y == 0 or c.slices_z == 0 return 0 end
+  xy = c.tiles_x.to_u64 * c.tiles_y.to_u64
+  total = xy * c.slices_z.to_u64
+  if total > 0xFFFFFFFF return 0 end
+  total.to_u32
+end
+
+@[nogc]
+def cl_cluster_index(cfg: Ptr[ClGridConfig]?, tx: U32, ty: U32, sz: U32) -> U32
+  if cfg == nil return 0 end
+  c: Ptr[ClGridConfig] = cfg
+  tx + c.tiles_x * (ty + c.tiles_y * sz)
+end
+
+@[nogc]
+def cl_pack_point_ref(idx: U32) -> U32
+  idx & cl_index_mask
+end
+
+@[nogc]
+def cl_pack_spot_ref(idx: U32) -> U32
+  cl_spot_flag | (idx & cl_index_mask)
+end
+
+@[nogc]
+def cl_entry_is_spot(entry: U32) -> Bool
+  (entry & cl_spot_flag) != 0
+end
+
+@[nogc]
+def cl_entry_index(entry: U32) -> U32
+  entry & cl_index_mask
+end
+
+# ── Logarithmic Z Slicing ─────────────────────────────────────────────────────
+
+# Returns positive view-space near depth of slice index sz (0..slices_z).
+@[nogc]
+def cl_slice_depth(cfg: Ptr[ClGridConfig]?, sz: U32) -> F32
+  if cfg == nil return 0.0.to_f32 end
+  c: Ptr[ClGridConfig] = cfg
+  if c.slices_z == 0 or c.near_z <= 0.0.to_f32 or c.far_z <= c.near_z return c.near_z end
+  s = sz
+  if s > c.slices_z s = c.slices_z end
+  if s == 0 return c.near_z end
+  if s == c.slices_z return c.far_z end
+  ratio = c.far_z / c.near_z
+  c.near_z * cl_powf(ratio, s.to_f32 / c.slices_z.to_f32)
+end
+
+# Maps a positive linear view depth to its logarithmic Z slice index in [0, slices_z - 1].
+@[nogc]
+def cl_depth_to_slice(cfg: Ptr[ClGridConfig]?, linear_depth: F32) -> U32
+  if cfg == nil return 0 end
+  c: Ptr[ClGridConfig] = cfg
+  if c.slices_z == 0 or c.near_z <= 0.0.to_f32 or c.far_z <= c.near_z return 0 end
+  if linear_depth <= c.near_z return 0 end
+  if linear_depth >= c.far_z return c.slices_z - 1 end
+  denom = cl_lnd(c.far_z.to_f64 / c.near_z.to_f64)
+  if denom <= 0.0 return 0 end
+  s = cl_floord(cl_lnd(linear_depth.to_f64 / c.near_z.to_f64) * c.slices_z.to_f64 / denom)
+  if s < 0.0 return 0 end
+  si = s.to_u32
+  if si >= c.slices_z return c.slices_z - 1 end
+  si
+end
+
+# ── Cluster AABB Computation ──────────────────────────────────────────────────
+
+# Computes view-space AABB for cluster (tx, ty, sz) analytically from FOV/aspect/near/far.
+# Right-handed view space: camera looks along -Z, so z_min = -slice_far, z_max = -slice_near.
+@[nogc]
+def cl_compute_cluster_aabb(
+  cfg: Ptr[ClGridConfig]?,
+  tx: U32,
+  ty: U32,
+  sz: U32,
+  out_aabb: Ptr[ClAabb]?
+) -> Bool
+  if cfg == nil or out_aabb == nil return false end
+  c: Ptr[ClGridConfig] = cfg
+  out: Ptr[ClAabb] = out_aabb
+  if tx >= c.tiles_x or ty >= c.tiles_y or sz >= c.slices_z return false end
+  if c.near_z <= 0.0.to_f32 or c.far_z <= c.near_z return false end
+
+  z_near = cl_slice_depth(cfg, sz)
+  z_far = cl_slice_depth(cfg, sz + 1)
+
+  tan_half_y = cl_tanf(cl_clampf(c.fov_y_rad, 0.05.to_f32, 2.8.to_f32) * 0.5.to_f32)
+  tan_half_x = tan_half_y * cl_maxf(c.aspect, 0.05.to_f32)
+
+  # Tile bounds in NDC [-1, 1]
+  nx0 = (tx.to_f32 / c.tiles_x.to_f32) * 2.0.to_f32 - 1.0.to_f32
+  nx1 = ((tx + 1).to_f32 / c.tiles_x.to_f32) * 2.0.to_f32 - 1.0.to_f32
+  ny0 = (ty.to_f32 / c.tiles_y.to_f32) * 2.0.to_f32 - 1.0.to_f32
+  ny1 = ((ty + 1).to_f32 / c.tiles_y.to_f32) * 2.0.to_f32 - 1.0.to_f32
+
+  # Ray slopes dx/d(-z) and dy/d(-z)
+  rx0 = nx0 * tan_half_x
+  rx1 = nx1 * tan_half_x
+  ry0 = ny0 * tan_half_y
+  ry1 = ny1 * tan_half_y
+
+  # Evaluate extents at both slice near and far planes
+  x0n = rx0 * z_near
+  x1n = rx1 * z_near
+  x0f = rx0 * z_far
+  x1f = rx1 * z_far
+
+  y0n = ry0 * z_near
+  y1n = ry1 * z_near
+  y0f = ry0 * z_far
+  y1f = ry1 * z_far
+
+  min_x = cl_minf(cl_minf(x0n, x1n), cl_minf(x0f, x1f))
+  max_x = cl_maxf(cl_maxf(x0n, x1n), cl_maxf(x0f, x1f))
+  min_y = cl_minf(cl_minf(y0n, y1n), cl_minf(y0f, y1f))
+  max_y = cl_maxf(cl_maxf(y0n, y1n), cl_maxf(y0f, y1f))
+
+  out.* = ClAabb {
+    min_pt: cl_vec3(min_x, min_y, -z_far),
+    pad0: 0.0.to_f32,
+    max_pt: cl_vec3(max_x, max_y, -z_near),
+    pad1: 0.0.to_f32
+  }
+  true
+end
+
+@[nogc]
+def cl_unproject_ray_view(inv_proj: Ptr[ClMat4], ndc_x: F32, ndc_y: F32) -> ClVec3
+  # Unproject clip-space point on near plane (z_clip = 0.0 in Vulkan [0, 1])
+  vx = inv_proj.m[0] * ndc_x + inv_proj.m[4] * ndc_y + inv_proj.m[12]
+  vy = inv_proj.m[1] * ndc_x + inv_proj.m[5] * ndc_y + inv_proj.m[13]
+  vz = inv_proj.m[2] * ndc_x + inv_proj.m[6] * ndc_y + inv_proj.m[14]
+  vw = inv_proj.m[3] * ndc_x + inv_proj.m[7] * ndc_y + inv_proj.m[15]
+  if cl_absf(vw) > cl_eps
+    inv_w = 1.0.to_f32 / vw
+    return cl_vec3(vx * inv_w, vy * inv_w, vz * inv_w)
+  end
+  cl_vec3(vx, vy, vz)
+end
+
+# Computes view-space AABB for cluster (tx, ty, sz) using an inverse projection matrix
+# (column-major Vulkan [0, 1] depth, Y-flipped or standard).
+@[nogc]
+def cl_compute_cluster_aabb_inv_proj(
+  cfg: Ptr[ClGridConfig]?,
+  inv_proj: Ptr[ClMat4]?,
+  tx: U32,
+  ty: U32,
+  sz: U32,
+  out_aabb: Ptr[ClAabb]?
+) -> Bool
+  if cfg == nil or inv_proj == nil or out_aabb == nil return false end
+  c: Ptr[ClGridConfig] = cfg
+  ip: Ptr[ClMat4] = inv_proj
+  out: Ptr[ClAabb] = out_aabb
+  if tx >= c.tiles_x or ty >= c.tiles_y or sz >= c.slices_z return false end
+  if c.near_z <= 0.0.to_f32 or c.far_z <= c.near_z return false end
+
+  z_near = cl_slice_depth(cfg, sz)
+  z_far = cl_slice_depth(cfg, sz + 1)
+
+  nx0 = (tx.to_f32 / c.tiles_x.to_f32) * 2.0.to_f32 - 1.0.to_f32
+  nx1 = ((tx + 1).to_f32 / c.tiles_x.to_f32) * 2.0.to_f32 - 1.0.to_f32
+  ny0 = (ty.to_f32 / c.tiles_y.to_f32) * 2.0.to_f32 - 1.0.to_f32
+  ny1 = ((ty + 1).to_f32 / c.tiles_y.to_f32) * 2.0.to_f32 - 1.0.to_f32
+
+  p00 = cl_unproject_ray_view(ip, nx0, ny0)
+  p10 = cl_unproject_ray_view(ip, nx1, ny0)
+  p01 = cl_unproject_ray_view(ip, nx0, ny1)
+  p11 = cl_unproject_ray_view(ip, nx1, ny1)
+
+  # Intersect each origin-through-corner ray with planes z = -z_near and z = -z_far
+  min_x: F32 = 1000000000000000.0.to_f32
+  min_y: F32 = 1000000000000000.0.to_f32
+  max_x: F32 = -1000000000000000.0.to_f32
+  max_y: F32 = -1000000000000000.0.to_f32
+
+  i: U32 = 0
+  while i < 4
+    p = p00
+    if i == 1 p = p10 end
+    if i == 2 p = p01 end
+    if i == 3 p = p11 end
+    denom = p.z
+    if cl_absf(denom) < cl_eps denom = -1.0.to_f32 end
+    tn = -z_near / denom
+    tf = -z_far / denom
+    xn = p.x * tn
+    yn = p.y * tn
+    xf = p.x * tf
+    yf = p.y * tf
+    min_x = cl_minf(min_x, cl_minf(xn, xf))
+    max_x = cl_maxf(max_x, cl_maxf(xn, xf))
+    min_y = cl_minf(min_y, cl_minf(yn, yf))
+    max_y = cl_maxf(max_y, cl_maxf(yn, yf))
+    i += 1
+  end
+
+  out.* = ClAabb {
+    min_pt: cl_vec3(min_x, min_y, -z_far),
+    pad0: 0.0.to_f32,
+    max_pt: cl_vec3(max_x, max_y, -z_near),
+    pad1: 0.0.to_f32
+  }
+  true
+end
+
+# ── Culling Primitives ────────────────────────────────────────────────────────
+
+# Computes tightest bounding sphere enclosing a spotlight cone.
+@[nogc]
+def cl_spot_bounding_sphere(
+  view_pos: ClVec3,
+  view_dir: ClVec3,
+  range: F32,
+  cos_half_angle: F32,
+  out_center: Ptr[ClVec3]?,
+  out_radius: Ptr[F32]?
+) -> Void
+  if out_center == nil or out_radius == nil return end
+  r = cl_maxf(range, 0.0.to_f32)
+  cos_a = cl_clampf(cos_half_angle, -1.0.to_f32, 1.0.to_f32)
+  len2 = view_dir.x * view_dir.x + view_dir.y * view_dir.y + view_dir.z * view_dir.z
+  d = cl_vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+  if len2 > 0.0000000001.to_f32
+    inv = 1.0.to_f32 / cl_sqrtf(len2)
+    d = cl_vec3(view_dir.x * inv, view_dir.y * inv, view_dir.z * inv)
+  end
+
+  # Wide cone (half_angle >= pi/4): sphere centered on cap disk
+  if cos_a <= cl_inv_sqrt2
+    sin_a = cl_sqrtf(cl_maxf(0.0.to_f32, 1.0.to_f32 - cos_a * cos_a))
+    if cos_a <= 0.0.to_f32
+      out_center.* = view_pos
+      out_radius.* = r
+    else
+      t = r * cos_a
+      out_center.* = cl_vec3(view_pos.x + d.x * t, view_pos.y + d.y * t, view_pos.z + d.z * t)
+      out_radius.* = r * sin_a
+    end
+    return
+  end
+
+  # Narrow cone (half_angle < pi/4): circumsphere touching apex and cap rim
+  rad = r / (2.0.to_f32 * cos_a)
+  out_center.* = cl_vec3(view_pos.x + d.x * rad, view_pos.y + d.y * rad, view_pos.z + d.z * rad)
+  out_radius.* = rad
+end
+
+@[nogc]
+def cl_make_spot_light(
+  view_pos: ClVec3,
+  view_dir: ClVec3,
+  range: F32,
+  cos_half_angle: F32
+) -> ClSpotLight
+  center = view_pos
+  radius: F32 = 0.0.to_f32
+  cl_spot_bounding_sphere(view_pos, view_dir, range, cos_half_angle, &center, &radius)
+  len2 = view_dir.x * view_dir.x + view_dir.y * view_dir.y + view_dir.z * view_dir.z
+  d = cl_vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+  if len2 > 0.0000000001.to_f32
+    inv = 1.0.to_f32 / cl_sqrtf(len2)
+    d = cl_vec3(view_dir.x * inv, view_dir.y * inv, view_dir.z * inv)
+  end
+  ClSpotLight {
+    view_pos: view_pos,
+    range: cl_maxf(range, 0.0.to_f32),
+    view_dir: d,
+    cos_half_angle: cl_clampf(cos_half_angle, -1.0.to_f32, 1.0.to_f32),
+    bound_center: center,
+    bound_radius: radius
+  }
+end
+
+# Exact sphere-vs-AABB intersection test (squared distance from center to clamped box point).
+@[nogc]
+def cl_sphere_intersects_aabb(center: ClVec3, radius: F32, box: Ptr[ClAabb]?) -> Bool
+  if box == nil or radius < 0.0.to_f32 return false end
+  b: Ptr[ClAabb] = box
+  cx = cl_clampf(center.x, b.min_pt.x, b.max_pt.x)
+  cy = cl_clampf(center.y, b.min_pt.y, b.max_pt.y)
+  cz = cl_clampf(center.z, b.min_pt.z, b.max_pt.z)
+  dx = center.x - cx
+  dy = center.y - cy
+  dz = center.z - cz
+  (dx * dx + dy * dy + dz * dz) <= (radius * radius)
+end
+
+# ── Grid Builder & Bounded Packed Index Writer ────────────────────────────────
+
+# Populates cluster cells (offset, count) and packed light index buffer.
+# Point light refs have bit 31 = 0; spot light refs have bit 31 = 1.
+# Strictly bounded by max_lights_per_cluster, cell_cap, and index_cap.
+# Returns total number of light references written to out_indices.
+@[nogc]
+def cl_build_grid(
+  cfg: Ptr[ClGridConfig]?,
+  point_lights: Ptr[ClPointLight]?,
+  point_count: U32,
+  spot_lights: Ptr[ClSpotLight]?,
+  spot_count: U32,
+  out_cells: Ptr[ClClusterCell]?,
+  cell_cap: U32,
+  out_indices: Ptr[U32]?,
+  index_cap: U32,
+  out_stats: Ptr[ClBuildStats]?
+) -> U32
+  stats = ClBuildStats.zero()
+  if cfg == nil or out_cells == nil
+    if out_stats != nil out_stats.* = stats end
+    return 0
+  end
+  c: Ptr[ClGridConfig] = cfg
+  cells: Ptr[ClClusterCell] = out_cells
+  total = cl_total_clusters(cfg)
+  stats.total_clusters = total
+  if total == 0
+    if out_stats != nil out_stats.* = stats end
+    return 0
+  end
+  if total > cell_cap
+    stats.out_of_bounds_cells = total - cell_cap
+    total = cell_cap
+  end
+
+  cursor: U32 = 0
+  max_per = c.max_lights_per_cluster
+  sz: U32 = 0
+  while sz < c.slices_z
+    ty: U32 = 0
+    while ty < c.tiles_y
+      tx: U32 = 0
+      while tx < c.tiles_x
+        cid = cl_cluster_index(cfg, tx, ty, sz)
+        if cid < cell_cap
+          aabb = ClAabb.zero()
+          _ = cl_compute_cluster_aabb(cfg, tx, ty, sz, &aabb)
+
+          start = cursor
+          cnt: U32 = 0
+          overflowed = false
+
+          if point_lights != nil
+            pts: Ptr[ClPointLight] = point_lights
+            pi: U32 = 0
+            while pi < point_count
+              pl = pts[pi.to_usize]
+              if cl_sphere_intersects_aabb(pl.view_pos, pl.radius, &aabb)
+                if cnt < max_per and out_indices != nil and cursor < index_cap
+                  idx_buf: Ptr[U32] = out_indices
+                  idx_buf[cursor.to_usize] = cl_pack_point_ref(pi)
+                  cursor += 1
+                  cnt += 1
+                else
+                  overflowed = true
+                  stats.dropped_lights += 1
+                end
+              end
+              pi += 1
+            end
+          end
+
+          if spot_lights != nil
+            sps: Ptr[ClSpotLight] = spot_lights
+            si: U32 = 0
+            while si < spot_count
+              sl = sps[si.to_usize]
+              if cl_sphere_intersects_aabb(sl.bound_center, sl.bound_radius, &aabb)
+                if cnt < max_per and out_indices != nil and cursor < index_cap
+                  idx_buf: Ptr[U32] = out_indices
+                  idx_buf[cursor.to_usize] = cl_pack_spot_ref(si)
+                  cursor += 1
+                  cnt += 1
+                else
+                  overflowed = true
+                  stats.dropped_lights += 1
+                end
+              end
+              si += 1
+            end
+          end
+
+          cells[cid.to_usize] = ClClusterCell { offset: start, count: cnt }
+          if cnt > 0 stats.active_clusters += 1 end
+          if overflowed stats.overflow_clusters += 1 end
+        end
+
+        tx += 1
+      end
+      ty += 1
+    end
+    sz += 1
+  end
+
+  stats.total_refs = cursor
+  if out_stats != nil out_stats.* = stats end
+  cursor
+end

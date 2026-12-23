@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
+#version 450
+
+// Dual-mode half-resolution temporal + cross-bilateral compute denoiser:
+// - mode 0: Half-res specular / SSR denoising with roughness-scaled history cap,
+//           YCoCg variance ray-box clipping, depth + normal + roughness
+//           disocclusion rejection, and 5-tap cross-bilateral cleanup on
+//           disoccluded pixels (disocc > 0.25).
+// - mode 1: Half-res volumetric light shaft denoising with depth-discontinuity
+//           and camera-pan rejection to suppress raymarch step grain without
+//           leaving glowing ghost trails behind moving foreground silhouettes.
+//
+// All sampling uses explicit textureLod(..., 0.0) and textureSize(..., 0) with
+// zero implicit derivatives or divergent fwidth()/texture() calls.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_curr_signal;
+layout(set = 0, binding = 1) uniform sampler2D u_curr_depth;
+layout(set = 0, binding = 2) uniform sampler2D u_prev_depth;
+layout(set = 0, binding = 3) uniform sampler2D u_motion_vec;
+layout(set = 0, binding = 4) uniform sampler2D u_normal_roughness;      // xyz = signed unit normal [-1,1], a = roughness [0,1]
+layout(set = 0, binding = 5) uniform sampler2D u_prev_normal_roughness; // xyz = prev unit normal [-1,1], a = prev roughness [0,1]
+layout(set = 0, binding = 6) uniform sampler2D u_history_signal;
+layout(set = 0, binding = 7) uniform sampler2D u_history_meta;          // r = history_age [0,1], g = disocc [0,1]
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D u_out_signal;
+layout(set = 0, binding = 9, rg16f) uniform writeonly image2D u_out_meta;
+
+// Matches VerglasDenoisePush byte-for-byte (80 bytes, zero padding holes).
+layout(push_constant) uniform DenoisePush {
+    uvec2 signal_size;       // offset  0: half-res denoiser input/output dimensions
+    uvec2 full_size;         // offset  8: full render viewport dimensions for atlas-scaled depth/MV
+    vec2 motion_scale;       // offset 16: velocity multiplier (matches verglas_temporal.comp)
+    uint mode;               // offset 24: 0 = specular/SSR, 1 = volumetric light shafts
+    // bit 0: reset_history
+    // bit 1: reversed_z
+    // bit 2: disable_perceptual
+    // bit 3: disable_spatial
+    uint flags;              // offset 28
+    uint frame_index;        // offset 32
+    float near_plane;        // offset 36
+    float far_plane;         // offset 40
+    float pre_exposure;      // offset 44
+    float prev_pre_exposure; // offset 48
+    float depth_reject_rel;  // offset 52: relative linear depth threshold
+    float normal_reject_pow; // offset 56: cosine exponent for normal rejection (mode 0)
+    float max_hist_weight;   // offset 60: upper cap on temporal history weight
+    float spatial_sigma_z;   // offset 64: cross-bilateral relative depth sigma
+    float spatial_sigma_n;   // offset 68: cross-bilateral normal cosine exponent (mode 0)
+    float variance_gamma;    // offset 72: base YCoCg variance box multiplier
+    float pan_reject_scale;  // offset 76: velocity sensitivity for pan attenuation
+} pc;
+
+float sanitize_scalar(float v) {
+    return (isnan(v) || isinf(v)) ? 0.0 : v;
+}
+
+vec3 sanitize_hdr(vec3 c) {
+    vec3 safe = vec3(
+        sanitize_scalar(c.r),
+        sanitize_scalar(c.g),
+        sanitize_scalar(c.b)
+    );
+    return clamp(safe, vec3(0.0), vec3(65504.0));
+}
+
+vec2 sanitize_vec2(vec2 v) {
+    return vec2(sanitize_scalar(v.x), sanitize_scalar(v.y));
+}
+
+vec4 sanitize_signal(vec4 s) {
+    vec3 rgb = sanitize_hdr(s.rgb);
+    float a = clamp(sanitize_scalar(s.a), 0.0, 65504.0);
+    return vec4(rgb, a);
+}
+
+vec3 to_work(vec3 lin, bool use_percep) {
+    vec3 s = sanitize_hdr(lin);
+    return use_percep ? sqrt(max(s, vec3(0.0))) : s;
+}
+
+vec3 from_work(vec3 w, bool use_percep) {
+    vec3 p = max(vec3(sanitize_scalar(w.x), sanitize_scalar(w.y), sanitize_scalar(w.z)), vec3(0.0));
+    return sanitize_hdr(use_percep ? (p * p) : p);
+}
+
+float luma_709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 rgb_to_ycocg(vec3 c) {
+    return vec3(
+        0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+        0.5 * c.r - 0.5 * c.b,
+        -0.25 * c.r + 0.5 * c.g - 0.25 * c.b
+    );
+}
+
+vec3 ycocg_to_rgb(vec3 ycc) {
+    float t = ycc.x - ycc.z;
+    return vec3(t + ycc.y, ycc.x + ycc.z, t - ycc.y);
+}
+
+float safe_smoothstep(float e0, float e1, float x) {
+    float span = max(e1 - e0, 1e-6);
+    float t = clamp((x - e0) / span, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+float safe_pow_unit(float base_v, float exp_v) {
+    if (base_v <= 0.0 || isnan(base_v) || isinf(base_v)) {
+        return 0.0;
+    }
+    if (base_v >= 1.0) {
+        return 1.0;
+    }
+    float e = max(sanitize_scalar(exp_v), 1.0);
+    return pow(clamp(base_v, 0.0, 1.0), e);
+}
+
+float linearize_depth(float raw_depth, bool reversed_z) {
+    float n = max(sanitize_scalar(pc.near_plane), 1e-4);
+    float f = max(sanitize_scalar(pc.far_plane), n + 1e-3);
+    float d = clamp(sanitize_scalar(raw_depth), 0.0, 1.0);
+    float z = reversed_z ? (1.0 - d) : d;
+    float denom = max(n + (1.0 - z) * (f - n), 1e-6);
+    return (n * f) / denom;
+}
+
+vec3 clip_aabb_ray(vec3 center, vec3 ext, vec3 hist) {
+    vec3 v = hist - center;
+    vec3 a = abs(v);
+    vec3 r = vec3(
+        ext.x > 1e-6 ? a.x / ext.x : (a.x > 1e-6 ? 1e6 : 0.0),
+        ext.y > 1e-6 ? a.y / ext.y : (a.y > 1e-6 ? 1e6 : 0.0),
+        ext.z > 1e-6 ? a.z / ext.z : (a.z > 1e-6 ? 1e6 : 0.0)
+    );
+    float max_unit = max(r.x, max(r.y, r.z));
+    if (max_unit > 1.0) {
+        return center + v / max_unit;
+    }
+    return hist;
+}
+
+vec3 decode_safe_normal(vec3 n_raw, out bool valid) {
+    vec3 s = vec3(sanitize_scalar(n_raw.x), sanitize_scalar(n_raw.y), sanitize_scalar(n_raw.z));
+    float l2 = dot(s, s);
+    if (l2 > 1e-4) {
+        valid = true;
+        return s * inversesqrt(l2);
+    }
+    valid = false;
+    return vec3(0.0, 0.0, 1.0);
+}
+
+vec2 map_aux_uv(vec2 uv, vec2 tex_size, vec2 sig_size, vec2 full_size) {
+    vec2 ts = max(tex_size, vec2(1.0));
+    vec2 texel = 1.0 / ts;
+    vec2 scale = vec2(1.0);
+    bool is_sig = (abs(ts.x - sig_size.x) < 1.0 && abs(ts.y - sig_size.y) < 1.0);
+    if (!is_sig && ts.x >= full_size.x - 0.5 && ts.y >= full_size.y - 0.5) {
+        scale = clamp(full_size / ts, vec2(1e-4), vec2(1.0));
+    }
+    vec2 hi = max(0.5 * texel, scale - 0.5 * texel);
+    return clamp(clamp(uv, vec2(0.0), vec2(1.0)) * scale, 0.5 * texel, hi);
+}
+
+float roughness_hist_cap(float rough, float max_cap) {
+    float r = clamp(sanitize_scalar(rough), 0.0, 1.0);
+    float cap = clamp(sanitize_scalar(max_cap), 0.0, 0.96);
+    float curve = 1.0 - safe_smoothstep(0.02, 0.85, r);
+    float factor = mix(0.45, 1.0, curve * curve * 0.35 + curve * 0.65);
+    return clamp(cap * factor, 0.0, cap);
+}
+
+float depth_disocc_factor(float curr_lin, float prev_lin, float depth_reject_rel) {
+    float thr = max(sanitize_scalar(depth_reject_rel), 0.01);
+    float rel = abs(curr_lin - prev_lin) / max(max(curr_lin, prev_lin), 0.01);
+    return safe_smoothstep(thr * 0.45, thr * 1.85, rel);
+}
+
+float volumetric_hist_weight(
+    float prev_age,
+    float disocc,
+    float vel_px,
+    float pan_scale,
+    float max_cap,
+    float luma_diff
+) {
+    float cap = clamp(sanitize_scalar(max_cap), 0.0, 0.90);
+    float age = clamp(sanitize_scalar(prev_age), 0.0, 1.0);
+    float base_w = mix(min(0.42, cap), cap, age);
+    float pan = clamp(max(sanitize_scalar(vel_px), 0.0) * 0.045 * max(sanitize_scalar(pan_scale), 0.0), 0.0, 1.0);
+    float pan_atten = 1.0 - pan * 0.78;
+    float d = clamp(sanitize_scalar(disocc), 0.0, 1.0);
+    float flux = safe_smoothstep(0.22, 0.65, max(sanitize_scalar(luma_diff), 0.0)) * 0.72;
+    float w = base_w * (1.0 - d) * pan_atten * (1.0 - flux);
+    return (d >= 0.999) ? 0.0 : clamp(w, 0.0, cap);
+}
+
+float specular_hist_weight(
+    float rough,
+    float prev_age,
+    float disocc,
+    float vel_px,
+    float pan_scale,
+    float max_cap
+) {
+    float cap = roughness_hist_cap(rough, max_cap);
+    float age = clamp(sanitize_scalar(prev_age), 0.0, 1.0);
+    float base_w = mix(min(0.45, cap), cap, age);
+    float pan_atten = 1.0 / (1.0 + max(sanitize_scalar(vel_px), 0.0) * 0.025 * max(sanitize_scalar(pan_scale), 0.0));
+    float d = clamp(sanitize_scalar(disocc), 0.0, 1.0);
+    float w = base_w * (1.0 - d) * pan_atten;
+    return (d >= 0.999) ? 0.0 : clamp(w, 0.0, cap);
+}
+
+void main() {
+    ivec2 out_coord = ivec2(gl_GlobalInvocationID.xy);
+    if (out_coord.x >= int(pc.signal_size.x) || out_coord.y >= int(pc.signal_size.y)) {
+        return;
+    }
+
+    bool reset_history = (pc.flags & 1u) != 0u;
+    bool reversed_z = (pc.flags & 2u) != 0u;
+    bool use_percep = (pc.flags & 4u) == 0u;
+    bool use_spatial = (pc.flags & 8u) == 0u;
+    bool is_volumetric = (pc.mode == 1u);
+
+    vec2 sig_size_f = max(vec2(pc.signal_size), vec2(1.0));
+    vec2 full_size_f = max(vec2(pc.full_size), sig_size_f);
+    vec2 inv_sig = 1.0 / sig_size_f;
+    vec2 inv_full = 1.0 / full_size_f;
+    vec2 uv = (vec2(out_coord) + vec2(0.5)) * inv_sig;
+
+    vec2 curr_dep_sz = max(vec2(textureSize(u_curr_depth, 0)), vec2(1.0));
+    vec2 prev_dep_sz = max(vec2(textureSize(u_prev_depth, 0)), vec2(1.0));
+    vec2 mv_sz = max(vec2(textureSize(u_motion_vec, 0)), vec2(1.0));
+    vec2 nr_sz = max(vec2(textureSize(u_normal_roughness, 0)), vec2(1.0));
+    vec2 prev_nr_sz = max(vec2(textureSize(u_prev_normal_roughness, 0)), vec2(1.0));
+    vec2 hist_sz = max(vec2(textureSize(u_history_signal, 0)), vec2(1.0));
+    vec2 meta_sz = max(vec2(textureSize(u_history_meta, 0)), vec2(1.0));
+    vec2 sig_tex_sz = max(vec2(textureSize(u_curr_signal, 0)), vec2(1.0));
+    vec2 sig_hi = max(0.5 / sig_tex_sz, vec2(1.0) - 0.5 / sig_tex_sz);
+
+    // Pre-exposure normalization ratio keeps history invariant across exposure changes.
+    float curr_pe = (pc.pre_exposure > 1e-5) ? sanitize_scalar(pc.pre_exposure) : 1.0;
+    float prev_pe = (pc.prev_pre_exposure > 1e-5) ? sanitize_scalar(pc.prev_pre_exposure) : 1.0;
+    float exp_ratio = clamp(curr_pe / max(prev_pe, 1e-5), 0.0625, 16.0);
+    float exp_work = use_percep ? sqrt(exp_ratio) : exp_ratio;
+
+    // 3x3 neighborhood gather in working space for YCoCg variance, closest-depth
+    // motion dilation, and thin-silhouette depth spread detection.
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    vec3 min3x3 = vec3(1e9);
+    vec3 max3x3 = vec3(-1e9);
+    vec3 cross_min = vec3(1e9);
+    vec3 cross_max = vec3(-1e9);
+
+    vec4 curr_sig_raw = sanitize_signal(textureLod(u_curr_signal, clamp(uv, 0.5 / sig_tex_sz, sig_hi), 0.0));
+    vec3 curr_work = to_work(curr_sig_raw.rgb, use_percep);
+    float curr_alpha = curr_sig_raw.a;
+
+    float center_depth = reversed_z ? 0.0 : 1.0;
+    float best_depth = reversed_z ? -1.0 : 2.0;
+    float min_lin = 1e9;
+    float max_lin = 0.0;
+    vec2 closest_uv = uv;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * inv_sig, 0.5 * inv_sig, vec2(1.0) - 0.5 * inv_sig);
+            vec2 s_sig_uv = clamp(suv, 0.5 / sig_tex_sz, sig_hi);
+            vec3 c_w = to_work(textureLod(u_curr_signal, s_sig_uv, 0.0).rgb, use_percep);
+            vec3 ycc = rgb_to_ycocg(c_w);
+            m1 += ycc;
+            m2 += ycc * ycc;
+            min3x3 = min(min3x3, ycc);
+            max3x3 = max(max3x3, ycc);
+            if (dx == 0 || dy == 0) {
+                cross_min = min(cross_min, ycc);
+                cross_max = max(cross_max, ycc);
+            }
+
+            vec2 d_uv = map_aux_uv(suv, curr_dep_sz, sig_size_f, full_size_f);
+            float d = clamp(sanitize_scalar(textureLod(u_curr_depth, d_uv, 0.0).r), 0.0, 1.0);
+            float d_lin = linearize_depth(d, reversed_z);
+            min_lin = min(min_lin, d_lin);
+            max_lin = max(max_lin, d_lin);
+
+            if (dx == 0 && dy == 0) {
+                center_depth = d;
+            }
+            bool closer = reversed_z ? (d > best_depth) : (d < best_depth);
+            if (closer) {
+                best_depth = d;
+                closest_uv = suv;
+            }
+        }
+    }
+
+    vec3 mu = m1 / 9.0;
+    vec3 variance = max(m2 / 9.0 - mu * mu, vec3(0.0));
+    vec3 sigma = sqrt(variance);
+
+    float curr_lin_c = linearize_depth(center_depth, reversed_z);
+    float curr_lin_b = linearize_depth(best_depth, reversed_z);
+    float dep_spread = (max_lin - min_lin) / max(max_lin, 0.01);
+
+    // Closest-depth dilated motion vector prevents foreground halos around poles/props.
+    vec2 mv_uv = map_aux_uv(closest_uv, mv_sz, sig_size_f, full_size_f);
+    vec2 vel = sanitize_vec2(textureLod(u_motion_vec, mv_uv, 0.0).xy) * sanitize_vec2(pc.motion_scale);
+    float vel_px = length(vel * full_size_f);
+    vec2 prev_uv = uv + vel;
+    bool in_bounds = (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0);
+
+    // Current normal & roughness (used in mode 0; guarded if unbound/zero in sky or mode 1).
+    bool curr_n_valid = false;
+    vec3 curr_n = vec3(0.0, 0.0, 1.0);
+    float curr_rough = 0.5;
+    if (!is_volumetric) {
+        vec2 nr_uv = map_aux_uv(uv, nr_sz, sig_size_f, full_size_f);
+        vec4 nr_raw = textureLod(u_normal_roughness, nr_uv, 0.0);
+        curr_n = decode_safe_normal(nr_raw.xyz, curr_n_valid);
+        curr_rough = clamp(sanitize_scalar(nr_raw.a), 0.0, 1.0);
+    }
+
+    float disocc = 1.0;
+    float next_age = 0.0;
+    vec3 temporal_work = curr_work;
+    float temporal_alpha = curr_alpha;
+
+    if (!reset_history && in_bounds) {
+        vec2 hist_uv = clamp(prev_uv, 0.5 / hist_sz, max(0.5 / hist_sz, vec2(1.0) - 0.5 / hist_sz));
+        vec2 meta_uv = clamp(prev_uv, 0.5 / meta_sz, max(0.5 / meta_sz, vec2(1.0) - 0.5 / meta_sz));
+        vec4 hist_raw = sanitize_signal(textureLod(u_history_signal, hist_uv, 0.0));
+        vec3 hist_work = to_work(hist_raw.rgb, use_percep) * exp_work;
+        vec2 hist_meta = textureLod(u_history_meta, meta_uv, 0.0).rg;
+        float prev_age = clamp(sanitize_scalar(hist_meta.x), 0.0, 1.0);
+
+        // Previous frame depth comparison (center + 5-tap closest silhouette neighborhood).
+        vec2 pd_step = max(inv_full, inv_sig);
+        float prev_c = clamp(sanitize_scalar(textureLod(u_prev_depth, map_aux_uv(prev_uv, prev_dep_sz, sig_size_f, full_size_f), 0.0).r), 0.0, 1.0);
+        float prev_n_d = clamp(sanitize_scalar(textureLod(u_prev_depth, map_aux_uv(prev_uv + vec2(0.0, -pd_step.y), prev_dep_sz, sig_size_f, full_size_f), 0.0).r), 0.0, 1.0);
+        float prev_s_d = clamp(sanitize_scalar(textureLod(u_prev_depth, map_aux_uv(prev_uv + vec2(0.0,  pd_step.y), prev_dep_sz, sig_size_f, full_size_f), 0.0).r), 0.0, 1.0);
+        float prev_w_d = clamp(sanitize_scalar(textureLod(u_prev_depth, map_aux_uv(prev_uv + vec2(-pd_step.x, 0.0), prev_dep_sz, sig_size_f, full_size_f), 0.0).r), 0.0, 1.0);
+        float prev_e_d = clamp(sanitize_scalar(textureLod(u_prev_depth, map_aux_uv(prev_uv + vec2( pd_step.x, 0.0), prev_dep_sz, sig_size_f, full_size_f), 0.0).r), 0.0, 1.0);
+        float prev_best = reversed_z
+            ? max(prev_c, max(max(prev_n_d, prev_s_d), max(prev_w_d, prev_e_d)))
+            : min(prev_c, min(min(prev_n_d, prev_s_d), min(prev_w_d, prev_e_d)));
+
+        float prev_lin_c = linearize_depth(prev_c, reversed_z);
+        float prev_lin_b = linearize_depth(prev_best, reversed_z);
+        float d_disocc_c = depth_disocc_factor(curr_lin_c, prev_lin_c, pc.depth_reject_rel);
+        float d_disocc_b = depth_disocc_factor(curr_lin_b, prev_lin_b, pc.depth_reject_rel);
+
+        if (is_volumetric) {
+            // Bias volumetric shafts toward center depth so moving poles crossing
+            // bright light columns reject background history immediately.
+            disocc = clamp(max(d_disocc_c, d_disocc_b * 0.5), 0.0, 1.0);
+        } else {
+            // Silhouette-safe depth rejection combined with normal and roughness checks.
+            disocc = min(d_disocc_c, d_disocc_b);
+            vec2 pnr_uv = map_aux_uv(prev_uv, prev_nr_sz, sig_size_f, full_size_f);
+            vec4 pnr_raw = textureLod(u_prev_normal_roughness, pnr_uv, 0.0);
+            bool prev_n_valid = false;
+            vec3 prev_n = decode_safe_normal(pnr_raw.xyz, prev_n_valid);
+            if (curr_n_valid && prev_n_valid) {
+                float ndot = clamp(dot(curr_n, prev_n), 0.0, 1.0);
+                float eff_pow = max(sanitize_scalar(pc.normal_reject_pow) * mix(1.0, 0.45, curr_rough), 1.0);
+                float n_disocc = 1.0 - safe_pow_unit(ndot, eff_pow);
+                disocc = max(disocc, n_disocc);
+
+                float prev_rough = clamp(sanitize_scalar(pnr_raw.a), 0.0, 1.0);
+                float r_disocc = safe_smoothstep(0.15, 0.45, abs(curr_rough - prev_rough)) * 0.75;
+                disocc = max(disocc, r_disocc);
+            }
+            disocc = clamp(disocc, 0.0, 1.0);
+        }
+
+        // YCoCg variance clipping: calm mirror water stays wider and smooth;
+        // glossy rough metal and rapid camera pans tighten cleanly.
+        float base_gamma = max(sanitize_scalar(pc.variance_gamma), 0.40);
+        float rough_tighten = is_volumetric ? 0.0 : (curr_rough * 0.48);
+        float pan_tighten = clamp(vel_px * 0.03 * max(sanitize_scalar(pc.pan_reject_scale), 0.0), 0.0, 0.55);
+        float gamma = max(base_gamma - rough_tighten - pan_tighten - disocc * 0.25, 0.45);
+
+        vec3 var_min = max(mu - sigma * gamma, min3x3);
+        vec3 var_max = min(mu + sigma * gamma, max3x3);
+        float cross_t = clamp((is_volumetric ? 0.15 : curr_rough * 0.42) + vel_px * 0.04 + disocc * 0.35, 0.0, 0.72);
+        vec3 box_min = mix(var_min, max(var_min, cross_min), cross_t);
+        vec3 box_max = mix(var_max, min(var_max, cross_max), cross_t);
+        vec3 box_center = 0.5 * (box_min + box_max);
+        vec3 box_ext = max(0.5 * (box_max - box_min), vec3(0.0));
+
+        vec3 hist_ycc = rgb_to_ycocg(hist_work);
+        vec3 clipped_ycc = clip_aabb_ray(box_center, box_ext, hist_ycc);
+        vec3 clipped_work = max(ycocg_to_rgb(clipped_ycc), vec3(0.0));
+
+        float hist_w = 0.0;
+        if (is_volumetric) {
+            float curr_l = max(luma_709(curr_work), 0.0);
+            float hist_l = max(luma_709(hist_work), 0.0);
+            float luma_diff = abs(curr_l - hist_l) / max(max(curr_l, hist_l), 0.06);
+            hist_w = volumetric_hist_weight(prev_age, disocc, vel_px, pc.pan_reject_scale, pc.max_hist_weight, luma_diff);
+        } else {
+            hist_w = specular_hist_weight(curr_rough, prev_age, disocc, vel_px, pc.pan_reject_scale, pc.max_hist_weight);
+        }
+
+        temporal_work = mix(curr_work, clipped_work, hist_w);
+        temporal_alpha = mix(curr_alpha, hist_raw.a, hist_w);
+        next_age = (disocc >= 0.999) ? 0.0 : clamp(prev_age + 0.125 * (1.0 - disocc * 0.85), 0.0, 1.0);
+    }
+
+    // 5-tap cross-bilateral spatial cleanup when disoccluded (disocc > 0.25) or
+    // along thin foreground silhouettes in volumetric mode.
+    vec3 final_work = temporal_work;
+    bool run_spatial = use_spatial && (disocc > 0.25 || (is_volumetric && dep_spread > 0.15));
+    if (run_spatial) {
+        float sigma_z = max(sanitize_scalar(pc.spatial_sigma_z), 0.01) * (is_volumetric ? 0.65 : 1.0);
+        float sigma_n = max(sanitize_scalar(pc.spatial_sigma_n), 1.0);
+        float c_luma = max(luma_709(temporal_work), 0.0);
+
+        ivec2 offsets[4];
+        offsets[0] = ivec2(0, -1);
+        offsets[1] = ivec2(0,  1);
+        offsets[2] = ivec2(-1, 0);
+        offsets[3] = ivec2( 1, 0);
+
+        vec3 accum = temporal_work;
+        float w_sum = 1.0;
+
+        for (int i = 0; i < 4; ++i) {
+            vec2 nuv = clamp(uv + vec2(offsets[i]) * inv_sig, 0.5 * inv_sig, vec2(1.0) - 0.5 * inv_sig);
+            vec2 n_sig_uv = clamp(nuv, 0.5 / sig_tex_sz, sig_hi);
+            vec3 n_work = to_work(textureLod(u_curr_signal, n_sig_uv, 0.0).rgb, use_percep);
+
+            vec2 nd_uv = map_aux_uv(nuv, curr_dep_sz, sig_size_f, full_size_f);
+            float n_raw_d = clamp(sanitize_scalar(textureLod(u_curr_depth, nd_uv, 0.0).r), 0.0, 1.0);
+            float n_lin = linearize_depth(n_raw_d, reversed_z);
+            float z_err = abs(n_lin - curr_lin_c) / max(curr_lin_c * sigma_z, 0.01);
+            float w_z = exp(-min(z_err, 40.0));
+
+            float w_n = 1.0;
+            float w_r = 1.0;
+            float luma_scale = 0.75;
+            if (!is_volumetric) {
+                vec2 nnr_uv = map_aux_uv(nuv, nr_sz, sig_size_f, full_size_f);
+                vec4 nnr_raw = textureLod(u_normal_roughness, nnr_uv, 0.0);
+                bool nn_valid = false;
+                vec3 n_n = decode_safe_normal(nnr_raw.xyz, nn_valid);
+                if (curr_n_valid && nn_valid) {
+                    w_n = safe_pow_unit(clamp(dot(curr_n, n_n), 0.0, 1.0), sigma_n);
+                }
+                float n_rough = clamp(sanitize_scalar(nnr_raw.a), 0.0, 1.0);
+                w_r = exp(-min(abs(curr_rough - n_rough) * 6.0, 40.0));
+                luma_scale = mix(0.45, 1.35, curr_rough);
+            }
+
+            float n_luma = max(luma_709(n_work), 0.0);
+            float l_err = abs(n_luma - c_luma) / max(max(c_luma, n_luma) * luma_scale, 0.14);
+            float w_l = exp(-min(l_err, 40.0));
+
+            float w = w_z * w_n * w_r * w_l * 0.85;
+            accum += n_work * w;
+            w_sum += w;
+        }
+
+        vec3 filtered = accum / max(w_sum, 1e-5);
+        float spatial_mix = is_volumetric
+            ? max(safe_smoothstep(0.25, 0.65, disocc), safe_smoothstep(0.15, 0.45, dep_spread) * 0.75)
+            : safe_smoothstep(0.25, 0.65, disocc);
+        final_work = mix(temporal_work, filtered, spatial_mix);
+    }
+
+    vec3 out_rgb = from_work(final_work, use_percep);
+    float out_alpha = clamp(sanitize_scalar(temporal_alpha), 0.0, 65504.0);
+    imageStore(u_out_signal, out_coord, vec4(out_rgb, out_alpha));
+    imageStore(u_out_meta, out_coord, vec4(clamp(next_age, 0.0, 1.0), clamp(disocc, 0.0, 1.0), 0.0, 0.0));
+}

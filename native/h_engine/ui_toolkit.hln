@@ -1,0 +1,1493 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - pure-H @[nogc] runtime UI toolkit primitives.
+# Provides theme tokens, pixel-snapped DPI scaling, scissor clip and scroll
+# container math, focus/gamepad directional navigation, UTF-8-safe text input
+# editing, and lightweight immediate/retained hybrid widget state.
+# Zero heap allocations, zero external C/libc dependencies.
+
+# ---------------------------------------------------------------------------
+# Constants & Public Getters
+# ---------------------------------------------------------------------------
+
+const uitk_focus_cap: Usize = 64
+const uitk_text_buf_cap: Usize = 256
+const uitk_text_max_len: U32 = 255
+
+const uitk_nav_none_v: U32 = 0
+const uitk_nav_up_v: U32 = 1
+const uitk_nav_down_v: U32 = 2
+const uitk_nav_left_v: U32 = 3
+const uitk_nav_right_v: U32 = 4
+
+@[nogc] def uitk_max_focus_nodes() -> U32 uitk_focus_cap.to_u32 end
+@[nogc] def uitk_max_text_bytes() -> U32 uitk_text_max_len end
+@[nogc] def uitk_nav_none() -> U32 uitk_nav_none_v end
+@[nogc] def uitk_nav_up() -> U32 uitk_nav_up_v end
+@[nogc] def uitk_nav_down() -> U32 uitk_nav_down_v end
+@[nogc] def uitk_nav_left() -> U32 uitk_nav_left_v end
+@[nogc] def uitk_nav_right() -> U32 uitk_nav_right_v end
+
+# ---------------------------------------------------------------------------
+# Scalar Helpers (Freestanding Safe, Zero extern "C")
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def uitk_is_finite_f32(v: F32) -> Bool
+  v == v and (v - v) == 0.0.to_f32
+end
+
+@[nogc]
+def uitk_abs_f32(v: F32) -> F32
+  if v < 0.0.to_f32 return -v end
+  v
+end
+
+@[nogc]
+def uitk_min_f32(a: F32, b: F32) -> F32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+def uitk_max_f32(a: F32, b: F32) -> F32
+  if a > b return a end
+  b
+end
+
+@[nogc]
+def uitk_clamp_f32(v: F32, lo: F32, hi: F32) -> F32
+  if !uitk_is_finite_f32(v) return lo end
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def uitk_min_i32(a: I32, b: I32) -> I32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+def uitk_max_i32(a: I32, b: I32) -> I32
+  if a > b return a end
+  b
+end
+
+@[nogc]
+def uitk_floor_f32(v: F32) -> F32
+  if !uitk_is_finite_f32(v) return 0.0.to_f32 end
+  if v >= 2147483520.0.to_f32 or v <= -2147483520.0.to_f32 return v end
+  i = v.to_i32
+  f = i.to_f32
+  if f > v
+    return (i - 1).to_f32
+  end
+  f
+end
+
+@[nogc]
+def uitk_ceil_f32(v: F32) -> F32
+  if !uitk_is_finite_f32(v) return 0.0.to_f32 end
+  if v >= 2147483520.0.to_f32 or v <= -2147483520.0.to_f32 return v end
+  i = v.to_i32
+  f = i.to_f32
+  if f < v
+    return (i + 1).to_f32
+  end
+  f
+end
+
+@[nogc]
+def uitk_round_f32(v: F32) -> F32
+  if !uitk_is_finite_f32(v) return 0.0.to_f32 end
+  if v >= 0.0.to_f32
+    return uitk_floor_f32(v + 0.5.to_f32)
+  end
+  uitk_ceil_f32(v - 0.5.to_f32)
+end
+
+@[nogc]
+def uitk_sqrt_f32(x: F32) -> F32
+  if !uitk_is_finite_f32(x) or x <= 0.0.to_f32 return 0.0.to_f32 end
+  d = x.to_f64
+  g = d
+  if g > 1.0
+    g = g * 0.5
+  end
+  i: U32 = 0
+  while i < 12
+    g = 0.5 * (g + d / g)
+    i += 1
+  end
+  g.to_f32
+end
+
+# ---------------------------------------------------------------------------
+# Color, Rect & Scissor Clip Types
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct UitkColor
+  r: U8
+  g: U8
+  b: U8
+  a: U8
+end
+
+@[repr(C)]
+struct UitkRect
+  x: F32
+  y: F32
+  w: F32
+  h: F32
+end
+
+@[repr(C)]
+struct UitkClipRect
+  x: I32
+  y: I32
+  w: I32
+  h: I32
+end
+
+@[nogc]
+def uitk_color(r: U8, g: U8, b: U8, a: U8) -> UitkColor
+  UitkColor { r: r, g: g, b: b, a: a }
+end
+
+@[nogc]
+def uitk_rgba_pack(c: UitkColor) -> U32
+  (c.r.to_u32 << 24) | (c.g.to_u32 << 16) | (c.b.to_u32 << 8) | c.a.to_u32
+end
+
+@[nogc]
+def uitk_rgba_unpack(rgba: U32) -> UitkColor
+  UitkColor {
+    r: ((rgba >> 24) & 0xFF).to_u8,
+    g: ((rgba >> 16) & 0xFF).to_u8,
+    b: ((rgba >> 8) & 0xFF).to_u8,
+    a: (rgba & 0xFF).to_u8
+  }
+end
+
+@[nogc]
+def uitk_color_lerp(a: UitkColor, b: UitkColor, t_in: F32) -> UitkColor
+  t = uitk_clamp_f32(t_in, 0.0.to_f32, 1.0.to_f32)
+  inv = 1.0.to_f32 - t
+  UitkColor {
+    r: uitk_round_f32(a.r.to_f32 * inv + b.r.to_f32 * t).to_u8,
+    g: uitk_round_f32(a.g.to_f32 * inv + b.g.to_f32 * t).to_u8,
+    b: uitk_round_f32(a.b.to_f32 * inv + b.b.to_f32 * t).to_u8,
+    a: uitk_round_f32(a.a.to_f32 * inv + b.a.to_f32 * t).to_u8
+  }
+end
+
+@[nogc]
+def uitk_finite_or_f32(v: F32, fallback: F32) -> F32
+  if uitk_is_finite_f32(v)
+    return v
+  end
+  fallback
+end
+
+@[nogc]
+def uitk_rect(x: F32, y: F32, w: F32, h: F32) -> UitkRect
+  rw: F32 = 0.0.to_f32
+  if uitk_is_finite_f32(w) and w > 0.0.to_f32
+    rw = w
+  end
+  rh: F32 = 0.0.to_f32
+  if uitk_is_finite_f32(h) and h > 0.0.to_f32
+    rh = h
+  end
+  rx = uitk_finite_or_f32(x, 0.0.to_f32)
+  ry = uitk_finite_or_f32(y, 0.0.to_f32)
+  UitkRect { x: rx, y: ry, w: rw, h: rh }
+end
+
+@[nogc]
+def uitk_rect_empty() -> UitkRect
+  UitkRect { x: 0.0.to_f32, y: 0.0.to_f32, w: 0.0.to_f32, h: 0.0.to_f32 }
+end
+
+@[nogc]
+def uitk_rect_is_empty(r: UitkRect) -> Bool
+  r.w <= 0.0.to_f32 or r.h <= 0.0.to_f32
+end
+
+@[nogc]
+def uitk_rect_contains(r: UitkRect, px: F32, py: F32) -> Bool
+  if uitk_rect_is_empty(r) return false end
+  if !uitk_is_finite_f32(px) or !uitk_is_finite_f32(py) return false end
+  px >= r.x and px < (r.x + r.w) and py >= r.y and py < (r.y + r.h)
+end
+
+@[nogc]
+def uitk_rect_inset(r: UitkRect, pad: F32) -> UitkRect
+  p = uitk_max_f32(0.0.to_f32, uitk_finite_or_f32(pad, 0.0.to_f32))
+  nw = uitk_max_f32(0.0.to_f32, r.w - p * 2.0.to_f32)
+  nh = uitk_max_f32(0.0.to_f32, r.h - p * 2.0.to_f32)
+  UitkRect { x: r.x + p, y: r.y + p, w: nw, h: nh }
+end
+
+@[nogc]
+def uitk_rect_intersect(a: UitkRect, b: UitkRect) -> UitkRect
+  if uitk_rect_is_empty(a) or uitk_rect_is_empty(b) return uitk_rect_empty() end
+  x0 = uitk_max_f32(a.x, b.x)
+  y0 = uitk_max_f32(a.y, b.y)
+  x1 = uitk_min_f32(a.x + a.w, b.x + b.w)
+  y1 = uitk_min_f32(a.y + a.h, b.y + b.h)
+  if x1 <= x0 or y1 <= y0 return uitk_rect_empty() end
+  UitkRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+end
+
+@[nogc]
+def uitk_clip_empty() -> UitkClipRect
+  UitkClipRect { x: 0, y: 0, w: 0, h: 0 }
+end
+
+@[nogc]
+def uitk_clip_is_empty(c: UitkClipRect) -> Bool
+  c.w <= 0 or c.h <= 0
+end
+
+@[nogc]
+def uitk_clip_from_rect(r: UitkRect) -> UitkClipRect
+  if uitk_rect_is_empty(r) return uitk_clip_empty() end
+  x0 = uitk_floor_f32(r.x).to_i32
+  y0 = uitk_floor_f32(r.y).to_i32
+  x1 = uitk_ceil_f32(r.x + r.w).to_i32
+  y1 = uitk_ceil_f32(r.y + r.h).to_i32
+  if x1 <= x0 or y1 <= y0 return uitk_clip_empty() end
+  UitkClipRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+end
+
+@[nogc]
+def uitk_clip_intersect(a: UitkClipRect, b: UitkClipRect) -> UitkClipRect
+  if uitk_clip_is_empty(a) or uitk_clip_is_empty(b) return uitk_clip_empty() end
+  x0 = uitk_max_i32(a.x, b.x)
+  y0 = uitk_max_i32(a.y, b.y)
+  x1 = uitk_min_i32(a.x + a.w, b.x + b.w)
+  y1 = uitk_min_i32(a.y + a.h, b.y + b.h)
+  if x1 <= x0 or y1 <= y0 return uitk_clip_empty() end
+  UitkClipRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+end
+
+# ---------------------------------------------------------------------------
+# Theme Tokens & Pixel-Snapped DPI Scaling
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct UitkTheme
+  dpi_scale: F32
+  space_xs: F32
+  space_sm: F32
+  space_md: F32
+  space_lg: F32
+  space_xl: F32
+  pad_control_x: F32
+  pad_control_y: F32
+  pad_panel: F32
+  radius_none: F32
+  radius_sm: F32
+  radius_md: F32
+  radius_lg: F32
+  radius_pill: F32
+  border_width: F32
+  focus_ring_width: F32
+  font_size_sm: F32
+  font_size_md: F32
+  font_size_lg: F32
+  line_height: F32
+  scrollbar_width: F32
+  scrollbar_min_thumb: F32
+  color_bg: UitkColor
+  color_surface: UitkColor
+  color_surface_hover: UitkColor
+  color_surface_active: UitkColor
+  color_border: UitkColor
+  color_accent: UitkColor
+  color_accent_hover: UitkColor
+  color_text: UitkColor
+  color_text_muted: UitkColor
+  color_text_disabled: UitkColor
+  color_selection: UitkColor
+  color_focus_ring: UitkColor
+  color_caret: UitkColor
+  color_scrollbar_track: UitkColor
+  color_scrollbar_thumb: UitkColor
+end
+
+@[nogc]
+def uitk_clamp_dpi(dpi_scale: F32) -> F32
+  if !uitk_is_finite_f32(dpi_scale) or dpi_scale <= 0.0.to_f32
+    return 1.0.to_f32
+  end
+  uitk_clamp_f32(dpi_scale, 0.5.to_f32, 4.0.to_f32)
+end
+
+@[nogc]
+def uitk_dp_to_px(dp: F32, dpi_scale: F32) -> F32
+  if !uitk_is_finite_f32(dp) return 0.0.to_f32 end
+  dp * uitk_clamp_dpi(dpi_scale)
+end
+
+@[nogc]
+def uitk_dp_snap_px(dp: F32, dpi_scale: F32) -> F32
+  uitk_round_f32(uitk_dp_to_px(dp, dpi_scale))
+end
+
+@[nogc]
+def uitk_snap_rect_px(r: UitkRect, dpi_scale: F32) -> UitkRect
+  s = uitk_clamp_dpi(dpi_scale)
+  x0 = uitk_round_f32(r.x * s)
+  y0 = uitk_round_f32(r.y * s)
+  x1 = uitk_round_f32((r.x + r.w) * s)
+  y1 = uitk_round_f32((r.y + r.h) * s)
+  nw = uitk_max_f32(0.0.to_f32, x1 - x0)
+  nh = uitk_max_f32(0.0.to_f32, y1 - y0)
+  UitkRect { x: x0, y: y0, w: nw, h: nh }
+end
+
+@[nogc]
+def uitk_snap_rect_screen(r: UitkRect) -> UitkRect
+  uitk_snap_rect_px(r, 1.0.to_f32)
+end
+
+@[nogc]
+def uitk_theme_default(dpi_scale: F32) -> UitkTheme
+  s = uitk_clamp_dpi(dpi_scale)
+  UitkTheme {
+    dpi_scale: s,
+    space_xs: 4.0.to_f32,
+    space_sm: 8.0.to_f32,
+    space_md: 12.0.to_f32,
+    space_lg: 16.0.to_f32,
+    space_xl: 24.0.to_f32,
+    pad_control_x: 12.0.to_f32,
+    pad_control_y: 6.0.to_f32,
+    pad_panel: 12.0.to_f32,
+    radius_none: 0.0.to_f32,
+    radius_sm: 3.0.to_f32,
+    radius_md: 6.0.to_f32,
+    radius_lg: 10.0.to_f32,
+    radius_pill: 999.0.to_f32,
+    border_width: 1.0.to_f32,
+    focus_ring_width: 2.0.to_f32,
+    font_size_sm: 12.0.to_f32,
+    font_size_md: 14.0.to_f32,
+    font_size_lg: 18.0.to_f32,
+    line_height: 1.35.to_f32,
+    scrollbar_width: 10.0.to_f32,
+    scrollbar_min_thumb: 24.0.to_f32,
+    color_bg: uitk_color(24, 26, 30, 255),
+    color_surface: uitk_color(36, 40, 48, 255),
+    color_surface_hover: uitk_color(48, 54, 66, 255),
+    color_surface_active: uitk_color(60, 68, 84, 255),
+    color_border: uitk_color(74, 82, 98, 255),
+    color_accent: uitk_color(66, 133, 244, 255),
+    color_accent_hover: uitk_color(94, 154, 250, 255),
+    color_text: uitk_color(238, 241, 245, 255),
+    color_text_muted: uitk_color(160, 168, 182, 255),
+    color_text_disabled: uitk_color(108, 114, 126, 255),
+    color_selection: uitk_color(66, 133, 244, 110),
+    color_focus_ring: uitk_color(122, 180, 255, 255),
+    color_caret: uitk_color(245, 248, 252, 255),
+    color_scrollbar_track: uitk_color(20, 22, 26, 200),
+    color_scrollbar_thumb: uitk_color(100, 110, 128, 220)
+  }
+end
+
+@[nogc]
+def uitk_theme_high_contrast(dpi_scale: F32) -> UitkTheme
+  t = uitk_theme_default(dpi_scale)
+  UitkTheme {
+    dpi_scale: t.dpi_scale,
+    space_xs: t.space_xs,
+    space_sm: t.space_sm,
+    space_md: t.space_md,
+    space_lg: t.space_lg,
+    space_xl: t.space_xl,
+    pad_control_x: t.pad_control_x,
+    pad_control_y: t.pad_control_y,
+    pad_panel: t.pad_panel,
+    radius_none: t.radius_none,
+    radius_sm: t.radius_sm,
+    radius_md: t.radius_md,
+    radius_lg: t.radius_lg,
+    radius_pill: t.radius_pill,
+    border_width: 2.0.to_f32,
+    focus_ring_width: 3.0.to_f32,
+    font_size_sm: t.font_size_sm,
+    font_size_md: t.font_size_md,
+    font_size_lg: t.font_size_lg,
+    line_height: t.line_height,
+    scrollbar_width: 12.0.to_f32,
+    scrollbar_min_thumb: 28.0.to_f32,
+    color_bg: uitk_color(0, 0, 0, 255),
+    color_surface: uitk_color(16, 16, 16, 255),
+    color_surface_hover: uitk_color(38, 38, 38, 255),
+    color_surface_active: uitk_color(64, 64, 64, 255),
+    color_border: uitk_color(255, 255, 255, 255),
+    color_accent: uitk_color(255, 214, 0, 255),
+    color_accent_hover: uitk_color(255, 234, 96, 255),
+    color_text: uitk_color(255, 255, 255, 255),
+    color_text_muted: uitk_color(216, 216, 216, 255),
+    color_text_disabled: uitk_color(140, 140, 140, 255),
+    color_selection: uitk_color(255, 214, 0, 140),
+    color_focus_ring: uitk_color(0, 255, 255, 255),
+    color_caret: uitk_color(255, 255, 255, 255),
+    color_scrollbar_track: uitk_color(0, 0, 0, 255),
+    color_scrollbar_thumb: uitk_color(255, 255, 255, 255)
+  }
+end
+
+# ---------------------------------------------------------------------------
+# Scroll Container State
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct UitkScrollState
+  content_height: F32
+  viewport_height: F32
+  content_width: F32
+  viewport_width: F32
+  scroll_x: F32
+  scroll_y: F32
+  wheel_step: F32
+  min_thumb_px: F32
+  drag_grab_offset: F32
+  dragging_v: Bool
+  dragging_h: Bool
+end
+
+@[nogc]
+def uitk_scroll_init(viewport_h: F32, content_h: F32, wheel_step: F32, min_thumb_px: F32) -> UitkScrollState
+  vh = uitk_max_f32(0.0.to_f32, uitk_finite_or_f32(viewport_h, 0.0.to_f32))
+  ch = uitk_max_f32(0.0.to_f32, uitk_finite_or_f32(content_h, 0.0.to_f32))
+  ws = uitk_max_f32(1.0.to_f32, uitk_finite_or_f32(wheel_step, 48.0.to_f32))
+  mt = uitk_max_f32(4.0.to_f32, uitk_finite_or_f32(min_thumb_px, 24.0.to_f32))
+  UitkScrollState {
+    content_height: ch,
+    viewport_height: vh,
+    content_width: 0.0.to_f32,
+    viewport_width: 0.0.to_f32,
+    scroll_x: 0.0.to_f32,
+    scroll_y: 0.0.to_f32,
+    wheel_step: ws,
+    min_thumb_px: mt,
+    drag_grab_offset: 0.0.to_f32,
+    dragging_v: false,
+    dragging_h: false
+  }
+end
+
+@[nogc]
+def uitk_scroll_max_y(st: Ptr[UitkScrollState]?) -> F32
+  if st == nil return 0.0.to_f32 end
+  s: Ptr[UitkScrollState] = st
+  uitk_max_f32(0.0.to_f32, s.content_height - s.viewport_height)
+end
+
+@[nogc]
+def uitk_scroll_max_x(st: Ptr[UitkScrollState]?) -> F32
+  if st == nil return 0.0.to_f32 end
+  s: Ptr[UitkScrollState] = st
+  uitk_max_f32(0.0.to_f32, s.content_width - s.viewport_width)
+end
+
+@[nogc]
+def uitk_scroll_clamp(st: Ptr[UitkScrollState]?) -> Void
+  if st == nil return end
+  s: Ptr[UitkScrollState] = st
+  s.scroll_y = uitk_clamp_f32(s.scroll_y, 0.0.to_f32, uitk_scroll_max_y(s))
+  s.scroll_x = uitk_clamp_f32(s.scroll_x, 0.0.to_f32, uitk_scroll_max_x(s))
+end
+
+@[nogc]
+def uitk_scroll_set_extents(st: Ptr[UitkScrollState]?, viewport_h: F32, content_h: F32) -> Void
+  if st == nil return end
+  s: Ptr[UitkScrollState] = st
+  s.viewport_height = uitk_max_f32(0.0.to_f32, uitk_finite_or_f32(viewport_h, 0.0.to_f32))
+  s.content_height = uitk_max_f32(0.0.to_f32, uitk_finite_or_f32(content_h, 0.0.to_f32))
+  uitk_scroll_clamp(s)
+end
+
+@[nogc]
+def uitk_scroll_set_extents_2d(st: Ptr[UitkScrollState]?, vw: F32, vh: F32, cw: F32, ch: F32) -> Void
+  if st == nil return end
+  s: Ptr[UitkScrollState] = st
+  s.viewport_width = uitk_max_f32(0.0.to_f32, uitk_finite_or_f32(vw, 0.0.to_f32))
+  s.viewport_height = uitk_max_f32(0.0.to_f32, uitk_finite_or_f32(vh, 0.0.to_f32))
+  s.content_width = uitk_max_f32(0.0.to_f32, uitk_finite_or_f32(cw, 0.0.to_f32))
+  s.content_height = uitk_max_f32(0.0.to_f32, uitk_finite_or_f32(ch, 0.0.to_f32))
+  uitk_scroll_clamp(s)
+end
+
+@[nogc]
+def uitk_scroll_set_y(st: Ptr[UitkScrollState]?, y: F32) -> F32
+  if st == nil return 0.0.to_f32 end
+  s: Ptr[UitkScrollState] = st
+  s.scroll_y = uitk_clamp_f32(y, 0.0.to_f32, uitk_scroll_max_y(s))
+  s.scroll_y
+end
+
+@[nogc]
+def uitk_scroll_set_x(st: Ptr[UitkScrollState]?, x: F32) -> F32
+  if st == nil return 0.0.to_f32 end
+  s: Ptr[UitkScrollState] = st
+  s.scroll_x = uitk_clamp_f32(x, 0.0.to_f32, uitk_scroll_max_x(s))
+  s.scroll_x
+end
+
+# Positive wheel_notches scrolls down (increases scroll_y).
+@[nogc]
+def uitk_scroll_apply_wheel_y(st: Ptr[UitkScrollState]?, wheel_notches: F32) -> F32
+  if st == nil return 0.0.to_f32 end
+  s: Ptr[UitkScrollState] = st
+  if !uitk_is_finite_f32(wheel_notches) return s.scroll_y end
+  uitk_scroll_set_y(s, s.scroll_y + wheel_notches * s.wheel_step)
+end
+
+@[nogc]
+def uitk_scroll_ensure_visible_y(st: Ptr[UitkScrollState]?, item_top: F32, item_height: F32) -> F32
+  if st == nil return 0.0.to_f32 end
+  s: Ptr[UitkScrollState] = st
+  if !uitk_is_finite_f32(item_top) or !uitk_is_finite_f32(item_height) return s.scroll_y end
+  ih = uitk_max_f32(0.0.to_f32, item_height)
+  item_bottom = item_top + ih
+  if item_top < s.scroll_y
+    return uitk_scroll_set_y(s, item_top)
+  end
+  if item_bottom > (s.scroll_y + s.viewport_height)
+    return uitk_scroll_set_y(s, item_bottom - s.viewport_height)
+  end
+  s.scroll_y
+end
+
+@[nogc]
+def uitk_scroll_v_thumb_rect(st: Ptr[UitkScrollState]?, track: UitkRect) -> UitkRect
+  if st == nil or uitk_rect_is_empty(track) return uitk_rect_empty() end
+  s: Ptr[UitkScrollState] = st
+  max_y = uitk_scroll_max_y(s)
+  if max_y <= 0.0.to_f32 or s.content_height <= 0.0.to_f32
+    return uitk_rect_empty()
+  end
+  ratio = uitk_clamp_f32(s.viewport_height / s.content_height, 0.0.to_f32, 1.0.to_f32)
+  raw_h = track.h * ratio
+  min_h = uitk_min_f32(track.h, s.min_thumb_px)
+  thumb_h = uitk_clamp_f32(raw_h, min_h, track.h)
+  travel = uitk_max_f32(0.0.to_f32, track.h - thumb_h)
+  t = uitk_clamp_f32(s.scroll_y / max_y, 0.0.to_f32, 1.0.to_f32)
+  UitkRect { x: track.x, y: track.y + travel * t, w: track.w, h: thumb_h }
+end
+
+@[nogc]
+def uitk_scroll_v_drag_begin(st: Ptr[UitkScrollState]?, track: UitkRect, pointer_x: F32, pointer_y: F32) -> Bool
+  if st == nil return false end
+  s: Ptr[UitkScrollState] = st
+  thumb = uitk_scroll_v_thumb_rect(s, track)
+  if uitk_rect_is_empty(thumb)
+    s.dragging_v = false
+    return false
+  end
+  if uitk_rect_contains(thumb, pointer_x, pointer_y)
+    s.dragging_v = true
+    s.drag_grab_offset = pointer_y - thumb.y
+    return true
+  end
+  if uitk_rect_contains(track, pointer_x, pointer_y)
+    # Jump center of thumb toward click point and engage drag.
+    s.dragging_v = true
+    s.drag_grab_offset = thumb.h * 0.5.to_f32
+    travel = uitk_max_f32(0.0.to_f32, track.h - thumb.h)
+    if travel > 0.0.to_f32
+      t = uitk_clamp_f32((pointer_y - s.drag_grab_offset - track.y) / travel, 0.0.to_f32, 1.0.to_f32)
+      uitk_scroll_set_y(s, t * uitk_scroll_max_y(s))
+    end
+    return true
+  end
+  false
+end
+
+@[nogc]
+def uitk_scroll_v_drag_update(st: Ptr[UitkScrollState]?, track: UitkRect, pointer_y: F32) -> F32
+  if st == nil return 0.0.to_f32 end
+  s: Ptr[UitkScrollState] = st
+  if !s.dragging_v return s.scroll_y end
+  thumb = uitk_scroll_v_thumb_rect(s, track)
+  if uitk_rect_is_empty(thumb)
+    s.dragging_v = false
+    return s.scroll_y
+  end
+  travel = track.h - thumb.h
+  if travel <= 0.0.to_f32 return uitk_scroll_set_y(s, 0.0.to_f32) end
+  t = uitk_clamp_f32((pointer_y - s.drag_grab_offset - track.y) / travel, 0.0.to_f32, 1.0.to_f32)
+  uitk_scroll_set_y(s, t * uitk_scroll_max_y(s))
+end
+
+@[nogc]
+def uitk_scroll_v_drag_end(st: Ptr[UitkScrollState]?) -> Void
+  if st == nil return end
+  s: Ptr[UitkScrollState] = st
+  s.dragging_v = false
+end
+
+@[nogc]
+def uitk_scroll_push_clip(parent_clip: UitkClipRect, viewport_rect: UitkRect) -> UitkClipRect
+  uitk_clip_intersect(parent_clip, uitk_clip_from_rect(viewport_rect))
+end
+
+@[nogc]
+def uitk_scroll_child_visible_y(st: Ptr[UitkScrollState]?, child_top: F32, child_height: F32) -> Bool
+  if st == nil return false end
+  s: Ptr[UitkScrollState] = st
+  if child_height <= 0.0.to_f32 or s.viewport_height <= 0.0.to_f32 return false end
+  bot = child_top + child_height
+  bot > s.scroll_y and child_top < (s.scroll_y + s.viewport_height)
+end
+
+# ---------------------------------------------------------------------------
+# Focus & Gamepad Directional Navigation
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct UitkFocusNode
+  id: U32
+  rect: UitkRect
+  tab_index: I32
+  enabled: Bool
+  visible: Bool
+  used: Bool
+end
+
+@[repr(C)]
+struct UitkFocusGroup
+  nodes: StaticArray[UitkFocusNode, 64]
+  count: U32
+  focused_id: U32
+end
+
+@[nogc]
+def uitk_focus_node_focusable(n: Ptr[UitkFocusNode]) -> Bool
+  n.used and n.enabled and n.visible and n.id != 0 and !uitk_rect_is_empty(n.rect)
+end
+
+@[nogc]
+def uitk_focus_reset(g: Ptr[UitkFocusGroup]?) -> Void
+  if g == nil return end
+  fg: Ptr[UitkFocusGroup] = g
+  i: Usize = 0
+  while i < uitk_focus_cap
+    fg.nodes[i].id = 0
+    fg.nodes[i].rect = uitk_rect_empty()
+    fg.nodes[i].tab_index = 0
+    fg.nodes[i].enabled = false
+    fg.nodes[i].visible = false
+    fg.nodes[i].used = false
+    i += 1
+  end
+  fg.count = 0
+end
+
+@[nogc]
+def uitk_focus_clear(g: Ptr[UitkFocusGroup]?) -> Void
+  if g == nil return end
+  fg: Ptr[UitkFocusGroup] = g
+  uitk_focus_reset(fg)
+  fg.focused_id = 0
+end
+
+@[nogc]
+def uitk_focus_find_slot(fg: Ptr[UitkFocusGroup], id: U32) -> I32
+  if id == 0 return -1 end
+  i: U32 = 0
+  while i < fg.count
+    if fg.nodes[i.to_usize].used and fg.nodes[i.to_usize].id == id
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def uitk_focus_add(g: Ptr[UitkFocusGroup]?, id: U32, rect: UitkRect, tab_index: I32, enabled: Bool, visible: Bool) -> Bool
+  if g == nil or id == 0 return false end
+  fg: Ptr[UitkFocusGroup] = g
+  existing = uitk_focus_find_slot(fg, id)
+  if existing >= 0
+    idx = existing.to_usize
+    fg.nodes[idx].rect = rect
+    fg.nodes[idx].tab_index = tab_index
+    fg.nodes[idx].enabled = enabled
+    fg.nodes[idx].visible = visible
+    fg.nodes[idx].used = true
+    return true
+  end
+  if fg.count.to_usize >= uitk_focus_cap return false end
+  slot = fg.count.to_usize
+  fg.nodes[slot].id = id
+  fg.nodes[slot].rect = rect
+  fg.nodes[slot].tab_index = tab_index
+  fg.nodes[slot].enabled = enabled
+  fg.nodes[slot].visible = visible
+  fg.nodes[slot].used = true
+  fg.count += 1
+  true
+end
+
+@[nogc]
+def uitk_focus_set_enabled(g: Ptr[UitkFocusGroup]?, id: U32, enabled: Bool) -> Bool
+  if g == nil return false end
+  fg: Ptr[UitkFocusGroup] = g
+  slot = uitk_focus_find_slot(fg, id)
+  if slot < 0 return false end
+  fg.nodes[slot.to_usize].enabled = enabled
+  true
+end
+
+@[nogc]
+def uitk_focus_set_visible(g: Ptr[UitkFocusGroup]?, id: U32, visible: Bool) -> Bool
+  if g == nil return false end
+  fg: Ptr[UitkFocusGroup] = g
+  slot = uitk_focus_find_slot(fg, id)
+  if slot < 0 return false end
+  fg.nodes[slot.to_usize].visible = visible
+  true
+end
+
+@[nogc]
+def uitk_focus_set(g: Ptr[UitkFocusGroup]?, id: U32) -> Bool
+  if g == nil return false end
+  fg: Ptr[UitkFocusGroup] = g
+  if id == 0
+    fg.focused_id = 0
+    return true
+  end
+  slot = uitk_focus_find_slot(fg, id)
+  if slot < 0 return false end
+  if !uitk_focus_node_focusable(&fg.nodes[slot.to_usize]) return false end
+  fg.focused_id = id
+  true
+end
+
+@[nogc]
+def uitk_focus_key_less(fg: Ptr[UitkFocusGroup], a: U32, b: U32) -> Bool
+  ta = fg.nodes[a.to_usize].tab_index
+  tb = fg.nodes[b.to_usize].tab_index
+  if ta != tb return ta < tb end
+  a < b
+end
+
+@[nogc]
+def uitk_focus_first(g: Ptr[UitkFocusGroup]?) -> U32
+  if g == nil return 0 end
+  fg: Ptr[UitkFocusGroup] = g
+  best_slot: I32 = -1
+  i: U32 = 0
+  while i < fg.count
+    if uitk_focus_node_focusable(&fg.nodes[i.to_usize])
+      if best_slot < 0 or uitk_focus_key_less(fg, i, best_slot.to_u32)
+        best_slot = i.to_i32
+      end
+    end
+    i += 1
+  end
+  if best_slot < 0 return 0 end
+  fg.nodes[best_slot.to_usize].id
+end
+
+@[nogc]
+def uitk_focus_ensure_valid(g: Ptr[UitkFocusGroup]?) -> U32
+  if g == nil return 0 end
+  fg: Ptr[UitkFocusGroup] = g
+  cur = uitk_focus_find_slot(fg, fg.focused_id)
+  if cur >= 0 and uitk_focus_node_focusable(&fg.nodes[cur.to_usize])
+    return fg.focused_id
+  end
+  fg.focused_id = uitk_focus_first(fg)
+  fg.focused_id
+end
+
+# Tab-order traversal with wraparound (delta >= 0 moves forward, < 0 moves back).
+# Uses no heap allocation: sorts focusable slot indices in a tiny stack array (256 bytes).
+@[nogc]
+def uitk_focus_tab(g: Ptr[UitkFocusGroup]?, delta: I32) -> U32
+  if g == nil return 0 end
+  fg: Ptr[UitkFocusGroup] = g
+  order: StaticArray[U32, 64] = StaticArray[U32, 64].zero()
+  n: U32 = 0
+  i: U32 = 0
+  while i < fg.count
+    if uitk_focus_node_focusable(&fg.nodes[i.to_usize])
+      order[n.to_usize] = i
+      n += 1
+    end
+    i += 1
+  end
+  if n == 0
+    fg.focused_id = 0
+    return 0
+  end
+  # Insertion sort by (tab_index, slot_index).
+  a: U32 = 1
+  while a < n
+    key = order[a.to_usize]
+    j = a.to_i32 - 1
+    while j >= 0 and uitk_focus_key_less(fg, key, order[j.to_usize])
+      order[(j + 1).to_usize] = order[j.to_usize]
+      j -= 1
+    end
+    order[(j + 1).to_usize] = key
+    a += 1
+  end
+  cur_pos: I32 = -1
+  k: U32 = 0
+  while k < n
+    if fg.nodes[order[k.to_usize].to_usize].id == fg.focused_id
+      cur_pos = k.to_i32
+    end
+    k += 1
+  end
+  if cur_pos < 0
+    pick: U32 = 0
+    if delta < 0
+      pick = n - 1
+    end
+    fg.focused_id = fg.nodes[order[pick.to_usize].to_usize].id
+    return fg.focused_id
+  end
+  step = delta % n.to_i32
+  next_pos = (cur_pos + step) % n.to_i32
+  if next_pos < 0
+    next_pos += n.to_i32
+  end
+  fg.focused_id = fg.nodes[order[next_pos.to_usize].to_usize].id
+  fg.focused_id
+end
+
+# Directional nearest-rect focus navigation (up/down/left/right).
+@[nogc]
+def uitk_focus_move_dir(g: Ptr[UitkFocusGroup]?, dir: U32) -> U32
+  if g == nil return 0 end
+  fg: Ptr[UitkFocusGroup] = g
+  if dir != uitk_nav_up_v and dir != uitk_nav_down_v and dir != uitk_nav_left_v and dir != uitk_nav_right_v
+    return uitk_focus_ensure_valid(fg)
+  end
+  cur_slot = uitk_focus_find_slot(fg, fg.focused_id)
+  if cur_slot < 0 or !uitk_focus_node_focusable(&fg.nodes[cur_slot.to_usize])
+    return uitk_focus_ensure_valid(fg)
+  end
+  cr = fg.nodes[cur_slot.to_usize].rect
+  ccx = cr.x + cr.w * 0.5.to_f32
+  ccy = cr.y + cr.h * 0.5.to_f32
+  best_id: U32 = 0
+  best_score: F32 = 1000000000000.0.to_f32
+  best_has_overlap = false
+  i: U32 = 0
+  while i < fg.count
+    if i.to_i32 != cur_slot and uitk_focus_node_focusable(&fg.nodes[i.to_usize])
+      r = fg.nodes[i.to_usize].rect
+      cx = r.x + r.w * 0.5.to_f32
+      cy = r.y + r.h * 0.5.to_f32
+      valid = false
+      primary_gap: F32 = 0.0.to_f32
+      secondary_dist: F32 = 0.0.to_f32
+      has_overlap = false
+      if dir == uitk_nav_right_v
+        if cx > ccx + 0.5.to_f32
+          valid = true
+          primary_gap = uitk_max_f32(0.0.to_f32, r.x - (cr.x + cr.w))
+          secondary_dist = uitk_abs_f32(cy - ccy)
+          has_overlap = r.y < (cr.y + cr.h) and (r.y + r.h) > cr.y
+        end
+      elsif dir == uitk_nav_left_v
+        if cx < ccx - 0.5.to_f32
+          valid = true
+          primary_gap = uitk_max_f32(0.0.to_f32, cr.x - (r.x + r.w))
+          secondary_dist = uitk_abs_f32(cy - ccy)
+          has_overlap = r.y < (cr.y + cr.h) and (r.y + r.h) > cr.y
+        end
+      elsif dir == uitk_nav_down_v
+        if cy > ccy + 0.5.to_f32
+          valid = true
+          primary_gap = uitk_max_f32(0.0.to_f32, r.y - (cr.y + cr.h))
+          secondary_dist = uitk_abs_f32(cx - ccx)
+          has_overlap = r.x < (cr.x + cr.w) and (r.x + r.w) > cr.x
+        end
+      elsif dir == uitk_nav_up_v
+        if cy < ccy - 0.5.to_f32
+          valid = true
+          primary_gap = uitk_max_f32(0.0.to_f32, cr.y - (r.y + r.h))
+          secondary_dist = uitk_abs_f32(cx - ccx)
+          has_overlap = r.x < (cr.x + cr.w) and (r.x + r.w) > cr.x
+        end
+      end
+      if valid
+        penalty: F32 = 100000.0.to_f32
+        if has_overlap
+          penalty = 0.0.to_f32
+        end
+        center_dist: F32 = 0.0.to_f32
+        if dir == uitk_nav_right_v or dir == uitk_nav_left_v
+          center_dist = uitk_abs_f32(cx - ccx)
+        else
+          center_dist = uitk_abs_f32(cy - ccy)
+        end
+        score = penalty + primary_gap + center_dist * 0.25.to_f32 + secondary_dist * 2.0.to_f32
+        better = false
+        if best_id == 0
+          better = true
+        elsif has_overlap and !best_has_overlap
+          better = true
+        elsif has_overlap == best_has_overlap and score < best_score
+          better = true
+        end
+        if better
+          best_id = fg.nodes[i.to_usize].id
+          best_score = score
+          best_has_overlap = has_overlap
+        end
+      end
+    end
+    i += 1
+  end
+  if best_id != 0
+    fg.focused_id = best_id
+  end
+  fg.focused_id
+end
+
+# ---------------------------------------------------------------------------
+# UTF-8 Helpers & Text Input Edit State
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def uitk_utf8_is_cont(b: U8) -> Bool
+  (b & 0xC0) == 0x80
+end
+
+@[nogc]
+def uitk_utf8_seq_len(lead: U8) -> U32
+  if (lead & 0x80) == 0 return 1 end
+  if (lead & 0xE0) == 0xC0 return 2 end
+  if (lead & 0xF0) == 0xE0 return 3 end
+  if (lead & 0xF8) == 0xF0 return 4 end
+  1
+end
+
+@[nogc]
+def uitk_utf8_next_boundary(buf: Ptr[U8]?, len: U32, pos_in: U32) -> U32
+  if buf == nil or pos_in >= len return len end
+  b: Ptr[U8] = buf
+  p = pos_in
+  step = uitk_utf8_seq_len(b[p.to_usize])
+  p += 1
+  taken: U32 = 1
+  while p < len and taken < step and uitk_utf8_is_cont(b[p.to_usize])
+    p += 1
+    taken += 1
+  end
+  p
+end
+
+@[nogc]
+def uitk_utf8_prev_boundary(buf: Ptr[U8]?, len: U32, pos_in: U32) -> U32
+  if buf == nil or pos_in == 0 return 0 end
+  b: Ptr[U8] = buf
+  p = pos_in
+  if p > len
+    p = len
+  end
+  p -= 1
+  back: U32 = 0
+  while p > 0 and back < 3 and uitk_utf8_is_cont(b[p.to_usize])
+    p -= 1
+    back += 1
+  end
+  p
+end
+
+@[nogc]
+def uitk_utf8_clamp_boundary(buf: Ptr[U8]?, len: U32, pos_in: U32) -> U32
+  if buf == nil return 0 end
+  b: Ptr[U8] = buf
+  p = pos_in
+  if p > len
+    p = len
+  end
+  if p == 0 or p == len return p end
+  back: U32 = 0
+  while p > 0 and back < 3 and uitk_utf8_is_cont(b[p.to_usize])
+    p -= 1
+    back += 1
+  end
+  p
+end
+
+@[nogc]
+def uitk_utf8_fit_prefix_bytes(buf: Ptr[U8]?, len: U32, max_bytes: U32) -> U32
+  if buf == nil or len == 0 or max_bytes == 0 return 0 end
+  p: U32 = 0
+  while p < len
+    nxt = uitk_utf8_next_boundary(buf, len, p)
+    if nxt > max_bytes
+      return p
+    end
+    p = nxt
+  end
+  p
+end
+
+@[nogc]
+def uitk_utf8_codepoint_count(buf: Ptr[U8]?, len: U32) -> U32
+  if buf == nil or len == 0 return 0 end
+  count: U32 = 0
+  p: U32 = 0
+  while p < len
+    p = uitk_utf8_next_boundary(buf, len, p)
+    count += 1
+  end
+  count
+end
+
+@[nogc]
+def uitk_is_word_byte(c: U8) -> Bool
+  (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c >= 0x80
+end
+
+@[repr(C)]
+struct UitkTextInput
+  buf: StaticArray[U8, 256]
+  len: U32
+  cap: U32
+  cursor: U32
+  sel_anchor: U32
+end
+
+@[nogc]
+def uitk_text_init(ti: Ptr[UitkTextInput]?, max_bytes: U32) -> Void
+  if ti == nil return end
+  t: Ptr[UitkTextInput] = ti
+  eff_cap = max_bytes
+  if eff_cap > uitk_text_max_len
+    eff_cap = uitk_text_max_len
+  end
+  t.cap = eff_cap
+  t.len = 0
+  t.cursor = 0
+  t.sel_anchor = 0
+  i: Usize = 0
+  while i < uitk_text_buf_cap
+    t.buf[i] = 0
+    i += 1
+  end
+end
+
+@[nogc]
+def uitk_text_clear(ti: Ptr[UitkTextInput]?) -> Void
+  if ti == nil return end
+  t: Ptr[UitkTextInput] = ti
+  t.len = 0
+  t.cursor = 0
+  t.sel_anchor = 0
+  t.buf[0] = 0
+end
+
+@[nogc]
+def uitk_text_has_selection(ti: Ptr[UitkTextInput]?) -> Bool
+  if ti == nil return false end
+  t: Ptr[UitkTextInput] = ti
+  t.cursor != t.sel_anchor
+end
+
+@[nogc]
+def uitk_text_sel_range(ti: Ptr[UitkTextInput]?, out_start: Ptr[U32]?, out_end: Ptr[U32]?) -> Bool
+  if ti == nil return false end
+  t: Ptr[UitkTextInput] = ti
+  lo = t.cursor
+  hi = t.sel_anchor
+  if t.sel_anchor < lo
+    lo = t.sel_anchor
+    hi = t.cursor
+  end
+  if out_start != nil
+    s_ptr: Ptr[U32] = out_start
+    s_ptr.* = lo
+  end
+  if out_end != nil
+    e_ptr: Ptr[U32] = out_end
+    e_ptr.* = hi
+  end
+  hi > lo
+end
+
+@[nogc]
+def uitk_text_select_all(ti: Ptr[UitkTextInput]?) -> Void
+  if ti == nil return end
+  t: Ptr[UitkTextInput] = ti
+  t.sel_anchor = 0
+  t.cursor = t.len
+end
+
+@[nogc]
+def uitk_text_clear_selection(ti: Ptr[UitkTextInput]?) -> Void
+  if ti == nil return end
+  t: Ptr[UitkTextInput] = ti
+  t.sel_anchor = t.cursor
+end
+
+@[nogc]
+def uitk_text_set_cursor(ti: Ptr[UitkTextInput]?, pos: U32, extend_sel: Bool) -> U32
+  if ti == nil return 0 end
+  t: Ptr[UitkTextInput] = ti
+  p = uitk_utf8_clamp_boundary(&t.buf[0], t.len, pos)
+  t.cursor = p
+  if !extend_sel
+    t.sel_anchor = p
+  end
+  p
+end
+
+@[nogc]
+def uitk_text_move_left(ti: Ptr[UitkTextInput]?, extend_sel: Bool) -> U32
+  if ti == nil return 0 end
+  t: Ptr[UitkTextInput] = ti
+  if !extend_sel and t.cursor != t.sel_anchor
+    lo = t.cursor
+    if t.sel_anchor < lo
+      lo = t.sel_anchor
+    end
+    t.cursor = lo
+    t.sel_anchor = lo
+    return lo
+  end
+  t.cursor = uitk_utf8_prev_boundary(&t.buf[0], t.len, t.cursor)
+  if !extend_sel
+    t.sel_anchor = t.cursor
+  end
+  t.cursor
+end
+
+@[nogc]
+def uitk_text_move_right(ti: Ptr[UitkTextInput]?, extend_sel: Bool) -> U32
+  if ti == nil return 0 end
+  t: Ptr[UitkTextInput] = ti
+  if !extend_sel and t.cursor != t.sel_anchor
+    hi = t.cursor
+    if t.sel_anchor > hi
+      hi = t.sel_anchor
+    end
+    t.cursor = hi
+    t.sel_anchor = hi
+    return hi
+  end
+  t.cursor = uitk_utf8_next_boundary(&t.buf[0], t.len, t.cursor)
+  if !extend_sel
+    t.sel_anchor = t.cursor
+  end
+  t.cursor
+end
+
+@[nogc]
+def uitk_text_move_home(ti: Ptr[UitkTextInput]?, extend_sel: Bool) -> U32
+  uitk_text_set_cursor(ti, 0, extend_sel)
+end
+
+@[nogc]
+def uitk_text_move_end(ti: Ptr[UitkTextInput]?, extend_sel: Bool) -> U32
+  if ti == nil return 0 end
+  t: Ptr[UitkTextInput] = ti
+  uitk_text_set_cursor(t, t.len, extend_sel)
+end
+
+@[nogc]
+def uitk_text_word_left(ti: Ptr[UitkTextInput]?, extend_sel: Bool) -> U32
+  if ti == nil return 0 end
+  t: Ptr[UitkTextInput] = ti
+  p = t.cursor
+  while p > 0
+    prev = uitk_utf8_prev_boundary(&t.buf[0], t.len, p)
+    if uitk_is_word_byte(t.buf[prev.to_usize])
+      break
+    end
+    p = prev
+  end
+  while p > 0
+    prev = uitk_utf8_prev_boundary(&t.buf[0], t.len, p)
+    if !uitk_is_word_byte(t.buf[prev.to_usize])
+      break
+    end
+    p = prev
+  end
+  t.cursor = p
+  if !extend_sel
+    t.sel_anchor = p
+  end
+  p
+end
+
+@[nogc]
+def uitk_text_word_right(ti: Ptr[UitkTextInput]?, extend_sel: Bool) -> U32
+  if ti == nil return 0 end
+  t: Ptr[UitkTextInput] = ti
+  p = t.cursor
+  while p < t.len and !uitk_is_word_byte(t.buf[p.to_usize])
+    p = uitk_utf8_next_boundary(&t.buf[0], t.len, p)
+  end
+  while p < t.len and uitk_is_word_byte(t.buf[p.to_usize])
+    p = uitk_utf8_next_boundary(&t.buf[0], t.len, p)
+  end
+  t.cursor = p
+  if !extend_sel
+    t.sel_anchor = p
+  end
+  p
+end
+
+@[nogc]
+def uitk_text_erase_range(t: Ptr[UitkTextInput], lo: U32, hi: U32) -> U32
+  if hi <= lo or lo >= t.len return 0 end
+  end_pos = hi
+  if end_pos > t.len
+    end_pos = t.len
+  end
+  del_len = end_pos - lo
+  tail = t.len - end_pos
+  i: U32 = 0
+  while i < tail
+    t.buf[(lo + i).to_usize] = t.buf[(end_pos + i).to_usize]
+    i += 1
+  end
+  t.len -= del_len
+  t.buf[t.len.to_usize] = 0
+  t.cursor = lo
+  t.sel_anchor = lo
+  del_len
+end
+
+@[nogc]
+def uitk_text_delete_selection(ti: Ptr[UitkTextInput]?) -> U32
+  if ti == nil return 0 end
+  t: Ptr[UitkTextInput] = ti
+  lo: U32 = 0
+  hi: U32 = 0
+  if !uitk_text_sel_range(t, &lo, &hi) return 0 end
+  uitk_text_erase_range(t, lo, hi)
+end
+
+@[nogc]
+def uitk_text_insert_bytes(ti: Ptr[UitkTextInput]?, src: Ptr[U8]?, src_len: U32) -> U32
+  if ti == nil return 0 end
+  t: Ptr[UitkTextInput] = ti
+  if t.cursor != t.sel_anchor
+    uitk_text_delete_selection(t)
+  end
+  if src == nil or src_len == 0 return 0 end
+  if t.len >= t.cap return 0 end
+  avail = t.cap - t.len
+  ins_len = uitk_utf8_fit_prefix_bytes(src, src_len, avail)
+  if ins_len == 0 return 0 end
+  # Shift tail right (back-to-front for overlap safety).
+  tail = t.len - t.cursor
+  if tail > 0
+    k = tail
+    while k > 0
+      k -= 1
+      t.buf[(t.cursor + ins_len + k).to_usize] = t.buf[(t.cursor + k).to_usize]
+    end
+  end
+  s: Ptr[U8] = src
+  i: U32 = 0
+  while i < ins_len
+    t.buf[(t.cursor + i).to_usize] = s[i.to_usize]
+    i += 1
+  end
+  t.len += ins_len
+  t.buf[t.len.to_usize] = 0
+  t.cursor += ins_len
+  t.sel_anchor = t.cursor
+  ins_len
+end
+
+@[nogc]
+def uitk_text_set(ti: Ptr[UitkTextInput]?, src: Ptr[U8]?, src_len: U32) -> U32
+  if ti == nil return 0 end
+  t: Ptr[UitkTextInput] = ti
+  uitk_text_clear(t)
+  uitk_text_insert_bytes(t, src, src_len)
+end
+
+@[nogc]
+def uitk_text_backspace(ti: Ptr[UitkTextInput]?) -> Bool
+  if ti == nil return false end
+  t: Ptr[UitkTextInput] = ti
+  if t.cursor != t.sel_anchor
+    return uitk_text_delete_selection(t) > 0
+  end
+  if t.cursor == 0 return false end
+  prev = uitk_utf8_prev_boundary(&t.buf[0], t.len, t.cursor)
+  uitk_text_erase_range(t, prev, t.cursor) > 0
+end
+
+@[nogc]
+def uitk_text_delete_forward(ti: Ptr[UitkTextInput]?) -> Bool
+  if ti == nil return false end
+  t: Ptr[UitkTextInput] = ti
+  if t.cursor != t.sel_anchor
+    return uitk_text_delete_selection(t) > 0
+  end
+  if t.cursor >= t.len return false end
+  nxt = uitk_utf8_next_boundary(&t.buf[0], t.len, t.cursor)
+  uitk_text_erase_range(t, t.cursor, nxt) > 0
+end
+
+@[nogc]
+def uitk_text_copy_selection(ti: Ptr[UitkTextInput]?, out_buf: Ptr[U8]?, out_cap: U32) -> U32
+  if ti == nil or out_buf == nil or out_cap == 0 return 0 end
+  t: Ptr[UitkTextInput] = ti
+  lo: U32 = 0
+  hi: U32 = 0
+  if !uitk_text_sel_range(t, &lo, &hi) return 0 end
+  sel_len = hi - lo
+  n = uitk_utf8_fit_prefix_bytes(&t.buf[lo.to_usize], sel_len, out_cap)
+  dst: Ptr[U8] = out_buf
+  i: U32 = 0
+  while i < n
+    dst[i.to_usize] = t.buf[(lo + i).to_usize]
+    i += 1
+  end
+  n
+end
+
+# ---------------------------------------------------------------------------
+# Immediate / Retained Hybrid Widget State
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct UitkWidgetState
+  hot_id: U32
+  active_id: U32
+  pointer_x: F32
+  pointer_y: F32
+  pointer_down: Bool
+  pointer_just_pressed: Bool
+  pointer_just_released: Bool
+  prev_pointer_down: Bool
+  focus: UitkFocusGroup
+end
+
+@[nogc]
+def uitk_widget_init(ws: Ptr[UitkWidgetState]?) -> Void
+  if ws == nil return end
+  w: Ptr[UitkWidgetState] = ws
+  w.hot_id = 0
+  w.active_id = 0
+  w.pointer_x = 0.0.to_f32
+  w.pointer_y = 0.0.to_f32
+  w.pointer_down = false
+  w.pointer_just_pressed = false
+  w.pointer_just_released = false
+  w.prev_pointer_down = false
+  uitk_focus_clear(&w.focus)
+end
+
+@[nogc]
+def uitk_widget_begin_frame(ws: Ptr[UitkWidgetState]?, px: F32, py: F32, down: Bool) -> Void
+  if ws == nil return end
+  w: Ptr[UitkWidgetState] = ws
+  w.pointer_x = px
+  w.pointer_y = py
+  w.pointer_just_pressed = down and !w.prev_pointer_down
+  w.pointer_just_released = !down and w.prev_pointer_down
+  w.pointer_down = down
+  w.prev_pointer_down = down
+  w.hot_id = 0
+  uitk_focus_reset(&w.focus)
+end
+
+@[nogc]
+def uitk_widget_end_frame(ws: Ptr[UitkWidgetState]?) -> Void
+  if ws == nil return end
+  w: Ptr[UitkWidgetState] = ws
+  uitk_focus_ensure_valid(&w.focus)
+  if !w.pointer_down and w.pointer_just_released
+    w.active_id = 0
+  end
+end
+
+@[nogc]
+def uitk_widget_button(ws: Ptr[UitkWidgetState]?, id: U32, rect: UitkRect, tab_index: I32, enabled: Bool) -> Bool
+  if ws == nil or id == 0 return false end
+  w: Ptr[UitkWidgetState] = ws
+  uitk_focus_add(&w.focus, id, rect, tab_index, enabled, true)
+  if !enabled
+    if w.active_id == id
+      w.active_id = 0
+    end
+    return false
+  end
+  hovered = uitk_rect_contains(rect, w.pointer_x, w.pointer_y)
+  if hovered
+    w.hot_id = id
+    if w.pointer_just_pressed
+      w.active_id = id
+      w.focus.focused_id = id
+    end
+  end
+  clicked = false
+  if w.pointer_just_released and w.active_id == id
+    if hovered
+      clicked = true
+    end
+    w.active_id = 0
+  end
+  clicked
+end
+
+@[nogc]
+def uitk_widget_toggle(ws: Ptr[UitkWidgetState]?, id: U32, rect: UitkRect, tab_index: I32, enabled: Bool, value: Ptr[Bool]?) -> Bool
+  if value == nil return false end
+  clicked = uitk_widget_button(ws, id, rect, tab_index, enabled)
+  if clicked
+    v: Ptr[Bool] = value
+    v.* = !v.*
+    return true
+  end
+  false
+end
+
+@[nogc]
+def uitk_widget_slider_f32(ws: Ptr[UitkWidgetState]?, id: U32, rect: UitkRect, tab_index: I32, enabled: Bool, min_v: F32, max_v: F32, value: Ptr[F32]?) -> Bool
+  if ws == nil or value == nil or id == 0 return false end
+  w: Ptr[UitkWidgetState] = ws
+  v: Ptr[F32] = value
+  uitk_focus_add(&w.focus, id, rect, tab_index, enabled, true)
+  if !enabled or max_v <= min_v or uitk_rect_is_empty(rect)
+    return false
+  end
+  hovered = uitk_rect_contains(rect, w.pointer_x, w.pointer_y)
+  if hovered
+    w.hot_id = id
+    if w.pointer_just_pressed
+      w.active_id = id
+      w.focus.focused_id = id
+    end
+  end
+  changed = false
+  if w.active_id == id and (w.pointer_down or w.pointer_just_released)
+    t = uitk_clamp_f32((w.pointer_x - rect.x) / rect.w, 0.0.to_f32, 1.0.to_f32)
+    next_v = min_v + t * (max_v - min_v)
+    if next_v != v.*
+      v.* = next_v
+      changed = true
+    end
+  end
+  if w.pointer_just_released and w.active_id == id
+    w.active_id = 0
+  end
+  changed
+end

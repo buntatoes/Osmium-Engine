@@ -9,6 +9,7 @@ Osmium Engine builds against or distributes the external packages and media asse
 | **`hllibs` (`hlwin`, `hlgraphics`, `hlgui`)** | Apache-2.0 | H windowing, 2D graphics, and immediate-mode GUI packages used by `tools/osmium_editor/` |
 | **AMD FidelityFX FSR 1.0 (EASU / RCAS)** | MIT | Spatial upscaling and contrast-adaptive sharpening fallback formulas used in `native/shaders/tonemap3d.frag` |
 | **AgX Filmic Tonemapper (`minimal_agx_shader`, Benjamin Wrensch)** | MIT | AgX analytical contrast polynomial and inset/outset matrices used in `native/shaders/tonemap3d.frag` (based on Troy Sobotka's AgX color transform) |
+| **Godot Engine 4 (`godotengine/godot`)** | MIT | Design/math adaptations in pure H and GLSL for animation state machine, 1D/2D blend spaces, and one-shot transitions (`native/h_engine/anim_tree.hln`), `CharacterBody3D`-style floor/wall/platform-leave motion policy (`native/h_engine/character_motion_ext.hln`), and toon/rim/grow-outline shading (`native/shaders/toon3d.frag`, `native/shaders/outline3d.vert`, `native/shaders/outline3d.frag`) |
 | **Starter Assets (`starter_assets/`, `samples/sandbox_2d/assets/cc0/`)** | CC0 1.0 Universal (Public Domain) | Included sample textures, sprites, models, UI, and audio |
 
 ## Optional Runtime System Libraries & External Toolchains (Not Bundled)
@@ -68,6 +69,40 @@ Analytical AgX contrast polynomial and inset/outset matrices used in `native/sha
 MIT License
 
 Copyright (c) 2024 Missing Deadlines (Benjamin Wrensch)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+---
+
+## Godot Engine 4 (MIT License)
+
+Design and mathematical adaptations reimplemented in pure H and GLSL:
+- `native/h_engine/anim_tree.hln` (state machine transition semantics, 1D/2D blend space barycentric interpolation, and one-shot fade/retrigger behavior)
+- `native/h_engine/character_motion_ext.hln` (`CharacterBody3D`-style floor constant-speed projection, wall minimum slide angle suppression, platform-on-leave modes, and floor/wall/ceiling flag classification)
+- `native/shaders/toon3d.frag`, `native/shaders/outline3d.vert`, `native/shaders/outline3d.frag` (toon diffuse/specular band shaping, Fresnel rim tint, and vertex grow/extrusion outline convention)
+
+Source: `https://github.com/godotengine/godot`
+
+```text
+Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md).
+Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

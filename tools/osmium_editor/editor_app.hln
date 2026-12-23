@@ -12,6 +12,10 @@ import "hlwin/events"
 import "hlgui/ui"
 import "scene_doc" as sd
 import "viewport_canvas" as vc
+import "editor_commands" as ec
+import "editor_gizmo" as eg
+import "editor_prefab" as ep
+import "editor_inspector" as ei
 
 def resolve_repo_rel_path(rel: String) -> String
   if fs.exists(rel)
@@ -190,6 +194,11 @@ class EditorApp
 
   undo_stack: Array[HistorySnapshot]
   redo_stack: Array[HistorySnapshot]
+  cmd_stack: ec.CommandStack
+  gizmo_state: eg.GizmoState
+  prefab_registry: ep.PrefabRegistry
+  inspector_registry: ei.InspectorRegistry
+  reimport_queue: ei.ReimportQueue
   inspector_edit_active: Bool
   drag_start_json: String
   drag_start_sel: I32
@@ -226,6 +235,12 @@ class EditorApp
 
     @undo_stack = Array[HistorySnapshot].new()
     @redo_stack = Array[HistorySnapshot].new()
+    @cmd_stack = ec.CommandStack.new(ec.default_command_capacity())
+    @gizmo_state = eg.GizmoState.new()
+    @prefab_registry = ep.PrefabRegistry.new()
+    @inspector_registry = ei.InspectorRegistry.new()
+    @inspector_registry.register_builtin_osmium_schemas()
+    @reimport_queue = ei.ReimportQueue.new()
     @inspector_edit_active = false
     @drag_start_json = ""
     @drag_start_sel = -1
@@ -308,6 +323,7 @@ class EditorApp
   def clear_history() -> Void
     @undo_stack = Array[HistorySnapshot].new()
     @redo_stack = Array[HistorySnapshot].new()
+    @cmd_stack.clear()
     @inspector_edit_active = false
     @drag_start_json = ""
     @drag_start_sel = -1
@@ -326,6 +342,7 @@ class EditorApp
     end
     @undo_stack.push(snap)
     @redo_stack = Array[HistorySnapshot].new()
+    _ = @cmd_stack.push_edit("Scene Edit", "", "", 0, snap.json_text, "", snap.selected_idx, @selected_idx)
   end
 
   def push_undo_snapshot() -> Void
@@ -383,6 +400,7 @@ class EditorApp
       if @doc.mode != old_mode
         vc.sync_camera_from_doc(@vp_state, @doc)
       end
+      _ = @cmd_stack.undo()
       self.log_info("Undo applied (#{@undo_stack.len} remaining)")
       self.notify("Undo (#{@undo_stack.len} left)", ToastKind.info)
       return true
@@ -436,6 +454,7 @@ class EditorApp
       if @doc.mode != old_mode
         vc.sync_camera_from_doc(@vp_state, @doc)
       end
+      _ = @cmd_stack.redo()
       self.log_info("Redo applied (#{@redo_stack.len} remaining)")
       self.notify("Redo (#{@redo_stack.len} left)", ToastKind.info)
       return true
@@ -798,6 +817,7 @@ class EditorApp
     when .ok(_)
       @save_path_input = target
       @json_cache_dirty = true
+      @cmd_stack.mark_saved()
       self.log_ok("Saved scene JSON to #{target}")
       self.notify("Saved #{path.basename(target)}", ToastKind.success)
       return true

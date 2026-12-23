@@ -1,0 +1,731 @@
+# SPDX-License-Identifier: Apache-2.0
+# Standalone @[nogc] descriptor contract, preset builders, and reference evaluators
+# for the 3-channel reactive and thin-geometry stability mask pass (verglas_reactive_mask.comp).
+
+# ── Descriptor Binding & Flag Constants (set = 0) ─────────────────────────────
+const vmask_bind_curr_color: U32 = 0
+const vmask_bind_curr_depth: U32 = 1
+const vmask_bind_motion_vec: U32 = 2
+const vmask_bind_aux_mask: U32 = 3
+const vmask_bind_reactive_mask_out: U32 = 4
+const vmask_bind_params_ubo: U32 = 5
+
+const vmask_bit_reset: U32 = 1
+const vmask_bit_reversed_z: U32 = 2
+const vmask_bit_enable_water: U32 = 4
+const vmask_bit_enable_aux_mask: U32 = 8
+const vmask_bit_enable_thin_lock: U32 = 16
+
+@[nogc]
+def vmask_binding_curr_color() -> U32
+  vmask_bind_curr_color
+end
+
+@[nogc]
+def vmask_binding_curr_depth() -> U32
+  vmask_bind_curr_depth
+end
+
+@[nogc]
+def vmask_binding_motion_vec() -> U32
+  vmask_bind_motion_vec
+end
+
+@[nogc]
+def vmask_binding_aux_mask() -> U32
+  vmask_bind_aux_mask
+end
+
+@[nogc]
+def vmask_binding_reactive_mask_out() -> U32
+  vmask_bind_reactive_mask_out
+end
+
+@[nogc]
+def vmask_binding_params_ubo() -> U32
+  vmask_bind_params_ubo
+end
+
+@[nogc]
+def vmask_flag_reset() -> U32
+  vmask_bit_reset
+end
+
+@[nogc]
+def vmask_flag_reversed_z() -> U32
+  vmask_bit_reversed_z
+end
+
+@[nogc]
+def vmask_flag_enable_water() -> U32
+  vmask_bit_enable_water
+end
+
+@[nogc]
+def vmask_flag_enable_aux_mask() -> U32
+  vmask_bit_enable_aux_mask
+end
+
+@[nogc]
+def vmask_flag_enable_thin_lock() -> U32
+  vmask_bit_enable_thin_lock
+end
+
+@[nogc]
+def vmask_default_flags() -> U32
+  vmask_bit_enable_water | vmask_bit_enable_thin_lock
+end
+
+@[nogc]
+def vmask_workgroup_size_x() -> U32
+  8
+end
+
+@[nogc]
+def vmask_workgroup_size_y() -> U32
+  8
+end
+
+@[nogc]
+def vmask_push_bytes() -> Usize
+  80
+end
+
+@[nogc]
+def vmask_ubo_bytes() -> Usize
+  96
+end
+
+# ── GPU ABI Structs ───────────────────────────────────────────────────────────
+
+# Matches ReactiveMaskPush in verglas_reactive_mask.comp byte-for-byte (80 bytes).
+@[repr(C)]
+struct VerglasReactiveMaskPush
+  render_w: U32
+  render_h: U32
+  out_w: U32
+  out_h: U32
+  jitter_x: F32
+  jitter_y: F32
+  pre_exposure: F32
+  hdr_threshold: F32
+  hdr_spike_low: F32
+  hdr_spike_high: F32
+  chroma_impulse_gain: F32
+  water_deep_react: F32
+  water_shallow_react: F32
+  foliage_motion_gain: F32
+  near_plane: F32
+  far_plane: F32
+  thin_depth_thresh: F32
+  thin_luma_thresh: F32
+  thin_strength: F32
+  flags: U32
+end
+
+# Matches ReactiveMaskParamsUBO (std140) in verglas_reactive_mask.comp (96 bytes).
+@[repr(C)]
+struct VerglasReactiveMaskUbo
+  curr_unjit_inv_vp: StaticArray[F32, 16]
+  water_bounds_xz: StaticArray[F32, 4]
+  water_info: StaticArray[F32, 4]
+end
+
+@[repr(C)]
+struct VerglasRgb
+  r: F32
+  g: F32
+  b: F32
+end
+
+@[repr(C)]
+struct VerglasMaskRgba
+  r: F32
+  g: F32
+  b: F32
+  a: F32
+end
+
+static_assert(sizeof[VerglasReactiveMaskPush]() == 80, "VerglasReactiveMaskPush must be 80 bytes")
+static_assert(sizeof[VerglasReactiveMaskUbo]() == 96, "VerglasReactiveMaskUbo must be 96 bytes")
+static_assert(sizeof[VerglasRgb]() == 12, "VerglasRgb must be 12 bytes")
+static_assert(sizeof[VerglasMaskRgba]() == 16, "VerglasMaskRgba must be 16 bytes")
+
+# ── Preset Builders ───────────────────────────────────────────────────────────
+
+@[nogc]
+def vmask_push_default(render_w: U32, render_h: U32, out_w: U32, out_h: U32) -> VerglasReactiveMaskPush
+  VerglasReactiveMaskPush {
+    render_w: render_w,
+    render_h: render_h,
+    out_w: out_w,
+    out_h: out_h,
+    jitter_x: 0.0.to_f32,
+    jitter_y: 0.0.to_f32,
+    pre_exposure: 1.0.to_f32,
+    hdr_threshold: 3.5.to_f32,
+    hdr_spike_low: 2.4.to_f32,
+    hdr_spike_high: 5.5.to_f32,
+    chroma_impulse_gain: 0.45.to_f32,
+    water_deep_react: 0.38.to_f32,
+    water_shallow_react: 0.52.to_f32,
+    foliage_motion_gain: 0.65.to_f32,
+    near_plane: 0.1.to_f32,
+    far_plane: 500.0.to_f32,
+    thin_depth_thresh: 0.035.to_f32,
+    thin_luma_thresh: 0.08.to_f32,
+    thin_strength: 0.90.to_f32,
+    flags: vmask_default_flags()
+  }
+end
+
+# Calm open-water preset: steadier water reflections and stronger thin-railing/wire locking.
+@[nogc]
+def vmask_push_calm_water(render_w: U32, render_h: U32, out_w: U32, out_h: U32) -> VerglasReactiveMaskPush
+  VerglasReactiveMaskPush {
+    render_w: render_w,
+    render_h: render_h,
+    out_w: out_w,
+    out_h: out_h,
+    jitter_x: 0.0.to_f32,
+    jitter_y: 0.0.to_f32,
+    pre_exposure: 1.0.to_f32,
+    hdr_threshold: 4.0.to_f32,
+    hdr_spike_low: 2.6.to_f32,
+    hdr_spike_high: 5.8.to_f32,
+    chroma_impulse_gain: 0.35.to_f32,
+    water_deep_react: 0.28.to_f32,
+    water_shallow_react: 0.46.to_f32,
+    foliage_motion_gain: 0.50.to_f32,
+    near_plane: 0.1.to_f32,
+    far_plane: 500.0.to_f32,
+    thin_depth_thresh: 0.030.to_f32,
+    thin_luma_thresh: 0.07.to_f32,
+    thin_strength: 0.94.to_f32,
+    flags: vmask_default_flags()
+  }
+end
+
+# Heavy-action preset: faster rejection on sparks, emissives, splashes, and rapid pans.
+@[nogc]
+def vmask_push_heavy_action(render_w: U32, render_h: U32, out_w: U32, out_h: U32) -> VerglasReactiveMaskPush
+  VerglasReactiveMaskPush {
+    render_w: render_w,
+    render_h: render_h,
+    out_w: out_w,
+    out_h: out_h,
+    jitter_x: 0.0.to_f32,
+    jitter_y: 0.0.to_f32,
+    pre_exposure: 1.0.to_f32,
+    hdr_threshold: 2.6.to_f32,
+    hdr_spike_low: 1.9.to_f32,
+    hdr_spike_high: 4.2.to_f32,
+    chroma_impulse_gain: 0.65.to_f32,
+    water_deep_react: 0.46.to_f32,
+    water_shallow_react: 0.64.to_f32,
+    foliage_motion_gain: 0.85.to_f32,
+    near_plane: 0.1.to_f32,
+    far_plane: 500.0.to_f32,
+    thin_depth_thresh: 0.045.to_f32,
+    thin_luma_thresh: 0.10.to_f32,
+    thin_strength: 0.72.to_f32,
+    flags: vmask_default_flags()
+  }
+end
+
+@[nogc]
+def vmask_ubo_water(min_x_rel: F32, max_x_rel: F32, min_z_rel: F32, max_z_rel: F32, water_rel_y: F32, enabled: Bool) -> VerglasReactiveMaskUbo
+  inv_vp = StaticArray[F32, 16].zero()
+  inv_vp[0] = 1.0.to_f32
+  inv_vp[5] = 1.0.to_f32
+  inv_vp[10] = 1.0.to_f32
+  inv_vp[15] = 1.0.to_f32
+  wb = StaticArray[F32, 4].zero()
+  wb[0] = min_x_rel
+  wb[1] = max_x_rel
+  wb[2] = min_z_rel
+  wb[3] = max_z_rel
+  wi = StaticArray[F32, 4].zero()
+  wi[0] = water_rel_y
+  if enabled
+    wi[1] = 1.0.to_f32
+  end
+  wi[2] = 0.005.to_f32
+  wi[3] = 0.045.to_f32
+  VerglasReactiveMaskUbo {
+    curr_unjit_inv_vp: inv_vp,
+    water_bounds_xz: wb,
+    water_info: wi
+  }
+end
+
+# ── Freestanding IEEE-754 Scalar & Color Helpers ──────────────────────────────
+
+@[nogc]
+def vmask_is_finite(x: F32) -> Bool
+  bits = bitcast[U32](x)
+  (bits & 0x7F800000) != 0x7F800000
+end
+
+@[nogc]
+def vmask_safe_scalar(x: F32) -> F32
+  if vmask_is_finite(x) return x end
+  0.0.to_f32
+end
+
+@[nogc]
+def vmask_absf(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+@[nogc]
+def vmask_minf(a: F32, b: F32) -> F32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+def vmask_maxf(a: F32, b: F32) -> F32
+  if a > b return a end
+  b
+end
+
+@[nogc]
+def vmask_clampf(x: F32, lo: F32, hi: F32) -> F32
+  vmask_minf(vmask_maxf(x, lo), hi)
+end
+
+@[nogc]
+def vmask_safe_clamp01(x: F32) -> F32
+  vmask_clampf(vmask_safe_scalar(x), 0.0.to_f32, 1.0.to_f32)
+end
+
+@[nogc]
+def vmask_mix(a: F32, b: F32, t: F32) -> F32
+  a + (b - a) * t
+end
+
+@[nogc]
+def vmask_safe_depth(d: F32, reversed_z: Bool) -> F32
+  if !vmask_is_finite(d)
+    if reversed_z return 0.0.to_f32 else return 1.0.to_f32 end
+  end
+  vmask_clampf(d, 0.0.to_f32, 1.0.to_f32)
+end
+
+@[nogc]
+def vmask_safe_rgb(c: VerglasRgb) -> VerglasRgb
+  hi = 65504.0.to_f32
+  lo = 0.0.to_f32
+  VerglasRgb {
+    r: vmask_clampf(vmask_safe_scalar(c.r), lo, hi),
+    g: vmask_clampf(vmask_safe_scalar(c.g), lo, hi),
+    b: vmask_clampf(vmask_safe_scalar(c.b), lo, hi)
+  }
+end
+
+@[nogc]
+def vmask_sqrtf(x: F32) -> F32
+  sx = vmask_safe_scalar(x)
+  if sx <= 0.0.to_f32 return 0.0.to_f32 end
+  # Bit-level initial seed followed by 4 Newton-Raphson iterations (~24-bit F32 accuracy).
+  bits = bitcast[U32](sx)
+  guess_bits = 0x1FBD1DF5 + (bits >> 1)
+  g = bitcast[F32](guess_bits)
+  i: U32 = 0
+  while i < 4
+    g = 0.5.to_f32 * (g + sx / g)
+    i += 1
+  end
+  g
+end
+
+@[nogc]
+def vmask_smoothstep(e0: F32, e1: F32, x: F32) -> F32
+  sx = vmask_safe_scalar(x)
+  s0 = vmask_safe_scalar(e0)
+  s1 = vmask_safe_scalar(e1)
+  if s1 <= s0
+    if sx >= s1 return 1.0.to_f32 else return 0.0.to_f32 end
+  end
+  t = vmask_clampf((sx - s0) / (s1 - s0), 0.0.to_f32, 1.0.to_f32)
+  t * t * (3.0.to_f32 - 2.0.to_f32 * t)
+end
+
+@[nogc]
+def vmask_luma_709(c: VerglasRgb) -> F32
+  r = vmask_maxf(c.r, 0.0.to_f32)
+  g = vmask_maxf(c.g, 0.0.to_f32)
+  b = vmask_maxf(c.b, 0.0.to_f32)
+  r * 0.2126.to_f32 + g * 0.7152.to_f32 + b * 0.0722.to_f32
+end
+
+@[nogc]
+def vmask_ycocg_y(c: VerglasRgb) -> F32
+  0.25.to_f32 * c.r + 0.5.to_f32 * c.g + 0.25.to_f32 * c.b
+end
+
+@[nogc]
+def vmask_ycocg_co(c: VerglasRgb) -> F32
+  0.5.to_f32 * c.r - 0.5.to_f32 * c.b
+end
+
+@[nogc]
+def vmask_ycocg_cg(c: VerglasRgb) -> F32
+  -0.25.to_f32 * c.r + 0.5.to_f32 * c.g - 0.25.to_f32 * c.b
+end
+
+@[nogc]
+def vmask_linearize_depth(raw_depth: F32, near_plane: F32, far_plane: F32, reversed_z: Bool) -> F32
+  n = vmask_maxf(vmask_safe_scalar(near_plane), 0.0001.to_f32)
+  f = vmask_maxf(vmask_safe_scalar(far_plane), n + 0.001.to_f32)
+  d = vmask_safe_depth(raw_depth, reversed_z)
+  z = d
+  if reversed_z z = 1.0.to_f32 - d end
+  denom = vmask_maxf(n + (1.0.to_f32 - z) * (f - n), 0.000001.to_f32)
+  (n * f) / denom
+end
+
+@[nogc]
+def vmask_inv_depth_norm(raw_depth: F32, near_plane: F32, far_plane: F32, reversed_z: Bool) -> F32
+  n = vmask_maxf(vmask_safe_scalar(near_plane), 0.0001.to_f32)
+  f = vmask_maxf(vmask_safe_scalar(far_plane), n + 0.001.to_f32)
+  d = vmask_safe_depth(raw_depth, reversed_z)
+  z = d
+  if reversed_z z = 1.0.to_f32 - d end
+  denom = vmask_maxf(n + (1.0.to_f32 - z) * (f - n), 0.000001.to_f32)
+  vmask_clampf(denom / f, n / f, 1.0.to_f32)
+end
+
+# ── Reference Channel Evaluators (match verglas_reactive_mask.comp) ───────────
+
+@[nogc]
+def vmask_eval_emissive_r(
+  c_mid_in: VerglasRgb,
+  c_n_in: VerglasRgb,
+  c_s_in: VerglasRgb,
+  c_w_in: VerglasRgb,
+  c_e_in: VerglasRgb,
+  aux_emissive: F32,
+  pc: Ptr[VerglasReactiveMaskPush]?
+) -> F32
+  if pc == nil return 0.0.to_f32 end
+  p: Ptr[VerglasReactiveMaskPush] = pc
+  if (p.flags & vmask_bit_reset) != 0 return 0.0.to_f32 end
+
+  c_mid = vmask_safe_rgb(c_mid_in)
+  c_n = vmask_safe_rgb(c_n_in)
+  c_s = vmask_safe_rgb(c_s_in)
+  c_w = vmask_safe_rgb(c_w_in)
+  c_e = vmask_safe_rgb(c_e_in)
+
+  pe_raw = vmask_safe_scalar(p.pre_exposure)
+  pe = 1.0.to_f32
+  if pe_raw > 0.00001.to_f32
+    pe = vmask_clampf(pe_raw, 0.0625.to_f32, 16.0.to_f32)
+  end
+  eff_thresh = vmask_maxf(vmask_safe_scalar(p.hdr_threshold), 0.25.to_f32) * pe
+
+  l_mid = vmask_luma_709(c_mid)
+  l_avg = 0.25.to_f32 * (vmask_luma_709(c_n) + vmask_luma_709(c_s) + vmask_luma_709(c_w) + vmask_luma_709(c_e))
+
+  spike = l_mid / vmask_maxf(l_avg, 0.25.to_f32 * pe)
+  spike_w = vmask_smoothstep(p.hdr_spike_low, p.hdr_spike_high, spike) * 0.85.to_f32
+  hdr_gate = vmask_smoothstep(eff_thresh * 0.75.to_f32, eff_thresh, l_mid)
+  extreme_hdr = vmask_smoothstep(eff_thresh * 4.0.to_f32, eff_thresh * 8.0.to_f32, l_mid) * 0.85.to_f32
+
+  y_mid = vmask_ycocg_y(c_mid)
+  co_mid = vmask_ycocg_co(c_mid)
+  cg_mid = vmask_ycocg_cg(c_mid)
+
+  y_avg = 0.25.to_f32 * (vmask_ycocg_y(c_n) + vmask_ycocg_y(c_s) + vmask_ycocg_y(c_w) + vmask_ycocg_y(c_e))
+  co_avg = 0.25.to_f32 * (vmask_ycocg_co(c_n) + vmask_ycocg_co(c_s) + vmask_ycocg_co(c_w) + vmask_ycocg_co(c_e))
+  cg_avg = 0.25.to_f32 * (vmask_ycocg_cg(c_n) + vmask_ycocg_cg(c_s) + vmask_ycocg_cg(c_w) + vmask_ycocg_cg(c_e))
+
+  dco = co_mid - co_avg
+  dcg = cg_mid - cg_avg
+  chroma_delta = vmask_sqrtf(dco * dco + dcg * dcg)
+  chroma_ref = vmask_maxf(vmask_maxf(y_mid, y_avg), 0.25.to_f32 * pe)
+  chroma_impulse = chroma_delta / chroma_ref
+  chroma_energy = vmask_smoothstep(0.15.to_f32 * pe, 0.65.to_f32 * pe, vmask_maxf(l_mid, chroma_delta * 2.0.to_f32))
+  chroma_r = vmask_smoothstep(0.35.to_f32, 1.15.to_f32, chroma_impulse) * chroma_energy * vmask_safe_clamp01(p.chroma_impulse_gain)
+
+  aux_r = 0.0.to_f32
+  if (p.flags & vmask_bit_enable_aux_mask) != 0
+    aux_r = vmask_safe_clamp01(aux_emissive)
+  end
+
+  vmask_safe_clamp01(vmask_maxf(vmask_maxf(hdr_gate * spike_w, extreme_hdr), vmask_maxf(chroma_r, aux_r)))
+end
+
+@[nogc]
+def vmask_eval_water_g(
+  rel_pos_x: F32,
+  rel_pos_y: F32,
+  rel_pos_z: F32,
+  raw_depth: F32,
+  mv_len_px: F32,
+  aux_foliage: F32,
+  ubo: Ptr[VerglasReactiveMaskUbo]?,
+  pc: Ptr[VerglasReactiveMaskPush]?
+) -> F32
+  if pc == nil return 0.0.to_f32 end
+  p: Ptr[VerglasReactiveMaskPush] = pc
+  if (p.flags & vmask_bit_reset) != 0 return 0.0.to_f32 end
+
+  reversed_z = (p.flags & vmask_bit_reversed_z) != 0
+  enable_water = (p.flags & vmask_bit_enable_water) != 0
+  enable_aux = (p.flags & vmask_bit_enable_aux_mask) != 0
+  d_c = vmask_safe_depth(raw_depth, reversed_z)
+  is_sky = (d_c >= 0.9999.to_f32)
+  if reversed_z is_sky = (d_c <= 0.0001.to_f32) end
+
+  reactive_water = 0.0.to_f32
+  if enable_water and ubo != nil
+    u: Ptr[VerglasReactiveMaskUbo] = ubo
+    if vmask_safe_scalar(u.water_info[1]) > 0.5.to_f32
+      rx = vmask_safe_scalar(rel_pos_x)
+      ry = vmask_safe_scalar(rel_pos_y)
+      rz = vmask_safe_scalar(rel_pos_z)
+      ray_len = vmask_sqrtf(rx * rx + ry * ry + rz * rz)
+      dir_x = 0.0.to_f32
+      dir_y = 0.0.to_f32
+      dir_z = 1.0.to_f32
+      if ray_len > 0.00001.to_f32
+        inv_l = 1.0.to_f32 / ray_len
+        dir_x = rx * inv_l
+        dir_y = ry * inv_l
+        dir_z = rz * inv_l
+      end
+
+      w_rel_y = vmask_safe_scalar(u.water_info[0])
+      t_bed = ray_len
+      if is_sky t_bed = 1000000.0.to_f32 end
+      t_max_plane = vmask_minf(t_bed - 0.015.to_f32, 250.0.to_f32)
+      hit_water = false
+      t_water = 0.0.to_f32
+
+      if vmask_absf(w_rel_y) > 0.005.to_f32
+        going_toward = (w_rel_y < 0.0.to_f32 and dir_y < -0.0001.to_f32) or (w_rel_y > 0.0.to_f32 and dir_y > 0.0001.to_f32)
+        if going_toward
+          denom = vmask_maxf(dir_y, 0.0001.to_f32)
+          if w_rel_y < 0.0.to_f32 denom = vmask_minf(dir_y, -0.0001.to_f32) end
+          t_water = w_rel_y / denom
+          hit_water = (t_water > 0.02.to_f32 and t_water < t_max_plane)
+        end
+      end
+
+      deep_r = vmask_safe_clamp01(p.water_deep_react)
+      shallow_r = vmask_safe_clamp01(p.water_shallow_react)
+      wi_z = vmask_safe_scalar(u.water_info[2])
+      wi_w = vmask_safe_scalar(u.water_info[3])
+      men_inner = 0.005.to_f32
+      if wi_z > 0.0.to_f32 men_inner = wi_z end
+      men_outer = 0.045.to_f32
+      if wi_w > men_inner men_outer = wi_w end
+      bx0 = vmask_safe_scalar(u.water_bounds_xz[0])
+      bx1 = vmask_safe_scalar(u.water_bounds_xz[1])
+      bz0 = vmask_safe_scalar(u.water_bounds_xz[2])
+      bz1 = vmask_safe_scalar(u.water_bounds_xz[3])
+
+      if hit_water
+        wx = dir_x * t_water
+        wz = dir_z * t_water
+        if wx >= bx0 and wx <= bx1 and wz >= bz0 and wz <= bz1
+          water_col_d = vmask_absf(w_rel_y - ry)
+          if is_sky water_col_d = 1.5.to_f32 end
+          men_w = vmask_smoothstep(men_inner, men_outer, vmask_absf(w_rel_y))
+          shallow_wake = 1.0.to_f32 - vmask_smoothstep(0.32.to_f32, 0.95.to_f32, water_col_d)
+          target_react = vmask_mix(deep_r, shallow_r, vmask_maxf(shallow_wake, 1.0.to_f32 - men_w))
+          reactive_water = vmask_smoothstep(0.0.to_f32, 0.12.to_f32, water_col_d) * target_react
+        end
+      elsif vmask_absf(w_rel_y) <= 0.04.to_f32 and !is_sky and vmask_absf(ry - w_rel_y) < 0.08.to_f32
+        if rx >= bx0 and rx <= bx1 and rz >= bz0 and rz <= bz1
+          reactive_water = vmask_safe_clamp01(vmask_mix(deep_r, shallow_r, 0.7142857.to_f32))
+        end
+      end
+    end
+  end
+
+  aux_g = 0.0.to_f32
+  if enable_aux
+    aux_g = vmask_safe_clamp01(aux_foliage)
+  end
+  safe_mv_px = vmask_maxf(vmask_safe_scalar(mv_len_px), 0.0.to_f32)
+  foliage_motion_w = vmask_mix(0.35.to_f32, 1.0.to_f32, vmask_smoothstep(0.25.to_f32, 2.5.to_f32, safe_mv_px))
+  foliage_react = aux_g * foliage_motion_w * vmask_safe_clamp01(p.foliage_motion_gain)
+  vmask_safe_clamp01(vmask_maxf(reactive_water, foliage_react))
+end
+
+@[nogc]
+def vmask_eval_thin_edge_b2(
+  d_c: F32,
+  d_n: F32,
+  d_s: F32,
+  d_w: F32,
+  d_e: F32,
+  d_n2: F32,
+  d_s2: F32,
+  d_w2: F32,
+  d_e2: F32,
+  l_c: F32,
+  l_n: F32,
+  l_s: F32,
+  l_w: F32,
+  l_e: F32,
+  mv_len_px: F32,
+  react_r: F32,
+  aux_thin: F32,
+  pc: Ptr[VerglasReactiveMaskPush]?
+) -> F32
+  if pc == nil return 0.0.to_f32 end
+  p: Ptr[VerglasReactiveMaskPush] = pc
+  if (p.flags & vmask_bit_reset) != 0 return 0.0.to_f32 end
+  if (p.flags & vmask_bit_enable_thin_lock) == 0 return 0.0.to_f32 end
+
+  reversed_z = (p.flags & vmask_bit_reversed_z) != 0
+  near_p = p.near_plane
+  far_p = p.far_plane
+
+  q_c = vmask_inv_depth_norm(d_c, near_p, far_p, reversed_z)
+  q_n = vmask_inv_depth_norm(d_n, near_p, far_p, reversed_z)
+  q_s = vmask_inv_depth_norm(d_s, near_p, far_p, reversed_z)
+  q_w = vmask_inv_depth_norm(d_w, near_p, far_p, reversed_z)
+  q_e = vmask_inv_depth_norm(d_e, near_p, far_p, reversed_z)
+  q_n2 = vmask_inv_depth_norm(d_n2, near_p, far_p, reversed_z)
+  q_s2 = vmask_inv_depth_norm(d_s2, near_p, far_p, reversed_z)
+  q_w2 = vmask_inv_depth_norm(d_w2, near_p, far_p, reversed_z)
+  q_e2 = vmask_inv_depth_norm(d_e2, near_p, far_p, reversed_z)
+
+  q_den = vmask_maxf(q_c, 0.0001.to_f32)
+  r1_x = vmask_maxf(0.0.to_f32, vmask_minf(q_c - q_w, q_c - q_e)) / q_den
+  r1_y = vmask_maxf(0.0.to_f32, vmask_minf(q_c - q_n, q_c - q_s)) / q_den
+  ridge_1px = vmask_maxf(r1_x, r1_y)
+
+  pair_tol = 0.12.to_f32 * q_den
+  r2_xl = 0.0.to_f32
+  if vmask_absf(q_c - q_w) <= pair_tol
+    r2_xl = vmask_maxf(0.0.to_f32, vmask_minf(q_c - q_w2, q_c - q_e)) / q_den
+  end
+  r2_xr = 0.0.to_f32
+  if vmask_absf(q_c - q_e) <= pair_tol
+    r2_xr = vmask_maxf(0.0.to_f32, vmask_minf(q_c - q_w, q_c - q_e2)) / q_den
+  end
+  r2_yn = 0.0.to_f32
+  if vmask_absf(q_c - q_n) <= pair_tol
+    r2_yn = vmask_maxf(0.0.to_f32, vmask_minf(q_c - q_n2, q_c - q_s)) / q_den
+  end
+  r2_ys = 0.0.to_f32
+  if vmask_absf(q_c - q_s) <= pair_tol
+    r2_ys = vmask_maxf(0.0.to_f32, vmask_minf(q_c - q_n, q_c - q_s2)) / q_den
+  end
+  ridge_2px = vmask_maxf(vmask_maxf(r2_xl, r2_xr), vmask_maxf(r2_yn, r2_ys))
+  ridge_gate = vmask_maxf(ridge_1px, ridge_2px)
+
+  lap_x = vmask_maxf(0.0.to_f32, 2.0.to_f32 * q_c - q_w - q_e) / q_den
+  lap_y = vmask_maxf(0.0.to_f32, 2.0.to_f32 * q_c - q_n - q_s) / q_den
+
+  pe_raw = vmask_safe_scalar(p.pre_exposure)
+  pe = 1.0.to_f32
+  if pe_raw > 0.00001.to_f32
+    pe = vmask_clampf(pe_raw, 0.0625.to_f32, 16.0.to_f32)
+  end
+
+  thin_depth = 0.0.to_f32
+  if ridge_gate > 0.0001.to_f32
+    ridge_score = ridge_gate * 0.65.to_f32 + vmask_maxf(lap_x, lap_y) * 0.35.to_f32
+    d_thresh = vmask_maxf(vmask_safe_scalar(p.thin_depth_thresh), 0.0001.to_f32)
+    raw_edge = vmask_smoothstep(d_thresh, d_thresh * 3.0.to_f32, ridge_score)
+
+    sl_c = vmask_maxf(vmask_safe_scalar(l_c), 0.0.to_f32)
+    sl_n = vmask_maxf(vmask_safe_scalar(l_n), 0.0.to_f32)
+    sl_s = vmask_maxf(vmask_safe_scalar(l_s), 0.0.to_f32)
+    sl_w = vmask_maxf(vmask_safe_scalar(l_w), 0.0.to_f32)
+    sl_e = vmask_maxf(vmask_safe_scalar(l_e), 0.0.to_f32)
+    l_avg = 0.25.to_f32 * (sl_n + sl_s + sl_w + sl_e)
+    l_lap = vmask_absf(sl_n + sl_s + sl_w + sl_e - 4.0.to_f32 * sl_c) * 0.25.to_f32
+    l_contrast = l_lap / vmask_maxf(vmask_maxf(sl_c, l_avg), 0.08.to_f32 * pe)
+    l_thresh = vmask_maxf(vmask_safe_scalar(p.thin_luma_thresh), 0.0001.to_f32)
+    luma_w = vmask_mix(0.45.to_f32, 1.0.to_f32, vmask_smoothstep(l_thresh * 0.5.to_f32, l_thresh * 2.5.to_f32, l_contrast))
+    thin_depth = raw_edge * luma_w * vmask_safe_clamp01(p.thin_strength)
+  end
+
+  aux_b = 0.0.to_f32
+  if (p.flags & vmask_bit_enable_aux_mask) != 0
+    aux_b = vmask_safe_clamp01(aux_thin)
+  end
+
+  safe_mv_px = vmask_maxf(vmask_safe_scalar(mv_len_px), 0.0.to_f32)
+  mot_atten = 1.0.to_f32 - vmask_smoothstep(1.5.to_f32, 8.0.to_f32, safe_mv_px) * 0.70.to_f32
+  spike_atten = 1.0.to_f32 - vmask_safe_clamp01(react_r) * 0.85.to_f32
+  vmask_safe_clamp01(vmask_maxf(thin_depth, aux_b) * mot_atten * spike_atten)
+end
+
+# 4-neighbor (1-px ridge) thin-geometry evaluator; passes center for outer taps to isolate 1-px features.
+@[nogc]
+def vmask_eval_thin_edge_b(
+  d_c: F32,
+  d_n: F32,
+  d_s: F32,
+  d_w: F32,
+  d_e: F32,
+  l_c: F32,
+  l_n: F32,
+  l_s: F32,
+  l_w: F32,
+  l_e: F32,
+  mv_len_px: F32,
+  react_r: F32,
+  aux_thin: F32,
+  pc: Ptr[VerglasReactiveMaskPush]?
+) -> F32
+  vmask_eval_thin_edge_b2(
+    d_c, d_n, d_s, d_w, d_e,
+    d_c, d_c, d_c, d_c,
+    l_c, l_n, l_s, l_w, l_e,
+    mv_len_px, react_r, aux_thin, pc
+  )
+end
+
+@[nogc]
+def vmask_eval_confidence_a(react_r: F32, react_g: F32, thin_b: F32, reset_flag: Bool) -> F32
+  if reset_flag return 0.0.to_f32 end
+  r = vmask_safe_clamp01(react_r)
+  g = vmask_safe_clamp01(react_g)
+  b = vmask_safe_clamp01(thin_b)
+  react_atten = vmask_maxf(r * 0.92.to_f32, g * 0.72.to_f32)
+  base_conf = 1.0.to_f32 - react_atten
+  lock_boost = b * 0.08.to_f32 * (1.0.to_f32 - r)
+  vmask_safe_clamp01(base_conf + lock_boost)
+end
+
+# Combines base temporal history weight with 3-channel mask, disocclusion scale,
+# shading flux rejection, and velocity instability. Output is always finite in [0, 1].
+@[nogc]
+def vmask_combine_history_weight(
+  base_hist_w: F32,
+  react_r: F32,
+  react_g: F32,
+  thin_b: F32,
+  disocc_scale: F32,
+  flux_reject: F32,
+  vel_instability: F32
+) -> F32
+  disocc = vmask_safe_clamp01(disocc_scale)
+  if disocc <= 0.001.to_f32 return 0.0.to_f32 end
+
+  base_w = vmask_safe_clamp01(base_hist_w)
+  r = vmask_safe_clamp01(react_r)
+  g = vmask_safe_clamp01(react_g)
+  b = vmask_safe_clamp01(thin_b)
+  flux = vmask_safe_clamp01(flux_reject)
+  vel_i = vmask_safe_clamp01(vel_instability)
+
+  reactive = vmask_maxf(r, g)
+  react_atten = vmask_maxf(r * 0.92.to_f32, g * 0.72.to_f32)
+  hw = base_w * disocc * (1.0.to_f32 - react_atten) * (1.0.to_f32 - flux)
+  hw = vmask_clampf(hw + b * 0.04.to_f32 * disocc * (1.0.to_f32 - reactive), 0.0.to_f32, 0.86.to_f32)
+  hw = hw * (1.0.to_f32 - vel_i * 0.16.to_f32)
+  vmask_safe_clamp01(hw)
+end

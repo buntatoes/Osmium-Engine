@@ -1,0 +1,675 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# verglas_drs: freestanding dynamic resolution scaling (DRS) controller
+# matching Verglas quality presets, even-clamped render extents (>= 64x64),
+# Halton(2, 3) jitter phase scaling, and RCAS sharpness guidance.
+#
+# Pure H, @[nogc], zero heap allocations, zero libm/libc dependencies.
+
+priv const vdrs_abi_version_val: U32 = 1
+priv const vdrs_min_render_dim: U32 = 64
+priv const vdrs_base_jitter_phases: U32 = 8
+priv const vdrs_max_jitter_phases: U32 = 128
+priv const vdrs_window_len: Usize = 8
+priv const vdrs_default_cooldown_frames: U32 = 2
+priv const vdrs_max_spike_streak: U32 = 3
+priv const vdrs_ema_alpha_up: F32 = 0.45
+priv const vdrs_ema_alpha_down: F32 = 0.18
+priv const vdrs_overload_deadband: F32 = 1.03
+priv const vdrs_underload_deadband: F32 = 0.85
+priv const vdrs_climb_target_bias: F32 = 0.96
+priv const vdrs_min_down_step: F32 = 0.01
+
+@[repr(U32)]
+enum VerglasDrsPreset
+  native_aa = 0
+  ultra_quality = 1
+  quality = 2
+  balanced = 3
+  performance = 4
+  ultra_performance = 5
+end
+
+@[repr(C)]
+struct VerglasDrsExtent
+  width: U32
+  height: U32
+end
+
+# Configuration for the asymmetric DRS controller.
+# Ratio is output_dim / render_dim in [1.0, 3.0] (1.0 = native, 1.7 = balanced).
+@[repr(C)]
+struct VerglasDrsConfig
+  target_fps: U32
+  dwell_down_frames: U32
+  dwell_up_frames: U32
+  min_scale_ratio: F32
+  max_scale_ratio: F32
+  headroom_pct: F32
+  down_step_max: F32
+  up_step_max: F32
+  spike_reject_ms: F32
+  enabled: Bool
+  pad0: U8
+  pad1: U8
+  pad2: U8
+end
+
+# Persistent controller state (zero heap allocations; safe on stack or static arena).
+@[repr(C)]
+struct VerglasDrsState
+  window_ms: StaticArray[F32, 8]
+  ema_ms: F32
+  last_trimmed_ms: F32
+  last_sample_ms: F32
+  current_ratio: F32
+  rcas_sharpness: F32
+  render_w: U32
+  render_h: U32
+  output_w: U32
+  output_h: U32
+  halton_phase_len: U32
+  preset_hint: U32
+  window_head: U32
+  window_count: U32
+  dwell_down: U32
+  dwell_up: U32
+  cooldown_frames: U32
+  spike_streak: U32
+  rejected_spikes: U32
+  step_count: U32
+  resize_count: U32
+  changed: Bool
+  reseed_ema: Bool
+  pad0: U8
+  pad1: U8
+end
+
+static_assert(sizeof[VerglasDrsExtent]() == 8, "VerglasDrsExtent 8 bytes")
+static_assert(sizeof[VerglasDrsConfig]() == 40, "VerglasDrsConfig 40 bytes")
+static_assert(sizeof[VerglasDrsState]() == 116, "VerglasDrsState 116 bytes")
+
+# ---------------------------------------------------------------------------
+# Pure IEEE-754 helpers (no libm dependency for freestanding targets)
+# ---------------------------------------------------------------------------
+
+priv @[nogc]
+def vdrs_min_f32(a: F32, b: F32) -> F32
+  if a < b
+    return a
+  end
+  b
+end
+
+priv @[nogc]
+def vdrs_max_f32(a: F32, b: F32) -> F32
+  if a > b
+    return a
+  end
+  b
+end
+
+priv @[nogc]
+def vdrs_clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+priv @[nogc]
+def vdrs_isfinite_f32(x: F32) -> Bool
+  (bitcast[U32](x) & 0x7F800000.to_u32) != 0x7F800000.to_u32
+end
+
+priv @[nogc]
+def vdrs_sqrt_f32(x: F32) -> F32
+  if !vdrs_isfinite_f32(x)
+    if x > 0.0
+      return x
+    end
+    return bitcast[F32](0x7FC00000.to_u32)
+  end
+  if x == 0.0
+    return 0.0
+  end
+  if x < 0.0
+    return bitcast[F32](0x7FC00000.to_u32)
+  end
+  xd: F64 = x.to_f64
+  bits: U64 = bitcast[U64](xd)
+  init_bits: U64 = (bits >> 1) + 0x1FF8000000000000.to_u64
+  g: F64 = bitcast[F64](init_bits)
+  g = 0.5 * (g + xd / g)
+  g = 0.5 * (g + xd / g)
+  g = 0.5 * (g + xd / g)
+  g = 0.5 * (g + xd / g)
+  g.to_f32
+end
+
+# Mirrors verglas.hln vg_clamp_even_dim: even integer in [64, max_dim & ~1]
+# (or 64 when max_dim < 64).
+priv @[nogc]
+def vdrs_clamp_even_dim(scaled: F64, max_dim: U32) -> U32
+  even_max: U32 = max_dim & 0xFFFFFFFE.to_u32
+  rounded: I64 = (scaled + 0.5).to_i64
+  if rounded <= vdrs_min_render_dim.to_i64
+    return vdrs_min_render_dim
+  end
+  even: I64 = ((rounded + 1) / 2) * 2
+  res: U32 = even.to_u32
+  if res < vdrs_min_render_dim
+    return vdrs_min_render_dim
+  end
+  if even_max >= vdrs_min_render_dim and res > even_max
+    return even_max
+  end
+  res
+end
+
+# ---------------------------------------------------------------------------
+# ABI, preset ratios, extent clamping, Halton phase length & RCAS guidance
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export]
+def vdrs_abi_version() -> U32
+  vdrs_abi_version_val
+end
+
+@[nogc]
+@[export]
+def vdrs_min_dim() -> U32
+  vdrs_min_render_dim
+end
+
+@[nogc]
+@[export]
+def vdrs_base_phases() -> U32
+  vdrs_base_jitter_phases
+end
+
+@[nogc]
+@[export]
+def vdrs_max_phases() -> U32
+  vdrs_max_jitter_phases
+end
+
+# Exact Verglas quality scale factors (mirrors verglas_quality_scale_factor).
+@[nogc]
+@[export]
+def vdrs_preset_scale_factor(quality: U32) -> F32
+  match quality
+  when 0
+    1.0
+  when 1
+    1.3
+  when 2
+    1.5
+  when 3
+    1.7
+  when 4
+    2.0
+  when 5
+    3.0
+  else
+    1.0
+  end
+end
+
+# Nearest Verglas quality preset discriminant (0..5) for a continuous ratio.
+@[nogc]
+@[export]
+def vdrs_preset_for_ratio(ratio: F32) -> U32
+  if !vdrs_isfinite_f32(ratio) or ratio < 1.15
+    return 0
+  end
+  if ratio < 1.40
+    return 1
+  end
+  if ratio < 1.60
+    return 2
+  end
+  if ratio < 1.85
+    return 3
+  end
+  if ratio < 2.50
+    return 4
+  end
+  5
+end
+
+# Even-clamped render extent (>= 64x64) for any continuous ratio in [1.0, 3.0].
+@[nogc]
+@[export]
+def vdrs_scaled_extent(out_w: U32, out_h: U32, ratio: F32) -> VerglasDrsExtent
+  r: F32 = 1.0
+  if vdrs_isfinite_f32(ratio)
+    r = vdrs_clamp_f32(ratio, 1.0, 3.0)
+  end
+  rf: F64 = r.to_f64
+  rw: U32 = vdrs_clamp_even_dim(out_w.to_f64 / rf, out_w)
+  rh: U32 = vdrs_clamp_even_dim(out_h.to_f64 / rf, out_h)
+  VerglasDrsExtent { width: rw, height: rh }
+end
+
+# Mirrors verglas_jitter_phase_count: 8 * (out_w / render_w)^2, clamped [8, 128].
+@[nogc]
+@[export]
+def vdrs_halton_phase_len(render_w: U32, out_w: U32) -> U32
+  if render_w == 0 or out_w == 0
+    return vdrs_base_jitter_phases
+  end
+  ratio: F64 = out_w.to_f64 / render_w.to_f64
+  if ratio < 1.0
+    ratio = 1.0
+  end
+  raw: F64 = vdrs_base_jitter_phases.to_f64 * ratio * ratio
+  phases: I64 = (raw + 0.5).to_i64
+  if phases < vdrs_base_jitter_phases.to_i64
+    return vdrs_base_jitter_phases
+  end
+  if phases > vdrs_max_jitter_phases.to_i64
+    return vdrs_max_jitter_phases
+  end
+  phases.to_u32
+end
+
+# Normalized RCAS sharpness [0.15, 0.75] matched to verglas_rcas_sharpness_stop.
+# Gentler at NativeAA (1.0x) to preserve temporal stability, stronger when upscaling.
+@[nogc]
+@[export]
+def vdrs_recommend_rcas_sharpness(ratio: F32) -> F32
+  if !vdrs_isfinite_f32(ratio)
+    return 0.15
+  end
+  t: F32 = vdrs_clamp_f32((ratio - 1.0) * 0.5, 0.0, 1.0)
+  0.15 + 0.60 * t
+end
+
+# ---------------------------------------------------------------------------
+# Configuration defaults, sanitization & frame-time budgets
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export]
+def vdrs_default_config(target_fps: U32) -> VerglasDrsConfig
+  fps: U32 = target_fps
+  if fps == 0
+    fps = 60
+  elsif fps < 15
+    fps = 15
+  elsif fps > 1000
+    fps = 1000
+  end
+  VerglasDrsConfig {
+    target_fps: fps,
+    dwell_down_frames: 2,
+    dwell_up_frames: 16,
+    min_scale_ratio: 1.0,
+    max_scale_ratio: 1.7,
+    headroom_pct: 0.88,
+    down_step_max: 0.25,
+    up_step_max: 0.05,
+    spike_reject_ms: 50.0,
+    enabled: true,
+    pad0: 0,
+    pad1: 0,
+    pad2: 0
+  }
+end
+
+@[nogc]
+@[export]
+def vdrs_sanitize_config(cfg: VerglasDrsConfig) -> VerglasDrsConfig
+  fps: U32 = cfg.target_fps
+  if fps == 0
+    fps = 60
+  elsif fps < 15
+    fps = 15
+  elsif fps > 1000
+    fps = 1000
+  end
+
+  min_r: F32 = 1.0
+  if vdrs_isfinite_f32(cfg.min_scale_ratio)
+    min_r = vdrs_clamp_f32(cfg.min_scale_ratio, 1.0, 3.0)
+  end
+
+  max_r: F32 = 1.7
+  if vdrs_isfinite_f32(cfg.max_scale_ratio)
+    max_r = vdrs_clamp_f32(cfg.max_scale_ratio, 1.0, 3.0)
+  end
+  if max_r < min_r
+    max_r = min_r
+  end
+
+  headroom: F32 = 0.88
+  if vdrs_isfinite_f32(cfg.headroom_pct) and cfg.headroom_pct > 0.0
+    headroom = vdrs_clamp_f32(cfg.headroom_pct, 0.50, 0.99)
+  end
+
+  down_step: F32 = 0.25
+  if vdrs_isfinite_f32(cfg.down_step_max) and cfg.down_step_max > 0.0
+    down_step = vdrs_clamp_f32(cfg.down_step_max, 0.01, 2.0)
+  end
+
+  up_step: F32 = 0.05
+  if vdrs_isfinite_f32(cfg.up_step_max) and cfg.up_step_max > 0.0
+    up_step = vdrs_clamp_f32(cfg.up_step_max, 0.005, 0.50)
+  end
+
+  dwell_down: U32 = cfg.dwell_down_frames
+  if dwell_down == 0
+    dwell_down = 1
+  end
+
+  dwell_up: U32 = cfg.dwell_up_frames
+  if dwell_up == 0
+    dwell_up = 1
+  end
+
+  spike_ms: F32 = 0.0
+  if vdrs_isfinite_f32(cfg.spike_reject_ms) and cfg.spike_reject_ms > 0.0
+    spike_ms = cfg.spike_reject_ms
+  end
+
+  VerglasDrsConfig {
+    target_fps: fps,
+    dwell_down_frames: dwell_down,
+    dwell_up_frames: dwell_up,
+    min_scale_ratio: min_r,
+    max_scale_ratio: max_r,
+    headroom_pct: headroom,
+    down_step_max: down_step,
+    up_step_max: up_step,
+    spike_reject_ms: spike_ms,
+    enabled: cfg.enabled,
+    pad0: 0,
+    pad1: 0,
+    pad2: 0
+  }
+end
+
+@[nogc]
+@[export]
+def vdrs_budget_ms(target_fps: U32) -> F32
+  fps: U32 = target_fps
+  if fps == 0
+    fps = 60
+  elsif fps < 15
+    fps = 15
+  elsif fps > 1000
+    fps = 1000
+  end
+  (1000.0 / fps.to_f64).to_f32
+end
+
+@[nogc]
+@[export]
+def vdrs_target_ms(cfg: VerglasDrsConfig) -> F32
+  sc: VerglasDrsConfig = vdrs_sanitize_config(cfg)
+  vdrs_budget_ms(sc.target_fps) * sc.headroom_pct
+end
+
+# ---------------------------------------------------------------------------
+# Internal window filtering & output sync helpers
+# ---------------------------------------------------------------------------
+
+priv @[nogc]
+def vdrs_push_window(state: Ptr[VerglasDrsState], sample_ms: F32) -> Void
+  idx: Usize = state[0].window_head.to_usize
+  state[0].window_ms[idx] = sample_ms
+  next_head: U32 = state[0].window_head + 1
+  if next_head >= vdrs_window_len.to_u32
+    next_head = 0
+  end
+  state[0].window_head = next_head
+  if state[0].window_count < vdrs_window_len.to_u32
+    state[0].window_count = state[0].window_count + 1
+  end
+end
+
+# Computes trimmed mean over recent window samples:
+# - count >= 4: drops single min and single max
+# - count == 3: drops single max (guards against upward single-frame hitches)
+# - count == 1..2: arithmetic mean
+priv @[nogc]
+def vdrs_trimmed_mean(state: Ptr[VerglasDrsState]) -> F32
+  n: U32 = state[0].window_count
+  if n == 0
+    return 0.0
+  end
+  sum: F32 = 0.0
+  min_v: F32 = state[0].window_ms[0]
+  max_v: F32 = state[0].window_ms[0]
+  i: U32 = 0
+  while i < n
+    v: F32 = state[0].window_ms[i.to_usize]
+    sum = sum + v
+    if v < min_v
+      min_v = v
+    end
+    if v > max_v
+      max_v = v
+    end
+    i += 1
+  end
+  if n >= 4
+    return (sum - min_v - max_v) / (n - 2).to_f32
+  end
+  if n == 3
+    return (sum - max_v) * 0.5
+  end
+  sum / n.to_f32
+end
+
+priv @[nogc]
+def vdrs_flush_history(state: Ptr[VerglasDrsState]) -> Void
+  state[0].window_head = 0
+  state[0].window_count = 0
+  state[0].dwell_down = 0
+  state[0].dwell_up = 0
+  state[0].reseed_ema = true
+end
+
+priv @[nogc]
+def vdrs_apply_outputs(state: Ptr[VerglasDrsState], out_w: U32, out_h: U32, ratio: F32) -> Bool
+  prev_rw: U32 = state[0].render_w
+  prev_rh: U32 = state[0].render_h
+  ext: VerglasDrsExtent = vdrs_scaled_extent(out_w, out_h, ratio)
+  state[0].current_ratio = ratio
+  state[0].render_w = ext.width
+  state[0].render_h = ext.height
+  state[0].output_w = out_w
+  state[0].output_h = out_h
+  state[0].halton_phase_len = vdrs_halton_phase_len(ext.width, out_w)
+  state[0].preset_hint = vdrs_preset_for_ratio(ratio)
+  state[0].rcas_sharpness = vdrs_recommend_rcas_sharpness(ratio)
+  changed: Bool = ext.width != prev_rw or ext.height != prev_rh
+  state[0].changed = changed
+  if changed
+    state[0].resize_count = state[0].resize_count + 1
+  end
+  changed
+end
+
+# ---------------------------------------------------------------------------
+# Lifecycle & per-frame step
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export]
+def vdrs_init(
+  state: Ptr[VerglasDrsState]?,
+  cfg: Ptr[VerglasDrsConfig]?,
+  out_w: U32,
+  out_h: U32
+) -> Void
+  if state == nil
+    return
+  end
+  sc: VerglasDrsConfig = vdrs_default_config(60)
+  if cfg != nil
+    sc = vdrs_sanitize_config(cfg[0])
+  end
+  init_ratio: F32 = 1.0
+  if sc.enabled
+    init_ratio = sc.min_scale_ratio
+  end
+  state[0] = VerglasDrsState.zero()
+  state[0].reseed_ema = true
+  _ = vdrs_apply_outputs(state, out_w, out_h, init_ratio)
+  state[0].changed = false
+  state[0].resize_count = 0
+end
+
+@[nogc]
+@[export]
+def vdrs_reset(
+  state: Ptr[VerglasDrsState]?,
+  cfg: Ptr[VerglasDrsConfig]?,
+  out_w: U32,
+  out_h: U32
+) -> Void
+  vdrs_init(state, cfg, out_w, out_h)
+end
+
+# Advances the DRS controller by one completed GPU frame timing sample.
+# Returns true when (render_w, render_h) changed and render targets must resize.
+@[nogc]
+@[export]
+def vdrs_step(
+  state: Ptr[VerglasDrsState]?,
+  cfg: Ptr[VerglasDrsConfig]?,
+  gpu_frame_ms: F32,
+  out_w: U32,
+  out_h: U32
+) -> Bool
+  if state == nil or cfg == nil
+    return false
+  end
+  sc: VerglasDrsConfig = vdrs_sanitize_config(cfg[0])
+  state[0].step_count = state[0].step_count + 1
+  state[0].changed = false
+
+  # Disabled mode locks strictly at 1.0x while keeping even-clamped extents valid.
+  if !sc.enabled
+    vdrs_flush_history(state)
+    state[0].cooldown_frames = 0
+    state[0].spike_streak = 0
+    return vdrs_apply_outputs(state, out_w, out_h, 1.0)
+  end
+
+  out_resized: Bool = out_w != state[0].output_w or out_h != state[0].output_h
+  cur_ratio: F32 = vdrs_clamp_f32(state[0].current_ratio, sc.min_scale_ratio, sc.max_scale_ratio)
+  ratio_clamped: Bool = cur_ratio != state[0].current_ratio
+
+  if out_resized or ratio_clamped
+    ext_changed: Bool = vdrs_apply_outputs(state, out_w, out_h, cur_ratio)
+    if out_resized or ext_changed
+      vdrs_flush_history(state)
+      state[0].cooldown_frames = vdrs_default_cooldown_frames
+    end
+  end
+
+  # Reject non-finite, zero, or negative timings without disturbing filter state.
+  if !vdrs_isfinite_f32(gpu_frame_ms) or gpu_frame_ms <= 0.0
+    return state[0].changed
+  end
+
+  # Single-frame OS hitch rejection; allow through after 3 consecutive frames so
+  # sustained extreme GPU overload can still scale down.
+  if sc.spike_reject_ms > 0.0 and gpu_frame_ms >= sc.spike_reject_ms
+    if state[0].spike_streak < vdrs_max_spike_streak
+      state[0].spike_streak = state[0].spike_streak + 1
+      state[0].rejected_spikes = state[0].rejected_spikes + 1
+      if state[0].spike_streak < vdrs_max_spike_streak
+        return state[0].changed
+      end
+    end
+  else
+    state[0].spike_streak = 0
+  end
+
+  # Pipeline settle cooldown after an extent change prevents double-stepping on
+  # in-flight frames rendered at the previous resolution.
+  if state[0].cooldown_frames > 0
+    state[0].cooldown_frames = state[0].cooldown_frames - 1
+    return state[0].changed
+  end
+
+  state[0].last_sample_ms = gpu_frame_ms
+  vdrs_push_window(state, gpu_frame_ms)
+  trimmed_ms: F32 = vdrs_trimmed_mean(state)
+  state[0].last_trimmed_ms = trimmed_ms
+
+  if state[0].reseed_ema or !vdrs_isfinite_f32(state[0].ema_ms) or state[0].ema_ms <= 0.0
+    state[0].ema_ms = trimmed_ms
+    state[0].reseed_ema = false
+  else
+    alpha: F32 = vdrs_ema_alpha_down
+    if trimmed_ms > state[0].ema_ms
+      alpha = vdrs_ema_alpha_up
+    end
+    state[0].ema_ms = state[0].ema_ms + (trimmed_ms - state[0].ema_ms) * alpha
+  end
+
+  target_ms: F32 = vdrs_budget_ms(sc.target_fps) * sc.headroom_pct
+  overload_ms: F32 = target_ms * vdrs_overload_deadband
+  underload_ms: F32 = target_ms * vdrs_underload_deadband
+  ema: F32 = state[0].ema_ms
+
+  new_ratio: F32 = cur_ratio
+  if ema > overload_ms
+    state[0].dwell_up = 0
+    if cur_ratio < sc.max_scale_ratio
+      state[0].dwell_down = state[0].dwell_down + 1
+      if state[0].dwell_down >= sc.dwell_down_frames
+        ideal_r: F32 = cur_ratio * vdrs_sqrt_f32(ema / target_ms)
+        raw_delta: F32 = vdrs_max_f32(ideal_r - cur_ratio, vdrs_min_down_step)
+        step: F32 = vdrs_min_f32(raw_delta, sc.down_step_max)
+        new_ratio = vdrs_min_f32(cur_ratio + step, sc.max_scale_ratio)
+      end
+    else
+      state[0].dwell_down = 0
+    end
+  elsif ema < underload_ms
+    state[0].dwell_down = 0
+    if cur_ratio > sc.min_scale_ratio
+      state[0].dwell_up = state[0].dwell_up + 1
+      if state[0].dwell_up >= sc.dwell_up_frames
+        climb_target: F32 = target_ms * vdrs_climb_target_bias
+        ideal_r: F32 = cur_ratio * vdrs_sqrt_f32(ema / climb_target)
+        raw_delta: F32 = vdrs_max_f32(cur_ratio - ideal_r, 0.0)
+        step: F32 = vdrs_min_f32(raw_delta, sc.up_step_max)
+        new_ratio = vdrs_max_f32(cur_ratio - step, sc.min_scale_ratio)
+      end
+    else
+      state[0].dwell_up = 0
+    end
+  else
+    state[0].dwell_down = 0
+    state[0].dwell_up = 0
+  end
+
+  if new_ratio != cur_ratio
+    ext_changed: Bool = vdrs_apply_outputs(state, out_w, out_h, new_ratio)
+    if ext_changed
+      ratio_sq: F32 = (cur_ratio / new_ratio) * (cur_ratio / new_ratio)
+      pred_ms: F32 = ema * ratio_sq
+      if vdrs_isfinite_f32(pred_ms) and pred_ms > 0.0
+        state[0].ema_ms = pred_ms
+      end
+      vdrs_flush_history(state)
+      state[0].cooldown_frames = vdrs_default_cooldown_frames
+      return true
+    end
+  end
+
+  state[0].changed
+end

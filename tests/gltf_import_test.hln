@@ -1,0 +1,412 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit tests for tools/osmium_cli/gltf_import.hln (GLB v2 container, glTF 2.0
+# metadata extractors, attribute decoding, and ORMS v1 packing).
+
+import "std/test" as t
+import "gltf_import" as gi
+
+def push_u16_le(buf: Array[U8], v: U16) -> Void
+  u = v.to_u32
+  buf.push((u & 0xFF).to_u8)
+  buf.push(((u >> 8) & 0xFF).to_u8)
+end
+
+def push_u32_le(buf: Array[U8], v: U32) -> Void
+  buf.push((v & 0xFF).to_u8)
+  buf.push(((v >> 8) & 0xFF).to_u8)
+  buf.push(((v >> 16) & 0xFF).to_u8)
+  buf.push(((v >> 24) & 0xFF).to_u8)
+end
+
+def push_f32_le(buf: Array[U8], v: F32) -> Void
+  push_u32_le(buf, bitcast[U32](v))
+end
+
+def push_ascii_padded4(buf: Array[U8], s: String, pad_byte: U8) -> Void
+  i: Usize = 0
+  while i < s.len
+    buf.push(s[i])
+    i += 1
+  end
+  while (buf.len % 4) != 0
+    buf.push(pad_byte)
+  end
+end
+
+def read_u32_le_arr(buf: Array[U8], off: Usize) -> U32
+  buf[off + 0].to_u32 | (buf[off + 1].to_u32 << 8) | (buf[off + 2].to_u32 << 16) | (buf[off + 3].to_u32 << 24)
+end
+
+def read_u16_le_arr(buf: Array[U8], off: Usize) -> U16
+  (buf[off + 0].to_u32 | (buf[off + 1].to_u32 << 8)).to_u16
+end
+
+def read_f32_le_arr(buf: Array[U8], off: Usize) -> F32
+  bitcast[F32](read_u32_le_arr(buf, off))
+end
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0.to_f32 return 0.0.to_f32 - x end
+  x
+end
+
+def build_glb_bytes(json_str: String, bin_data: Array[U8], include_bin: Bool, include_extra: Bool) -> Array[U8]
+  jb = Array[U8].new()
+  push_ascii_padded4(jb, json_str, 32)
+  bb = Array[U8].new()
+  i: Usize = 0
+  while i < bin_data.len
+    bb.push(bin_data[i])
+    i += 1
+  end
+  while (bb.len % 4) != 0
+    bb.push(0)
+  end
+
+  extra_len: Usize = 0
+  if include_extra extra_len = 8 + 4 end
+  bin_total: Usize = 0
+  if include_bin bin_total = 8 + bb.len end
+  total = 12 + 8 + jb.len + bin_total + extra_len
+
+  out = Array[U8].new()
+  push_u32_le(out, gi.glb_magic())
+  push_u32_le(out, 2)
+  push_u32_le(out, total.to_u32)
+
+  push_u32_le(out, jb.len.to_u32)
+  push_u32_le(out, gi.glb_chunk_json())
+  i = 0
+  while i < jb.len out.push(jb[i]); i += 1 end
+
+  if include_bin
+    push_u32_le(out, bb.len.to_u32)
+    push_u32_le(out, gi.glb_chunk_bin())
+    i = 0
+    while i < bb.len out.push(bb[i]); i += 1 end
+  end
+
+  if include_extra
+    push_u32_le(out, 4)
+    push_u32_le(out, 0x54584558) # unknown chunk "XEXT"
+    push_u32_le(out, 0x12345678)
+  end
+  out
+end
+
+def test_glb_parse_valid_and_chunks() -> Void
+  bin = Array[U8].new()
+  push_u32_le(bin, 42)
+  glb = build_glb_bytes("{\"asset\":{\"version\":\"2.0\"}}", bin, true, true)
+
+  c = gi.GlbContainer.zero()
+  rc = gi.glb_parse_container(glb.as_slice.ptr, glb.len, &c)
+  t.assert_eq_i64(rc.to_i64, gi.gltf_ok().to_i64, "valid GLB parses")
+  t.assert_eq_i64(c.version.to_i64, 2, "GLB version 2")
+  t.assert_eq_i64(c.has_json.to_i64, 1, "has JSON chunk")
+  t.assert_eq_i64(c.has_bin.to_i64, 1, "has BIN chunk")
+  t.assert_eq_i64(c.json_offset.to_i64, 20, "JSON offset is 20")
+  t.assert_eq_i64(c.bin_length.to_i64, 4, "BIN length is 4")
+  t.assert_eq_i64(c.chunk_count.to_i64, 3, "3 chunks total")
+  t.assert_eq_i64(c.extra_chunk_count.to_i64, 1, "1 unknown extra chunk skipped")
+
+  # JSON-only GLB is valid per glTF 2.0 spec
+  empty_bin = Array[U8].new()
+  glb_no_bin = build_glb_bytes("{\"asset\":{\"version\":\"2.0\"}}", empty_bin, false, false)
+  c2 = gi.GlbContainer.zero()
+  rc2 = gi.glb_parse_container(glb_no_bin.as_slice.ptr, glb_no_bin.len, &c2)
+  t.assert_eq_i64(rc2.to_i64, gi.gltf_ok().to_i64, "JSON-only GLB parses")
+  t.assert_eq_i64(c2.has_bin.to_i64, 0, "has_bin is 0")
+end
+
+def test_glb_rejects_malformed() -> Void
+  c = gi.GlbContainer.zero()
+  t.assert_eq_i64(gi.glb_parse_container(nil, 0, &c).to_i64, gi.gltf_err_null().to_i64, "null data")
+
+  # Too short
+  tiny = Array[U8].new()
+  tiny.push(1); tiny.push(2); tiny.push(3)
+  t.assert_eq_i64(gi.glb_parse_container(tiny.as_slice.ptr, tiny.len, &c).to_i64, gi.gltf_err_truncated().to_i64, "short header")
+
+  bin = Array[U8].new()
+  push_u32_le(bin, 1)
+  glb = build_glb_bytes("{\"asset\":{\"version\":\"2.0\"}}", bin, true, false)
+
+  # Bad magic
+  bad_magic = Array[U8].new()
+  i: Usize = 0
+  while i < glb.len bad_magic.push(glb[i]); i += 1 end
+  bad_magic[0] = 88
+  t.assert_eq_i64(gi.glb_parse_container(bad_magic.as_slice.ptr, bad_magic.len, &c).to_i64, gi.gltf_err_bad_magic().to_i64, "bad magic")
+
+  # Bad version (1)
+  bad_ver = Array[U8].new()
+  i = 0
+  while i < glb.len bad_ver.push(glb[i]); i += 1 end
+  bad_ver[4] = 1
+  t.assert_eq_i64(gi.glb_parse_container(bad_ver.as_slice.ptr, bad_ver.len, &c).to_i64, gi.gltf_err_bad_version().to_i64, "bad version")
+
+  # Declared totalLength > buffer size
+  t.assert_eq_i64(gi.glb_parse_container(glb.as_slice.ptr, glb.len - 4, &c).to_i64, gi.gltf_err_truncated().to_i64, "truncated totalLength")
+
+  # First chunk is BIN instead of JSON
+  bad_first = Array[U8].new()
+  push_u32_le(bad_first, gi.glb_magic())
+  push_u32_le(bad_first, 2)
+  push_u32_le(bad_first, 24)
+  push_u32_le(bad_first, 4)
+  push_u32_le(bad_first, gi.glb_chunk_bin())
+  push_u32_le(bad_first, 0)
+  t.assert_eq_i64(gi.glb_parse_container(bad_first.as_slice.ptr, bad_first.len, &c).to_i64, gi.gltf_err_bad_chunk().to_i64, "first chunk must be JSON")
+
+  # Chunk length overflow
+  bad_clen = Array[U8].new()
+  push_u32_le(bad_clen, gi.glb_magic())
+  push_u32_le(bad_clen, 2)
+  push_u32_le(bad_clen, 24)
+  push_u32_le(bad_clen, 0xFFFFFFFF)
+  push_u32_le(bad_clen, gi.glb_chunk_json())
+  push_u32_le(bad_clen, 0)
+  t.assert_eq_i64(gi.glb_parse_container(bad_clen.as_slice.ptr, bad_clen.len, &c).to_i64, gi.gltf_err_overflow().to_i64, "chunk length overflow")
+end
+
+def test_gltf_metadata_summary_nodes_materials_skins_anims() -> Void
+  j = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}]," \
+      + "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":64,\"byteStride\":16,\"target\":34962}]," \
+      + "\"accessors\":[{\"bufferView\":0,\"byteOffset\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"normalized\":false}," \
+      + "{\"bufferView\":0,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}," \
+      + "{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"}]," \
+      + "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,0.4,0.2,0.9],\"metallicFactor\":0.75,\"roughnessFactor\":0.25,\"baseColorTexture\":{\"index\":0,\"texCoord\":1},\"metallicRoughnessTexture\":{\"index\":1}}," \
+      + "\"emissiveFactor\":[0.5,0.25,0.0],\"alphaMode\":\"MASK\",\"alphaCutoff\":0.35,\"doubleSided\":true," \
+      + "\"normalTexture\":{\"index\":2,\"texCoord\":0,\"scale\":1.5},\"occlusionTexture\":{\"index\":3,\"strength\":0.6},\"emissiveTexture\":{\"index\":4}}]," \
+      + "\"textures\":[{},{},{},{},{}],\"images\":[{}],\"samplers\":[{}]," \
+      + "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":0,\"JOINTS_0\":0,\"WEIGHTS_0\":0},\"indices\":1,\"material\":0,\"mode\":4}]}]," \
+      + "\"nodes\":[{\"name\":\"Hero\\/Rig\",\"mesh\":0,\"skin\":0,\"translation\":[1.0,2.5,-3.0],\"rotation\":[0.0,0.0,0.70710678,0.70710678],\"scale\":[2.0,3.0,4.0],\"children\":[1,2]}," \
+      + "{\"name\":\"MatNode\",\"matrix\":[1,0,0,0, 0,1,0,0, 0,0,1,0, 5,6,7,1]},{\"name\":\"Bone1\"}]," \
+      + "\"skins\":[{\"name\":\"Armature\",\"inverseBindMatrices\":2,\"skeleton\":1,\"joints\":[1,2]}]," \
+      + "\"animations\":[{\"name\":\"Walk\",\"samplers\":[{\"input\":0,\"output\":0,\"interpolation\":\"CUBICSPLINE\"},{\"input\":0,\"output\":0,\"interpolation\":\"STEP\"}]," \
+      + "\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"rotation\"}},{\"sampler\":1,\"target\":{\"node\":2,\"path\":\"translation\"}}]}]}"
+
+  sum = gi.GltfSceneSummary.zero()
+  rc = gi.gltf_parse_summary(j.cstr, j.len, &sum)
+  t.assert_eq_i64(rc.to_i64, 0, "summary parses")
+  t.assert_eq_i64(sum.buffer_view_count.to_i64, 1, "1 bufferView")
+  t.assert_eq_i64(sum.accessor_count.to_i64, 3, "3 accessors")
+  t.assert_eq_i64(sum.mesh_count.to_i64, 1, "1 mesh")
+  t.assert_eq_i64(sum.node_count.to_i64, 3, "3 nodes")
+  t.assert_eq_i64(sum.material_count.to_i64, 1, "1 material")
+  t.assert_eq_i64(sum.texture_count.to_i64, 5, "5 textures")
+  t.assert_eq_i64(sum.skin_count.to_i64, 1, "1 skin")
+  t.assert_eq_i64(sum.animation_count.to_i64, 1, "1 animation")
+  t.assert_eq_i64(sum.default_scene.to_i64, 0, "default scene 0")
+
+  bv = gi.GltfBufferView.zero()
+  t.assert_eq_i64(gi.gltf_get_buffer_view(j.cstr, j.len, 0, &bv).to_i64, 0, "get bufferView 0")
+  t.assert_eq_i64(bv.byte_length.to_i64, 64, "bv byteLength")
+  t.assert_eq_i64(bv.byte_stride.to_i64, 16, "bv byteStride")
+  t.assert_eq_i64(bv.target.to_i64, 34962, "bv ARRAY_BUFFER target")
+
+  acc = gi.GltfAccessor.zero()
+  t.assert_eq_i64(gi.gltf_get_accessor(j.cstr, j.len, 0, &acc).to_i64, 0, "get accessor 0")
+  t.assert_eq_i64(acc.acc_type.to_i64, gi.gltf_type_vec3().to_i64, "acc VEC3")
+  t.assert_eq_i64(acc.elem_bytes.to_i64, 12, "VEC3 FLOAT = 12 bytes")
+
+  acc2 = gi.GltfAccessor.zero()
+  t.assert_eq_i64(gi.gltf_get_accessor(j.cstr, j.len, 2, &acc2).to_i64, 0, "get accessor 2")
+  t.assert_eq_i64(acc2.acc_type.to_i64, gi.gltf_type_mat4().to_i64, "acc MAT4")
+  t.assert_eq_i64(acc2.elem_bytes.to_i64, 64, "MAT4 FLOAT = 64 bytes")
+
+  mat = gi.GltfMaterialPbr.zero()
+  t.assert_eq_i64(gi.gltf_get_material(j.cstr, j.len, 0, &mat).to_i64, 0, "get material 0")
+  t.assert(abs_f32(mat.base_color_factor[0] - 0.8.to_f32) < 0.001.to_f32, "baseColor.r")
+  t.assert(abs_f32(mat.metallic_factor - 0.75.to_f32) < 0.001.to_f32, "metallic")
+  t.assert(abs_f32(mat.roughness_factor - 0.25.to_f32) < 0.001.to_f32, "roughness")
+  t.assert_eq_i64(mat.alpha_mode.to_i64, gi.gltf_alpha_mask().to_i64, "alphaMode MASK")
+  t.assert(abs_f32(mat.alpha_cutoff - 0.35.to_f32) < 0.001.to_f32, "alphaCutoff")
+  t.assert_eq_i64(mat.double_sided.to_i64, 1, "doubleSided")
+  t.assert_eq_i64(mat.base_color_tex.to_i64, 0, "baseColorTex index")
+  t.assert_eq_i64(mat.base_color_uv.to_i64, 1, "baseColor texCoord")
+  t.assert_eq_i64(mat.normal_tex.to_i64, 2, "normalTex index")
+  t.assert(abs_f32(mat.normal_scale - 1.5.to_f32) < 0.001.to_f32, "normalScale")
+  t.assert_eq_i64(mat.occlusion_tex.to_i64, 3, "occlusionTex index")
+  t.assert(abs_f32(mat.occlusion_strength - 0.6.to_f32) < 0.001.to_f32, "occlusionStrength")
+  t.assert_eq_i64(mat.emissive_tex.to_i64, 4, "emissiveTex index")
+
+  # Node TRS -> matrix
+  n0 = gi.GltfNode.zero()
+  t.assert_eq_i64(gi.gltf_get_node(j.cstr, j.len, 0, &n0).to_i64, 0, "get node 0")
+  t.assert_eq_i64(n0.mesh_idx.to_i64, 0, "node0 mesh")
+  t.assert_eq_i64(n0.skin_idx.to_i64, 0, "node0 skin")
+  t.assert_eq_i64(n0.child_count.to_i64, 2, "node0 children count")
+  t.assert_eq_i64(n0.children[0].to_i64, 1, "node0 child[0]")
+  t.assert_eq_i64(n0.children[1].to_i64, 2, "node0 child[1]")
+  t.assert_eq_i64(n0.name_len.to_i64, 8, "escaped slash decoded to Hero/Rig")
+
+  m16: StaticArray[F32, 16] = StaticArray[F32, 16].zero()
+  t.assert_eq_i64(gi.gltf_node_to_matrix(&n0, &m16[0]).to_i64, 0, "TRS to matrix")
+  t.assert(abs_f32(m16[12] - 1.0.to_f32) < 0.001.to_f32, "tx=1")
+  t.assert(abs_f32(m16[13] - 2.5.to_f32) < 0.001.to_f32, "ty=2.5")
+  t.assert(abs_f32(m16[14] + 3.0.to_f32) < 0.001.to_f32, "tz=-3")
+  # 90 deg Z rotation maps +X (scaled by 2) to +Y
+  t.assert(abs_f32(m16[0]) < 0.001.to_f32, "rot90 m00 ~ 0")
+  t.assert(abs_f32(m16[1] - 2.0.to_f32) < 0.001.to_f32, "rot90 m10 ~ 2")
+
+  # Node explicit matrix
+  n1 = gi.GltfNode.zero()
+  t.assert_eq_i64(gi.gltf_get_node(j.cstr, j.len, 1, &n1).to_i64, 0, "get node 1")
+  t.assert_eq_i64(n1.has_matrix.to_i64, 1, "node1 has_matrix")
+  t.assert_eq_i64(gi.gltf_node_to_matrix(&n1, &m16[0]).to_i64, 0, "matrix copy")
+  t.assert(abs_f32(m16[12] - 5.0.to_f32) < 0.001.to_f32, "mat tx=5")
+  t.assert(abs_f32(m16[14] - 7.0.to_f32) < 0.001.to_f32, "mat tz=7")
+
+  # Skin
+  sk = gi.GltfSkin.zero()
+  t.assert_eq_i64(gi.gltf_get_skin(j.cstr, j.len, 0, &sk).to_i64, 0, "get skin 0")
+  t.assert_eq_i64(sk.inverse_bind_matrices_acc.to_i64, 2, "skin IBM accessor")
+  t.assert_eq_i64(sk.skeleton_node.to_i64, 1, "skin skeleton node")
+  t.assert_eq_i64(sk.joint_count.to_i64, 2, "skin joint count")
+  t.assert_eq_i64(sk.joints[1].to_i64, 2, "skin joint[1]")
+
+  # Animation
+  an = gi.GltfAnimation.zero()
+  t.assert_eq_i64(gi.gltf_get_animation(j.cstr, j.len, 0, &an).to_i64, 0, "get anim 0")
+  t.assert_eq_i64(an.sampler_count.to_i64, 2, "2 samplers")
+  t.assert_eq_i64(an.channel_count.to_i64, 2, "2 channels")
+
+  sm0 = gi.GltfAnimSampler.zero()
+  t.assert_eq_i64(gi.gltf_get_anim_sampler(j.cstr, j.len, 0, 0, &sm0).to_i64, 0, "sampler 0")
+  t.assert_eq_i64(sm0.interpolation.to_i64, gi.gltf_interp_cubicspline().to_i64, "CUBICSPLINE")
+  sm1 = gi.GltfAnimSampler.zero()
+  t.assert_eq_i64(gi.gltf_get_anim_sampler(j.cstr, j.len, 0, 1, &sm1).to_i64, 0, "sampler 1")
+  t.assert_eq_i64(sm1.interpolation.to_i64, gi.gltf_interp_step().to_i64, "STEP")
+
+  ch0 = gi.GltfAnimChannel.zero()
+  t.assert_eq_i64(gi.gltf_get_anim_channel(j.cstr, j.len, 0, 0, &ch0).to_i64, 0, "channel 0")
+  t.assert_eq_i64(ch0.target_path.to_i64, gi.gltf_anim_path_rotation().to_i64, "rotation path")
+  ch1 = gi.GltfAnimChannel.zero()
+  t.assert_eq_i64(gi.gltf_get_anim_channel(j.cstr, j.len, 0, 1, &ch1).to_i64, 0, "channel 1")
+  t.assert_eq_i64(ch1.target_path.to_i64, gi.gltf_anim_path_translation().to_i64, "translation path")
+end
+
+def test_gltf_attribute_decode_stride_and_bounds() -> Void
+  # Interleaved buffer: 2 vertices * 16 bytes (vec3 float pos + 4B pad), then u8/u16/u32 indices
+  bin = Array[U8].new()
+  push_f32_le(bin, 1.5.to_f32); push_f32_le(bin, 2.5.to_f32); push_f32_le(bin, 3.5.to_f32); push_u32_le(bin, 0)
+  push_f32_le(bin, 4.5.to_f32); push_f32_le(bin, 5.5.to_f32); push_f32_le(bin, 6.5.to_f32); push_u32_le(bin, 0)
+  bin.push(0); bin.push(255) # normalized u8 pair
+  push_u16_le(bin, 7); push_u16_le(bin, 42) # u16 indices
+  push_u32_le(bin, 123456) # u32 index
+
+  bv_pos = gi.GltfBufferView { buffer_idx: 0, byte_offset: 0, byte_length: 32, byte_stride: 16, target: 34962 }
+  acc_pos = gi.GltfAccessor { buffer_view: 0, byte_offset: 0, component_type: gi.gltf_comp_float(), normalized: 0, count: 2, acc_type: gi.gltf_type_vec3(), comp_count: 3, elem_bytes: 12 }
+  v3: StaticArray[F32, 3] = StaticArray[F32, 3].zero()
+  t.assert_eq_i64(gi.gltf_read_vec_f32(bin.as_slice.ptr, bin.len, &acc_pos, &bv_pos, 1, 3, &v3[0]).to_i64, 0, "strided vec3 read")
+  t.assert(abs_f32(v3[0] - 4.5.to_f32) < 0.001.to_f32, "strided x")
+  t.assert(abs_f32(v3[2] - 6.5.to_f32) < 0.001.to_f32, "strided z")
+
+  bv_u8 = gi.GltfBufferView { buffer_idx: 0, byte_offset: 32, byte_length: 2, byte_stride: 0, target: 0 }
+  acc_u8 = gi.GltfAccessor { buffer_view: 0, byte_offset: 0, component_type: gi.gltf_comp_ubyte(), normalized: 1, count: 2, acc_type: gi.gltf_type_scalar(), comp_count: 1, elem_bytes: 1 }
+  f1: F32 = 0.0.to_f32
+  t.assert_eq_i64(gi.gltf_read_vec_f32(bin.as_slice.ptr, bin.len, &acc_u8, &bv_u8, 1, 1, &f1).to_i64, 0, "norm u8 read")
+  t.assert(abs_f32(f1 - 1.0.to_f32) < 0.001.to_f32, "255 normalized to 1.0")
+
+  bv_u16 = gi.GltfBufferView { buffer_idx: 0, byte_offset: 34, byte_length: 4, byte_stride: 0, target: 34963 }
+  acc_u16 = gi.GltfAccessor { buffer_view: 0, byte_offset: 0, component_type: gi.gltf_comp_ushort(), normalized: 0, count: 2, acc_type: gi.gltf_type_scalar(), comp_count: 1, elem_bytes: 2 }
+  idx_v: U32 = 0
+  t.assert_eq_i64(gi.gltf_read_index_u32(bin.as_slice.ptr, bin.len, &acc_u16, &bv_u16, 1, &idx_v).to_i64, 0, "u16 index read")
+  t.assert_eq_i64(idx_v.to_i64, 42, "u16 index == 42")
+
+  bv_u32 = gi.GltfBufferView { buffer_idx: 0, byte_offset: 38, byte_length: 4, byte_stride: 0, target: 34963 }
+  acc_u32 = gi.GltfAccessor { buffer_view: 0, byte_offset: 0, component_type: gi.gltf_comp_uint(), normalized: 0, count: 1, acc_type: gi.gltf_type_scalar(), comp_count: 1, elem_bytes: 4 }
+  t.assert_eq_i64(gi.gltf_read_index_u32(bin.as_slice.ptr, bin.len, &acc_u32, &bv_u32, 0, &idx_v).to_i64, 0, "u32 index read")
+  t.assert_eq_i64(idx_v.to_i64, 123456, "u32 index == 123456")
+
+  # Reject out-of-range bufferView
+  bad_bv = gi.GltfBufferView { buffer_idx: 0, byte_offset: 30, byte_length: 100, byte_stride: 0, target: 0 }
+  base_o: Usize = 0; stride_o: Usize = 0
+  t.assert_eq_i64(gi.gltf_validate_accessor_span(&acc_pos, &bad_bv, bin.len, &base_o, &stride_o).to_i64, gi.gltf_err_overflow().to_i64, "rejects bv overflow")
+
+  # Reject stride < element size
+  bad_stride = gi.GltfBufferView { buffer_idx: 0, byte_offset: 0, byte_length: 32, byte_stride: 4, target: 0 }
+  t.assert_eq_i64(gi.gltf_validate_accessor_span(&acc_pos, &bad_stride, bin.len, &base_o, &stride_o).to_i64, gi.gltf_err_out_of_range().to_i64, "rejects stride < elem")
+end
+
+def test_glb_to_orms_v1_roundtrip_and_errors() -> Void
+  # Single CCW triangle on XY plane (omits NORMAL so auto-normal generates (0,0,1))
+  bin = Array[U8].new()
+  push_f32_le(bin, 0.0.to_f32); push_f32_le(bin, 0.0.to_f32); push_f32_le(bin, 0.0.to_f32)
+  push_f32_le(bin, 1.0.to_f32); push_f32_le(bin, 0.0.to_f32); push_f32_le(bin, 0.0.to_f32)
+  push_f32_le(bin, 0.0.to_f32); push_f32_le(bin, 1.0.to_f32); push_f32_le(bin, 0.0.to_f32)
+  # TEXCOORD_0 (offset 36, 24 bytes)
+  push_f32_le(bin, 0.0.to_f32); push_f32_le(bin, 0.0.to_f32)
+  push_f32_le(bin, 1.0.to_f32); push_f32_le(bin, 0.0.to_f32)
+  push_f32_le(bin, 0.0.to_f32); push_f32_le(bin, 1.0.to_f32)
+  # u16 indices (offset 60, 6 bytes)
+  push_u16_le(bin, 0); push_u16_le(bin, 1); push_u16_le(bin, 2)
+
+  j = "{\"asset\":{\"version\":\"2.0\"}," \
+      + "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}," \
+      + "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24}," \
+      + "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":6}]," \
+      + "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}," \
+      + "{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}," \
+      + "{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}]," \
+      + "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.0,0.5,0.25,1.0],\"metallicFactor\":0.8,\"roughnessFactor\":0.2}}]," \
+      + "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},\"indices\":2,\"material\":0}]}]}"
+
+  glb = build_glb_bytes(j, bin, true, false)
+  out_buf = Array[U8].new()
+  i: Usize = 0
+  while i < 512 out_buf.push(0); i += 1 end
+
+  written: Usize = 0
+  vc: U32 = 0
+  ic: U32 = 0
+  rc = gi.gltf_extract_prim_to_orms(glb.as_slice.ptr, glb.len, 0, 0, out_buf.as_slice.ptr, out_buf.len, &written, &vc, &ic)
+  t.assert_eq_i64(rc.to_i64, 0, "GLB -> ORMS succeeded")
+  t.assert_eq_i64(vc.to_i64, 3, "3 vertices")
+  t.assert_eq_i64(ic.to_i64, 3, "3 indices")
+  # 74 header+mat+empty paths + 3*48 verts + 3*4 inds = 230
+  t.assert_eq_i64(written.to_i64, 230, "ORMS byte size == 230")
+  t.assert(out_buf[0] == 79 and out_buf[1] == 82 and out_buf[2] == 77 and out_buf[3] == 83, "ORMS magic")
+  t.assert_eq_i64(read_u32_le_arr(out_buf, 4).to_i64, 1, "ORMS version 1")
+  t.assert_eq_i64(read_u32_le_arr(out_buf, 8).to_i64, 3, "ORMS vertex_count 3")
+  t.assert_eq_i64(read_u32_le_arr(out_buf, 12).to_i64, 3, "ORMS index_count 3")
+  t.assert_eq_i64(out_buf[16].to_i64, 255, "baseColor.r=255")
+  t.assert_eq_i64(out_buf[17].to_i64, 127, "baseColor.g=127")
+  t.assert(abs_f32(read_f32_le_arr(out_buf, 24) - 0.8.to_f32) < 0.001.to_f32, "ORMS metallic=0.8")
+  t.assert(abs_f32(read_f32_le_arr(out_buf, 28) - 0.2.to_f32) < 0.001.to_f32, "ORMS roughness=0.2")
+  # Vertex 1 position=(1,0,0), auto-normal=(0,0,1), uv=(1,0)
+  v1_off: Usize = 74 + 48
+  t.assert(abs_f32(read_f32_le_arr(out_buf, v1_off + 0) - 1.0.to_f32) < 0.001.to_f32, "v1.px=1")
+  t.assert(abs_f32(read_f32_le_arr(out_buf, v1_off + 20) - 1.0.to_f32) < 0.001.to_f32, "v1.nz=1 auto-normal")
+  t.assert(abs_f32(read_f32_le_arr(out_buf, v1_off + 40) - 1.0.to_f32) < 0.001.to_f32, "v1.u=1")
+  t.assert_eq_i64(read_u32_le_arr(out_buf, 74 + 144 + 8).to_i64, 2, "index[2]==2")
+
+  # Reject undersized output buffer
+  t.assert_eq_i64(gi.gltf_extract_prim_to_orms(glb.as_slice.ptr, glb.len, 0, 0, out_buf.as_slice.ptr, 100, &written, &vc, &ic).to_i64, gi.gltf_err_buf_small().to_i64, "rejects small buffer")
+
+  # Explicit packer with texture path
+  verts: StaticArray[gi.GltfVertexOrms, 3] = StaticArray[gi.GltfVertexOrms, 3].zero()
+  verts[0].px = 0.0.to_f32; verts[1].px = 1.0.to_f32; verts[2].py = 1.0.to_f32
+  inds: StaticArray[U32, 3] = StaticArray[U32, 3].zero()
+  inds[0] = 0; inds[1] = 1; inds[2] = 2
+  alb = "tex.png"
+  pw: Usize = 0
+  rc = gi.gltf_pack_orms_v1(&verts[0], 3, &inds[0], 3, nil, alb.cstr, alb.len, nil, 0, nil, 0, out_buf.as_slice.ptr, out_buf.len, &pw)
+  t.assert_eq_i64(rc.to_i64, 0, "pack_orms_v1 ok")
+  t.assert_eq_i64(pw.to_i64, 237, "230 + 7 byte albedo path")
+  t.assert_eq_i64(read_u16_le_arr(out_buf, 68).to_i64, 7, "albedo len prefix == 7")
+
+  # Out-of-bounds index rejected
+  inds[2] = 99
+  t.assert_eq_i64(gi.gltf_pack_orms_v1(&verts[0], 3, &inds[0], 3, nil, nil, 0, nil, 0, nil, 0, out_buf.as_slice.ptr, out_buf.len, &pw).to_i64, gi.gltf_err_out_of_range().to_i64, "rejects oob index")
+
+  # Scientific notation in material factor
+  j_sci = "{\"materials\":[{\"pbrMetallicRoughness\":{\"metallicFactor\":5.0e-1,\"roughnessFactor\":2.5E-1}}]}"
+  m_sci = gi.GltfMaterialPbr.zero()
+  t.assert_eq_i64(gi.gltf_get_material(j_sci.cstr, j_sci.len, 0, &m_sci).to_i64, 0, "sci notation parses")
+  t.assert(abs_f32(m_sci.metallic_factor - 0.5.to_f32) < 0.001.to_f32, "5.0e-1 == 0.5")
+  t.assert(abs_f32(m_sci.roughness_factor - 0.25.to_f32) < 0.001.to_f32, "2.5E-1 == 0.25")
+end

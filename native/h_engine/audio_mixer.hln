@@ -1,0 +1,1377 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - pure-H @[nogc] real-time audio mixer graph and DSP toolkit.
+# Includes RBJ Audio EQ Cookbook biquad filters (LPF/HPF/Peaking EQ), soft-knee
+# peak/RMS compressor and brickwall limiter, sidechain ducking envelope, Doppler
+# pitch-rate calculation, occlusion LPF cutoff mapping, and fixed-slot bus graph
+# with parent/send routing and cycle guards.
+# Zero heap allocations, zero external C/libc dependencies.
+
+# ---------------------------------------------------------------------------
+# Constants & Public Getters
+# ---------------------------------------------------------------------------
+
+const amx_default_sr: F32 = 48000.0
+const amx_min_sr: F32 = 8000.0
+const amx_max_sr: F32 = 192000.0
+const amx_pi_f64: F64 = 3.14159265358979323846
+const amx_two_pi_f64: F64 = 6.28318530717958647692
+const amx_half_pi_f64: F64 = 1.57079632679489661923
+const amx_ln2_f64: F64 = 0.69314718055994530942
+const amx_ln10_f64: F64 = 2.30258509299404568402
+const amx_denorm_eps: F32 = 0.00000000000000000001
+const amx_gain_floor: F32 = 0.000001
+const amx_peak_floor: F32 = 0.000000000001
+const amx_dist_sq_floor: F32 = 0.00000001
+const amx_inv_sqrt2_f32: F32 = 0.70710678
+
+const amx_max_buses_v: Usize = 16
+const amx_max_sends_v: Usize = 4
+const amx_block_frames_v: Usize = 64
+const amx_block_samples_v: Usize = 128
+
+const amx_filter_bypass_v: U32 = 0
+const amx_filter_lpf_v: U32 = 1
+const amx_filter_hpf_v: U32 = 2
+const amx_filter_peaking_v: U32 = 3
+
+const amx_dyn_peak_v: U32 = 0
+const amx_dyn_rms_v: U32 = 1
+
+@[nogc] def amx_max_buses() -> U32 amx_max_buses_v.to_u32 end
+@[nogc] def amx_max_sends() -> U32 amx_max_sends_v.to_u32 end
+@[nogc] def amx_block_frames() -> U32 amx_block_frames_v.to_u32 end
+@[nogc] def amx_filter_bypass() -> U32 amx_filter_bypass_v end
+@[nogc] def amx_filter_lpf() -> U32 amx_filter_lpf_v end
+@[nogc] def amx_filter_hpf() -> U32 amx_filter_hpf_v end
+@[nogc] def amx_filter_peaking() -> U32 amx_filter_peaking_v end
+@[nogc] def amx_dyn_peak() -> U32 amx_dyn_peak_v end
+@[nogc] def amx_dyn_rms() -> U32 amx_dyn_rms_v end
+
+# ---------------------------------------------------------------------------
+# Pure-H @[nogc] Math Helpers (Freestanding Safe, Zero extern "C")
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def amx_is_finite_f32(v: F32) -> Bool
+  v == v and (v - v) == 0.0.to_f32
+end
+
+@[nogc]
+def amx_is_finite_f64(v: F64) -> Bool
+  v == v and (v - v) == 0.0
+end
+
+@[nogc]
+def amx_fabs_f32(v: F32) -> F32
+  if v < 0.0.to_f32 return -v end
+  v
+end
+
+@[nogc]
+def amx_fabs_f64(v: F64) -> F64
+  if v < 0.0 return -v end
+  v
+end
+
+@[nogc]
+def amx_clamp_f32(v: F32, lo: F32, hi: F32) -> F32
+  if !amx_is_finite_f32(v) return lo end
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def amx_clamp_f64(v: F64, lo: F64, hi: F64) -> F64
+  if !amx_is_finite_f64(v) return lo end
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+@[nogc]
+def amx_min_f32(a: F32, b: F32) -> F32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+def amx_max_f32(a: F32, b: F32) -> F32
+  if a > b return a end
+  b
+end
+
+@[nogc]
+def amx_clamp_sr(sr: F32) -> F32
+  if !amx_is_finite_f32(sr) or sr <= 0.0.to_f32 return amx_default_sr.to_f32 end
+  amx_clamp_f32(sr, amx_min_sr.to_f32, amx_max_sr.to_f32)
+end
+
+@[nogc]
+def amx_flush_denorm_f32(v: F32) -> F32
+  if !amx_is_finite_f32(v) return 0.0.to_f32 end
+  if amx_fabs_f32(v) < amx_denorm_eps return 0.0.to_f32 end
+  v
+end
+
+@[nogc]
+def amx_sqrt_f64(x: F64) -> F64
+  if !amx_is_finite_f64(x) or x <= 0.0 return 0.0 end
+  g = x
+  if g > 1.0
+    g = g * 0.5
+  end
+  i: U32 = 0
+  while i < 16
+    g = 0.5 * (g + x / g)
+    i += 1
+  end
+  g
+end
+
+@[nogc]
+def amx_sqrt_f32(x: F32) -> F32
+  amx_sqrt_f64(x.to_f64).to_f32
+end
+
+@[nogc]
+def amx_sin_poly_f64(r: F64) -> F64
+  r2 = r * r
+  term = r
+  sum = r
+  term = -term * r2 / 6.0
+  sum += term
+  term = -term * r2 / 20.0
+  sum += term
+  term = -term * r2 / 42.0
+  sum += term
+  term = -term * r2 / 72.0
+  sum += term
+  term = -term * r2 / 110.0
+  sum += term
+  sum
+end
+
+@[nogc]
+def amx_cos_poly_f64(r: F64) -> F64
+  r2 = r * r
+  term = 1.0
+  sum = 1.0
+  term = -term * r2 / 2.0
+  sum += term
+  term = -term * r2 / 12.0
+  sum += term
+  term = -term * r2 / 30.0
+  sum += term
+  term = -term * r2 / 56.0
+  sum += term
+  term = -term * r2 / 90.0
+  sum += term
+  term = -term * r2 / 132.0
+  sum += term
+  sum
+end
+
+@[nogc]
+def amx_reduce_angle_f64(x_in: F64) -> F64
+  if !amx_is_finite_f64(x_in) return 0.0 end
+  k = (x_in / amx_two_pi_f64)
+  ki = k.to_i64
+  if k < 0.0 and ki.to_f64 > k
+    ki -= 1
+  end
+  r = x_in - ki.to_f64 * amx_two_pi_f64
+  if r > amx_pi_f64
+    r -= amx_two_pi_f64
+  end
+  r
+end
+
+@[nogc]
+def amx_sin_f64(x: F64) -> F64
+  r = amx_reduce_angle_f64(x)
+  sign = 1.0
+  if r < 0.0
+    sign = -1.0
+    r = -r
+  end
+  if r > amx_half_pi_f64
+    r = amx_pi_f64 - r
+  end
+  if r <= amx_pi_f64 * 0.25
+    return sign * amx_sin_poly_f64(r)
+  end
+  sign * amx_cos_poly_f64(amx_half_pi_f64 - r)
+end
+
+@[nogc]
+def amx_cos_f64(x: F64) -> F64
+  r = amx_fabs_f64(amx_reduce_angle_f64(x))
+  sign = 1.0
+  if r > amx_half_pi_f64
+    sign = -1.0
+    r = amx_pi_f64 - r
+  end
+  if r <= amx_pi_f64 * 0.25
+    return sign * amx_cos_poly_f64(r)
+  end
+  sign * amx_sin_poly_f64(amx_half_pi_f64 - r)
+end
+
+@[nogc]
+def amx_exp_f64(x_in: F64) -> F64
+  if !amx_is_finite_f64(x_in) return 1.0 end
+  x = amx_clamp_f64(x_in, -80.0, 80.0)
+  k = (x / amx_ln2_f64)
+  ki: I64 = 0
+  if k >= 0.0
+    ki = (k + 0.5).to_i64
+  else
+    ki = (k - 0.5).to_i64
+  end
+  r = x - ki.to_f64 * amx_ln2_f64
+  term = 1.0
+  sum = 1.0
+  i: U32 = 1
+  while i <= 12
+    term = term * r / i.to_f64
+    sum += term
+    i += 1
+  end
+  if ki > 0
+    j: I64 = 0
+    while j < ki
+      sum *= 2.0
+      j += 1
+    end
+  elsif ki < 0
+    j: I64 = 0
+    while j > ki
+      sum *= 0.5
+      j -= 1
+    end
+  end
+  sum
+end
+
+@[nogc]
+def amx_ln_f64(x_in: F64) -> F64
+  if !amx_is_finite_f64(x_in) or x_in <= 0.0 return -80.0 end
+  x = x_in
+  exp2_k: I64 = 0
+  while x >= 2.0
+    x *= 0.5
+    exp2_k += 1
+  end
+  while x < 0.5
+    x *= 2.0
+    exp2_k -= 1
+  end
+  # Normalize near 1 using atanh series: ln(x) = 2 * sum(t^(2n+1)/(2n+1)).
+  t = (x - 1.0) / (x + 1.0)
+  t2 = t * t
+  pow_t = t
+  sum = t
+  n: U32 = 1
+  while n <= 12
+    pow_t *= t2
+    sum += pow_t / (2 * n + 1).to_f64
+    n += 1
+  end
+  2.0 * sum + exp2_k.to_f64 * amx_ln2_f64
+end
+
+@[nogc]
+def amx_pow10_f64(x: F64) -> F64
+  amx_exp_f64(x * amx_ln10_f64)
+end
+
+@[nogc]
+def amx_log10_f64(x: F64) -> F64
+  amx_ln_f64(x) / amx_ln10_f64
+end
+
+@[nogc]
+def amx_db_to_gain(db: F32) -> F32
+  if !amx_is_finite_f32(db) return 0.0.to_f32 end
+  if db <= -120.0.to_f32 return 0.0.to_f32 end
+  amx_pow10_f64(db.to_f64 * 0.05).to_f32
+end
+
+@[nogc]
+def amx_gain_to_db(gain: F32) -> F32
+  if !amx_is_finite_f32(gain) or gain <= amx_gain_floor return -120.0.to_f32 end
+  (20.0 * amx_log10_f64(gain.to_f64)).to_f32
+end
+
+@[nogc]
+def amx_coeff_from_ms(time_ms: F32, sample_rate: F32) -> F32
+  if !amx_is_finite_f32(time_ms) or time_ms <= 0.0.to_f32 return 0.0.to_f32 end
+  sr = amx_clamp_sr(sample_rate).to_f64
+  tau_samples = time_ms.to_f64 * 0.001 * sr
+  if tau_samples <= 0.000001 return 0.0.to_f32 end
+  amx_exp_f64(-1.0 / tau_samples).to_f32
+end
+
+# ---------------------------------------------------------------------------
+# RBJ Audio EQ Cookbook Biquad Filter (LPF, HPF, Peaking EQ)
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct AmxBiquadCoeffs
+  b0: F32
+  b1: F32
+  b2: F32
+  a1: F32
+  a2: F32
+end
+
+@[repr(C)]
+struct AmxBiquadState
+  z1_l: F32
+  z2_l: F32
+  z1_r: F32
+  z2_r: F32
+end
+
+@[nogc]
+def amx_biquad_identity() -> AmxBiquadCoeffs
+  AmxBiquadCoeffs {
+    b0: 1.0.to_f32,
+    b1: 0.0.to_f32,
+    b2: 0.0.to_f32,
+    a1: 0.0.to_f32,
+    a2: 0.0.to_f32
+  }
+end
+
+@[nogc]
+def amx_biquad_lpf(cutoff_hz: F32, sample_rate: F32, q_in: F32) -> AmxBiquadCoeffs
+  sr = amx_clamp_sr(sample_rate).to_f64
+  fc = amx_clamp_f64(cutoff_hz.to_f64, 20.0, sr * 0.45)
+  q = amx_clamp_f64(q_in.to_f64, 0.1, 20.0)
+  w0 = amx_two_pi_f64 * fc / sr
+  cw = amx_cos_f64(w0)
+  sw = amx_sin_f64(w0)
+  alpha = sw / (2.0 * q)
+  a0 = 1.0 + alpha
+  inv_a0 = 1.0 / a0
+  one_m_cw = 1.0 - cw
+  AmxBiquadCoeffs {
+    b0: (one_m_cw * 0.5 * inv_a0).to_f32,
+    b1: (one_m_cw * inv_a0).to_f32,
+    b2: (one_m_cw * 0.5 * inv_a0).to_f32,
+    a1: (-2.0 * cw * inv_a0).to_f32,
+    a2: ((1.0 - alpha) * inv_a0).to_f32
+  }
+end
+
+@[nogc]
+def amx_biquad_hpf(cutoff_hz: F32, sample_rate: F32, q_in: F32) -> AmxBiquadCoeffs
+  sr = amx_clamp_sr(sample_rate).to_f64
+  fc = amx_clamp_f64(cutoff_hz.to_f64, 20.0, sr * 0.45)
+  q = amx_clamp_f64(q_in.to_f64, 0.1, 20.0)
+  w0 = amx_two_pi_f64 * fc / sr
+  cw = amx_cos_f64(w0)
+  sw = amx_sin_f64(w0)
+  alpha = sw / (2.0 * q)
+  a0 = 1.0 + alpha
+  inv_a0 = 1.0 / a0
+  one_p_cw = 1.0 + cw
+  AmxBiquadCoeffs {
+    b0: (one_p_cw * 0.5 * inv_a0).to_f32,
+    b1: (-one_p_cw * inv_a0).to_f32,
+    b2: (one_p_cw * 0.5 * inv_a0).to_f32,
+    a1: (-2.0 * cw * inv_a0).to_f32,
+    a2: ((1.0 - alpha) * inv_a0).to_f32
+  }
+end
+
+@[nogc]
+def amx_biquad_peaking_eq(center_hz: F32, sample_rate: F32, q_in: F32, gain_db: F32) -> AmxBiquadCoeffs
+  sr = amx_clamp_sr(sample_rate).to_f64
+  fc = amx_clamp_f64(center_hz.to_f64, 20.0, sr * 0.45)
+  q = amx_clamp_f64(q_in.to_f64, 0.1, 20.0)
+  db = amx_clamp_f64(gain_db.to_f64, -24.0, 24.0)
+  amp = amx_pow10_f64(db / 40.0)
+  w0 = amx_two_pi_f64 * fc / sr
+  cw = amx_cos_f64(w0)
+  sw = amx_sin_f64(w0)
+  alpha = sw / (2.0 * q)
+  a0 = 1.0 + alpha / amp
+  inv_a0 = 1.0 / a0
+  AmxBiquadCoeffs {
+    b0: ((1.0 + alpha * amp) * inv_a0).to_f32,
+    b1: (-2.0 * cw * inv_a0).to_f32,
+    b2: ((1.0 - alpha * amp) * inv_a0).to_f32,
+    a1: (-2.0 * cw * inv_a0).to_f32,
+    a2: ((1.0 - alpha / amp) * inv_a0).to_f32
+  }
+end
+
+@[nogc]
+def amx_biquad_make(kind: U32, freq_hz: F32, sample_rate: F32, q: F32, gain_db: F32) -> AmxBiquadCoeffs
+  if kind == amx_filter_lpf_v return amx_biquad_lpf(freq_hz, sample_rate, q) end
+  if kind == amx_filter_hpf_v return amx_biquad_hpf(freq_hz, sample_rate, q) end
+  if kind == amx_filter_peaking_v return amx_biquad_peaking_eq(freq_hz, sample_rate, q, gain_db) end
+  amx_biquad_identity()
+end
+
+# Jury stability test for normalized 2nd-order denominator 1 + a1*z^-1 + a2*z^-2.
+@[nogc]
+def amx_biquad_is_stable(c: Ptr[AmxBiquadCoeffs]?) -> Bool
+  if c == nil return false end
+  cf: Ptr[AmxBiquadCoeffs] = c
+  if !amx_is_finite_f32(cf.b0) or !amx_is_finite_f32(cf.b1) or !amx_is_finite_f32(cf.b2)
+    return false
+  end
+  if !amx_is_finite_f32(cf.a1) or !amx_is_finite_f32(cf.a2)
+    return false
+  end
+  a1 = cf.a1.to_f64
+  a2 = cf.a2.to_f64
+  amx_fabs_f64(a2) < 1.0 and (1.0 + a1 + a2) > 0.0 and (1.0 - a1 + a2) > 0.0
+end
+
+# Analytical magnitude response |H(e^(jw))| in dB.
+@[nogc]
+def amx_biquad_magnitude_db(c: Ptr[AmxBiquadCoeffs]?, freq_hz: F32, sample_rate: F32) -> F32
+  if c == nil return 0.0.to_f32 end
+  cf: Ptr[AmxBiquadCoeffs] = c
+  sr = amx_clamp_sr(sample_rate).to_f64
+  w = amx_two_pi_f64 * amx_clamp_f64(freq_hz.to_f64, 0.0, sr * 0.5) / sr
+  cw = amx_cos_f64(w)
+  sw = amx_sin_f64(w)
+  c2w = amx_cos_f64(2.0 * w)
+  s2w = amx_sin_f64(2.0 * w)
+  num_re = cf.b0.to_f64 + cf.b1.to_f64 * cw + cf.b2.to_f64 * c2w
+  num_im = -cf.b1.to_f64 * sw - cf.b2.to_f64 * s2w
+  den_re = 1.0 + cf.a1.to_f64 * cw + cf.a2.to_f64 * c2w
+  den_im = -cf.a1.to_f64 * sw - cf.a2.to_f64 * s2w
+  num_sq = num_re * num_re + num_im * num_im
+  den_sq = den_re * den_re + den_im * den_im
+  if den_sq <= 0.000000000000000000000001 return 0.0.to_f32 end
+  mag = amx_sqrt_f64(num_sq / den_sq).to_f32
+  amx_gain_to_db(mag)
+end
+
+@[nogc]
+def amx_biquad_reset(st: Ptr[AmxBiquadState]?) -> Void
+  if st == nil return end
+  s: Ptr[AmxBiquadState] = st
+  s.z1_l = 0.0.to_f32
+  s.z2_l = 0.0.to_f32
+  s.z1_r = 0.0.to_f32
+  s.z2_r = 0.0.to_f32
+end
+
+@[nogc]
+def amx_biquad_process_stereo(st: Ptr[AmxBiquadState]?, c: Ptr[AmxBiquadCoeffs]?, buf: Ptr[F32]?, frames: U32) -> Void
+  if st == nil or c == nil or buf == nil or frames == 0 return end
+  s: Ptr[AmxBiquadState] = st
+  cf: Ptr[AmxBiquadCoeffs] = c
+  data: Ptr[F32] = buf
+  b0 = cf.b0
+  b1 = cf.b1
+  b2 = cf.b2
+  a1 = cf.a1
+  a2 = cf.a2
+  z1l = s.z1_l
+  z2l = s.z2_l
+  z1r = s.z1_r
+  z2r = s.z2_r
+  i: U32 = 0
+  while i < frames
+    idx = (i * 2).to_usize
+    xl: F32 = 0.0.to_f32
+    if amx_is_finite_f32(data[idx])
+      xl = data[idx]
+    end
+    xr: F32 = 0.0.to_f32
+    if amx_is_finite_f32(data[idx + 1])
+      xr = data[idx + 1]
+    end
+    yl = b0 * xl + z1l
+    z1l = b1 * xl - a1 * yl + z2l
+    z2l = b2 * xl - a2 * yl
+    yr = b0 * xr + z1r
+    z1r = b1 * xr - a1 * yr + z2r
+    z2r = b2 * xr - a2 * yr
+    data[idx] = amx_flush_denorm_f32(yl)
+    data[idx + 1] = amx_flush_denorm_f32(yr)
+    i += 1
+  end
+  s.z1_l = amx_flush_denorm_f32(z1l)
+  s.z2_l = amx_flush_denorm_f32(z2l)
+  s.z1_r = amx_flush_denorm_f32(z1r)
+  s.z2_r = amx_flush_denorm_f32(z2r)
+end
+
+# ---------------------------------------------------------------------------
+# Soft-Knee Peak/RMS Compressor & Brickwall Limiter
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct AmxDynamics
+  mode: U32
+  threshold_db: F32
+  ratio: F32
+  knee_db: F32
+  attack_ms: F32
+  release_ms: F32
+  makeup_db: F32
+  limiter_ceiling_db: F32
+  limiter_release_ms: F32
+  limiter_enabled: Bool
+  sample_rate: F32
+  attack_coeff: F32
+  release_coeff: F32
+  rms_coeff: F32
+  lim_release_coeff: F32
+  makeup_gain: F32
+  ceiling_gain: F32
+  env_db: F32
+  rms_sq: F32
+  gain_reduction_db: F32
+  lim_gain: F32
+  lim_reduction_db: F32
+end
+
+# C1-continuous soft-knee gain computer. Returns gain adjustment <= 0.0 dB.
+@[nogc]
+def amx_compute_compressor_gr_db(input_db: F32, threshold_db: F32, ratio_in: F32, knee_in: F32) -> F32
+  if !amx_is_finite_f32(input_db) return 0.0.to_f32 end
+  ratio = amx_clamp_f32(ratio_in, 1.0.to_f32, 100.0.to_f32)
+  if ratio <= 1.0001.to_f32 return 0.0.to_f32 end
+  knee_safe: F32 = 0.0.to_f32
+  if amx_is_finite_f32(knee_in)
+    knee_safe = knee_in
+  end
+  knee = amx_max_f32(0.0.to_f32, knee_safe)
+  slope = (1.0.to_f32 / ratio) - 1.0.to_f32
+  diff = input_db - threshold_db
+  if knee > 0.0.to_f32
+    half_k = knee * 0.5.to_f32
+    if diff <= -half_k
+      return 0.0.to_f32
+    end
+    if diff < half_k
+      u = diff + half_k
+      return slope * (u * u) / (2.0.to_f32 * knee)
+    end
+    return slope * diff
+  end
+  if diff <= 0.0.to_f32 return 0.0.to_f32 end
+  slope * diff
+end
+
+@[nogc]
+def amx_dynamics_reset(d: Ptr[AmxDynamics]?) -> Void
+  if d == nil return end
+  dy: Ptr[AmxDynamics] = d
+  dy.env_db = 0.0.to_f32
+  dy.rms_sq = 0.0.to_f32
+  dy.gain_reduction_db = 0.0.to_f32
+  dy.lim_gain = 1.0.to_f32
+  dy.lim_reduction_db = 0.0.to_f32
+end
+
+@[nogc]
+def amx_dynamics_set_params(
+  d: Ptr[AmxDynamics]?,
+  mode: U32,
+  threshold_db: F32,
+  ratio: F32,
+  knee_db: F32,
+  attack_ms: F32,
+  release_ms: F32,
+  makeup_db: F32,
+  limiter_enabled: Bool,
+  limiter_ceiling_db: F32,
+  limiter_release_ms: F32,
+  sample_rate: F32
+) -> Void
+  if d == nil return end
+  dy: Ptr[AmxDynamics] = d
+  sr = amx_clamp_sr(sample_rate)
+  dy.mode = amx_dyn_peak_v
+  if mode == amx_dyn_rms_v
+    dy.mode = amx_dyn_rms_v
+  end
+  dy.threshold_db = amx_clamp_f32(threshold_db, -60.0.to_f32, 0.0.to_f32)
+  dy.ratio = amx_clamp_f32(ratio, 1.0.to_f32, 100.0.to_f32)
+  dy.knee_db = amx_clamp_f32(knee_db, 0.0.to_f32, 24.0.to_f32)
+  dy.attack_ms = amx_clamp_f32(attack_ms, 0.0.to_f32, 500.0.to_f32)
+  dy.release_ms = amx_clamp_f32(release_ms, 1.0.to_f32, 2000.0.to_f32)
+  dy.makeup_db = amx_clamp_f32(makeup_db, -24.0.to_f32, 24.0.to_f32)
+  dy.limiter_enabled = limiter_enabled
+  dy.limiter_ceiling_db = amx_clamp_f32(limiter_ceiling_db, -24.0.to_f32, 0.0.to_f32)
+  dy.limiter_release_ms = amx_clamp_f32(limiter_release_ms, 1.0.to_f32, 1000.0.to_f32)
+  dy.sample_rate = sr
+  dy.attack_coeff = amx_coeff_from_ms(dy.attack_ms, sr)
+  dy.release_coeff = amx_coeff_from_ms(dy.release_ms, sr)
+  dy.rms_coeff = amx_coeff_from_ms(10.0.to_f32, sr)
+  dy.lim_release_coeff = amx_coeff_from_ms(dy.limiter_release_ms, sr)
+  dy.makeup_gain = amx_db_to_gain(dy.makeup_db)
+  dy.ceiling_gain = amx_db_to_gain(dy.limiter_ceiling_db)
+end
+
+@[nogc]
+def amx_dynamics_init(d: Ptr[AmxDynamics]?, sample_rate: F32) -> Void
+  if d == nil return end
+  amx_dynamics_set_params(
+    d,
+    amx_dyn_peak_v,
+    -12.0.to_f32,
+    4.0.to_f32,
+    6.0.to_f32,
+    5.0.to_f32,
+    80.0.to_f32,
+    0.0.to_f32,
+    true,
+    -1.0.to_f32,
+    50.0.to_f32,
+    sample_rate
+  )
+  amx_dynamics_reset(d)
+end
+
+@[nogc]
+def amx_dynamics_process_stereo(d: Ptr[AmxDynamics]?, buf: Ptr[F32]?, frames: U32) -> Void
+  if d == nil or buf == nil or frames == 0 return end
+  dy: Ptr[AmxDynamics] = d
+  data: Ptr[F32] = buf
+  i: U32 = 0
+  while i < frames
+    idx = (i * 2).to_usize
+    l: F32 = 0.0.to_f32
+    if amx_is_finite_f32(data[idx])
+      l = data[idx]
+    end
+    r: F32 = 0.0.to_f32
+    if amx_is_finite_f32(data[idx + 1])
+      r = data[idx + 1]
+    end
+    level: F32 = 0.0.to_f32
+    if dy.mode == amx_dyn_rms_v
+      ms = 0.5.to_f32 * (l * l + r * r)
+      dy.rms_sq = amx_flush_denorm_f32(dy.rms_coeff * dy.rms_sq + (1.0.to_f32 - dy.rms_coeff) * ms)
+      level = amx_sqrt_f32(dy.rms_sq)
+    else
+      al = amx_fabs_f32(l)
+      ar = amx_fabs_f32(r)
+      level = al
+      if ar > al
+        level = ar
+      end
+    end
+    in_db = amx_gain_to_db(level)
+    target_gr = amx_compute_compressor_gr_db(in_db, dy.threshold_db, dy.ratio, dy.knee_db)
+    # Envelope follows negative gain reduction: more negative = attack.
+    if target_gr < dy.env_db
+      dy.env_db = dy.attack_coeff * dy.env_db + (1.0.to_f32 - dy.attack_coeff) * target_gr
+    else
+      dy.env_db = dy.release_coeff * dy.env_db + (1.0.to_f32 - dy.release_coeff) * target_gr
+    end
+    dy.gain_reduction_db = dy.env_db
+    comp_gain = amx_db_to_gain(dy.env_db) * dy.makeup_gain
+    ol = l * comp_gain
+    or_s = r * comp_gain
+    if dy.limiter_enabled
+      peak_out = amx_max_f32(amx_fabs_f32(ol), amx_fabs_f32(or_s))
+      req_gain: F32 = 1.0.to_f32
+      if peak_out > dy.ceiling_gain and peak_out > amx_peak_floor
+        req_gain = dy.ceiling_gain / peak_out
+      end
+      if req_gain < dy.lim_gain
+        dy.lim_gain = req_gain
+      else
+        dy.lim_gain = dy.lim_release_coeff * dy.lim_gain + (1.0.to_f32 - dy.lim_release_coeff) * 1.0.to_f32
+        if dy.lim_gain > req_gain
+          dy.lim_gain = req_gain
+        end
+      end
+      ol = amx_clamp_f32(ol * dy.lim_gain, -dy.ceiling_gain, dy.ceiling_gain)
+      or_s = amx_clamp_f32(or_s * dy.lim_gain, -dy.ceiling_gain, dy.ceiling_gain)
+      dy.lim_reduction_db = amx_gain_to_db(dy.lim_gain)
+    end
+    data[idx] = amx_flush_denorm_f32(ol)
+    data[idx + 1] = amx_flush_denorm_f32(or_s)
+    i += 1
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Sidechain Ducking Envelope
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct AmxSidechainDucker
+  threshold_db: F32
+  depth_db: F32
+  attack_ms: F32
+  hold_ms: F32
+  release_ms: F32
+  sample_rate: F32
+  sc_release_coeff: F32
+  attack_coeff: F32
+  release_coeff: F32
+  hold_samples: U32
+  sidechain_env: F32
+  duck_db: F32
+  hold_rem: U32
+  current_gain: F32
+end
+
+@[nogc]
+def amx_ducker_reset(dk: Ptr[AmxSidechainDucker]?) -> Void
+  if dk == nil return end
+  s: Ptr[AmxSidechainDucker] = dk
+  s.sidechain_env = 0.0.to_f32
+  s.duck_db = 0.0.to_f32
+  s.hold_rem = 0
+  s.current_gain = 1.0.to_f32
+end
+
+@[nogc]
+def amx_ducker_init(
+  dk: Ptr[AmxSidechainDucker]?,
+  threshold_db: F32,
+  depth_db: F32,
+  attack_ms: F32,
+  hold_ms: F32,
+  release_ms: F32,
+  sample_rate: F32
+) -> Void
+  if dk == nil return end
+  s: Ptr[AmxSidechainDucker] = dk
+  sr = amx_clamp_sr(sample_rate)
+  s.threshold_db = amx_clamp_f32(threshold_db, -60.0.to_f32, 0.0.to_f32)
+  s.depth_db = amx_clamp_f32(depth_db, 0.0.to_f32, 60.0.to_f32)
+  s.attack_ms = amx_clamp_f32(attack_ms, 0.0.to_f32, 500.0.to_f32)
+  s.hold_ms = amx_clamp_f32(hold_ms, 0.0.to_f32, 2000.0.to_f32)
+  s.release_ms = amx_clamp_f32(release_ms, 1.0.to_f32, 3000.0.to_f32)
+  s.sample_rate = sr
+  s.sc_release_coeff = amx_coeff_from_ms(15.0.to_f32, sr)
+  s.attack_coeff = amx_coeff_from_ms(s.attack_ms, sr)
+  s.release_coeff = amx_coeff_from_ms(s.release_ms, sr)
+  s.hold_samples = (s.hold_ms * 0.001.to_f32 * sr).to_u32
+  amx_ducker_reset(s)
+end
+
+@[nogc]
+def amx_ducker_process_stereo(dk: Ptr[AmxSidechainDucker]?, sidechain_buf: Ptr[F32]?, target_buf: Ptr[F32]?, frames: U32) -> Void
+  if dk == nil or sidechain_buf == nil or target_buf == nil or frames == 0 return end
+  s: Ptr[AmxSidechainDucker] = dk
+  sc: Ptr[F32] = sidechain_buf
+  tgt: Ptr[F32] = target_buf
+  i: U32 = 0
+  while i < frames
+    idx = (i * 2).to_usize
+    sl: F32 = 0.0.to_f32
+    if amx_is_finite_f32(sc[idx])
+      sl = amx_fabs_f32(sc[idx])
+    end
+    sr_v: F32 = 0.0.to_f32
+    if amx_is_finite_f32(sc[idx + 1])
+      sr_v = amx_fabs_f32(sc[idx + 1])
+    end
+    sc_peak = amx_max_f32(sl, sr_v)
+    if sc_peak > s.sidechain_env
+      s.sidechain_env = sc_peak
+    else
+      s.sidechain_env = amx_flush_denorm_f32(s.sc_release_coeff * s.sidechain_env)
+    end
+    sc_db = amx_gain_to_db(s.sidechain_env)
+    triggered = sc_db >= s.threshold_db
+    target_duck: F32 = 0.0.to_f32
+    if triggered
+      target_duck = s.depth_db
+      s.hold_rem = s.hold_samples
+    elsif s.hold_rem > 0
+      target_duck = s.depth_db
+      s.hold_rem -= 1
+    end
+    if target_duck > s.duck_db
+      s.duck_db = s.attack_coeff * s.duck_db + (1.0.to_f32 - s.attack_coeff) * target_duck
+    else
+      s.duck_db = s.release_coeff * s.duck_db + (1.0.to_f32 - s.release_coeff) * target_duck
+    end
+    s.duck_db = amx_clamp_f32(s.duck_db, 0.0.to_f32, s.depth_db)
+    g = amx_db_to_gain(-s.duck_db)
+    s.current_gain = g
+    tgt[idx] = amx_flush_denorm_f32(tgt[idx] * g)
+    tgt[idx + 1] = amx_flush_denorm_f32(tgt[idx + 1] * g)
+    i += 1
+  end
+end
+
+# ---------------------------------------------------------------------------
+# Doppler Pitch-Rate Factor & Occlusion LPF Cutoff Mapping
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct AmxVec3
+  x: F32
+  y: F32
+  z: F32
+end
+
+# Positive src_toward_listener when source approaches listener.
+# Positive listener_toward_src when listener approaches source.
+@[nogc]
+def amx_doppler_factor(
+  src_toward_listener: F32,
+  listener_toward_src: F32,
+  speed_of_sound: F32,
+  min_rate: F32,
+  max_rate: F32
+) -> F32
+  c: F32 = 343.0.to_f32
+  if amx_is_finite_f32(speed_of_sound) and speed_of_sound > 1.0.to_f32
+    c = speed_of_sound
+  end
+  lo: F32 = 0.25.to_f32
+  if amx_is_finite_f32(min_rate) and min_rate > 0.0.to_f32
+    lo = min_rate
+  end
+  hi: F32 = 4.0.to_f32
+  if amx_is_finite_f32(max_rate) and max_rate >= lo
+    hi = max_rate
+  end
+  vs: F32 = 0.0.to_f32
+  if amx_is_finite_f32(src_toward_listener)
+    vs = src_toward_listener
+  end
+  vl: F32 = 0.0.to_f32
+  if amx_is_finite_f32(listener_toward_src)
+    vl = listener_toward_src
+  end
+  min_term = c * 0.05.to_f32
+  numer = amx_max_f32(min_term, c + vl)
+  denom = amx_max_f32(min_term, c - vs)
+  rate = numer / denom
+  if !amx_is_finite_f32(rate) return 1.0.to_f32 end
+  amx_clamp_f32(rate, lo, hi)
+end
+
+@[nogc]
+def amx_doppler_from_vectors(
+  src_pos: AmxVec3,
+  src_vel: AmxVec3,
+  lst_pos: AmxVec3,
+  lst_vel: AmxVec3,
+  speed_of_sound: F32,
+  min_rate: F32,
+  max_rate: F32
+) -> F32
+  dx = lst_pos.x - src_pos.x
+  dy = lst_pos.y - src_pos.y
+  dz = lst_pos.z - src_pos.z
+  dist_sq = dx * dx + dy * dy + dz * dz
+  if !amx_is_finite_f32(dist_sq) or dist_sq <= amx_dist_sq_floor
+    return 1.0.to_f32
+  end
+  inv_dist = 1.0.to_f32 / amx_sqrt_f32(dist_sq)
+  nx = dx * inv_dist
+  ny = dy * inv_dist
+  nz = dz * inv_dist
+  src_toward_lst = src_vel.x * nx + src_vel.y * ny + src_vel.z * nz
+  lst_toward_src = -(lst_vel.x * nx + lst_vel.y * ny + lst_vel.z * nz)
+  amx_doppler_factor(src_toward_lst, lst_toward_src, speed_of_sound, min_rate, max_rate)
+end
+
+# Log-frequency perceptual mapping from occlusion [0.0=open, 1.0=blocked] to LPF cutoff Hz.
+@[nogc]
+def amx_occlusion_to_cutoff_hz(occlusion: F32, open_hz: F32, closed_hz: F32) -> F32
+  occ = amx_clamp_f32(occlusion, 0.0.to_f32, 1.0.to_f32)
+  hi = amx_clamp_f32(open_hz, 20.0.to_f32, 20000.0.to_f32)
+  lo = amx_clamp_f32(closed_hz, 20.0.to_f32, hi)
+  ln_hi = amx_ln_f64(hi.to_f64)
+  ln_lo = amx_ln_f64(lo.to_f64)
+  fc = amx_exp_f64(ln_hi + (ln_lo - ln_hi) * occ.to_f64).to_f32
+  amx_clamp_f32(fc, lo, hi)
+end
+
+# ---------------------------------------------------------------------------
+# Fixed-Slot Audio Bus & Mixer Graph (Parent Routing, Sends, Cycle Guard)
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct AmxSend
+  target_bus: I32
+  level: F32
+  pre_fader: Bool
+end
+
+@[repr(C)]
+struct AmxBus
+  active: Bool
+  parent: I32
+  gain: F32
+  pan: F32
+  mute: Bool
+  solo: Bool
+  eq_enabled: Bool
+  eq_coeffs: AmxBiquadCoeffs
+  eq_state: AmxBiquadState
+  dyn_enabled: Bool
+  dynamics: AmxDynamics
+  ducker_enabled: Bool
+  ducker_source_bus: I32
+  ducker: AmxSidechainDucker
+  sends: StaticArray[AmxSend, 4]
+  peak_l: F32
+  peak_r: F32
+  buf: StaticArray[F32, 128]
+end
+
+@[repr(C)]
+struct AmxMixer
+  sample_rate: F32
+  buses: StaticArray[AmxBus, 16]
+  topo_order: StaticArray[U32, 16]
+  topo_count: U32
+  topo_dirty: Bool
+end
+
+@[nogc]
+def amx_bus_clear_buf(b: Ptr[AmxBus]) -> Void
+  i: Usize = 0
+  while i < amx_block_samples_v
+    b.buf[i] = 0.0.to_f32
+    i += 1
+  end
+end
+
+@[nogc]
+def amx_mixer_init(m: Ptr[AmxMixer]?, sample_rate: F32) -> Void
+  if m == nil return end
+  mx: Ptr[AmxMixer] = m
+  sr = amx_clamp_sr(sample_rate)
+  mx.sample_rate = sr
+  mx.topo_count = 0
+  mx.topo_dirty = true
+  i: Usize = 0
+  while i < amx_max_buses_v
+    b = &mx.buses[i]
+    b.active = i == 0
+    b.parent = 0
+    if i == 0
+      b.parent = -1
+    end
+    b.gain = 1.0.to_f32
+    b.pan = 0.0.to_f32
+    b.mute = false
+    b.solo = false
+    b.eq_enabled = false
+    b.eq_coeffs = amx_biquad_identity()
+    amx_biquad_reset(&b.eq_state)
+    b.dyn_enabled = false
+    amx_dynamics_init(&b.dynamics, sr)
+    b.ducker_enabled = false
+    b.ducker_source_bus = -1
+    amx_ducker_init(&b.ducker, -24.0.to_f32, 12.0.to_f32, 5.0.to_f32, 100.0.to_f32, 200.0.to_f32, sr)
+    s: Usize = 0
+    while s < amx_max_sends_v
+      b.sends[s].target_bus = -1
+      b.sends[s].level = 0.0.to_f32
+      b.sends[s].pre_fader = false
+      s += 1
+    end
+    b.peak_l = 0.0.to_f32
+    b.peak_r = 0.0.to_f32
+    amx_bus_clear_buf(b)
+    mx.topo_order[i] = i.to_u32
+    i += 1
+  end
+  mx.topo_count = 1
+  mx.topo_dirty = false
+end
+
+@[nogc]
+def amx_mixer_activate_bus(m: Ptr[AmxMixer]?, bus_idx: U32, parent_idx: I32) -> Bool
+  if m == nil or bus_idx.to_usize >= amx_max_buses_v return false end
+  mx: Ptr[AmxMixer] = m
+  if bus_idx == 0 and parent_idx != -1 return false end
+  if parent_idx >= amx_max_buses_v.to_i32 or parent_idx < -1 return false end
+  if parent_idx == bus_idx.to_i32 return false end
+  if parent_idx >= 0 and amx_mixer_can_reach(mx, parent_idx.to_u32, bus_idx)
+    return false
+  end
+  b = &mx.buses[bus_idx.to_usize]
+  b.active = true
+  b.parent = parent_idx
+  mx.topo_dirty = true
+  true
+end
+
+# Iterative reachability check: returns true if `target` can already reach `source`
+# via parent, send, or sidechain edges (so adding edge source -> target creates a cycle).
+@[nogc]
+def amx_mixer_can_reach(mx: Ptr[AmxMixer], start_bus: U32, goal_bus: U32) -> Bool
+  if start_bus == goal_bus return true end
+  visited: StaticArray[Bool, 16] = StaticArray[Bool, 16].zero()
+  stack: StaticArray[U32, 16] = StaticArray[U32, 16].zero()
+  sp: U32 = 0
+  stack[0] = start_bus
+  sp = 1
+  visited[start_bus.to_usize] = true
+  while sp > 0
+    sp -= 1
+    cur = stack[sp.to_usize]
+    b = &mx.buses[cur.to_usize]
+    if b.parent >= 0 and b.parent < amx_max_buses_v.to_i32
+      nxt = b.parent.to_u32
+      if nxt == goal_bus return true end
+      if !visited[nxt.to_usize]
+        visited[nxt.to_usize] = true
+        stack[sp.to_usize] = nxt
+        sp += 1
+      end
+    end
+    s: Usize = 0
+    while s < amx_max_sends_v
+      tgt = b.sends[s].target_bus
+      if tgt >= 0 and tgt < amx_max_buses_v.to_i32
+        nxt = tgt.to_u32
+        if nxt == goal_bus return true end
+        if !visited[nxt.to_usize]
+          visited[nxt.to_usize] = true
+          stack[sp.to_usize] = nxt
+          sp += 1
+        end
+      end
+      s += 1
+    end
+  end
+  false
+end
+
+@[nogc]
+def amx_mixer_set_parent(m: Ptr[AmxMixer]?, bus_idx: U32, parent_idx: I32) -> Bool
+  if m == nil or bus_idx.to_usize >= amx_max_buses_v return false end
+  if parent_idx < -1 or parent_idx >= amx_max_buses_v.to_i32 return false end
+  if parent_idx == bus_idx.to_i32 return false end
+  mx: Ptr[AmxMixer] = m
+  if parent_idx >= 0 and amx_mixer_can_reach(mx, parent_idx.to_u32, bus_idx)
+    return false
+  end
+  mx.buses[bus_idx.to_usize].parent = parent_idx
+  mx.topo_dirty = true
+  true
+end
+
+@[nogc]
+def amx_mixer_set_send(m: Ptr[AmxMixer]?, bus_idx: U32, slot: U32, target_bus: I32, level: F32, pre_fader: Bool) -> Bool
+  if m == nil or bus_idx.to_usize >= amx_max_buses_v or slot.to_usize >= amx_max_sends_v
+    return false
+  end
+  mx: Ptr[AmxMixer] = m
+  if target_bus < -1 or target_bus >= amx_max_buses_v.to_i32 return false end
+  if target_bus == bus_idx.to_i32 return false end
+  if target_bus >= 0 and amx_mixer_can_reach(mx, target_bus.to_u32, bus_idx)
+    return false
+  end
+  s = &mx.buses[bus_idx.to_usize].sends[slot.to_usize]
+  s.target_bus = target_bus
+  s.level = amx_clamp_f32(level, 0.0.to_f32, 4.0.to_f32)
+  s.pre_fader = pre_fader
+  mx.topo_dirty = true
+  true
+end
+
+@[nogc]
+def amx_mixer_set_bus_gain_pan(m: Ptr[AmxMixer]?, bus_idx: U32, gain: F32, pan: F32) -> Bool
+  if m == nil or bus_idx.to_usize >= amx_max_buses_v return false end
+  mx: Ptr[AmxMixer] = m
+  mx.buses[bus_idx.to_usize].gain = amx_clamp_f32(gain, 0.0.to_f32, 4.0.to_f32)
+  mx.buses[bus_idx.to_usize].pan = amx_clamp_f32(pan, -1.0.to_f32, 1.0.to_f32)
+  true
+end
+
+@[nogc]
+def amx_mixer_set_bus_mute_solo(m: Ptr[AmxMixer]?, bus_idx: U32, mute: Bool, solo: Bool) -> Bool
+  if m == nil or bus_idx.to_usize >= amx_max_buses_v return false end
+  mx: Ptr[AmxMixer] = m
+  mx.buses[bus_idx.to_usize].mute = mute
+  mx.buses[bus_idx.to_usize].solo = solo
+  true
+end
+
+@[nogc]
+def amx_mixer_set_bus_eq(m: Ptr[AmxMixer]?, bus_idx: U32, enabled: Bool, coeffs: AmxBiquadCoeffs) -> Bool
+  if m == nil or bus_idx.to_usize >= amx_max_buses_v return false end
+  c_local = coeffs
+  if enabled and !amx_biquad_is_stable(&c_local) return false end
+  mx: Ptr[AmxMixer] = m
+  mx.buses[bus_idx.to_usize].eq_enabled = enabled
+  mx.buses[bus_idx.to_usize].eq_coeffs = coeffs
+  true
+end
+
+@[nogc]
+def amx_mixer_set_bus_ducker(
+  m: Ptr[AmxMixer]?,
+  bus_idx: U32,
+  enabled: Bool,
+  source_bus: I32,
+  threshold_db: F32,
+  depth_db: F32,
+  attack_ms: F32,
+  hold_ms: F32,
+  release_ms: F32
+) -> Bool
+  if m == nil or bus_idx.to_usize >= amx_max_buses_v return false end
+  if source_bus < -1 or source_bus >= amx_max_buses_v.to_i32 return false end
+  if source_bus == bus_idx.to_i32 return false end
+  mx: Ptr[AmxMixer] = m
+  b = &mx.buses[bus_idx.to_usize]
+  b.ducker_enabled = enabled and source_bus >= 0
+  b.ducker_source_bus = source_bus
+  amx_ducker_init(&b.ducker, threshold_db, depth_db, attack_ms, hold_ms, release_ms, mx.sample_rate)
+  true
+end
+
+# Kahn's topological sort over parent + send edges. Returns false if a cycle exists.
+@[nogc]
+def amx_mixer_build_topo_order(m: Ptr[AmxMixer]?) -> Bool
+  if m == nil return false end
+  mx: Ptr[AmxMixer] = m
+  indeg: StaticArray[U32, 16] = StaticArray[U32, 16].zero()
+  queue: StaticArray[U32, 16] = StaticArray[U32, 16].zero()
+  active_total: U32 = 0
+  i: Usize = 0
+  while i < amx_max_buses_v
+    if mx.buses[i].active
+      active_total += 1
+      p = mx.buses[i].parent
+      if p >= 0 and p < amx_max_buses_v.to_i32 and mx.buses[p.to_usize].active
+        indeg[p.to_usize] += 1
+      end
+      s: Usize = 0
+      while s < amx_max_sends_v
+        t = mx.buses[i].sends[s].target_bus
+        if t >= 0 and t < amx_max_buses_v.to_i32 and mx.buses[t.to_usize].active
+          indeg[t.to_usize] += 1
+        end
+        s += 1
+      end
+    end
+    i += 1
+  end
+  q_head: U32 = 0
+  q_tail: U32 = 0
+  i = 0
+  while i < amx_max_buses_v
+    if mx.buses[i].active and indeg[i] == 0
+      queue[q_tail.to_usize] = i.to_u32
+      q_tail += 1
+    end
+    i += 1
+  end
+  out_n: U32 = 0
+  while q_head < q_tail
+    u = queue[q_head.to_usize]
+    q_head += 1
+    mx.topo_order[out_n.to_usize] = u
+    out_n += 1
+    bu = &mx.buses[u.to_usize]
+    if bu.parent >= 0 and bu.parent < amx_max_buses_v.to_i32 and mx.buses[bu.parent.to_usize].active
+      p_idx = bu.parent.to_usize
+      indeg[p_idx] -= 1
+      if indeg[p_idx] == 0
+        queue[q_tail.to_usize] = p_idx.to_u32
+        q_tail += 1
+      end
+    end
+    s: Usize = 0
+    while s < amx_max_sends_v
+      t = bu.sends[s].target_bus
+      if t >= 0 and t < amx_max_buses_v.to_i32 and mx.buses[t.to_usize].active
+        t_idx = t.to_usize
+        indeg[t_idx] -= 1
+        if indeg[t_idx] == 0
+          queue[q_tail.to_usize] = t_idx.to_u32
+          q_tail += 1
+        end
+      end
+      s += 1
+    end
+  end
+  if out_n != active_total
+    return false
+  end
+  mx.topo_count = out_n
+  mx.topo_dirty = false
+  true
+end
+
+@[nogc]
+def amx_mixer_begin_block(m: Ptr[AmxMixer]?) -> Void
+  if m == nil return end
+  mx: Ptr[AmxMixer] = m
+  i: Usize = 0
+  while i < amx_max_buses_v
+    if mx.buses[i].active
+      amx_bus_clear_buf(&mx.buses[i])
+      mx.buses[i].peak_l = 0.0.to_f32
+      mx.buses[i].peak_r = 0.0.to_f32
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def amx_mixer_write_bus(m: Ptr[AmxMixer]?, bus_idx: U32, src_stereo: Ptr[F32]?, frames: U32, gain: F32) -> Bool
+  if m == nil or src_stereo == nil or bus_idx.to_usize >= amx_max_buses_v return false end
+  if frames > amx_block_frames_v.to_u32 return false end
+  mx: Ptr[AmxMixer] = m
+  b = &mx.buses[bus_idx.to_usize]
+  if !b.active return false end
+  src: Ptr[F32] = src_stereo
+  g = amx_clamp_f32(gain, 0.0.to_f32, 4.0.to_f32)
+  n = (frames * 2).to_usize
+  i: Usize = 0
+  while i < n
+    s: F32 = 0.0.to_f32
+    if amx_is_finite_f32(src[i])
+      s = src[i]
+    end
+    b.buf[i] += s * g
+    i += 1
+  end
+  true
+end
+
+# Processes one block (up to 64 stereo frames) in topological order from leaves
+# to roots, writing summed master output into `out_stereo`.
+@[nogc]
+def amx_mixer_process_block(m: Ptr[AmxMixer]?, out_stereo: Ptr[F32]?, frames: U32) -> Bool
+  if m == nil or out_stereo == nil return false end
+  if frames == 0 or frames > amx_block_frames_v.to_u32 return false end
+  mx: Ptr[AmxMixer] = m
+  if mx.topo_dirty
+    if !amx_mixer_build_topo_order(mx) return false end
+  end
+  out: Ptr[F32] = out_stereo
+  n_samples = (frames * 2).to_usize
+  z: Usize = 0
+  while z < n_samples
+    out[z] = 0.0.to_f32
+    z += 1
+  end
+  any_solo = false
+  si: Usize = 1
+  while si < amx_max_buses_v
+    if mx.buses[si].active and mx.buses[si].solo
+      any_solo = true
+    end
+    si += 1
+  end
+  # Process buses in topological order.
+  oi: U32 = 0
+  while oi < mx.topo_count
+    bi = mx.topo_order[oi.to_usize].to_usize
+    b = &mx.buses[bi]
+    # 1. Pre-fader sends tap raw summed bus buffer.
+    s_idx: Usize = 0
+    while s_idx < amx_max_sends_v
+      snd = &b.sends[s_idx]
+      if snd.pre_fader and snd.target_bus >= 0 and snd.target_bus < amx_max_buses_v.to_i32 and snd.level > 0.0.to_f32
+        tb = &mx.buses[snd.target_bus.to_usize]
+        if tb.active and !b.mute
+          k: Usize = 0
+          while k < n_samples
+            tb.buf[k] += b.buf[k] * snd.level
+            k += 1
+          end
+        end
+      end
+      s_idx += 1
+    end
+    # 2. Per-bus EQ.
+    if b.eq_enabled
+      amx_biquad_process_stereo(&b.eq_state, &b.eq_coeffs, &b.buf[0], frames)
+    end
+    # 3. Per-bus dynamics (compressor + brickwall limiter).
+    if b.dyn_enabled
+      amx_dynamics_process_stereo(&b.dynamics, &b.buf[0], frames)
+    end
+    # 4. Sidechain ducking.
+    if b.ducker_enabled and b.ducker_source_bus >= 0 and b.ducker_source_bus < amx_max_buses_v.to_i32
+      src_b = &mx.buses[b.ducker_source_bus.to_usize]
+      if src_b.active
+        amx_ducker_process_stereo(&b.ducker, &src_b.buf[0], &b.buf[0], frames)
+      end
+    end
+    # 5. Gain, equal-power pan, mute/solo, and peak metering.
+    muted = b.mute or (any_solo and bi != 0 and !b.solo)
+    angle = (b.pan.to_f64 + 1.0) * amx_pi_f64 * 0.25
+    pan_l = (amx_cos_f64(angle) * 1.4142135623730951).to_f32
+    pan_r = (amx_sin_f64(angle) * 1.4142135623730951).to_f32
+    if b.pan == 0.0.to_f32
+      pan_l = 1.0.to_f32
+      pan_r = 1.0.to_f32
+    end
+    gl: F32 = 0.0.to_f32
+    gr: F32 = 0.0.to_f32
+    if !muted
+      gl = b.gain * pan_l
+      gr = b.gain * pan_r
+    end
+    pl: F32 = 0.0.to_f32
+    pr: F32 = 0.0.to_f32
+    f: U32 = 0
+    while f < frames
+      idx = (f * 2).to_usize
+      vl = amx_flush_denorm_f32(b.buf[idx] * gl)
+      vr = amx_flush_denorm_f32(b.buf[idx + 1] * gr)
+      b.buf[idx] = vl
+      b.buf[idx + 1] = vr
+      al = amx_fabs_f32(vl)
+      ar = amx_fabs_f32(vr)
+      if al > pl pl = al end
+      if ar > pr pr = ar end
+      f += 1
+    end
+    b.peak_l = pl
+    b.peak_r = pr
+    # 6. Post-fader sends.
+    s_idx = 0
+    while s_idx < amx_max_sends_v
+      snd = &b.sends[s_idx]
+      if !snd.pre_fader and snd.target_bus >= 0 and snd.target_bus < amx_max_buses_v.to_i32 and snd.level > 0.0.to_f32
+        tb = &mx.buses[snd.target_bus.to_usize]
+        if tb.active and !muted
+          k: Usize = 0
+          while k < n_samples
+            tb.buf[k] += b.buf[k] * snd.level
+            k += 1
+          end
+        end
+      end
+      s_idx += 1
+    end
+    # 7. Parent routing (or master output sum for root buses).
+    if b.parent >= 0 and b.parent < amx_max_buses_v.to_i32
+      pb = &mx.buses[b.parent.to_usize]
+      if pb.active and !muted
+        k: Usize = 0
+        while k < n_samples
+          pb.buf[k] += b.buf[k]
+          k += 1
+        end
+      end
+    else
+      k: Usize = 0
+      while k < n_samples
+        out[k] += b.buf[k]
+        k += 1
+      end
+    end
+    oi += 1
+  end
+  true
+end

@@ -1,0 +1,333 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
+// 3-channel reactive and thin-geometry stability mask generator for temporal upscaling.
+//
+// Output layout (rgba16f by default; directly portable to rgba8 since all channels are in [0, 1]):
+//   .r = emissive / HDR spike / particle reactivity
+//   .g = water / transparency / foliage reactivity (shoreline-meniscus feathered)
+//   .b = thin-geometry anti-flicker stability (1-2 px high-curvature depth ridges + contrast)
+//   .a = composite history confidence / mask lock weight, clamped [0, 1]
+//
+// All sampling uses explicit textureLod(..., 0.0) with zero divergent derivatives.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_curr_color;
+layout(set = 0, binding = 1) uniform sampler2D u_curr_depth;
+layout(set = 0, binding = 2) uniform sampler2D u_motion_vec;
+layout(set = 0, binding = 3) uniform sampler2D u_aux_mask;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D u_reactive_mask_out;
+
+layout(set = 0, binding = 5, std140) uniform ReactiveMaskParamsUBO {
+    mat4 curr_unjit_inv_vp; // camera-relative unjittered inverse view-projection
+    vec4 water_bounds_xz;   // min_x_rel, max_x_rel, min_z_rel, max_z_rel
+    vec4 water_info;        // x = water_rel_y, y = enabled (>0.5), z = meniscus_inner, w = meniscus_outer
+} ubo;
+
+// Push-constant layout matches VerglasReactiveMaskPush byte-for-byte (80 bytes).
+layout(push_constant) uniform ReactiveMaskPush {
+    uvec2 render_size;
+    uvec2 output_size;
+    vec2 jitter_px;
+    float pre_exposure;
+    float hdr_threshold;
+    float hdr_spike_low;
+    float hdr_spike_high;
+    float chroma_impulse_gain;
+    float water_deep_react;
+    float water_shallow_react;
+    float foliage_motion_gain;
+    float near_plane;
+    float far_plane;
+    float thin_depth_thresh;
+    float thin_luma_thresh;
+    float thin_strength;
+    // bit 0: reset, bit 1: reversed_z, bit 2: enable_water, bit 3: enable_aux_mask, bit 4: enable_thin_lock
+    uint flags;
+} pc;
+
+const uint VMASK_FLAG_RESET = 1u;
+const uint VMASK_FLAG_REVERSED_Z = 2u;
+const uint VMASK_FLAG_ENABLE_WATER = 4u;
+const uint VMASK_FLAG_ENABLE_AUX_MASK = 8u;
+const uint VMASK_FLAG_ENABLE_THIN_LOCK = 16u;
+
+float safe_scalar(float v) {
+    return (isnan(v) || isinf(v)) ? 0.0 : v;
+}
+
+float safe_clamp01(float v) {
+    return clamp(safe_scalar(v), 0.0, 1.0);
+}
+
+float safe_depth(float d, bool reversed_z) {
+    if (isnan(d) || isinf(d)) {
+        return reversed_z ? 0.0 : 1.0;
+    }
+    return clamp(d, 0.0, 1.0);
+}
+
+vec2 safe_vec2(vec2 v) {
+    float x = (isnan(v.x) || isinf(v.x)) ? 0.0 : v.x;
+    float y = (isnan(v.y) || isinf(v.y)) ? 0.0 : v.y;
+    return clamp(vec2(x, y), vec2(-2.0), vec2(2.0));
+}
+
+vec3 safe_rgb(vec3 c) {
+    return clamp(
+        vec3(safe_scalar(c.r), safe_scalar(c.g), safe_scalar(c.b)),
+        vec3(0.0),
+        vec3(65504.0)
+    );
+}
+
+float smoothstep_safe(float e0, float e1, float x) {
+    float sx = safe_scalar(x);
+    float s0 = safe_scalar(e0);
+    float s1 = safe_scalar(e1);
+    if (s1 <= s0) {
+        return (sx >= s1) ? 1.0 : 0.0;
+    }
+    float t = clamp((sx - s0) / (s1 - s0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+float luma_709(vec3 c) {
+    return dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 rgb_to_ycocg(vec3 c) {
+    return vec3(
+        0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+        0.5 * c.r - 0.5 * c.b,
+        -0.25 * c.r + 0.5 * c.g - 0.25 * c.b
+    );
+}
+
+// Normalized inverse view-space depth q = near / z_lin.
+// Strictly affine in screen coordinates on flat planar surfaces for both standard and reversed Z,
+// and strictly increasing as surfaces approach the camera.
+float inv_depth_norm(float raw_depth, float near_plane, float far_plane, bool reversed_z) {
+    float n = max(safe_scalar(near_plane), 1e-4);
+    float f = max(safe_scalar(far_plane), n + 1e-3);
+    float d = safe_depth(raw_depth, reversed_z);
+    float z = reversed_z ? (1.0 - d) : d;
+    float denom = max(n + (1.0 - z) * (f - n), 1e-6);
+    return clamp(denom / f, n / f, 1.0);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    vec2 out_size = max(vec2(pc.output_size), vec2(1.0));
+    if (coord.x >= int(out_size.x) || coord.y >= int(out_size.y)) {
+        return;
+    }
+
+    if ((pc.flags & VMASK_FLAG_RESET) != 0u) {
+        imageStore(u_reactive_mask_out, coord, vec4(0.0));
+        return;
+    }
+
+    bool reversed_z = (pc.flags & VMASK_FLAG_REVERSED_Z) != 0u;
+    bool enable_water = (pc.flags & VMASK_FLAG_ENABLE_WATER) != 0u;
+    bool enable_aux = (pc.flags & VMASK_FLAG_ENABLE_AUX_MASK) != 0u;
+    bool enable_thin = (pc.flags & VMASK_FLAG_ENABLE_THIN_LOCK) != 0u;
+
+    vec2 ren_size = max(vec2(pc.render_size), vec2(1.0));
+    vec2 col_size = max(vec2(textureSize(u_curr_color, 0)), vec2(1.0));
+    vec2 dep_size = max(vec2(textureSize(u_curr_depth, 0)), vec2(1.0));
+    vec2 mv_size = max(vec2(textureSize(u_motion_vec, 0)), vec2(1.0));
+    vec2 aux_size = max(vec2(textureSize(u_aux_mask, 0)), vec2(1.0));
+
+    vec2 col_texel = 1.0 / col_size;
+    vec2 dep_texel = 1.0 / dep_size;
+    vec2 mv_texel = 1.0 / mv_size;
+    vec2 aux_texel = 1.0 / aux_size;
+
+    vec2 col_scale = clamp(ren_size / col_size, vec2(1e-4), vec2(1.0));
+    vec2 dep_scale = clamp(ren_size / dep_size, vec2(1e-4), vec2(1.0));
+    vec2 col_lo = 0.5 * col_texel;
+    vec2 col_hi = max(col_lo, col_scale - 0.5 * col_texel);
+    vec2 dep_lo = 0.5 * dep_texel;
+    vec2 dep_hi = max(dep_lo, dep_scale - 0.5 * dep_texel);
+
+    vec2 out_uv = (vec2(coord) + vec2(0.5)) / out_size;
+    vec2 jit_uv = clamp(out_uv + safe_vec2(pc.jitter_px) / ren_size, vec2(0.0), vec2(1.0));
+    vec2 col_uv = clamp(jit_uv * col_scale, col_lo, col_hi);
+    vec2 dep_uv = clamp(jit_uv * dep_scale, dep_lo, dep_hi);
+    vec2 mv_uv = clamp(out_uv, 0.5 * mv_texel, max(0.5 * mv_texel, vec2(1.0) - 0.5 * mv_texel));
+    vec2 aux_uv = clamp(out_uv, 0.5 * aux_texel, max(0.5 * aux_texel, vec2(1.0) - 0.5 * aux_texel));
+
+    // Fetch center and 4-neighbor linear HDR color via explicit textureLod.
+    vec3 c_mid = safe_rgb(textureLod(u_curr_color, col_uv, 0.0).rgb);
+    vec3 c_n = safe_rgb(textureLod(u_curr_color, clamp(col_uv + vec2(0.0, -col_texel.y), col_lo, col_hi), 0.0).rgb);
+    vec3 c_s = safe_rgb(textureLod(u_curr_color, clamp(col_uv + vec2(0.0,  col_texel.y), col_lo, col_hi), 0.0).rgb);
+    vec3 c_w = safe_rgb(textureLod(u_curr_color, clamp(col_uv + vec2(-col_texel.x, 0.0), col_lo, col_hi), 0.0).rgb);
+    vec3 c_e = safe_rgb(textureLod(u_curr_color, clamp(col_uv + vec2( col_texel.x, 0.0), col_lo, col_hi), 0.0).rgb);
+
+    // Fetch center, +-1, and +-2 axial depth taps for 1-2 px thin-geometry ridge detection.
+    float d_c = safe_depth(textureLod(u_curr_depth, dep_uv, 0.0).r, reversed_z);
+    float d_n = safe_depth(textureLod(u_curr_depth, clamp(dep_uv + vec2(0.0, -dep_texel.y), dep_lo, dep_hi), 0.0).r, reversed_z);
+    float d_s = safe_depth(textureLod(u_curr_depth, clamp(dep_uv + vec2(0.0,  dep_texel.y), dep_lo, dep_hi), 0.0).r, reversed_z);
+    float d_w = safe_depth(textureLod(u_curr_depth, clamp(dep_uv + vec2(-dep_texel.x, 0.0), dep_lo, dep_hi), 0.0).r, reversed_z);
+    float d_e = safe_depth(textureLod(u_curr_depth, clamp(dep_uv + vec2( dep_texel.x, 0.0), dep_lo, dep_hi), 0.0).r, reversed_z);
+    float d_n2 = safe_depth(textureLod(u_curr_depth, clamp(dep_uv + vec2(0.0, -2.0 * dep_texel.y), dep_lo, dep_hi), 0.0).r, reversed_z);
+    float d_s2 = safe_depth(textureLod(u_curr_depth, clamp(dep_uv + vec2(0.0,  2.0 * dep_texel.y), dep_lo, dep_hi), 0.0).r, reversed_z);
+    float d_w2 = safe_depth(textureLod(u_curr_depth, clamp(dep_uv + vec2(-2.0 * dep_texel.x, 0.0), dep_lo, dep_hi), 0.0).r, reversed_z);
+    float d_e2 = safe_depth(textureLod(u_curr_depth, clamp(dep_uv + vec2( 2.0 * dep_texel.x, 0.0), dep_lo, dep_hi), 0.0).r, reversed_z);
+
+    vec2 mv = safe_vec2(textureLod(u_motion_vec, mv_uv, 0.0).xy);
+    float mv_len_px = length(mv * out_size);
+
+    vec3 aux = vec3(0.0);
+    if (enable_aux) {
+        vec3 raw_aux = textureLod(u_aux_mask, aux_uv, 0.0).rgb;
+        aux = vec3(safe_clamp01(raw_aux.r), safe_clamp01(raw_aux.g), safe_clamp01(raw_aux.b));
+    }
+
+    // -------------------------------------------------------------------------
+    // Channel .r: Emissive / HDR spike / particle reactivity
+    // -------------------------------------------------------------------------
+    float pe = (safe_scalar(pc.pre_exposure) > 1e-5) ? clamp(safe_scalar(pc.pre_exposure), 0.0625, 16.0) : 1.0;
+    float eff_thresh = max(safe_scalar(pc.hdr_threshold), 0.25) * pe;
+    float l_mid = luma_709(c_mid);
+    float l_n = luma_709(c_n);
+    float l_s = luma_709(c_s);
+    float l_w = luma_709(c_w);
+    float l_e = luma_709(c_e);
+    float l_avg = 0.25 * (l_n + l_s + l_w + l_e);
+
+    float spike = l_mid / max(l_avg, 0.25 * pe);
+    float spike_w = smoothstep_safe(pc.hdr_spike_low, pc.hdr_spike_high, spike) * 0.85;
+    float hdr_gate = smoothstep_safe(eff_thresh * 0.75, eff_thresh, l_mid);
+    float extreme_hdr = smoothstep_safe(eff_thresh * 4.0, eff_thresh * 8.0, l_mid) * 0.85;
+
+    vec3 ycc_mid = rgb_to_ycocg(c_mid);
+    vec3 ycc_avg = 0.25 * (rgb_to_ycocg(c_n) + rgb_to_ycocg(c_s) + rgb_to_ycocg(c_w) + rgb_to_ycocg(c_e));
+    float chroma_delta = length(ycc_mid.yz - ycc_avg.yz);
+    float chroma_ref = max(max(ycc_mid.x, ycc_avg.x), 0.25 * pe);
+    float chroma_impulse = chroma_delta / chroma_ref;
+    float chroma_energy = smoothstep_safe(0.15 * pe, 0.65 * pe, max(l_mid, chroma_delta * 2.0));
+    float chroma_r = smoothstep_safe(0.35, 1.15, chroma_impulse) * chroma_energy * safe_clamp01(pc.chroma_impulse_gain);
+
+    float out_r = clamp(max(max(hdr_gate * spike_w, extreme_hdr), max(chroma_r, aux.r)), 0.0, 1.0);
+
+    // -------------------------------------------------------------------------
+    // Channel .g: Water plane (meniscus-feathered) + transparency / foliage
+    // -------------------------------------------------------------------------
+    float reactive_water = 0.0;
+    bool is_sky = reversed_z ? (d_c <= 0.0001) : (d_c >= 0.9999);
+    if (enable_water && safe_scalar(ubo.water_info.y) > 0.5) {
+        vec2 ndc = out_uv * 2.0 - 1.0;
+        vec4 wp = ubo.curr_unjit_inv_vp * vec4(ndc, d_c, 1.0);
+        if (abs(wp.w) > 1e-6 && !isnan(wp.w) && !isinf(wp.w)) {
+            vec3 rel_pos = wp.xyz / wp.w;
+            float ray_len = length(rel_pos);
+            vec3 ray_dir = (ray_len > 1e-5) ? (rel_pos / ray_len) : vec3(0.0, 0.0, 1.0);
+            float w_rel_y = safe_scalar(ubo.water_info.x);
+            float t_bed = is_sky ? 1e6 : ray_len;
+            float t_max_plane = min(t_bed - 0.015, 250.0);
+            bool hit_water = false;
+            float t_water = 0.0;
+
+            if (abs(w_rel_y) > 0.005) {
+                bool going_toward = (w_rel_y < 0.0 && ray_dir.y < -1e-4) || (w_rel_y > 0.0 && ray_dir.y > 1e-4);
+                if (going_toward) {
+                    float denom = (w_rel_y < 0.0) ? min(ray_dir.y, -1e-4) : max(ray_dir.y, 1e-4);
+                    t_water = w_rel_y / denom;
+                    hit_water = (t_water > 0.02 && t_water < t_max_plane);
+                }
+            }
+
+            float deep_r = safe_clamp01(pc.water_deep_react);
+            float shallow_r = safe_clamp01(pc.water_shallow_react);
+            float men_inner = (safe_scalar(ubo.water_info.z) > 0.0) ? safe_scalar(ubo.water_info.z) : 0.005;
+            float men_outer = (safe_scalar(ubo.water_info.w) > men_inner) ? safe_scalar(ubo.water_info.w) : 0.045;
+
+            if (hit_water) {
+                vec3 rel_water = ray_dir * t_water;
+                if (rel_water.x >= ubo.water_bounds_xz.x && rel_water.x <= ubo.water_bounds_xz.y &&
+                    rel_water.z >= ubo.water_bounds_xz.z && rel_water.z <= ubo.water_bounds_xz.w) {
+                    float water_col_d = is_sky ? 1.5 : abs(w_rel_y - rel_pos.y);
+                    float men_w = smoothstep_safe(men_inner, men_outer, abs(w_rel_y));
+                    float shallow_wake = 1.0 - smoothstep_safe(0.32, 0.95, water_col_d);
+                    float target_react = mix(deep_r, shallow_r, max(shallow_wake, 1.0 - men_w));
+                    reactive_water = smoothstep_safe(0.0, 0.12, water_col_d) * target_react;
+                }
+            } else if (abs(w_rel_y) <= 0.04 && !is_sky && abs(rel_pos.y - w_rel_y) < 0.08) {
+                if (rel_pos.x >= ubo.water_bounds_xz.x && rel_pos.x <= ubo.water_bounds_xz.y &&
+                    rel_pos.z >= ubo.water_bounds_xz.z && rel_pos.z <= ubo.water_bounds_xz.w) {
+                    reactive_water = clamp(mix(deep_r, shallow_r, 0.7142857), 0.0, 1.0);
+                }
+            }
+        }
+    }
+
+    float foliage_motion_w = mix(0.35, 1.0, smoothstep_safe(0.25, 2.5, mv_len_px));
+    float foliage_react = aux.g * foliage_motion_w * safe_clamp01(pc.foliage_motion_gain);
+    float out_g = clamp(max(reactive_water, foliage_react), 0.0, 1.0);
+
+    // -------------------------------------------------------------------------
+    // Channel .b: Thin-geometry anti-flicker stability (1-2 px ridge + contrast)
+    // -------------------------------------------------------------------------
+    float out_b = 0.0;
+    if (enable_thin) {
+        float q_c = inv_depth_norm(d_c, pc.near_plane, pc.far_plane, reversed_z);
+        float q_n = inv_depth_norm(d_n, pc.near_plane, pc.far_plane, reversed_z);
+        float q_s = inv_depth_norm(d_s, pc.near_plane, pc.far_plane, reversed_z);
+        float q_w = inv_depth_norm(d_w, pc.near_plane, pc.far_plane, reversed_z);
+        float q_e = inv_depth_norm(d_e, pc.near_plane, pc.far_plane, reversed_z);
+        float q_n2 = inv_depth_norm(d_n2, pc.near_plane, pc.far_plane, reversed_z);
+        float q_s2 = inv_depth_norm(d_s2, pc.near_plane, pc.far_plane, reversed_z);
+        float q_w2 = inv_depth_norm(d_w2, pc.near_plane, pc.far_plane, reversed_z);
+        float q_e2 = inv_depth_norm(d_e2, pc.near_plane, pc.far_plane, reversed_z);
+
+        float q_den = max(q_c, 1e-4);
+
+        // 1-px signed axial ridge: zero on any planar slanted surface and thick building edges.
+        float r1_x = max(0.0, min(q_c - q_w, q_c - q_e)) / q_den;
+        float r1_y = max(0.0, min(q_c - q_n, q_c - q_s)) / q_den;
+        float ridge_1px = max(r1_x, r1_y);
+
+        // 2-px axial bracket for two-pixel railings, cables, and lattice struts.
+        float pair_tol = 0.12 * q_den;
+        float r2_xl = (abs(q_c - q_w) <= pair_tol) ? (max(0.0, min(q_c - q_w2, q_c - q_e)) / q_den) : 0.0;
+        float r2_xr = (abs(q_c - q_e) <= pair_tol) ? (max(0.0, min(q_c - q_w, q_c - q_e2)) / q_den) : 0.0;
+        float r2_yn = (abs(q_c - q_n) <= pair_tol) ? (max(0.0, min(q_c - q_n2, q_c - q_s)) / q_den) : 0.0;
+        float r2_ys = (abs(q_c - q_s) <= pair_tol) ? (max(0.0, min(q_c - q_n, q_c - q_s2)) / q_den) : 0.0;
+        float ridge_2px = max(max(r2_xl, r2_xr), max(r2_yn, r2_ys));
+        float ridge_gate = max(ridge_1px, ridge_2px);
+
+        // 4-neighbor second-derivative inverse-depth Laplacian (also zero on planar walls).
+        float lap_x = max(0.0, 2.0 * q_c - q_w - q_e) / q_den;
+        float lap_y = max(0.0, 2.0 * q_c - q_n - q_s) / q_den;
+        float thin_depth = 0.0;
+        if (ridge_gate > 1e-4) {
+            float ridge_score = ridge_gate * 0.65 + max(lap_x, lap_y) * 0.35;
+            float d_thresh = max(safe_scalar(pc.thin_depth_thresh), 1e-4);
+            float raw_edge = smoothstep_safe(d_thresh, d_thresh * 3.0, ridge_score);
+
+            float l_lap = abs(l_n + l_s + l_w + l_e - 4.0 * l_mid) * 0.25;
+            float l_contrast = l_lap / max(max(l_mid, l_avg), 0.08 * pe);
+            float l_thresh = max(safe_scalar(pc.thin_luma_thresh), 1e-4);
+            float luma_w = mix(0.45, 1.0, smoothstep_safe(l_thresh * 0.5, l_thresh * 2.5, l_contrast));
+            thin_depth = raw_edge * luma_w * safe_clamp01(pc.thin_strength);
+        }
+
+        // Back off under rapid motion or bright HDR spikes so thin silhouettes do not smear.
+        float mot_atten = 1.0 - smoothstep_safe(1.5, 8.0, mv_len_px) * 0.70;
+        float spike_atten = 1.0 - clamp(out_r * 0.85, 0.0, 0.85);
+        out_b = clamp(max(thin_depth, aux.b) * mot_atten * spike_atten, 0.0, 1.0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Channel .a: Composite history confidence / mask lock weight [0, 1]
+    // -------------------------------------------------------------------------
+    float react_atten = max(out_r * 0.92, out_g * 0.72);
+    float base_conf = 1.0 - react_atten;
+    float lock_boost = out_b * 0.08 * (1.0 - out_r);
+    float out_a = clamp(base_conf + lock_boost, 0.0, 1.0);
+
+    imageStore(u_reactive_mask_out, coord, vec4(out_r, out_g, out_b, out_a));
+}

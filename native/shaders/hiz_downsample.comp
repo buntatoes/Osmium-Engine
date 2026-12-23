@@ -1,0 +1,74 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
+//
+// Conservative hierarchical-Z (Hi-Z) depth pyramid downsample compute shader.
+// Supports both standard-Z (max reduction, farthest = 1.0) and reversed-Z
+// (min reduction, farthest = 0.0), including extra conservative taps on odd
+// source dimensions to match hiz_occlusion.hln identically.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src_depth;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D u_dst_depth;
+
+// Matches HizPushConstants in native/h_engine/hiz_occlusion.hln byte-for-byte (32 bytes).
+layout(push_constant) uniform HizDownsamplePush {
+    uvec2 src_size;
+    uvec2 dst_size;
+    uint  reversed_z; // 0 = standard-Z (max), 1 = reversed-Z (min)
+    uint  mip_level;  // destination mip index (informational / diagnostics)
+    uint  _pad0;
+    uint  _pad1;
+} pc;
+
+float sanitize_depth(float d, uint reversed_z) {
+    if (isnan(d) || isinf(d)) {
+        // Fail conservative (farthest possible depth so occlusion never falsely culls)
+        return (reversed_z != 0u) ? 0.0 : 1.0;
+    }
+    return clamp(d, 0.0, 1.0);
+}
+
+float conservative_reduce(float a, float b, uint reversed_z) {
+    return (reversed_z != 0u) ? min(a, b) : max(a, b);
+}
+
+float fetch_clamped(ivec2 coord, ivec2 max_coord, uint reversed_z) {
+    float d = texelFetch(u_src_depth, clamp(coord, ivec2(0), max_coord), 0).r;
+    return sanitize_depth(d, reversed_z);
+}
+
+void main() {
+    uvec2 dst = gl_GlobalInvocationID.xy;
+    if (dst.x >= pc.dst_size.x || dst.y >= pc.dst_size.y) {
+        return;
+    }
+
+    ivec2 src_sz = max(ivec2(pc.src_size), ivec2(1));
+    ivec2 max_src = src_sz - ivec2(1);
+    ivec2 base = ivec2(dst) * 2;
+
+    float d = fetch_clamped(base + ivec2(0, 0), max_src, pc.reversed_z);
+    d = conservative_reduce(d, fetch_clamped(base + ivec2(1, 0), max_src, pc.reversed_z), pc.reversed_z);
+    d = conservative_reduce(d, fetch_clamped(base + ivec2(0, 1), max_src, pc.reversed_z), pc.reversed_z);
+    d = conservative_reduce(d, fetch_clamped(base + ivec2(1, 1), max_src, pc.reversed_z), pc.reversed_z);
+
+    // Extra conservative taps when source dimensions are odd (NPOT depth buffers)
+    bool extra_x = (src_sz.x > 1) && ((src_sz.x & 1) != 0);
+    bool extra_y = (src_sz.y > 1) && ((src_sz.y & 1) != 0);
+
+    if (extra_x) {
+        d = conservative_reduce(d, fetch_clamped(base + ivec2(2, 0), max_src, pc.reversed_z), pc.reversed_z);
+        d = conservative_reduce(d, fetch_clamped(base + ivec2(2, 1), max_src, pc.reversed_z), pc.reversed_z);
+    }
+    if (extra_y) {
+        d = conservative_reduce(d, fetch_clamped(base + ivec2(0, 2), max_src, pc.reversed_z), pc.reversed_z);
+        d = conservative_reduce(d, fetch_clamped(base + ivec2(1, 2), max_src, pc.reversed_z), pc.reversed_z);
+    }
+    if (extra_x && extra_y) {
+        d = conservative_reduce(d, fetch_clamped(base + ivec2(2, 2), max_src, pc.reversed_z), pc.reversed_z);
+    }
+
+    imageStore(u_dst_depth, ivec2(dst), vec4(d, 0.0, 0.0, 1.0));
+}

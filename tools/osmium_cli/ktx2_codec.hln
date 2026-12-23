@@ -1,0 +1,739 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Clean-room @[nogc] KTX2 container parser, validator, KVD reader, minimal writer,
+# and Vulkan format/block-size/mip-extent sizing helpers (R8G8B8A8, BCn, ETC2, ASTC).
+# Strictly zero-allocation and safe for --freestanding compilation.
+
+# ---------------------------------------------------------------------------
+# Error & scheme constants (exposed via @[nogc] getters)
+# ---------------------------------------------------------------------------
+
+const ktx2_ok_val: I32              = 0
+const ktx2_err_null_val: I32        = -1
+const ktx2_err_truncated_val: I32   = -2
+const ktx2_err_bad_magic_val: I32   = -3
+const ktx2_err_bad_header_val: I32  = -4
+const ktx2_err_overflow_val: I32    = -5
+const ktx2_err_bad_level_val: I32   = -6
+const ktx2_err_bad_dfd_val: I32     = -7
+const ktx2_err_bad_kvd_val: I32     = -8
+const ktx2_err_bad_sgd_val: I32     = -9
+const ktx2_err_not_found_val: I32   = -10
+const ktx2_err_unsupported_val: I32 = -11
+const ktx2_err_buf_small_val: I32   = -12
+
+const ktx2_sc_none_val: U32    = 0
+const ktx2_sc_basislz_val: U32 = 1
+const ktx2_sc_zstd_val: U32    = 2
+const ktx2_sc_zlib_val: U32    = 3
+
+# Common VkFormat numeric identifiers (from published Vulkan specification)
+const vk_fmt_r8_unorm: U32             = 9
+const vk_fmt_r8g8_unorm: U32           = 16
+const vk_fmt_r8g8b8a8_unorm: U32       = 37
+const vk_fmt_r8g8b8a8_srgb: U32        = 43
+const vk_fmt_b8g8r8a8_unorm: U32       = 44
+const vk_fmt_b8g8r8a8_srgb: U32        = 50
+const vk_fmt_r16g16b16a16_sfloat: U32  = 97
+const vk_fmt_r32g32b32a32_sfloat: U32  = 109
+const vk_fmt_bc1_rgb_unorm: U32        = 131
+const vk_fmt_bc1_rgb_srgb: U32         = 132
+const vk_fmt_bc1_rgba_unorm: U32       = 133
+const vk_fmt_bc1_rgba_srgb: U32        = 134
+const vk_fmt_bc3_unorm: U32            = 137
+const vk_fmt_bc3_srgb: U32             = 138
+const vk_fmt_bc4_unorm: U32            = 139
+const vk_fmt_bc4_snorm: U32            = 140
+const vk_fmt_bc5_unorm: U32            = 141
+const vk_fmt_bc5_snorm: U32            = 142
+const vk_fmt_bc7_unorm: U32            = 145
+const vk_fmt_bc7_srgb: U32             = 146
+const vk_fmt_etc2_rgb_unorm: U32       = 147
+const vk_fmt_etc2_rgb_srgb: U32        = 148
+const vk_fmt_etc2_rgba1_unorm: U32     = 149
+const vk_fmt_etc2_rgba1_srgb: U32      = 150
+const vk_fmt_etc2_rgba8_unorm: U32     = 151
+const vk_fmt_etc2_rgba8_srgb: U32      = 152
+const vk_fmt_astc_4x4_unorm: U32       = 157
+const vk_fmt_astc_4x4_srgb: U32        = 158
+const vk_fmt_astc_5x4_unorm: U32       = 159
+const vk_fmt_astc_5x4_srgb: U32        = 160
+const vk_fmt_astc_5x5_unorm: U32       = 161
+const vk_fmt_astc_5x5_srgb: U32        = 162
+const vk_fmt_astc_6x5_unorm: U32       = 163
+const vk_fmt_astc_6x5_srgb: U32        = 164
+const vk_fmt_astc_6x6_unorm: U32       = 165
+const vk_fmt_astc_6x6_srgb: U32        = 166
+const vk_fmt_astc_8x5_unorm: U32       = 167
+const vk_fmt_astc_8x5_srgb: U32        = 168
+const vk_fmt_astc_8x6_unorm: U32       = 169
+const vk_fmt_astc_8x6_srgb: U32        = 170
+const vk_fmt_astc_8x8_unorm: U32       = 171
+const vk_fmt_astc_8x8_srgb: U32        = 172
+const vk_fmt_astc_10x5_unorm: U32      = 173
+const vk_fmt_astc_10x5_srgb: U32       = 174
+const vk_fmt_astc_10x6_unorm: U32      = 175
+const vk_fmt_astc_10x6_srgb: U32       = 176
+const vk_fmt_astc_10x8_unorm: U32      = 177
+const vk_fmt_astc_10x8_srgb: U32       = 178
+const vk_fmt_astc_10x10_unorm: U32     = 179
+const vk_fmt_astc_10x10_srgb: U32      = 180
+const vk_fmt_astc_12x10_unorm: U32     = 181
+const vk_fmt_astc_12x10_srgb: U32      = 182
+const vk_fmt_astc_12x12_unorm: U32     = 183
+const vk_fmt_astc_12x12_srgb: U32      = 184
+
+@[nogc] def ktx2_ok() -> I32
+  ktx2_ok_val
+end
+
+@[nogc] def ktx2_err_null() -> I32
+  ktx2_err_null_val
+end
+
+@[nogc] def ktx2_err_truncated() -> I32
+  ktx2_err_truncated_val
+end
+
+@[nogc] def ktx2_err_bad_magic() -> I32
+  ktx2_err_bad_magic_val
+end
+
+@[nogc] def ktx2_err_bad_header() -> I32
+  ktx2_err_bad_header_val
+end
+
+@[nogc] def ktx2_err_overflow() -> I32
+  ktx2_err_overflow_val
+end
+
+@[nogc] def ktx2_err_bad_level() -> I32
+  ktx2_err_bad_level_val
+end
+
+@[nogc] def ktx2_err_bad_dfd() -> I32
+  ktx2_err_bad_dfd_val
+end
+
+@[nogc] def ktx2_err_bad_kvd() -> I32
+  ktx2_err_bad_kvd_val
+end
+
+@[nogc] def ktx2_err_bad_sgd() -> I32
+  ktx2_err_bad_sgd_val
+end
+
+@[nogc] def ktx2_err_not_found() -> I32
+  ktx2_err_not_found_val
+end
+
+@[nogc] def ktx2_err_unsupported() -> I32
+  ktx2_err_unsupported_val
+end
+
+@[nogc] def ktx2_err_buf_small() -> I32
+  ktx2_err_buf_small_val
+end
+
+@[nogc] def ktx2_sc_none() -> U32
+  ktx2_sc_none_val
+end
+
+@[nogc] def ktx2_sc_basislz() -> U32
+  ktx2_sc_basislz_val
+end
+
+@[nogc] def ktx2_sc_zstd() -> U32
+  ktx2_sc_zstd_val
+end
+
+@[nogc] def ktx2_sc_zlib() -> U32
+  ktx2_sc_zlib_val
+end
+
+# ---------------------------------------------------------------------------
+# Structures
+# ---------------------------------------------------------------------------
+
+struct Ktx2Header
+  vk_format: U32
+  type_size: U32
+  pixel_width: U32
+  pixel_height: U32
+  pixel_depth: U32
+  layer_count: U32
+  face_count: U32
+  level_count: U32
+  effective_levels: U32
+  supercompression_scheme: U32
+  dfd_byte_offset: U32
+  dfd_byte_length: U32
+  kvd_byte_offset: U32
+  kvd_byte_length: U32
+  sgd_byte_offset: U64
+  sgd_byte_length: U64
+  data_start_offset: Usize
+end
+
+struct Ktx2LevelInfo
+  byte_offset: U64
+  byte_length: U64
+  uncompressed_byte_length: U64
+end
+
+struct Ktx2FormatInfo
+  vk_format: U32
+  block_width: U32
+  block_height: U32
+  block_depth: U32
+  bytes_per_block: U32
+  is_compressed: U8
+  is_srgb: U8
+  family: U8 # 0=unknown, 1=uncompressed, 2=bc, 3=etc2, 4=astc
+end
+
+# ---------------------------------------------------------------------------
+# Overflow-safe binary read/write helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+priv def k_has_range(len: U64, off: U64, need: U64) -> Bool
+  off <= len and (len - off) >= need
+end
+
+@[nogc]
+priv def k_read_u32_le(data: Ptr[U8], off: Usize) -> U32
+  b0 = data[off + 0].to_u32
+  b1 = data[off + 1].to_u32
+  b2 = data[off + 2].to_u32
+  b3 = data[off + 3].to_u32
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+@[nogc]
+priv def k_read_u64_le(data: Ptr[U8], off: Usize) -> U64
+  lo = k_read_u32_le(data, off).to_u64
+  hi = k_read_u32_le(data, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+priv def k_write_u32_le(dst: Ptr[U8], off: Usize, v: U32) -> Void
+  dst[off + 0] = (v & 0xFF).to_u8
+  dst[off + 1] = ((v >> 8) & 0xFF).to_u8
+  dst[off + 2] = ((v >> 16) & 0xFF).to_u8
+  dst[off + 3] = ((v >> 24) & 0xFF).to_u8
+end
+
+@[nogc]
+priv def k_write_u64_le(dst: Ptr[U8], off: Usize, v: U64) -> Void
+  k_write_u32_le(dst, off, (v & 0xFFFFFFFF).to_u32)
+  k_write_u32_le(dst, off + 4, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+@[nogc]
+def ktx2_write_identifier(dst: Ptr[U8]) -> Void
+  dst[0] = 0xAB
+  dst[1] = 0x4B
+  dst[2] = 0x54
+  dst[3] = 0x58
+  dst[4] = 0x20
+  dst[5] = 0x32
+  dst[6] = 0x30
+  dst[7] = 0xBB
+  dst[8] = 0x0D
+  dst[9] = 0x0A
+  dst[10] = 0x1A
+  dst[11] = 0x0A
+end
+
+@[nogc]
+def ktx2_check_identifier(data_opt: Ptr[U8]?, len: Usize) -> Bool
+  if data_opt == nil or len < 12 return false end
+  d: Ptr[U8] = data_opt
+  d[0] == 0xAB and d[1] == 0x4B and d[2] == 0x54 and d[3] == 0x58 and \
+  d[4] == 0x20 and d[5] == 0x32 and d[6] == 0x30 and d[7] == 0xBB and \
+  d[8] == 0x0D and d[9] == 0x0A and d[10] == 0x1A and d[11] == 0x0A
+end
+
+# ---------------------------------------------------------------------------
+# Format info & mip-extent / block-byte sizing helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def ktx2_get_format_info(vk_format: U32, out_opt: Ptr[Ktx2FormatInfo]?) -> I32
+  if out_opt == nil return ktx2_err_null_val end
+  o: Ptr[Ktx2FormatInfo] = out_opt
+  o.* = Ktx2FormatInfo.zero()
+  o.vk_format = vk_format
+  o.block_width = 1
+  o.block_height = 1
+  o.block_depth = 1
+
+  if vk_format == vk_fmt_r8_unorm
+    o.bytes_per_block = 1; o.family = 1; return ktx2_ok_val
+  elsif vk_format == vk_fmt_r8g8_unorm
+    o.bytes_per_block = 2; o.family = 1; return ktx2_ok_val
+  elsif vk_format == vk_fmt_r8g8b8a8_unorm or vk_format == vk_fmt_b8g8r8a8_unorm
+    o.bytes_per_block = 4; o.family = 1; return ktx2_ok_val
+  elsif vk_format == vk_fmt_r8g8b8a8_srgb or vk_format == vk_fmt_b8g8r8a8_srgb
+    o.bytes_per_block = 4; o.is_srgb = 1; o.family = 1; return ktx2_ok_val
+  elsif vk_format == vk_fmt_r16g16b16a16_sfloat
+    o.bytes_per_block = 8; o.family = 1; return ktx2_ok_val
+  elsif vk_format == vk_fmt_r32g32b32a32_sfloat
+    o.bytes_per_block = 16; o.family = 1; return ktx2_ok_val
+  end
+
+  # BCn 4x4 block formats
+  if vk_format == vk_fmt_bc1_rgb_unorm or vk_format == vk_fmt_bc1_rgba_unorm or vk_format == vk_fmt_bc4_unorm or vk_format == vk_fmt_bc4_snorm
+    o.block_width = 4; o.block_height = 4; o.bytes_per_block = 8; o.is_compressed = 1; o.family = 2; return ktx2_ok_val
+  elsif vk_format == vk_fmt_bc1_rgb_srgb or vk_format == vk_fmt_bc1_rgba_srgb
+    o.block_width = 4; o.block_height = 4; o.bytes_per_block = 8; o.is_compressed = 1; o.is_srgb = 1; o.family = 2; return ktx2_ok_val
+  elsif vk_format == vk_fmt_bc3_unorm or vk_format == vk_fmt_bc5_unorm or vk_format == vk_fmt_bc5_snorm or vk_format == vk_fmt_bc7_unorm
+    o.block_width = 4; o.block_height = 4; o.bytes_per_block = 16; o.is_compressed = 1; o.family = 2; return ktx2_ok_val
+  elsif vk_format == vk_fmt_bc3_srgb or vk_format == vk_fmt_bc7_srgb
+    o.block_width = 4; o.block_height = 4; o.bytes_per_block = 16; o.is_compressed = 1; o.is_srgb = 1; o.family = 2; return ktx2_ok_val
+  end
+
+  # ETC2 4x4 block formats
+  if vk_format == vk_fmt_etc2_rgb_unorm or vk_format == vk_fmt_etc2_rgba1_unorm
+    o.block_width = 4; o.block_height = 4; o.bytes_per_block = 8; o.is_compressed = 1; o.family = 3; return ktx2_ok_val
+  elsif vk_format == vk_fmt_etc2_rgb_srgb or vk_format == vk_fmt_etc2_rgba1_srgb
+    o.block_width = 4; o.block_height = 4; o.bytes_per_block = 8; o.is_compressed = 1; o.is_srgb = 1; o.family = 3; return ktx2_ok_val
+  elsif vk_format == vk_fmt_etc2_rgba8_unorm
+    o.block_width = 4; o.block_height = 4; o.bytes_per_block = 16; o.is_compressed = 1; o.family = 3; return ktx2_ok_val
+  elsif vk_format == vk_fmt_etc2_rgba8_srgb
+    o.block_width = 4; o.block_height = 4; o.bytes_per_block = 16; o.is_compressed = 1; o.is_srgb = 1; o.family = 3; return ktx2_ok_val
+  end
+
+  # ASTC LDR 16-byte block formats (157..184, even = sRGB)
+  if vk_format >= vk_fmt_astc_4x4_unorm and vk_format <= vk_fmt_astc_12x12_srgb
+    o.bytes_per_block = 16
+    o.is_compressed = 1
+    o.family = 4
+    if (vk_format & 1) == 0 o.is_srgb = 1 end
+    pair = (vk_format - vk_fmt_astc_4x4_unorm) >> 1
+    if pair == 0 o.block_width = 4; o.block_height = 4
+    elsif pair == 1 o.block_width = 5; o.block_height = 4
+    elsif pair == 2 o.block_width = 5; o.block_height = 5
+    elsif pair == 3 o.block_width = 6; o.block_height = 5
+    elsif pair == 4 o.block_width = 6; o.block_height = 6
+    elsif pair == 5 o.block_width = 8; o.block_height = 5
+    elsif pair == 6 o.block_width = 8; o.block_height = 6
+    elsif pair == 7 o.block_width = 8; o.block_height = 8
+    elsif pair == 8 o.block_width = 10; o.block_height = 5
+    elsif pair == 9 o.block_width = 10; o.block_height = 6
+    elsif pair == 10 o.block_width = 10; o.block_height = 8
+    elsif pair == 11 o.block_width = 10; o.block_height = 10
+    elsif pair == 12 o.block_width = 12; o.block_height = 10
+    else o.block_width = 12; o.block_height = 12
+    end
+    return ktx2_ok_val
+  end
+
+  ktx2_err_unsupported_val
+end
+
+@[nogc]
+def ktx2_max_mip_levels(w: U32, h: U32, d: U32) -> U32
+  m = w
+  if h > m m = h end
+  if d > m m = d end
+  if m == 0 return 0 end
+  levels: U32 = 1
+  while m > 1
+    m = m >> 1
+    levels += 1
+  end
+  levels
+end
+
+@[nogc]
+def ktx2_mip_extent(
+  base_w: U32,
+  base_h: U32,
+  base_d: U32,
+  level: U32,
+  out_w: Ptr[U32]?,
+  out_h: Ptr[U32]?,
+  out_d: Ptr[U32]?
+) -> I32
+  if out_w == nil or out_h == nil or out_d == nil return ktx2_err_null_val end
+  if base_w == 0 return ktx2_err_bad_header_val end
+
+  w = base_w
+  if level >= 32 w = 1 else w = base_w >> level end
+  if w < 1 w = 1 end
+
+  h: U32 = 0
+  if base_h > 0
+    if level >= 32 h = 1 else h = base_h >> level end
+    if h < 1 h = 1 end
+  end
+
+  d: U32 = 0
+  if base_d > 0
+    if level >= 32 d = 1 else d = base_d >> level end
+    if d < 1 d = 1 end
+  end
+
+  out_w.* = w
+  out_h.* = h
+  out_d.* = d
+  ktx2_ok_val
+end
+
+@[nogc]
+priv def mul_u64_checked(a: U64, b: U64, out: Ptr[U64]) -> I32
+  max_u64: U64 = 0 - 1
+  if a != 0 and b > max_u64 / a return ktx2_err_overflow_val end
+  out.* = a * b
+  ktx2_ok_val
+end
+
+@[nogc]
+def ktx2_mip_byte_size(
+  vk_format: U32,
+  base_w: U32,
+  base_h: U32,
+  base_d: U32,
+  layer_count: U32,
+  face_count: U32,
+  level: U32,
+  out_bytes_opt: Ptr[U64]?
+) -> I32
+  if out_bytes_opt == nil return ktx2_err_null_val end
+  fi = Ktx2FormatInfo.zero()
+  rc = ktx2_get_format_info(vk_format, &fi)
+  if rc != 0 return rc end
+
+  mw: U32 = 0; mh: U32 = 0; md: U32 = 0
+  rc = ktx2_mip_extent(base_w, base_h, base_d, level, &mw, &mh, &md)
+  if rc != 0 return rc end
+  if mh == 0 mh = 1 end
+  if md == 0 md = 1 end
+  eff_layers = layer_count
+  if eff_layers == 0 eff_layers = 1 end
+  eff_faces = face_count
+  if eff_faces == 0 eff_faces = 1 end
+
+  bx = ((mw.to_u64 + fi.block_width.to_u64 - 1) / fi.block_width.to_u64)
+  by = ((mh.to_u64 + fi.block_height.to_u64 - 1) / fi.block_height.to_u64)
+  bz = ((md.to_u64 + fi.block_depth.to_u64 - 1) / fi.block_depth.to_u64)
+
+  total: U64 = 0
+  if mul_u64_checked(bx, by, &total) != 0 return ktx2_err_overflow_val end
+  if mul_u64_checked(total, bz, &total) != 0 return ktx2_err_overflow_val end
+  if mul_u64_checked(total, fi.bytes_per_block.to_u64, &total) != 0 return ktx2_err_overflow_val end
+  if mul_u64_checked(total, eff_faces.to_u64, &total) != 0 return ktx2_err_overflow_val end
+  if mul_u64_checked(total, eff_layers.to_u64, &total) != 0 return ktx2_err_overflow_val end
+  out_bytes_opt.* = total
+  ktx2_ok_val
+end
+
+# ---------------------------------------------------------------------------
+# KTX2 container parser & validator
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def ktx2_read_level(
+  data_opt: Ptr[U8]?,
+  len: Usize,
+  hdr_opt: Ptr[Ktx2Header]?,
+  level_idx: U32,
+  out_opt: Ptr[Ktx2LevelInfo]?
+) -> I32
+  if data_opt == nil or hdr_opt == nil or out_opt == nil return ktx2_err_null_val end
+  d: Ptr[U8] = data_opt
+  h: Ptr[Ktx2Header] = hdr_opt
+  o: Ptr[Ktx2LevelInfo] = out_opt
+  if level_idx >= h.effective_levels return ktx2_err_bad_level_val end
+
+  off: Usize = 80 + level_idx.to_usize * 24
+  if !k_has_range(len.to_u64, off.to_u64, 24) return ktx2_err_truncated_val end
+  bo = k_read_u64_le(d, off + 0)
+  bl = k_read_u64_le(d, off + 8)
+  ul = k_read_u64_le(d, off + 16)
+  if !k_has_range(len.to_u64, bo, bl) return ktx2_err_overflow_val end
+  if bl > 0 and bo < h.data_start_offset.to_u64 return ktx2_err_bad_level_val end
+  if h.supercompression_scheme == ktx2_sc_none_val and bl > 0 and bl != ul
+    return ktx2_err_bad_level_val
+  end
+  o.byte_offset = bo
+  o.byte_length = bl
+  o.uncompressed_byte_length = ul
+  ktx2_ok_val
+end
+
+@[nogc]
+def ktx2_parse_header(data_opt: Ptr[U8]?, len: Usize, out_opt: Ptr[Ktx2Header]?) -> I32
+  if data_opt == nil or out_opt == nil return ktx2_err_null_val end
+  d: Ptr[U8] = data_opt
+  h: Ptr[Ktx2Header] = out_opt
+  h.* = Ktx2Header.zero()
+
+  if len < 80 return ktx2_err_truncated_val end
+  if !ktx2_check_identifier(data_opt, len) return ktx2_err_bad_magic_val end
+
+  h.vk_format = k_read_u32_le(d, 12)
+  h.type_size = k_read_u32_le(d, 16)
+  h.pixel_width = k_read_u32_le(d, 20)
+  h.pixel_height = k_read_u32_le(d, 24)
+  h.pixel_depth = k_read_u32_le(d, 28)
+  h.layer_count = k_read_u32_le(d, 32)
+  h.face_count = k_read_u32_le(d, 36)
+  h.level_count = k_read_u32_le(d, 40)
+  h.supercompression_scheme = k_read_u32_le(d, 44)
+  h.dfd_byte_offset = k_read_u32_le(d, 48)
+  h.dfd_byte_length = k_read_u32_le(d, 52)
+  h.kvd_byte_offset = k_read_u32_le(d, 56)
+  h.kvd_byte_length = k_read_u32_le(d, 60)
+  h.sgd_byte_offset = k_read_u64_le(d, 64)
+  h.sgd_byte_length = k_read_u64_le(d, 72)
+
+  # Spec constraints (KTX2 §3.6)
+  if h.pixel_width == 0 return ktx2_err_bad_header_val end
+  if h.face_count != 1 and h.face_count != 6 return ktx2_err_bad_header_val end
+  if h.face_count == 6 and (h.pixel_depth != 0 or h.pixel_height != h.pixel_width)
+    return ktx2_err_bad_header_val
+  end
+  if h.pixel_depth > 0 and h.pixel_height == 0 return ktx2_err_bad_header_val end
+  if h.pixel_depth > 0 and h.layer_count > 0 return ktx2_err_bad_header_val end
+  if h.type_size != 1 and h.type_size != 2 and h.type_size != 4 and h.type_size != 8 and h.type_size != 12 and h.type_size != 16
+    return ktx2_err_bad_header_val
+  end
+
+  eff = h.level_count
+  if eff == 0 eff = 1 end
+  max_lv = ktx2_max_mip_levels(h.pixel_width, h.pixel_height, h.pixel_depth)
+  if h.level_count > max_lv return ktx2_err_bad_level_val end
+  h.effective_levels = eff
+
+  len64 = len.to_u64
+  # Level index table bounds (overflow-safe)
+  max_u64: U64 = 0 - 1
+  if eff.to_u64 > (max_u64 - 80) / 24 return ktx2_err_overflow_val end
+  data_start = 80.to_u64 + eff.to_u64 * 24
+  if data_start > len64 return ktx2_err_truncated_val end
+  h.data_start_offset = data_start.to_usize
+
+  # Validate every level index entry
+  li: U32 = 0
+  while li < eff
+    lv = Ktx2LevelInfo.zero()
+    rc = ktx2_read_level(data_opt, len, out_opt, li, &lv)
+    if rc != 0 return rc end
+    li += 1
+  end
+
+  # Validate DFD section
+  if h.dfd_byte_length > 0
+    if h.dfd_byte_offset.to_u64 < data_start return ktx2_err_bad_dfd_val end
+    if !k_has_range(len64, h.dfd_byte_offset.to_u64, h.dfd_byte_length.to_u64)
+      return ktx2_err_bad_dfd_val
+    end
+    if h.dfd_byte_length < 4 return ktx2_err_bad_dfd_val end
+    dfd_total = k_read_u32_le(d, h.dfd_byte_offset.to_usize)
+    if dfd_total != h.dfd_byte_length return ktx2_err_bad_dfd_val end
+  end
+
+  # Validate KVD section
+  if h.kvd_byte_length > 0
+    if h.kvd_byte_offset.to_u64 < data_start return ktx2_err_bad_kvd_val end
+    if !k_has_range(len64, h.kvd_byte_offset.to_u64, h.kvd_byte_length.to_u64)
+      return ktx2_err_bad_kvd_val
+    end
+  end
+
+  # Validate SGD section
+  if h.sgd_byte_length > 0
+    if h.sgd_byte_offset < data_start return ktx2_err_bad_sgd_val end
+    if !k_has_range(len64, h.sgd_byte_offset, h.sgd_byte_length)
+      return ktx2_err_bad_sgd_val
+    end
+  end
+
+  ktx2_ok_val
+end
+
+# ---------------------------------------------------------------------------
+# Key/Value Data (KVD) parser (KTX2 §3.9)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def ktx2_kvd_count(data_opt: Ptr[U8]?, len: Usize, hdr_opt: Ptr[Ktx2Header]?, out_cnt: Ptr[U32]?) -> I32
+  if data_opt == nil or hdr_opt == nil or out_cnt == nil return ktx2_err_null_val end
+  d: Ptr[U8] = data_opt
+  h: Ptr[Ktx2Header] = hdr_opt
+  if h.kvd_byte_length == 0
+    out_cnt.* = 0
+    return ktx2_ok_val
+  end
+  start = h.kvd_byte_offset.to_usize
+  end_pos = start + h.kvd_byte_length.to_usize
+  if end_pos > len return ktx2_err_bad_kvd_val end
+  pos = start
+  cnt: U32 = 0
+  while pos < end_pos
+    if (end_pos - pos) < 4 return ktx2_err_bad_kvd_val end
+    kv_len = k_read_u32_le(d, pos).to_usize
+    pos += 4
+    if kv_len > (end_pos - pos) return ktx2_err_bad_kvd_val end
+    pad = (4 - (kv_len & 3)) & 3
+    pos += kv_len
+    if pad > (end_pos - pos) return ktx2_err_bad_kvd_val end
+    pos += pad
+    cnt += 1
+  end
+  out_cnt.* = cnt
+  ktx2_ok_val
+end
+
+@[nogc]
+def ktx2_kvd_find(
+  data_opt: Ptr[U8]?,
+  len: Usize,
+  hdr_opt: Ptr[Ktx2Header]?,
+  key_opt: Ptr[U8]?,
+  key_len: Usize,
+  out_val_off: Ptr[Usize]?,
+  out_val_len: Ptr[Usize]?
+) -> I32
+  if data_opt == nil or hdr_opt == nil or key_opt == nil or out_val_off == nil or out_val_len == nil
+    return ktx2_err_null_val
+  end
+  d: Ptr[U8] = data_opt
+  h: Ptr[Ktx2Header] = hdr_opt
+  key: Ptr[U8] = key_opt
+  if h.kvd_byte_length == 0 return ktx2_err_not_found_val end
+
+  start = h.kvd_byte_offset.to_usize
+  end_pos = start + h.kvd_byte_length.to_usize
+  if end_pos > len return ktx2_err_bad_kvd_val end
+  pos = start
+  while pos < end_pos
+    if (end_pos - pos) < 4 return ktx2_err_bad_kvd_val end
+    kv_len = k_read_u32_le(d, pos).to_usize
+    pos += 4
+    if kv_len > (end_pos - pos) return ktx2_err_bad_kvd_val end
+    entry_start = pos
+    # Locate NUL separator between UTF-8 key and value
+    nul: Usize = 0
+    while nul < kv_len and d[entry_start + nul] != 0
+      nul += 1
+    end
+    if nul == kv_len return ktx2_err_bad_kvd_val end
+    if nul == key_len
+      match_ok = true
+      ki: Usize = 0
+      while ki < key_len
+        if d[entry_start + ki] != key[ki]
+          match_ok = false
+          break
+        end
+        ki += 1
+      end
+      if match_ok
+        out_val_off.* = entry_start + nul + 1
+        out_val_len.* = kv_len - nul - 1
+        return ktx2_ok_val
+      end
+    end
+    pad = (4 - (kv_len & 3)) & 3
+    pos = entry_start + kv_len
+    if pad > (end_pos - pos) return ktx2_err_bad_kvd_val end
+    pos += pad
+  end
+  ktx2_err_not_found_val
+end
+
+# ---------------------------------------------------------------------------
+# Minimal uncompressed KTX2 writer (writes valid header, level table, minimal DFD, and mip data)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def ktx2_write_simple(
+  vk_format: U32,
+  width: U32,
+  height: U32,
+  level_data_opt: Ptr[U8]?,
+  level_len: Usize,
+  out_opt: Ptr[U8]?,
+  out_cap: Usize,
+  out_written_opt: Ptr[Usize]?
+) -> I32
+  if level_data_opt == nil or out_opt == nil or out_written_opt == nil
+    return ktx2_err_null_val
+  end
+  fi = Ktx2FormatInfo.zero()
+  rc = ktx2_get_format_info(vk_format, &fi)
+  if rc != 0 return rc end
+  if width == 0 return ktx2_err_bad_header_val end
+
+  # 80B header + 24B (1 level entry) + 44B minimal DFD = 148B before payload
+  dfd_off: Usize = 104
+  dfd_len: Usize = 44
+  data_off: Usize = 148
+  max_sz: Usize = 0 - 1
+  if max_sz - data_off < level_len return ktx2_err_overflow_val end
+  total = data_off + level_len
+  if out_cap < total return ktx2_err_buf_small_val end
+
+  out: Ptr[U8] = out_opt
+  src: Ptr[U8] = level_data_opt
+  i: Usize = 0
+  while i < data_off out[i] = 0; i += 1 end
+
+  ktx2_write_identifier(out)
+  type_sz: U32 = 1
+  if vk_format == vk_fmt_r16g16b16a16_sfloat
+    type_sz = 2
+  elsif vk_format == vk_fmt_r32g32b32a32_sfloat
+    type_sz = 4
+  end
+  k_write_u32_le(out, 12, vk_format)
+  k_write_u32_le(out, 16, type_sz)
+  k_write_u32_le(out, 20, width)
+  k_write_u32_le(out, 24, height)
+  k_write_u32_le(out, 28, 0)
+  k_write_u32_le(out, 32, 0)
+  k_write_u32_le(out, 36, 1)
+  k_write_u32_le(out, 40, 1)
+  k_write_u32_le(out, 44, ktx2_sc_none_val)
+  k_write_u32_le(out, 48, dfd_off.to_u32)
+  k_write_u32_le(out, 52, dfd_len.to_u32)
+  k_write_u32_le(out, 56, 0)
+  k_write_u32_le(out, 60, 0)
+  k_write_u64_le(out, 64, 0)
+  k_write_u64_le(out, 72, 0)
+
+  # Level 0 index entry at offset 80
+  k_write_u64_le(out, 80, data_off.to_u64)
+  k_write_u64_le(out, 88, level_len.to_u64)
+  k_write_u64_le(out, 96, level_len.to_u64)
+
+  # Minimal Khronos DFD basic descriptor block (44 bytes: totalSize + 1 block header + 1 sample)
+  k_write_u32_le(out, dfd_off + 0, dfd_len.to_u32)
+  k_write_u32_le(out, dfd_off + 4, 0)            # vendorId=0, descriptorType=0
+  k_write_u32_le(out, dfd_off + 8, (40 << 16) | 2) # versionNumber=2, descriptorBlockSize=40
+  out[dfd_off + 12] = 1                          # colorModel = RGBSDA
+  out[dfd_off + 13] = 1                          # colorPrimaries = BT709
+  if fi.is_srgb != 0 out[dfd_off + 14] = 2 else out[dfd_off + 14] = 1 end # transferFunction
+  out[dfd_off + 15] = 0                          # flags = straight alpha
+  out[dfd_off + 16] = (fi.block_width - 1).to_u8
+  out[dfd_off + 17] = (fi.block_height - 1).to_u8
+  out[dfd_off + 18] = (fi.block_depth - 1).to_u8
+  out[dfd_off + 19] = 0
+  out[dfd_off + 20] = fi.bytes_per_block.to_u8
+
+  # Copy level 0 payload
+  j: Usize = 0
+  while j < level_len
+    out[data_off + j] = src[j]
+    j += 1
+  end
+
+  out_written_opt.* = total
+  ktx2_ok_val
+end

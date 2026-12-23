@@ -1,0 +1,345 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Bounded command-stack undo/redo ring buffer with edit coalescing and
+# revision-based dirty-state tracking for the Osmium Scene Editor.
+
+class EditorCommand
+  label: String
+  entity_name: String
+  property_key: String
+  merge_id: I64
+  before_payload: String
+  after_payload: String
+  selected_before: I32
+  selected_after: I32
+  before_rev: I64
+  after_rev: I64
+
+  def initialize(
+      label: String,
+      entity_name: String,
+      property_key: String,
+      merge_id: I64,
+      before_payload: String,
+      after_payload: String,
+      selected_before: I32,
+      selected_after: I32
+    )
+    @label = label
+    @entity_name = entity_name
+    @property_key = property_key
+    @merge_id = merge_id
+    @before_payload = before_payload
+    @after_payload = after_payload
+    @selected_before = selected_before
+    @selected_after = selected_after
+    @before_rev = 0
+    @after_rev = 0
+  end
+end
+
+priv def empty_command() -> EditorCommand
+  EditorCommand.new("", "", "", 0, "", "", -1, -1)
+end
+
+priv def clone_command(c: EditorCommand) -> EditorCommand
+  out = EditorCommand.new(
+    c.label,
+    c.entity_name,
+    c.property_key,
+    c.merge_id,
+    c.before_payload,
+    c.after_payload,
+    c.selected_before,
+    c.selected_after
+  )
+  out.before_rev = c.before_rev
+  out.after_rev = c.after_rev
+  out
+end
+
+def default_command_capacity() -> Usize
+  64
+end
+
+class CommandStack
+  slots: Array[EditorCommand]
+  capacity: Usize
+  base_idx: Usize
+  undo_len: Usize
+  total_len: Usize
+  current_revision: I64
+  saved_revision: I64
+  next_revision: I64
+  next_merge_id: I64
+  dropped_count: I64
+  coalesce_sealed: Bool
+  saved_reachable: Bool
+
+  def initialize(capacity: Usize)
+    cap = capacity
+    if cap == 0
+      cap = 1
+    end
+    @slots = Array[EditorCommand].new()
+    i: Usize = 0
+    while i < cap
+      @slots.push(empty_command())
+      i += 1
+    end
+    @capacity = cap
+    @base_idx = 0
+    @undo_len = 0
+    @total_len = 0
+    @current_revision = 0
+    @saved_revision = 0
+    @next_revision = 0
+    @next_merge_id = 1
+    @dropped_count = 0
+    @coalesce_sealed = false
+    @saved_reachable = true
+  end
+
+  def cap() -> Usize
+    @capacity
+  end
+
+  def undo_count() -> Usize
+    @undo_len
+  end
+
+  def redo_count() -> Usize
+    if @total_len < @undo_len
+      return 0
+    end
+    @total_len - @undo_len
+  end
+
+  def total_count() -> Usize
+    @total_len
+  end
+
+  def can_undo() -> Bool
+    @undo_len > 0
+  end
+
+  def can_redo() -> Bool
+    @undo_len < @total_len
+  end
+
+  def is_dirty() -> Bool
+    @current_revision != @saved_revision
+  end
+
+  def is_saved_reachable() -> Bool
+    @saved_reachable
+  end
+
+  def seal_coalescing() -> Void
+    @coalesce_sealed = true
+  end
+
+  def mark_saved() -> Void
+    @saved_revision = @current_revision
+    @coalesce_sealed = true
+    @saved_reachable = true
+  end
+
+  def begin_coalesce_group() -> I64
+    id = @next_merge_id
+    @next_merge_id = @next_merge_id + 1
+    @coalesce_sealed = false
+    id
+  end
+
+  def clear() -> Void
+    i: Usize = 0
+    while i < @capacity
+      @slots[i] = empty_command()
+      i += 1
+    end
+    @base_idx = 0
+    @undo_len = 0
+    @total_len = 0
+    @current_revision = 0
+    @saved_revision = 0
+    @next_revision = 0
+    @dropped_count = 0
+    @coalesce_sealed = false
+    @saved_reachable = true
+  end
+
+  def phys_index(logical_idx: Usize) -> Usize
+    (@base_idx + logical_idx) % @capacity
+  end
+
+  def can_merge_with_top(cmd: EditorCommand) -> Bool
+    if @coalesce_sealed or @undo_len == 0 or cmd.merge_id <= 0
+      return false
+    end
+    top = @slots[self.phys_index(@undo_len - 1)]
+    if top.merge_id != cmd.merge_id
+      return false
+    end
+    if top.entity_name != cmd.entity_name or top.property_key != cmd.property_key
+      return false
+    end
+    if top.after_rev == @saved_revision
+      return false
+    end
+    true
+  end
+
+  # Commits a command onto the ring buffer. Returns true if it coalesced into
+  # the top command, or false if a new ring slot was appended.
+  def commit(cmd: EditorCommand) -> Bool
+    # Truncate any redo branch above the current undo cursor.
+    if @undo_len < @total_len
+      ti = @undo_len
+      while ti < @total_len
+        @slots[self.phys_index(ti)] = empty_command()
+        ti += 1
+      end
+      @total_len = @undo_len
+    end
+
+    if self.can_merge_with_top(cmd)
+      top_idx = self.phys_index(@undo_len - 1)
+      top = @slots[top_idx]
+      @next_revision = @next_revision + 1
+      top.after_payload = cmd.after_payload
+      top.selected_after = cmd.selected_after
+      if cmd.label.len > 0
+        top.label = cmd.label
+      end
+      top.after_rev = @next_revision
+      @current_revision = @next_revision
+      @slots[top_idx] = top
+      @coalesce_sealed = false
+      return true
+    end
+
+    stored = clone_command(cmd)
+    stored.before_rev = @current_revision
+    @next_revision = @next_revision + 1
+    stored.after_rev = @next_revision
+    @current_revision = @next_revision
+
+    if @undo_len == @capacity
+      evicted = @slots[@base_idx]
+      if evicted.before_rev == @saved_revision or @saved_revision < evicted.after_rev
+        @saved_reachable = false
+      end
+      @slots[@base_idx] = stored
+      @base_idx = (@base_idx + 1) % @capacity
+      @undo_len = @capacity
+      @total_len = @capacity
+      @dropped_count = @dropped_count + 1
+    else
+      write_idx = self.phys_index(@undo_len)
+      @slots[write_idx] = stored
+      @undo_len = @undo_len + 1
+      @total_len = @undo_len
+    end
+    @coalesce_sealed = false
+    false
+  end
+
+  def push_edit(
+      label: String,
+      entity_name: String,
+      property_key: String,
+      merge_id: I64,
+      before_payload: String,
+      after_payload: String,
+      selected_before: I32,
+      selected_after: I32
+    ) -> Bool
+    cmd = EditorCommand.new(
+      label,
+      entity_name,
+      property_key,
+      merge_id,
+      before_payload,
+      after_payload,
+      selected_before,
+      selected_after
+    )
+    self.commit(cmd)
+  end
+
+  def undo() -> EditorCommand?
+    if @undo_len == 0
+      return nil
+    end
+    idx = self.phys_index(@undo_len - 1)
+    cmd = clone_command(@slots[idx])
+    @undo_len = @undo_len - 1
+    @current_revision = cmd.before_rev
+    @coalesce_sealed = true
+    cmd
+  end
+
+  def redo() -> EditorCommand?
+    if @undo_len >= @total_len
+      return nil
+    end
+    idx = self.phys_index(@undo_len)
+    cmd = clone_command(@slots[idx])
+    @undo_len = @undo_len + 1
+    @current_revision = cmd.after_rev
+    @coalesce_sealed = true
+    cmd
+  end
+
+  def peek_undo() -> EditorCommand?
+    if @undo_len == 0
+      return nil
+    end
+    clone_command(@slots[self.phys_index(@undo_len - 1)])
+  end
+
+  def peek_redo() -> EditorCommand?
+    if @undo_len >= @total_len
+      return nil
+    end
+    clone_command(@slots[self.phys_index(@undo_len)])
+  end
+
+  def undo_label() -> String
+    u = self.peek_undo()
+    if u == nil
+      return ""
+    end
+    u.label
+  end
+
+  def redo_label() -> String
+    r = self.peek_redo()
+    if r == nil
+      return ""
+    end
+    r.label
+  end
+
+  def history_labels() -> Array[String]
+    out = Array[String].new()
+    i: Usize = 0
+    while i < @undo_len
+      out.push(@slots[self.phys_index(i)].label)
+      i += 1
+    end
+    out
+  end
+
+  def redo_labels() -> Array[String]
+    out = Array[String].new()
+    i = @undo_len
+    while i < @total_len
+      out.push(@slots[self.phys_index(i)].label)
+      i += 1
+    end
+    out
+  end
+end

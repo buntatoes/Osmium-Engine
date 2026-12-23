@@ -1,0 +1,420 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# hiz_occlusion: pure-H @[nogc] hierarchical-Z (Hi-Z) depth pyramid helpers,
+# mip-level selector from screen-space AABB footprint, standard-Z / reversed-Z
+# conservative visibility tests, CPU reference pyramid builder matching
+# shaders/hiz_downsample.comp, and dithered Bayer 4x4 LOD cross-fade helpers.
+#
+# Zero heap allocations, zero libm/libc dependencies (--freestanding safe).
+
+# ── C-ABI Types ───────────────────────────────────────────────────────────────
+
+@[repr(C)]
+struct HizExtent
+  width: U32
+  height: U32
+end
+
+@[repr(C)]
+struct HizConfig
+  base_width: U32
+  base_height: U32
+  max_mips: U32
+  reversed_z: U32
+end
+
+@[repr(C)]
+struct HizScreenAabb
+  uv_min_x: F32
+  uv_min_y: F32
+  uv_max_x: F32
+  uv_max_y: F32
+  z_near: F32
+  z_far: F32
+end
+
+@[repr(C)]
+struct HizMipQuery
+  mip: U32
+  x0: U32
+  y0: U32
+  x1: U32
+  y1: U32
+  sample_count: U32
+end
+
+# Matches HizDownsamplePush in native/shaders/hiz_downsample.comp byte-for-byte (32 bytes).
+@[repr(C)]
+struct HizPushConstants
+  src_width: U32
+  src_height: U32
+  dst_width: U32
+  dst_height: U32
+  reversed_z: U32
+  mip_level: U32
+  pad0: U32
+  pad1: U32
+end
+
+static_assert(sizeof[HizExtent]() == 8, "HizExtent must be 8 bytes")
+static_assert(sizeof[HizConfig]() == 16, "HizConfig must be 16 bytes")
+static_assert(sizeof[HizScreenAabb]() == 24, "HizScreenAabb must be 24 bytes")
+static_assert(sizeof[HizMipQuery]() == 24, "HizMipQuery must be 24 bytes")
+static_assert(sizeof[HizPushConstants]() == 32, "HizPushConstants must be 32 bytes")
+
+# ── Pure-H Helpers ────────────────────────────────────────────────────────────
+
+@[nogc]
+def hiz_minf(a: F32, b: F32) -> F32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+def hiz_maxf(a: F32, b: F32) -> F32
+  if a > b return a end
+  b
+end
+
+@[nogc]
+def hiz_clampf(x: F32, lo: F32, hi: F32) -> F32
+  if x < lo return lo end
+  if x > hi return hi end
+  x
+end
+
+@[nogc]
+def hiz_floor_log2_u32(v: U32) -> U32
+  if v <= 1 return 0 end
+  x = v
+  r: U32 = 0
+  while x > 1
+    x = x >> 1
+    r += 1
+  end
+  r
+end
+
+@[nogc]
+def hiz_ceil_log2_f32(v: F32) -> U32
+  if v <= 1.0.to_f32 return 0 end
+  x = v
+  r: U32 = 0
+  while x > 1.0.to_f32 and r < 31
+    x = x * 0.5.to_f32
+    r += 1
+  end
+  r
+end
+
+@[nogc]
+def hiz_conservative_reduce(a: F32, b: F32, reversed_z: U32) -> F32
+  if reversed_z != 0 return hiz_minf(a, b) end
+  hiz_maxf(a, b)
+end
+
+# ── Pyramid Dimensions & Mip Selection ────────────────────────────────────────
+
+@[nogc]
+def hiz_mip_count(width: U32, height: U32) -> U32
+  if width == 0 or height == 0 return 0 end
+  m = width
+  if height > m m = height end
+  hiz_floor_log2_u32(m) + 1
+end
+
+@[nogc]
+def hiz_effective_mips(cfg: Ptr[HizConfig]?) -> U32
+  if cfg == nil return 0 end
+  c: Ptr[HizConfig] = cfg
+  full = hiz_mip_count(c.base_width, c.base_height)
+  if c.max_mips > 0 and c.max_mips < full return c.max_mips end
+  full
+end
+
+@[nogc]
+def hiz_mip_extent(base_w: U32, base_h: U32, mip: U32) -> HizExtent
+  if base_w == 0 or base_h == 0
+    return HizExtent { width: 0, height: 0 }
+  end
+  w: U32 = 1
+  h: U32 = 1
+  if mip < 32
+    sw = base_w >> mip
+    sh = base_h >> mip
+    if sw > 0 w = sw end
+    if sh > 0 h = sh end
+  end
+  HizExtent { width: w, height: h }
+end
+
+# Selects the finest pyramid mip where the screen-space UV box spans at most 2x2 texels.
+@[nogc]
+def hiz_select_mip(
+  cfg: Ptr[HizConfig]?,
+  uv_min_x: F32,
+  uv_min_y: F32,
+  uv_max_x: F32,
+  uv_max_y: F32
+) -> HizMipQuery
+  empty = HizMipQuery { mip: 0, x0: 0, y0: 0, x1: 0, y1: 0, sample_count: 0 }
+  if cfg == nil return empty end
+  c: Ptr[HizConfig] = cfg
+  mips = hiz_effective_mips(cfg)
+  if mips == 0 return empty end
+
+  u0 = hiz_clampf(hiz_minf(uv_min_x, uv_max_x), 0.0.to_f32, 1.0.to_f32)
+  u1 = hiz_clampf(hiz_maxf(uv_min_x, uv_max_x), 0.0.to_f32, 1.0.to_f32)
+  v0 = hiz_clampf(hiz_minf(uv_min_y, uv_max_y), 0.0.to_f32, 1.0.to_f32)
+  v1 = hiz_clampf(hiz_maxf(uv_min_y, uv_max_y), 0.0.to_f32, 1.0.to_f32)
+
+  px_w = (u1 - u0) * c.base_width.to_f32
+  px_h = (v1 - v0) * c.base_height.to_f32
+  max_dim = hiz_maxf(px_w, px_h)
+
+  mip = hiz_ceil_log2_f32(max_dim)
+  if mip >= mips mip = mips - 1 end
+
+  ext = hiz_mip_extent(c.base_width, c.base_height, mip)
+  max_x = ext.width - 1
+  max_y = ext.height - 1
+
+  fx0 = (u0 * ext.width.to_f32).to_u32
+  fy0 = (v0 * ext.height.to_f32).to_u32
+  fx1 = (u1 * ext.width.to_f32).to_u32
+  fy1 = (v1 * ext.height.to_f32).to_u32
+  if fx0 > max_x fx0 = max_x end
+  if fy0 > max_y fy0 = max_y end
+  if fx1 > max_x fx1 = max_x end
+  if fy1 > max_y fy1 = max_y end
+
+  # Ensure at most a 2x2 footprint whenever a coarser mip exists
+  if (fx1 - fx0) > 1 or (fy1 - fy0) > 1
+    if (mip + 1) < mips
+      mip += 1
+      ext = hiz_mip_extent(c.base_width, c.base_height, mip)
+      max_x = ext.width - 1
+      max_y = ext.height - 1
+      fx0 = (u0 * ext.width.to_f32).to_u32
+      fy0 = (v0 * ext.height.to_f32).to_u32
+      fx1 = (u1 * ext.width.to_f32).to_u32
+      fy1 = (v1 * ext.height.to_f32).to_u32
+      if fx0 > max_x fx0 = max_x end
+      if fy0 > max_y fy0 = max_y end
+      if fx1 > max_x fx1 = max_x end
+      if fy1 > max_y fy1 = max_y end
+    end
+  end
+
+  cnt = (fx1 - fx0 + 1) * (fy1 - fy0 + 1)
+  HizMipQuery { mip: mip, x0: fx0, y0: fy0, x1: fx1, y1: fy1, sample_count: cnt }
+end
+
+# ── Conservative Visibility Tests ─────────────────────────────────────────────
+
+# Returns true if an AABB whose nearest depth is aabb_nearest_z is strictly behind
+# the conservative Hi-Z depth sample.
+#   Standard-Z (reversed_z == 0): 0 = near, 1 = far; pyramid holds MAX depth.
+#   Reversed-Z (reversed_z != 0): 1 = near, 0 = far; pyramid holds MIN depth.
+@[nogc]
+def hiz_is_depth_occluded(
+  aabb_nearest_z: F32,
+  sampled_hi_z: F32,
+  reversed_z: U32,
+  bias: F32
+) -> Bool
+  b = hiz_maxf(bias, 0.0.to_f32)
+  if reversed_z != 0
+    return aabb_nearest_z < (sampled_hi_z - b)
+  end
+  aabb_nearest_z > (sampled_hi_z + b)
+end
+
+# Builds a conservative depth pyramid on CPU matching shaders/hiz_downsample.comp,
+# including extra conservative taps along odd source dimensions.
+@[nogc]
+def hiz_build_cpu_pyramid(
+  cfg: Ptr[HizConfig]?,
+  depth_mips: Ptr[F32]?,
+  mip_offsets: Ptr[U32]?,
+  buf_cap: U32
+) -> U32
+  if cfg == nil or depth_mips == nil or mip_offsets == nil return 0 end
+  c: Ptr[HizConfig] = cfg
+  buf: Ptr[F32] = depth_mips
+  offs: Ptr[U32] = mip_offsets
+  mips = hiz_effective_mips(cfg)
+  if mips <= 1 return mips end
+
+  m: U32 = 1
+  while m < mips
+    src_ext = hiz_mip_extent(c.base_width, c.base_height, m - 1)
+    dst_ext = hiz_mip_extent(c.base_width, c.base_height, m)
+    src_off = offs[(m - 1).to_usize]
+    dst_off = offs[m.to_usize]
+    if src_off.to_u64 + (src_ext.width.to_u64 * src_ext.height.to_u64) > buf_cap.to_u64
+      return m
+    end
+    if dst_off.to_u64 + (dst_ext.width.to_u64 * dst_ext.height.to_u64) > buf_cap.to_u64
+      return m
+    end
+
+    extra_x = (src_ext.width > 1) and ((src_ext.width & 1) != 0)
+    extra_y = (src_ext.height > 1) and ((src_ext.height & 1) != 0)
+    max_sx = src_ext.width - 1
+    max_sy = src_ext.height - 1
+
+    dy: U32 = 0
+    while dy < dst_ext.height
+      sy0 = dy * 2
+      if sy0 > max_sy sy0 = max_sy end
+      sy1 = sy0 + 1
+      if sy1 > max_sy sy1 = max_sy end
+      sy2 = sy0 + 2
+      if sy2 > max_sy sy2 = max_sy end
+
+      dx: U32 = 0
+      while dx < dst_ext.width
+        sx0 = dx * 2
+        if sx0 > max_sx sx0 = max_sx end
+        sx1 = sx0 + 1
+        if sx1 > max_sx sx1 = max_sx end
+        sx2 = sx0 + 2
+        if sx2 > max_sx sx2 = max_sx end
+
+        d = buf[(src_off + sy0 * src_ext.width + sx0).to_usize]
+        d = hiz_conservative_reduce(d, buf[(src_off + sy0 * src_ext.width + sx1).to_usize], c.reversed_z)
+        d = hiz_conservative_reduce(d, buf[(src_off + sy1 * src_ext.width + sx0).to_usize], c.reversed_z)
+        d = hiz_conservative_reduce(d, buf[(src_off + sy1 * src_ext.width + sx1).to_usize], c.reversed_z)
+
+        if extra_x
+          d = hiz_conservative_reduce(d, buf[(src_off + sy0 * src_ext.width + sx2).to_usize], c.reversed_z)
+          d = hiz_conservative_reduce(d, buf[(src_off + sy1 * src_ext.width + sx2).to_usize], c.reversed_z)
+        end
+        if extra_y
+          d = hiz_conservative_reduce(d, buf[(src_off + sy2 * src_ext.width + sx0).to_usize], c.reversed_z)
+          d = hiz_conservative_reduce(d, buf[(src_off + sy2 * src_ext.width + sx1).to_usize], c.reversed_z)
+        end
+        if extra_x and extra_y
+          d = hiz_conservative_reduce(d, buf[(src_off + sy2 * src_ext.width + sx2).to_usize], c.reversed_z)
+        end
+
+        buf[(dst_off + dy * dst_ext.width + dx).to_usize] = d
+        dx += 1
+      end
+      dy += 1
+    end
+    m += 1
+  end
+  mips
+end
+
+# Tests a screen-space AABB against a flattened Hi-Z depth pyramid.
+# Returns true if VISIBLE, false if conservatively OCCLUDED.
+@[nogc]
+def hiz_test_aabb_visible(
+  cfg: Ptr[HizConfig]?,
+  aabb: Ptr[HizScreenAabb]?,
+  depth_mips: Ptr[F32]?,
+  mip_offsets: Ptr[U32]?,
+  buf_cap: U32,
+  bias: F32
+) -> Bool
+  if cfg == nil or aabb == nil or depth_mips == nil or mip_offsets == nil return true end
+  c: Ptr[HizConfig] = cfg
+  b: Ptr[HizScreenAabb] = aabb
+  buf: Ptr[F32] = depth_mips
+  offs: Ptr[U32] = mip_offsets
+
+  q = hiz_select_mip(cfg, b.uv_min_x, b.uv_min_y, b.uv_max_x, b.uv_max_y)
+  if q.sample_count == 0 return true end
+  ext = hiz_mip_extent(c.base_width, c.base_height, q.mip)
+  off = offs[q.mip.to_usize]
+  if off.to_u64 + (ext.width.to_u64 * ext.height.to_u64) > buf_cap.to_u64
+    return true
+  end
+
+  first = true
+  hi_z: F32 = 0.0.to_f32
+  y = q.y0
+  while y <= q.y1
+    x = q.x0
+    while x <= q.x1
+      s = buf[(off + y * ext.width + x).to_usize]
+      if first
+        hi_z = s
+        first = false
+      else
+        hi_z = hiz_conservative_reduce(hi_z, s, c.reversed_z)
+      end
+      x += 1
+    end
+    y += 1
+  end
+
+  nearest_z = b.z_near
+  if c.reversed_z != 0
+    nearest_z = hiz_maxf(b.z_near, b.z_far)
+  else
+    nearest_z = hiz_minf(b.z_near, b.z_far)
+  end
+  !hiz_is_depth_occluded(nearest_z, hi_z, c.reversed_z, bias)
+end
+
+# ── Dithered Bayer 4x4 LOD Cross-Fade ─────────────────────────────────────────
+
+# Ordered 4x4 Bayer threshold normalized to (0, 1): (entry + 0.5) / 16.0.
+@[nogc]
+def hiz_bayer_4x4(px: U32, py: U32) -> F32
+  x = px & 3
+  y = py & 3
+  idx = y * 4 + x
+  v: U32 = 0
+  if idx == 0 v = 0 end
+  if idx == 1 v = 8 end
+  if idx == 2 v = 2 end
+  if idx == 3 v = 10 end
+  if idx == 4 v = 12 end
+  if idx == 5 v = 4 end
+  if idx == 6 v = 14 end
+  if idx == 7 v = 6 end
+  if idx == 8 v = 3 end
+  if idx == 9 v = 11 end
+  if idx == 10 v = 1 end
+  if idx == 11 v = 9 end
+  if idx == 12 v = 15 end
+  if idx == 13 v = 7 end
+  if idx == 14 v = 13 end
+  if idx == 15 v = 5 end
+  (v.to_f32 + 0.5.to_f32) * (1.0.to_f32 / 16.0.to_f32)
+end
+
+# Monotonic smooth transition factor in [0, 1]: 0 at fade_start (LOD A), 1 at fade_end (LOD B).
+@[nogc]
+def hiz_lod_crossfade_factor(dist: F32, fade_start: F32, fade_end: F32) -> F32
+  if fade_end <= fade_start
+    if dist >= fade_end return 1.0.to_f32 end
+    return 0.0.to_f32
+  end
+  t = hiz_clampf((dist - fade_start) / (fade_end - fade_start), 0.0.to_f32, 1.0.to_f32)
+  t * t * (3.0.to_f32 - 2.0.to_f32 * t)
+end
+
+# Complementary screen-door dither decision for LOD cross-fading.
+# For any pixel and distance, outgoing LOD and incoming LOD return opposite values.
+@[nogc]
+def hiz_lod_crossfade_keep(
+  dist: F32,
+  fade_start: F32,
+  fade_end: F32,
+  px: U32,
+  py: U32,
+  is_outgoing_lod: Bool
+) -> Bool
+  factor = hiz_lod_crossfade_factor(dist, fade_start, fade_end)
+  threshold = hiz_bayer_4x4(px, py)
+  incoming = factor >= threshold
+  if is_outgoing_lod return !incoming end
+  incoming
+end

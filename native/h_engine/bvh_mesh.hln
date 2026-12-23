@@ -1,0 +1,735 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Osmium Engine - Pure-H @[nogc] caller-owned static-buffer triangle-mesh BVH
+# using binned Surface Area Heuristic (SAH) construction, iterative bounded-stack
+# traversal, fast Moller-Trumbore ray-triangle raycasting, and AABB overlap queries.
+
+import "math_3d"
+
+@[nogc]
+def bvhm_eps() -> F32
+  0.0000001.to_f32
+end
+
+@[nogc]
+def bvhm_inf() -> F32
+  1000000000000000.0.to_f32 * 1000000000000000.0.to_f32
+end
+
+@[nogc]
+def bvhm_v3(x: F32, y: F32, z: F32) -> OsmiumVec3
+  OsmiumVec3 { x: x, y: y, z: z }
+end
+
+@[nogc]
+def bvhm_v3_add(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+def bvhm_v3_sub(a: OsmiumVec3, b: OsmiumVec3) -> OsmiumVec3
+  OsmiumVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+def bvhm_v3_scale(a: OsmiumVec3, s: F32) -> OsmiumVec3
+  OsmiumVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+def bvhm_v3_axis(v: OsmiumVec3, axis: U32) -> F32
+  if axis == 0
+    return v.x
+  elsif axis == 1
+    return v.y
+  end
+  v.z
+end
+
+@[repr(C)]
+struct BvhmAabb
+  lo: OsmiumVec3
+  hi: OsmiumVec3
+end
+
+@[repr(C)]
+struct BvhmTri
+  v0: OsmiumVec3
+  v1: OsmiumVec3
+  v2: OsmiumVec3
+  user_id: U32
+end
+
+@[repr(C)]
+struct BvhmNode
+  bounds: BvhmAabb
+  left_or_first: U32
+  right_child: U32
+  tri_count: U32
+  split_axis: U32
+end
+
+@[repr(C)]
+struct BvhmRayHit
+  hit: Bool
+  t: F32
+  u: F32
+  v: F32
+  tri_index: U32
+  user_id: U32
+  position: OsmiumVec3
+  normal: OsmiumVec3
+end
+
+struct BvhmMesh
+  tris: Ptr[BvhmTri]
+  tri_count: U32
+  tri_indices: Ptr[U32]
+  nodes: Ptr[BvhmNode]
+  node_cap: U32
+  node_count: U32
+  max_depth: U32
+  leaf_size: U32
+end
+
+struct BvhmBuildTask
+  node_idx: U32
+  start: U32
+  count: U32
+  depth: U32
+end
+
+const bvhm_num_bins: U32 = 12
+const bvhm_stack_cap: U32 = 64
+const bvhm_max_build_depth: U32 = 48
+
+@[nogc]
+def bvhm_aabb_empty() -> BvhmAabb
+  inf = bvhm_inf()
+  BvhmAabb {
+    lo: bvhm_v3(inf, inf, inf),
+    hi: bvhm_v3(-inf, -inf, -inf)
+  }
+end
+
+@[nogc]
+def bvhm_aabb_is_valid(b: BvhmAabb) -> Bool
+  b.lo.x <= b.hi.x and b.lo.y <= b.hi.y and b.lo.z <= b.hi.z
+end
+
+@[nogc]
+def bvhm_aabb_grow_pt(b: BvhmAabb, p: OsmiumVec3) -> BvhmAabb
+  BvhmAabb {
+    lo: bvhm_v3(osm_f32_min(b.lo.x, p.x), osm_f32_min(b.lo.y, p.y), osm_f32_min(b.lo.z, p.z)),
+    hi: bvhm_v3(osm_f32_max(b.hi.x, p.x), osm_f32_max(b.hi.y, p.y), osm_f32_max(b.hi.z, p.z))
+  }
+end
+
+@[nogc]
+def bvhm_aabb_union(a: BvhmAabb, b: BvhmAabb) -> BvhmAabb
+  if not bvhm_aabb_is_valid(a)
+    return b
+  end
+  if not bvhm_aabb_is_valid(b)
+    return a
+  end
+  BvhmAabb {
+    lo: bvhm_v3(osm_f32_min(a.lo.x, b.lo.x), osm_f32_min(a.lo.y, b.lo.y), osm_f32_min(a.lo.z, b.lo.z)),
+    hi: bvhm_v3(osm_f32_max(a.hi.x, b.hi.x), osm_f32_max(a.hi.y, b.hi.y), osm_f32_max(a.hi.z, b.hi.z))
+  }
+end
+
+@[nogc]
+def bvhm_aabb_surface_area(b: BvhmAabb) -> F32
+  if not bvhm_aabb_is_valid(b)
+    return 0.0.to_f32
+  end
+  dx = osm_f32_max(b.hi.x - b.lo.x, 0.0.to_f32)
+  dy = osm_f32_max(b.hi.y - b.lo.y, 0.0.to_f32)
+  dz = osm_f32_max(b.hi.z - b.lo.z, 0.0.to_f32)
+  2.0.to_f32 * (dx * dy + dy * dz + dz * dx)
+end
+
+@[nogc]
+def bvhm_aabb_overlap(a: BvhmAabb, b: BvhmAabb) -> Bool
+  a.lo.x <= b.hi.x and a.hi.x >= b.lo.x and a.lo.y <= b.hi.y and a.hi.y >= b.lo.y and a.lo.z <= b.hi.z and a.hi.z >= b.lo.z
+end
+
+@[nogc]
+def bvhm_tri_make(v0: OsmiumVec3, v1: OsmiumVec3, v2: OsmiumVec3, user_id: U32) -> BvhmTri
+  BvhmTri { v0: v0, v1: v1, v2: v2, user_id: user_id }
+end
+
+@[nogc]
+def bvhm_tri_bounds(tri: BvhmTri) -> BvhmAabb
+  b = bvhm_aabb_empty()
+  b = bvhm_aabb_grow_pt(b, tri.v0)
+  b = bvhm_aabb_grow_pt(b, tri.v1)
+  bvhm_aabb_grow_pt(b, tri.v2)
+end
+
+@[nogc]
+def bvhm_tri_centroid(tri: BvhmTri) -> OsmiumVec3
+  inv3 = 1.0.to_f32 / 3.0.to_f32
+  bvhm_v3(
+    (tri.v0.x + tri.v1.x + tri.v2.x) * inv3,
+    (tri.v0.y + tri.v1.y + tri.v2.y) * inv3,
+    (tri.v0.z + tri.v1.z + tri.v2.z) * inv3
+  )
+end
+
+@[nogc]
+def bvhm_node_is_leaf(node: BvhmNode) -> Bool
+  node.tri_count > 0
+end
+
+@[nogc]
+def bvhm_ray_hit_miss() -> BvhmRayHit
+  BvhmRayHit {
+    hit: false,
+    t: bvhm_inf(),
+    u: 0.0.to_f32,
+    v: 0.0.to_f32,
+    tri_index: 0,
+    user_id: 0,
+    position: bvhm_v3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32),
+    normal: bvhm_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  }
+end
+
+# ---------------------------------------------------------------------------
+# Binned SAH Iterative Builder (zero recursion, caller-owned buffers)
+# Recommended buffers: tri_indices length >= tri_count, nodes length >= 2 * tri_count.
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def bvhm_find_best_sah_split(
+  tris: Ptr[BvhmTri],
+  tri_indices: Ptr[U32],
+  start: U32,
+  count: U32,
+  node_sa: F32,
+  cent_bounds: BvhmAabb,
+  out_axis: Ptr[U32],
+  out_pos: Ptr[F32],
+  out_cost: Ptr[F32]
+) -> Bool
+  if node_sa <= bvhm_eps()
+    return false
+  end
+  best_cost = count.to_f32
+  best_axis: U32 = 0
+  best_pos = 0.0.to_f32
+  found = false
+  trav_cost = 0.5.to_f32
+
+  bin_bounds = StaticArray[BvhmAabb, 12].zero()
+  bin_counts = StaticArray[U32, 12].zero()
+  right_area = StaticArray[F32, 12].zero()
+  right_count = StaticArray[U32, 12].zero()
+
+  axis: U32 = 0
+  while axis < 3
+    c_min = bvhm_v3_axis(cent_bounds.lo, axis)
+    c_max = bvhm_v3_axis(cent_bounds.hi, axis)
+    extent = c_max - c_min
+    if extent > 0.00001.to_f32
+      bi: U32 = 0
+      while bi < bvhm_num_bins
+        bin_bounds[bi.to_usize] = bvhm_aabb_empty()
+        bin_counts[bi.to_usize] = 0
+        bi = bi + 1
+      end
+
+      scale = bvhm_num_bins.to_f32 / extent
+      i: U32 = 0
+      while i < count
+        ti = tri_indices[(start + i).to_usize]
+        tri = tris[ti.to_usize]
+        c_val = bvhm_v3_axis(bvhm_tri_centroid(tri), axis)
+        b_idx_f = (c_val - c_min) * scale
+        b_idx = b_idx_f.to_i32
+        if b_idx < 0
+          b_idx = 0
+        end
+        if b_idx >= bvhm_num_bins.to_i32
+          b_idx = (bvhm_num_bins - 1).to_i32
+        end
+        bu = b_idx.to_usize
+        bin_bounds[bu] = bvhm_aabb_union(bin_bounds[bu], bvhm_tri_bounds(tri))
+        bin_counts[bu] = bin_counts[bu] + 1
+        i = i + 1
+      end
+
+      # Right-to-left suffix accumulation
+      r_box = bvhm_aabb_empty()
+      r_cnt: U32 = 0
+      s_idx: I32 = (bvhm_num_bins - 1).to_i32
+      while s_idx >= 0
+        su = s_idx.to_usize
+        r_box = bvhm_aabb_union(r_box, bin_bounds[su])
+        r_cnt = r_cnt + bin_counts[su]
+        right_area[su] = bvhm_aabb_surface_area(r_box)
+        right_count[su] = r_cnt
+        s_idx = s_idx - 1
+      end
+
+      # Left-to-right sweep evaluating all (num_bins - 1) split planes
+      l_box = bvhm_aabb_empty()
+      l_cnt: U32 = 0
+      inv_parent_sa = 1.0.to_f32 / node_sa
+      split: U32 = 0
+      while split < bvhm_num_bins - 1
+        su = split.to_usize
+        l_box = bvhm_aabb_union(l_box, bin_bounds[su])
+        l_cnt = l_cnt + bin_counts[su]
+        rc = right_count[(split + 1).to_usize]
+        if l_cnt > 0 and rc > 0
+          l_sa = bvhm_aabb_surface_area(l_box)
+          r_sa = right_area[(split + 1).to_usize]
+          cost = trav_cost + (l_sa * l_cnt.to_f32 + r_sa * rc.to_f32) * inv_parent_sa
+          if cost < best_cost
+            best_cost = cost
+            best_axis = axis
+            best_pos = c_min + extent * ((split + 1).to_f32 / bvhm_num_bins.to_f32)
+            found = true
+          end
+        end
+        split = split + 1
+      end
+    end
+    axis = axis + 1
+  end
+
+  if found
+    out_axis.* = best_axis
+    out_pos.* = best_pos
+    out_cost.* = best_cost
+  end
+  found
+end
+
+@[nogc]
+def bvhm_partition(
+  tris: Ptr[BvhmTri],
+  tri_indices: Ptr[U32],
+  start: U32,
+  count: U32,
+  axis: U32,
+  split_pos: F32
+) -> U32
+  i = start
+  j = start + count
+  while i < j
+    ti = tri_indices[i.to_usize]
+    c_val = bvhm_v3_axis(bvhm_tri_centroid(tris[ti.to_usize]), axis)
+    if c_val < split_pos
+      i = i + 1
+    else
+      j = j - 1
+      tmp = tri_indices[i.to_usize]
+      tri_indices[i.to_usize] = tri_indices[j.to_usize]
+      tri_indices[j.to_usize] = tmp
+    end
+  end
+  i - start
+end
+
+@[nogc]
+def bvhm_build(
+  mesh: Ptr[BvhmMesh],
+  tris: Ptr[BvhmTri],
+  tri_count: U32,
+  tri_indices: Ptr[U32],
+  nodes: Ptr[BvhmNode],
+  node_cap: U32,
+  leaf_size: U32
+) -> Bool
+  eff_leaf = leaf_size
+  if eff_leaf == 0
+    eff_leaf = 4
+  end
+  mesh.*.tris = tris
+  mesh.*.tri_count = tri_count
+  mesh.*.tri_indices = tri_indices
+  mesh.*.nodes = nodes
+  mesh.*.node_cap = node_cap
+  mesh.*.node_count = 0
+  mesh.*.max_depth = 0
+  mesh.*.leaf_size = eff_leaf
+
+  if tri_count == 0 or node_cap == 0
+    return true
+  end
+
+  # Initialize identity permutation
+  idx: U32 = 0
+  while idx < tri_count
+    tri_indices[idx.to_usize] = idx
+    idx = idx + 1
+  end
+
+  mesh.*.node_count = 1
+  stack = StaticArray[BvhmBuildTask, 64].zero()
+  sp: U32 = 1
+  stack[0] = BvhmBuildTask { node_idx: 0, start: 0, count: tri_count, depth: 0 }
+
+  while sp > 0
+    sp = sp - 1
+    task = stack[sp.to_usize]
+    if task.depth > mesh.*.max_depth
+      mesh.*.max_depth = task.depth
+    end
+
+    # Compute node AABB and centroid bounds
+    box = bvhm_aabb_empty()
+    c_box = bvhm_aabb_empty()
+    i: U32 = 0
+    while i < task.count
+      tri = tris[tri_indices[(task.start + i).to_usize].to_usize]
+      box = bvhm_aabb_union(box, bvhm_tri_bounds(tri))
+      c_box = bvhm_aabb_grow_pt(c_box, bvhm_tri_centroid(tri))
+      i = i + 1
+    end
+
+    can_split = task.count > eff_leaf and task.depth < bvhm_max_build_depth and (mesh.*.node_count + 2 <= node_cap) and (sp + 2 <= bvhm_stack_cap)
+    made_leaf = false
+    if not can_split
+      nodes[task.node_idx.to_usize] = BvhmNode {
+        bounds: box,
+        left_or_first: task.start,
+        right_child: 0,
+        tri_count: task.count,
+        split_axis: 0
+      }
+      made_leaf = true
+    end
+
+    if not made_leaf
+      split_axis: U32 = 0
+      split_pos = 0.0.to_f32
+      split_cost = 0.0.to_f32
+      node_sa = bvhm_aabb_surface_area(box)
+      sah_ok = bvhm_find_best_sah_split(
+        tris, tri_indices, task.start, task.count, node_sa, c_box,
+        &split_axis, &split_pos, &split_cost
+      )
+
+      if not sah_ok
+        nodes[task.node_idx.to_usize] = BvhmNode {
+          bounds: box,
+          left_or_first: task.start,
+          right_child: 0,
+          tri_count: task.count,
+          split_axis: 0
+        }
+      else
+        left_count = bvhm_partition(tris, tri_indices, task.start, task.count, split_axis, split_pos)
+        if left_count == 0 or left_count == task.count
+          # Degenerate partition: fall back to midpoint split so tree stays balanced.
+          left_count = task.count / 2
+        end
+        right_count = task.count - left_count
+
+        left_idx = mesh.*.node_count
+        right_idx = left_idx + 1
+        mesh.*.node_count = mesh.*.node_count + 2
+
+        nodes[task.node_idx.to_usize] = BvhmNode {
+          bounds: box,
+          left_or_first: left_idx,
+          right_child: right_idx,
+          tri_count: 0,
+          split_axis: split_axis
+        }
+
+        stack[sp.to_usize] = BvhmBuildTask {
+          node_idx: right_idx,
+          start: task.start + left_count,
+          count: right_count,
+          depth: task.depth + 1
+        }
+        sp = sp + 1
+        stack[sp.to_usize] = BvhmBuildTask {
+          node_idx: left_idx,
+          start: task.start,
+          count: left_count,
+          depth: task.depth + 1
+        }
+        sp = sp + 1
+      end
+    end
+  end
+  true
+end
+
+# ---------------------------------------------------------------------------
+# Fast Moller-Trumbore Ray-vs-Triangle (1997) & Slab Ray-vs-AABB
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def bvhm_ray_aabb(
+  origin: OsmiumVec3,
+  inv_dir: OsmiumVec3,
+  box: BvhmAabb,
+  t_min: F32,
+  t_max: F32,
+  out_t_enter: Ptr[F32]
+) -> Bool
+  tx1 = (box.lo.x - origin.x) * inv_dir.x
+  tx2 = (box.hi.x - origin.x) * inv_dir.x
+  tlo = osm_f32_max(t_min, osm_f32_min(tx1, tx2))
+  thi = osm_f32_min(t_max, osm_f32_max(tx1, tx2))
+
+  ty1 = (box.lo.y - origin.y) * inv_dir.y
+  ty2 = (box.hi.y - origin.y) * inv_dir.y
+  tlo = osm_f32_max(tlo, osm_f32_min(ty1, ty2))
+  thi = osm_f32_min(thi, osm_f32_max(ty1, ty2))
+
+  tz1 = (box.lo.z - origin.z) * inv_dir.z
+  tz2 = (box.hi.z - origin.z) * inv_dir.z
+  tlo = osm_f32_max(tlo, osm_f32_min(tz1, tz2))
+  thi = osm_f32_min(thi, osm_f32_max(tz1, tz2))
+
+  if thi < tlo
+    return false
+  end
+  out_t_enter.* = tlo
+  true
+end
+
+@[nogc]
+def bvhm_safe_inv(d: F32) -> F32
+  eps = 0.00000001.to_f32
+  if osm_fabsf(d) < eps
+    if d < 0.0.to_f32
+      return -bvhm_inf()
+    end
+    return bvhm_inf()
+  end
+  1.0.to_f32 / d
+end
+
+# Returns hit t, barycentrics (u, v), and outward unit normal.
+# Hit point is (1 - u - v) * v0 + u * v1 + v * v2 = origin + dir * t.
+@[nogc]
+def bvhm_ray_tri_mt(
+  origin: OsmiumVec3,
+  dir: OsmiumVec3,
+  tri: BvhmTri,
+  t_min: F32,
+  t_max: F32,
+  two_sided: Bool,
+  out_t: Ptr[F32],
+  out_u: Ptr[F32],
+  out_v: Ptr[F32],
+  out_normal: Ptr[OsmiumVec3]
+) -> Bool
+  eps = bvhm_eps()
+  e1 = bvhm_v3_sub(tri.v1, tri.v0)
+  e2 = bvhm_v3_sub(tri.v2, tri.v0)
+  pvec = osm_vec3_cross(dir, e2)
+  det = osm_vec3_dot(e1, pvec)
+
+  if two_sided
+    if osm_fabsf(det) < eps
+      return false
+    end
+  else
+    if det < eps
+      return false
+    end
+  end
+
+  inv_det = 1.0.to_f32 / det
+  tvec = bvhm_v3_sub(origin, tri.v0)
+  u = osm_vec3_dot(tvec, pvec) * inv_det
+  if u < 0.0.to_f32 or u > 1.0.to_f32
+    return false
+  end
+
+  qvec = osm_vec3_cross(tvec, e1)
+  v = osm_vec3_dot(dir, qvec) * inv_det
+  if v < 0.0.to_f32 or (u + v) > 1.0.to_f32
+    return false
+  end
+
+  t = osm_vec3_dot(e2, qvec) * inv_det
+  if t < t_min or t > t_max
+    return false
+  end
+
+  raw_n = osm_vec3_cross(e1, e2)
+  n = osm_vec3_normalize(raw_n, bvhm_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  if two_sided and det < 0.0.to_f32
+    n = bvhm_v3_scale(n, -1.0.to_f32)
+  end
+
+  out_t.* = t
+  out_u.* = u
+  out_v.* = v
+  out_normal.* = n
+  true
+end
+
+# ---------------------------------------------------------------------------
+# Iterative Stack BVH Raycast (front-to-back child ordering)
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def bvhm_raycast(
+  mesh: Ptr[BvhmMesh],
+  origin: OsmiumVec3,
+  dir: OsmiumVec3,
+  t_min: F32,
+  t_max: F32,
+  two_sided: Bool,
+  out_hit: Ptr[BvhmRayHit]
+) -> Bool
+  out_hit.* = bvhm_ray_hit_miss()
+  if mesh.*.node_count == 0 or mesh.*.tri_count == 0
+    return false
+  end
+
+  inv_dir = bvhm_v3(bvhm_safe_inv(dir.x), bvhm_safe_inv(dir.y), bvhm_safe_inv(dir.z))
+  best_t = t_max
+  found = false
+
+  root_t = 0.0.to_f32
+  if not bvhm_ray_aabb(origin, inv_dir, mesh.*.nodes[0].bounds, t_min, best_t, &root_t)
+    return false
+  end
+
+  stack = StaticArray[U32, 64].zero()
+  sp: U32 = 1
+  stack[0] = 0
+
+  while sp > 0
+    sp = sp - 1
+    n_idx = stack[sp.to_usize]
+    node = mesh.*.nodes[n_idx.to_usize]
+
+    if bvhm_node_is_leaf(node)
+      i: U32 = 0
+      while i < node.tri_count
+        ti = mesh.*.tri_indices[(node.left_or_first + i).to_usize]
+        tri = mesh.*.tris[ti.to_usize]
+        ht = 0.0.to_f32
+        hu = 0.0.to_f32
+        hv = 0.0.to_f32
+        hn = bvhm_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+        if bvhm_ray_tri_mt(origin, dir, tri, t_min, best_t, two_sided, &ht, &hu, &hv, &hn)
+          best_t = ht
+          found = true
+          out_hit.* = BvhmRayHit {
+            hit: true,
+            t: ht,
+            u: hu,
+            v: hv,
+            tri_index: ti,
+            user_id: tri.user_id,
+            position: bvhm_v3_add(origin, bvhm_v3_scale(dir, ht)),
+            normal: hn
+          }
+        end
+        i = i + 1
+      end
+    else
+      l_idx = node.left_or_first
+      r_idx = node.right_child
+      tl = 0.0.to_f32
+      tr = 0.0.to_f32
+      hit_l = bvhm_ray_aabb(origin, inv_dir, mesh.*.nodes[l_idx.to_usize].bounds, t_min, best_t, &tl)
+      hit_r = bvhm_ray_aabb(origin, inv_dir, mesh.*.nodes[r_idx.to_usize].bounds, t_min, best_t, &tr)
+      if hit_l and hit_r
+        # Push far child first so near child is popped and tested first.
+        if tl <= tr
+          if sp < bvhm_stack_cap
+            stack[sp.to_usize] = r_idx
+            sp = sp + 1
+          end
+          if sp < bvhm_stack_cap
+            stack[sp.to_usize] = l_idx
+            sp = sp + 1
+          end
+        else
+          if sp < bvhm_stack_cap
+            stack[sp.to_usize] = l_idx
+            sp = sp + 1
+          end
+          if sp < bvhm_stack_cap
+            stack[sp.to_usize] = r_idx
+            sp = sp + 1
+          end
+        end
+      elsif hit_l
+        if sp < bvhm_stack_cap
+          stack[sp.to_usize] = l_idx
+          sp = sp + 1
+        end
+      elsif hit_r
+        if sp < bvhm_stack_cap
+          stack[sp.to_usize] = r_idx
+          sp = sp + 1
+        end
+      end
+    end
+  end
+  found
+end
+
+# ---------------------------------------------------------------------------
+# Iterative Stack AABB-vs-BVH Overlap Collector
+# Writes original triangle indices into caller-owned out_tris up to out_cap.
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def bvhm_query_aabb(
+  mesh: Ptr[BvhmMesh],
+  query_box: BvhmAabb,
+  out_tris: Ptr[U32],
+  out_cap: U32
+) -> U32
+  if mesh.*.node_count == 0 or mesh.*.tri_count == 0 or out_cap == 0
+    return 0
+  end
+  if not bvhm_aabb_overlap(mesh.*.nodes[0].bounds, query_box)
+    return 0
+  end
+
+  stack = StaticArray[U32, 64].zero()
+  sp: U32 = 1
+  stack[0] = 0
+  out_count: U32 = 0
+
+  while sp > 0 and out_count < out_cap
+    sp = sp - 1
+    n_idx = stack[sp.to_usize]
+    node = mesh.*.nodes[n_idx.to_usize]
+
+    if bvhm_node_is_leaf(node)
+      i: U32 = 0
+      while i < node.tri_count and out_count < out_cap
+        ti = mesh.*.tri_indices[(node.left_or_first + i).to_usize]
+        tb = bvhm_tri_bounds(mesh.*.tris[ti.to_usize])
+        if bvhm_aabb_overlap(tb, query_box)
+          out_tris[out_count.to_usize] = ti
+          out_count = out_count + 1
+        end
+        i = i + 1
+      end
+    else
+      l_idx = node.left_or_first
+      r_idx = node.right_child
+      if bvhm_aabb_overlap(mesh.*.nodes[r_idx.to_usize].bounds, query_box) and sp < bvhm_stack_cap
+        stack[sp.to_usize] = r_idx
+        sp = sp + 1
+      end
+      if bvhm_aabb_overlap(mesh.*.nodes[l_idx.to_usize].bounds, query_box) and sp < bvhm_stack_cap
+        stack[sp.to_usize] = l_idx
+        sp = sp + 1
+      end
+    end
+  end
+  out_count
+end

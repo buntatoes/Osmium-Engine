@@ -1,0 +1,613 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Reusable prefab/sub-scene instantiation, field-level property override diffing,
+# apply-override-to-prefab, revert-to-prefab, and nested prefab cycle detection.
+
+import "std/json" as json
+import "std/math" as math
+import "std/result"
+import "std/str" as str
+import "scene_doc" as sd
+
+enum OverrideKind
+  modified
+  added
+  removed
+end
+
+struct PropertyOverride
+  field_path: String
+  kind: OverrideKind
+  base_value: json.JsonValue
+  instance_value: json.JsonValue
+end
+
+class PrefabDef
+  prefab_id: String
+  base_prefab_id: String
+  child_prefab_ids: Array[String]
+  root_data: json.JsonValue
+  version: I64
+
+  def initialize(prefab_id: String, root_data: json.JsonValue, base_prefab_id: String)
+    @prefab_id = prefab_id
+    @base_prefab_id = base_prefab_id
+    @child_prefab_ids = Array[String].new()
+    @root_data = sd.clone_json_value(root_data)
+    @version = 1
+  end
+end
+
+class PrefabInstance
+  instance_id: String
+  entity_name: String
+  prefab_id: String
+  overrides: Array[PropertyOverride]
+
+  def initialize(instance_id: String, entity_name: String, prefab_id: String)
+    @instance_id = instance_id
+    @entity_name = entity_name
+    @prefab_id = prefab_id
+    @overrides = Array[PropertyOverride].new()
+  end
+end
+
+priv def json_values_equal(a: json.JsonValue, b: json.JsonValue) -> Bool
+  match a
+  when .jnull
+    match b
+    when .jnull
+      return true
+    else
+      return false
+    end
+  when .jbool(ab)
+    match b
+    when .jbool(bb)
+      return ab == bb
+    else
+      return false
+    end
+  when .jnum(an)
+    match b
+    when .jnum(bn)
+      return math.abs_f64(an - bn) <= 0.00001
+    else
+      return false
+    end
+  when .jstr(as_v)
+    match b
+    when .jstr(bs_v)
+      return as_v == bs_v
+    else
+      return false
+    end
+  when .jarr(aa)
+    match b
+    when .jarr(ba)
+      if aa.len != ba.len
+        return false
+      end
+      i: Usize = 0
+      while i < aa.len
+        if !json_values_equal(aa[i], ba[i])
+          return false
+        end
+        i += 1
+      end
+      return true
+    else
+      return false
+    end
+  when .jobj(ao)
+    match b
+    when .jobj(bo)
+      if ao.len != bo.len
+        return false
+      end
+      i: Usize = 0
+      while i < ao.len
+        bv = json.obj_get(b, ao[i].key)
+        if bv == nil
+          return false
+        end
+        if !json_values_equal(ao[i].val, bv)
+          return false
+        end
+        i += 1
+      end
+      return true
+    else
+      return false
+    end
+  end
+end
+
+priv def join_field_path(prefix: String, key: String) -> String
+  if prefix.len == 0
+    return key
+  end
+  prefix + "." + key
+end
+
+priv def diff_json_into(
+    prefix: String,
+    base_v: json.JsonValue,
+    inst_v: json.JsonValue,
+    out: Array[PropertyOverride]
+  ) -> Void
+  base_obj = json.as_obj(base_v)
+  inst_obj = json.as_obj(inst_v)
+  if base_obj != nil and inst_obj != nil
+    # Modified and removed keys
+    bi: Usize = 0
+    while bi < base_obj.len
+      bf = base_obj[bi]
+      fp = join_field_path(prefix, bf.key)
+      iv = json.obj_get(inst_v, bf.key)
+      if iv == nil
+        out.push(PropertyOverride { field_path: fp, kind: OverrideKind.removed, base_value: sd.clone_json_value(bf.val), instance_value: json.j_null() })
+      else
+        diff_json_into(fp, bf.val, iv, out)
+      end
+      bi += 1
+    end
+    # Added keys
+    ii: Usize = 0
+    while ii < inst_obj.len
+      inf = inst_obj[ii]
+      if json.obj_get(base_v, inf.key) == nil
+        fp = join_field_path(prefix, inf.key)
+        out.push(PropertyOverride { field_path: fp, kind: OverrideKind.added, base_value: json.j_null(), instance_value: sd.clone_json_value(inf.val) })
+      end
+      ii += 1
+    end
+    return
+  end
+
+  if !json_values_equal(base_v, inst_v)
+    out.push(PropertyOverride { field_path: prefix, kind: OverrideKind.modified, base_value: sd.clone_json_value(base_v), instance_value: sd.clone_json_value(inst_v) })
+  end
+end
+
+priv def merge_json_objects(base_v: json.JsonValue, over_v: json.JsonValue) -> json.JsonValue
+  bo = json.as_obj(base_v)
+  oo = json.as_obj(over_v)
+  if bo == nil or oo == nil
+    return sd.clone_json_value(over_v)
+  end
+  out = Array[json.JsonField].new()
+  bi: Usize = 0
+  while bi < bo.len
+    bf = bo[bi]
+    ov = json.obj_get(over_v, bf.key)
+    if ov == nil
+      out.push(json.JsonField.new(bf.key, sd.clone_json_value(bf.val)))
+    else
+      out.push(json.JsonField.new(bf.key, merge_json_objects(bf.val, ov)))
+    end
+    bi += 1
+  end
+  oi: Usize = 0
+  while oi < oo.len
+    of = oo[oi]
+    if json.obj_get(base_v, of.key) == nil
+      out.push(json.JsonField.new(of.key, sd.clone_json_value(of.val)))
+    end
+    oi += 1
+  end
+  json.j_obj(out)
+end
+
+priv def json_get_at_parts(root: json.JsonValue, parts: Array[String], idx: Usize) -> json.JsonValue?
+  if idx >= parts.len
+    return root
+  end
+  v = json.obj_get(root, parts[idx])
+  if v == nil
+    return nil
+  end
+  json_get_at_parts(v, parts, idx + 1)
+end
+
+def json_get_path(root: json.JsonValue, field_path: String) -> json.JsonValue?
+  if field_path.len == 0
+    return root
+  end
+  parts = str.split(field_path, 46)
+  json_get_at_parts(root, parts, 0)
+end
+
+priv def json_set_at_parts(root: json.JsonValue, parts: Array[String], idx: Usize, new_val: json.JsonValue) -> json.JsonValue
+  if idx >= parts.len
+    return sd.clone_json_value(new_val)
+  end
+  key = parts[idx]
+  cur_obj = json.as_obj(root)
+  out = Array[json.JsonField].new()
+  replaced = false
+  if cur_obj != nil
+    i: Usize = 0
+    while i < cur_obj.len
+      f = cur_obj[i]
+      if f.key == key
+        next_child = json_set_at_parts(f.val, parts, idx + 1, new_val)
+        out.push(json.JsonField.new(f.key, next_child))
+        replaced = true
+      else
+        out.push(json.JsonField.new(f.key, sd.clone_json_value(f.val)))
+      end
+      i += 1
+    end
+  end
+  if !replaced
+    empty_obj = json.j_obj(Array[json.JsonField].new())
+    out.push(json.JsonField.new(key, json_set_at_parts(empty_obj, parts, idx + 1, new_val)))
+  end
+  json.j_obj(out)
+end
+
+def json_set_path(root: json.JsonValue, field_path: String, new_val: json.JsonValue) -> json.JsonValue
+  if field_path.len == 0
+    return sd.clone_json_value(new_val)
+  end
+  parts = str.split(field_path, 46)
+  json_set_at_parts(root, parts, 0, new_val)
+end
+
+priv def json_delete_at_parts(root: json.JsonValue, parts: Array[String], idx: Usize) -> json.JsonValue
+  cur_obj = json.as_obj(root)
+  if cur_obj == nil or idx >= parts.len
+    return sd.clone_json_value(root)
+  end
+  key = parts[idx]
+  is_leaf = (idx + 1 == parts.len)
+  out = Array[json.JsonField].new()
+  i: Usize = 0
+  while i < cur_obj.len
+    f = cur_obj[i]
+    if f.key == key
+      if !is_leaf
+        out.push(json.JsonField.new(f.key, json_delete_at_parts(f.val, parts, idx + 1)))
+      end
+    else
+      out.push(json.JsonField.new(f.key, sd.clone_json_value(f.val)))
+    end
+    i += 1
+  end
+  json.j_obj(out)
+end
+
+def json_delete_path(root: json.JsonValue, field_path: String) -> json.JsonValue
+  if field_path.len == 0
+    return sd.clone_json_value(root)
+  end
+  parts = str.split(field_path, 46)
+  json_delete_at_parts(root, parts, 0)
+end
+
+priv def str_in_array(items: Array[String], needle: String) -> Bool
+  i: Usize = 0
+  while i < items.len
+    if items[i] == needle
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+class PrefabRegistry
+  defs: Array[PrefabDef]
+  instances: Array[PrefabInstance]
+  max_nest_depth: I32
+
+  def initialize()
+    @defs = Array[PrefabDef].new()
+    @instances = Array[PrefabInstance].new()
+    @max_nest_depth = 16
+  end
+
+  def find_def_index(prefab_id: String) -> I32
+    i: Usize = 0
+    while i < @defs.len
+      if @defs[i].prefab_id == prefab_id
+        return i.to_i32
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def find_def(prefab_id: String) -> PrefabDef?
+    idx = self.find_def_index(prefab_id)
+    if idx < 0
+      return nil
+    end
+    @defs[idx.to_usize]
+  end
+
+  def find_instance_index(instance_id: String) -> I32
+    i: Usize = 0
+    while i < @instances.len
+      if @instances[i].instance_id == instance_id
+        return i.to_i32
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def find_instance(instance_id: String) -> PrefabInstance?
+    idx = self.find_instance_index(instance_id)
+    if idx < 0
+      return nil
+    end
+    @instances[idx.to_usize]
+  end
+
+  priv def dfs_cycle_check(cur_id: String, stack: Array[String], depth: I32) -> Result[Bool, String]
+    if depth > @max_nest_depth
+      return Result[Bool, String].err("prefab nesting depth exceeded max (#{@max_nest_depth}) at '#{cur_id}'")
+    end
+    if str_in_array(stack, cur_id)
+      return Result[Bool, String].err("prefab cycle detected involving '#{cur_id}'")
+    end
+    d = self.find_def(cur_id)
+    if d == nil
+      return Result[Bool, String].ok(false)
+    end
+    next_stack = Array[String].new()
+    si: Usize = 0
+    while si < stack.len
+      next_stack.push(stack[si])
+      si += 1
+    end
+    next_stack.push(cur_id)
+
+    if d.base_prefab_id.len > 0
+      _ = self.dfs_cycle_check(d.base_prefab_id, next_stack, depth + 1)?
+    end
+    ci: Usize = 0
+    while ci < d.child_prefab_ids.len
+      _ = self.dfs_cycle_check(d.child_prefab_ids[ci], next_stack, depth + 1)?
+      ci += 1
+    end
+    Result[Bool, String].ok(false)
+  end
+
+  def detect_cycle(start_id: String) -> Result[Bool, String]
+    self.dfs_cycle_check(start_id, Array[String].new(), 0)
+  end
+
+  def register_prefab(prefab_id: String, root_data: json.JsonValue, base_prefab_id: String) -> Result[Bool, String]
+    if prefab_id.len == 0
+      return Result[Bool, String].err("prefab_id is empty")
+    end
+    if base_prefab_id == prefab_id
+      return Result[Bool, String].err("prefab cycle detected: '#{prefab_id}' cannot inherit from itself")
+    end
+    existing_idx = self.find_def_index(prefab_id)
+    if existing_idx >= 0
+      prev_base = @defs[existing_idx.to_usize].base_prefab_id
+      prev_data = @defs[existing_idx.to_usize].root_data
+      @defs[existing_idx.to_usize].base_prefab_id = base_prefab_id
+      @defs[existing_idx.to_usize].root_data = sd.clone_json_value(root_data)
+      match self.detect_cycle(prefab_id)
+      when .err(e)
+        @defs[existing_idx.to_usize].base_prefab_id = prev_base
+        @defs[existing_idx.to_usize].root_data = prev_data
+        return Result[Bool, String].err(e)
+      when .ok(_)
+        @defs[existing_idx.to_usize].version = @defs[existing_idx.to_usize].version + 1
+        return Result[Bool, String].ok(true)
+      end
+    end
+
+    d = PrefabDef.new(prefab_id, root_data, base_prefab_id)
+    @defs.push(d)
+    match self.detect_cycle(prefab_id)
+    when .err(e)
+      trimmed = Array[PrefabDef].new()
+      i: Usize = 0
+      while i + 1 < @defs.len
+        trimmed.push(@defs[i])
+        i += 1
+      end
+      @defs = trimmed
+      return Result[Bool, String].err(e)
+    when .ok(_)
+      return Result[Bool, String].ok(true)
+    end
+  end
+
+  def add_child_ref(parent_id: String, child_id: String) -> Result[Bool, String]
+    p = self.find_def(parent_id)
+    if p == nil
+      return Result[Bool, String].err("unknown parent prefab '#{parent_id}'")
+    end
+    if parent_id == child_id
+      return Result[Bool, String].err("prefab cycle detected: '#{parent_id}' cannot reference itself")
+    end
+    if str_in_array(p.child_prefab_ids, child_id)
+      return Result[Bool, String].ok(true)
+    end
+    p.child_prefab_ids.push(child_id)
+    match self.detect_cycle(parent_id)
+    when .err(e)
+      trimmed = Array[String].new()
+      i: Usize = 0
+      while i + 1 < p.child_prefab_ids.len
+        trimmed.push(p.child_prefab_ids[i])
+        i += 1
+      end
+      p.child_prefab_ids = trimmed
+      return Result[Bool, String].err(e)
+    when .ok(_)
+      return Result[Bool, String].ok(true)
+    end
+  end
+
+  priv def resolve_prefab_data_depth(prefab_id: String, depth: I32) -> Result[json.JsonValue, String]
+    if depth > @max_nest_depth
+      return Result[json.JsonValue, String].err("prefab nesting depth exceeded max (#{@max_nest_depth})")
+    end
+    d = self.find_def(prefab_id)
+    if d == nil
+      return Result[json.JsonValue, String].err("unknown prefab '#{prefab_id}'")
+    end
+    if d.base_prefab_id.len > 0 and self.find_def(d.base_prefab_id) != nil
+      parent_data = self.resolve_prefab_data_depth(d.base_prefab_id, depth + 1)?
+      return Result[json.JsonValue, String].ok(merge_json_objects(parent_data, d.root_data))
+    end
+    Result[json.JsonValue, String].ok(sd.clone_json_value(d.root_data))
+  end
+
+  def resolve_prefab_data(prefab_id: String) -> Result[json.JsonValue, String]
+    _ = self.detect_cycle(prefab_id)?
+    self.resolve_prefab_data_depth(prefab_id, 0)
+  end
+
+  def instantiate(prefab_id: String, instance_id: String, entity_name: String) -> Result[json.JsonValue, String]
+    if instance_id.len == 0
+      return Result[json.JsonValue, String].err("instance_id is empty")
+    end
+    resolved = self.resolve_prefab_data(prefab_id)?
+    if entity_name.len > 0
+      resolved = json_set_path(resolved, "name", json.j_str(entity_name))
+    end
+    inst_idx = self.find_instance_index(instance_id)
+    if inst_idx >= 0
+      @instances[inst_idx.to_usize] = PrefabInstance.new(instance_id, entity_name, prefab_id)
+    else
+      @instances.push(PrefabInstance.new(instance_id, entity_name, prefab_id))
+    end
+    Result[json.JsonValue, String].ok(resolved)
+  end
+
+  def compute_overrides(instance_id: String, current_data: json.JsonValue) -> Result[Array[PropertyOverride], String]
+    inst = self.find_instance(instance_id)
+    if inst == nil
+      return Result[Array[PropertyOverride], String].err("unknown prefab instance '#{instance_id}'")
+    end
+    base_data = self.resolve_prefab_data(inst.prefab_id)?
+    # Ignore instance-local identity `name` when computing structural overrides.
+    base_cmp = json_delete_path(base_data, "name")
+    cur_cmp = json_delete_path(current_data, "name")
+    out = Array[PropertyOverride].new()
+    diff_json_into("", base_cmp, cur_cmp, out)
+    Result[Array[PropertyOverride], String].ok(out)
+  end
+
+  def sync_overrides(instance_id: String, current_data: json.JsonValue) -> Result[I32, String]
+    inst = self.find_instance(instance_id)
+    if inst == nil
+      return Result[I32, String].err("unknown prefab instance '#{instance_id}'")
+    end
+    overs = self.compute_overrides(instance_id, current_data)?
+    inst.overrides = overs
+    Result[I32, String].ok(overs.len.to_i32)
+  end
+
+  def apply_override_to_prefab(instance_id: String, field_path: String, current_data: json.JsonValue) -> Result[Bool, String]
+    inst = self.find_instance(instance_id)
+    if inst == nil
+      return Result[Bool, String].err("unknown prefab instance '#{instance_id}'")
+    end
+    pdef = self.find_def(inst.prefab_id)
+    if pdef == nil
+      return Result[Bool, String].err("unknown prefab '#{inst.prefab_id}'")
+    end
+    val_opt = json_get_path(current_data, field_path)
+    if val_opt == nil
+      pdef.root_data = json_delete_path(pdef.root_data, field_path)
+    else
+      pdef.root_data = json_set_path(pdef.root_data, field_path, val_opt)
+    end
+    pdef.version = pdef.version + 1
+    _ = self.sync_overrides(instance_id, current_data)?
+    Result[Bool, String].ok(true)
+  end
+
+  def apply_all_overrides_to_prefab(instance_id: String, current_data: json.JsonValue) -> Result[I32, String]
+    inst = self.find_instance(instance_id)
+    if inst == nil
+      return Result[I32, String].err("unknown prefab instance '#{instance_id}'")
+    end
+    pdef = self.find_def(inst.prefab_id)
+    if pdef == nil
+      return Result[I32, String].err("unknown prefab '#{inst.prefab_id}'")
+    end
+    overs = self.compute_overrides(instance_id, current_data)?
+    i: Usize = 0
+    while i < overs.len
+      ov = overs[i]
+      match ov.kind
+      when .removed
+        pdef.root_data = json_delete_path(pdef.root_data, ov.field_path)
+      else
+        pdef.root_data = json_set_path(pdef.root_data, ov.field_path, ov.instance_value)
+      end
+      i += 1
+    end
+    if overs.len > 0
+      pdef.version = pdef.version + 1
+    end
+    inst.overrides = Array[PropertyOverride].new()
+    Result[I32, String].ok(overs.len.to_i32)
+  end
+
+  def revert_override(instance_id: String, field_path: String, current_data: json.JsonValue) -> Result[json.JsonValue, String]
+    inst = self.find_instance(instance_id)
+    if inst == nil
+      return Result[json.JsonValue, String].err("unknown prefab instance '#{instance_id}'")
+    end
+    base_data = self.resolve_prefab_data(inst.prefab_id)?
+    base_val = json_get_path(base_data, field_path)
+    updated: json.JsonValue = current_data
+    if base_val == nil
+      updated = json_delete_path(current_data, field_path)
+    else
+      updated = json_set_path(current_data, field_path, base_val)
+    end
+    _ = self.sync_overrides(instance_id, updated)?
+    Result[json.JsonValue, String].ok(updated)
+  end
+
+  def revert_all_to_prefab(instance_id: String) -> Result[json.JsonValue, String]
+    inst = self.find_instance(instance_id)
+    if inst == nil
+      return Result[json.JsonValue, String].err("unknown prefab instance '#{instance_id}'")
+    end
+    base_data = self.resolve_prefab_data(inst.prefab_id)?
+    if inst.entity_name.len > 0
+      base_data = json_set_path(base_data, "name", json.j_str(inst.entity_name))
+    end
+    inst.overrides = Array[PropertyOverride].new()
+    Result[json.JsonValue, String].ok(base_data)
+  end
+
+  # Convenience adapters for SceneEntity records in scene_doc.hln
+  def register_entity_prefab(prefab_id: String, ent: sd.SceneEntity, is_3d_mode: Bool, base_prefab_id: String) -> Result[Bool, String]
+    self.register_prefab(prefab_id, sd.entity_to_json_value(ent, is_3d_mode), base_prefab_id)
+  end
+
+  def instantiate_entity_prefab(prefab_id: String, instance_id: String, entity_name: String, is_3d_mode: Bool) -> Result[sd.SceneEntity, String]
+    data = self.instantiate(prefab_id, instance_id, entity_name)?
+    sd.parse_entity_json(data, is_3d_mode, 0)
+  end
+
+  def diff_entity_overrides(instance_id: String, ent: sd.SceneEntity, is_3d_mode: Bool) -> Result[Array[PropertyOverride], String]
+    self.compute_overrides(instance_id, sd.entity_to_json_value(ent, is_3d_mode))
+  end
+
+  def apply_entity_override(instance_id: String, field_path: String, ent: sd.SceneEntity, is_3d_mode: Bool) -> Result[Bool, String]
+    self.apply_override_to_prefab(instance_id, field_path, sd.entity_to_json_value(ent, is_3d_mode))
+  end
+
+  def revert_entity_to_prefab(instance_id: String, is_3d_mode: Bool) -> Result[sd.SceneEntity, String]
+    data = self.revert_all_to_prefab(instance_id)?
+    sd.parse_entity_json(data, is_3d_mode, 0)
+  end
+end

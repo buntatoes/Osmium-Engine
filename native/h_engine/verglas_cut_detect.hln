@@ -1,0 +1,589 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Verglas automatic camera-cut, teleport, exposure, time-of-day, resize, and
+# non-finite camera state detector.
+#
+# Pure H, @[nogc], zero heap allocations, zero libc dependencies so it compiles
+# cleanly under `hlc -c --freestanding --pic -O2` and can be upstreamed directly
+# into the Verglas temporal upscaler library.
+#
+# Temporal push-constant bitmask layout (matches verglas_temporal.comp):
+#   bit 0 (1): reset_history
+#   bit 1 (2): reversed_z
+#   bit 2 (4): disable_perceptual
+#   bit 3 (8): disable_velocity_factor
+
+# ── Temporal Push-Constant Flag Constants ──────────────────────────────────────
+const vcd_flag_reset_history: U32 = 1
+const vcd_flag_reversed_z: U32 = 2
+const vcd_flag_disable_perceptual: U32 = 4
+const vcd_flag_disable_velocity_factor: U32 = 8
+
+# ── Cut-Detection Reason Bitmask Constants ─────────────────────────────────────
+const vcd_mask_none: U32 = 0
+const vcd_mask_first_frame: U32 = 1
+const vcd_mask_pos_jump: U32 = 2
+const vcd_mask_rot_jump: U32 = 4
+const vcd_mask_fov_jump: U32 = 8
+const vcd_mask_exposure_jump: U32 = 16
+const vcd_mask_tod_jump: U32 = 32
+const vcd_mask_resize: U32 = 64
+const vcd_mask_manual: U32 = 128
+const vcd_mask_non_finite: U32 = 256
+
+const vcd_pi: F64 = 3.14159265358979323846
+const vcd_half_pi: F64 = 1.57079632679489661923
+const vcd_quarter_pi: F64 = 0.78539816339744830962
+const vcd_sqrt2: F64 = 1.41421356237309504880
+const vcd_inv_ln2: F64 = 1.44269504088896340736
+const vcd_two_pow_52: F64 = 4503599627370496.0
+const vcd_two_pow_54: F64 = 18014398509481984.0
+const vcd_u32_max: U32 = 4294967295
+const vcd_clear_bit0_mask: U32 = 4294967294
+
+# ── Public Constant Getters (module-level consts are private in H) ─────────────
+@[nogc]
+def vcd_temporal_flag_reset_history() -> U32
+  vcd_flag_reset_history
+end
+
+@[nogc]
+def vcd_temporal_flag_reversed_z() -> U32
+  vcd_flag_reversed_z
+end
+
+@[nogc]
+def vcd_temporal_flag_disable_perceptual() -> U32
+  vcd_flag_disable_perceptual
+end
+
+@[nogc]
+def vcd_temporal_flag_disable_velocity_factor() -> U32
+  vcd_flag_disable_velocity_factor
+end
+
+@[nogc]
+def vcd_reason_none() -> U32
+  vcd_mask_none
+end
+
+@[nogc]
+def vcd_reason_first_frame() -> U32
+  vcd_mask_first_frame
+end
+
+@[nogc]
+def vcd_reason_pos_jump() -> U32
+  vcd_mask_pos_jump
+end
+
+@[nogc]
+def vcd_reason_rot_jump() -> U32
+  vcd_mask_rot_jump
+end
+
+@[nogc]
+def vcd_reason_fov_jump() -> U32
+  vcd_mask_fov_jump
+end
+
+@[nogc]
+def vcd_reason_exposure_jump() -> U32
+  vcd_mask_exposure_jump
+end
+
+@[nogc]
+def vcd_reason_tod_jump() -> U32
+  vcd_mask_tod_jump
+end
+
+@[nogc]
+def vcd_reason_resize() -> U32
+  vcd_mask_resize
+end
+
+@[nogc]
+def vcd_reason_manual() -> U32
+  vcd_mask_manual
+end
+
+@[nogc]
+def vcd_reason_non_finite() -> U32
+  vcd_mask_non_finite
+end
+
+# ── C-ABI Configuration, Snapshot, State, and Result Types ─────────────────────
+@[repr(C)]
+struct VerglasCutConfig
+  pos_jump_m: F32
+  yaw_pitch_jump_rad: F32
+  fov_jump_deg: F32
+  ev_jump_stops: F32
+  tod_jump_hours: F32
+  min_reset_cooldown_frames: U32
+  base_temporal_flags: U32
+  extent_changed: Bool
+  manual_reset: Bool
+  pad0: U8
+  pad1: U8
+end
+static_assert(sizeof[VerglasCutConfig]() == 32, "VerglasCutConfig must be 32 bytes")
+
+@[repr(C)]
+struct VerglasCameraSnapshot
+  pos_x: F64
+  pos_y: F64
+  pos_z: F64
+  fwd_x: F32
+  fwd_y: F32
+  fwd_z: F32
+  fov_y_deg: F32
+  exposure: F32
+  tod_hours: F32
+  render_w: U32
+  render_h: U32
+  output_w: U32
+  output_h: U32
+end
+static_assert(sizeof[VerglasCameraSnapshot]() == 64, "VerglasCameraSnapshot must be 64 bytes")
+
+@[repr(C)]
+struct VerglasCutState
+  prev_pos_x: F64
+  prev_pos_y: F64
+  prev_pos_z: F64
+  prev_fwd_x: F32
+  prev_fwd_y: F32
+  prev_fwd_z: F32
+  prev_fov_y_deg: F32
+  prev_exposure: F32
+  prev_tod_hours: F32
+  prev_render_w: U32
+  prev_render_h: U32
+  prev_output_w: U32
+  prev_output_h: U32
+  frames_since_reset: U32
+  initialized: U8
+  pad0: U8
+  pad1: U8
+  pad2: U8
+end
+static_assert(sizeof[VerglasCutState]() == 72, "VerglasCutState must be 72 bytes")
+
+@[repr(C)]
+struct VerglasCutResult
+  reason_mask: U32
+  suppressed_reason_mask: U32
+  suggested_temporal_flags: U32
+  frames_since_reset: U32
+  should_reset: Bool
+  pad0: U8
+  pad1: U8
+  pad2: U8
+end
+static_assert(sizeof[VerglasCutResult]() == 20, "VerglasCutResult must be 20 bytes")
+
+# ── Freestanding IEEE-754 & Transcendental Math Helpers ────────────────────────
+@[nogc]
+priv def vcd_abs_f64(x: F64) -> F64
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+@[nogc]
+priv def vcd_f32_is_finite(x: F32) -> Bool
+  bits = bitcast[U32](x)
+  (bits & 0x7F800000) != 0x7F800000
+end
+
+@[nogc]
+priv def vcd_f64_is_finite(x: F64) -> Bool
+  bits = bitcast[U64](x)
+  (bits & 0x7FF0000000000000) != 0x7FF0000000000000
+end
+
+@[nogc]
+priv def vcd_pow2_normal_f64(exp: I64) -> F64
+  biased: U64 = (exp + 1023).to_u64
+  bitcast[F64](biased << 52)
+end
+
+@[nogc]
+priv def vcd_sqrt_f64(x: F64) -> F64
+  if x <= 0.0
+    return 0.0
+  end
+  val = x
+  exp_bias: I64 = 0
+  bits = bitcast[U64](val)
+  raw_exp: U64 = (bits >> 52) & 0x7FF
+  if raw_exp == 0
+    val = val * vcd_two_pow_54
+    exp_bias = -54
+    bits = bitcast[U64](val)
+    raw_exp = (bits >> 52) & 0x7FF
+  end
+  e: I64 = (raw_exp.to_i64 - 1023) + exp_bias
+  mant_bits: U64 = (bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000
+  m: F64 = bitcast[F64](mant_bits)
+  if (e & 1) != 0
+    m = m * 2.0
+    e = e - 1
+  end
+  g: F64 = 0.5 * m + 0.5
+  i: I32 = 0
+  while i < 6
+    g = 0.5 * (g + m / g)
+    i = i + 1
+  end
+  g * vcd_pow2_normal_f64(e / 2)
+end
+
+# Computes base-2 logarithm for strictly positive finite F64 values.
+@[nogc]
+priv def vcd_log2_f64(x: F64) -> F64
+  val = x
+  exp_bias: I64 = 0
+  bits = bitcast[U64](val)
+  raw_exp: U64 = (bits >> 52) & 0x7FF
+  if raw_exp == 0
+    val = val * vcd_two_pow_54
+    exp_bias = -54
+    bits = bitcast[U64](val)
+    raw_exp = (bits >> 52) & 0x7FF
+  end
+  e: I64 = (raw_exp.to_i64 - 1023) + exp_bias
+  mant_bits: U64 = (bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000
+  m: F64 = bitcast[F64](mant_bits)
+  if m > vcd_sqrt2
+    m = m * 0.5
+    e = e + 1
+  end
+  t: F64 = (m - 1.0) / (m + 1.0)
+  t2: F64 = t * t
+  t3: F64 = t * t2
+  t5: F64 = t3 * t2
+  t7: F64 = t5 * t2
+  t9: F64 = t7 * t2
+  t11: F64 = t9 * t2
+  ln_m: F64 = 2.0 * (t + t3 / 3.0 + t5 / 5.0 + t7 / 7.0 + t9 / 9.0 + t11 / 11.0)
+  e.to_f64 + ln_m * vcd_inv_ln2
+end
+
+# Evaluates sin(x) for x in [0, pi / 2] using range reduction to [0, pi / 4].
+@[nogc]
+priv def vcd_sin_unit_q1(x: F64) -> F64
+  if x <= vcd_quarter_pi
+    x2 = x * x
+    x3 = x * x2
+    x5 = x3 * x2
+    x7 = x5 * x2
+    x9 = x7 * x2
+    x11 = x9 * x2
+    return x - x3 / 6.0 + x5 / 120.0 - x7 / 5040.0 + x9 / 362880.0 - x11 / 39916800.0
+  end
+  u = vcd_half_pi - x
+  u2 = u * u
+  u4 = u2 * u2
+  u6 = u4 * u2
+  u8 = u6 * u2
+  u10 = u8 * u2
+  u12 = u10 * u2
+  1.0 - u2 / 2.0 + u4 / 24.0 - u6 / 720.0 + u8 / 40320.0 - u10 / 3628800.0 + u12 / 479001600.0
+end
+
+@[nogc]
+priv def vcd_floor_f64(x: F64) -> F64
+  if x >= vcd_two_pow_52 or x <= -vcd_two_pow_52
+    return x
+  end
+  ti: I64 = x.to_i64
+  tf: F64 = ti.to_f64
+  if tf > x
+    return tf - 1.0
+  end
+  tf
+end
+
+@[nogc]
+priv def vcd_wrap_24_f64(x: F64) -> F64
+  q = vcd_floor_f64(x / 24.0)
+  r = x - q * 24.0
+  if r < 0.0
+    r = r + 24.0
+  end
+  if r >= 24.0
+    r = r - 24.0
+  end
+  r
+end
+
+# ── Public Helpers & State Lifecycle ───────────────────────────────────────────
+
+# Shortest wrapped angular distance in hours on a 24-hour clock ([0.0, 12.0]).
+# Example: 23:55 (23.9167) to 00:05 (0.0833) evaluates to ~0.1667 hours.
+@[nogc]
+def vcd_tod_delta_hours(a: F32, b: F32) -> F64
+  da = vcd_wrap_24_f64(a.to_f64)
+  db = vcd_wrap_24_f64(b.to_f64)
+  d = vcd_abs_f64(da - db)
+  if d > 12.0
+    d = 24.0 - d
+  end
+  d
+end
+
+# Returns balanced defaults tuned for 30-120+ FPS locomotion (sprint, slide,
+# grapple swings up to 24 m/s, fast flicks below 90 deg/frame, smooth ToD scrub)
+# while immediately catching teleports, shot cuts, large ToD/EV jumps, and NaNs.
+@[nogc]
+def vcd_default_config() -> VerglasCutConfig
+  VerglasCutConfig {
+    pos_jump_m: 4.0,
+    yaw_pitch_jump_rad: 1.57079637,
+    fov_jump_deg: 10.0,
+    ev_jump_stops: 2.0,
+    tod_jump_hours: 1.0,
+    min_reset_cooldown_frames: 2,
+    base_temporal_flags: 0,
+    extent_changed: false,
+    manual_reset: false,
+    pad0: 0,
+    pad1: 0
+  }
+end
+
+@[nogc]
+def vcd_init_state() -> VerglasCutState
+  VerglasCutState {
+    prev_pos_x: 0.0,
+    prev_pos_y: 0.0,
+    prev_pos_z: 0.0,
+    prev_fwd_x: 0.0,
+    prev_fwd_y: 0.0,
+    prev_fwd_z: -1.0,
+    prev_fov_y_deg: 60.0,
+    prev_exposure: 1.0,
+    prev_tod_hours: 12.0,
+    prev_render_w: 0,
+    prev_render_h: 0,
+    prev_output_w: 0,
+    prev_output_h: 0,
+    frames_since_reset: 0,
+    initialized: 0,
+    pad0: 0,
+    pad1: 0,
+    pad2: 0
+  }
+end
+
+@[nogc]
+def vcd_reset_state(state: Ptr[VerglasCutState]) -> Void
+  state.initialized = 0
+  state.frames_since_reset = 0
+end
+
+@[nogc]
+priv def vcd_store_snapshot(state: Ptr[VerglasCutState], snap: Ptr[VerglasCameraSnapshot], nfx: F64, nfy: F64, nfz: F64) -> Void
+  state.prev_pos_x = snap.pos_x
+  state.prev_pos_y = snap.pos_y
+  state.prev_pos_z = snap.pos_z
+  state.prev_fwd_x = nfx.to_f32
+  state.prev_fwd_y = nfy.to_f32
+  state.prev_fwd_z = nfz.to_f32
+  state.prev_fov_y_deg = snap.fov_y_deg
+  state.prev_exposure = snap.exposure
+  state.prev_tod_hours = snap.tod_hours
+  state.prev_render_w = snap.render_w
+  state.prev_render_h = snap.render_h
+  state.prev_output_w = snap.output_w
+  state.prev_output_h = snap.output_h
+  state.initialized = 1
+end
+
+@[nogc]
+priv def vcd_snapshot_is_finite(snap: Ptr[VerglasCameraSnapshot]) -> Bool
+  if !vcd_f64_is_finite(snap.pos_x) or !vcd_f64_is_finite(snap.pos_y) or !vcd_f64_is_finite(snap.pos_z)
+    return false
+  end
+  if !vcd_f32_is_finite(snap.fwd_x) or !vcd_f32_is_finite(snap.fwd_y) or !vcd_f32_is_finite(snap.fwd_z)
+    return false
+  end
+  if !vcd_f32_is_finite(snap.fov_y_deg) or !vcd_f32_is_finite(snap.exposure) or !vcd_f32_is_finite(snap.tod_hours)
+    return false
+  end
+  true
+end
+
+@[nogc]
+priv def vcd_config_thresholds_finite(cfg: Ptr[VerglasCutConfig]) -> Bool
+  if !vcd_f32_is_finite(cfg.pos_jump_m) or !vcd_f32_is_finite(cfg.yaw_pitch_jump_rad)
+    return false
+  end
+  if !vcd_f32_is_finite(cfg.fov_jump_deg) or !vcd_f32_is_finite(cfg.ev_jump_stops) or !vcd_f32_is_finite(cfg.tod_jump_hours)
+    return false
+  end
+  true
+end
+
+# Evaluates whether temporal history should be reset for the current frame.
+# - `FIRST_FRAME`, `RESIZE`, `MANUAL`, and `NON_FINITE` always bypass cooldown.
+# - When cooldown suppresses a soft trigger, `prev_*` is held so persistent
+#   jumps fire once cooldown elapses rather than being silently dropped.
+# - When `NON_FINITE` occurs, `prev_*` is never poisoned and `initialized` is
+#   cleared so the first subsequent valid frame also resets cleanly.
+# - Rotation comparison uses 3D unit-forward chord distance (2 * sin(theta / 2))
+#   in F64, avoiding Euler yaw wrap issues and acos cancellation near 0.
+@[nogc]
+def vcd_evaluate(
+  state: Ptr[VerglasCutState],
+  cfg: Ptr[VerglasCutConfig],
+  snap: Ptr[VerglasCameraSnapshot]
+) -> VerglasCutResult
+  raw_reasons: U32 = vcd_mask_none
+  non_finite: Bool = !vcd_snapshot_is_finite(snap) or !vcd_config_thresholds_finite(cfg)
+
+  nfx: F64 = 0.0
+  nfy: F64 = 0.0
+  nfz: F64 = -1.0
+  if !non_finite
+    fx: F64 = snap.fwd_x.to_f64
+    fy: F64 = snap.fwd_y.to_f64
+    fz: F64 = snap.fwd_z.to_f64
+    len2: F64 = fx * fx + fy * fy + fz * fz
+    if !vcd_f64_is_finite(len2) or len2 <= 0.000000000001
+      non_finite = true
+    else
+      inv_len: F64 = 1.0 / vcd_sqrt_f64(len2)
+      nfx = fx * inv_len
+      nfy = fy * inv_len
+      nfz = fz * inv_len
+      if !vcd_f64_is_finite(nfx) or !vcd_f64_is_finite(nfy) or !vcd_f64_is_finite(nfz)
+        non_finite = true
+      end
+    end
+  end
+
+  if non_finite
+    raw_reasons = raw_reasons | vcd_mask_non_finite
+  end
+  if cfg.manual_reset
+    raw_reasons = raw_reasons | vcd_mask_manual
+  end
+  if cfg.extent_changed
+    raw_reasons = raw_reasons | vcd_mask_resize
+  end
+
+  if state.initialized == 0
+    raw_reasons = raw_reasons | vcd_mask_first_frame
+  else
+    if snap.render_w != state.prev_render_w or snap.render_h != state.prev_render_h or snap.output_w != state.prev_output_w or snap.output_h != state.prev_output_h
+      raw_reasons = raw_reasons | vcd_mask_resize
+    end
+
+    if !non_finite
+      if cfg.pos_jump_m > 0.0
+        dx: F64 = snap.pos_x - state.prev_pos_x
+        dy: F64 = snap.pos_y - state.prev_pos_y
+        dz: F64 = snap.pos_z - state.prev_pos_z
+        dist2: F64 = dx * dx + dy * dy + dz * dz
+        pos_lim: F64 = cfg.pos_jump_m.to_f64
+        if dist2 > (pos_lim * pos_lim)
+          raw_reasons = raw_reasons | vcd_mask_pos_jump
+        end
+      end
+
+      if cfg.yaw_pitch_jump_rad > 0.0
+        rot_lim: F64 = cfg.yaw_pitch_jump_rad.to_f64
+        if rot_lim < vcd_pi
+          dfx: F64 = nfx - state.prev_fwd_x.to_f64
+          dfy: F64 = nfy - state.prev_fwd_y.to_f64
+          dfz: F64 = nfz - state.prev_fwd_z.to_f64
+          chord2: F64 = dfx * dfx + dfy * dfy + dfz * dfz
+          lim_chord: F64 = 2.0 * vcd_sin_unit_q1(rot_lim * 0.5)
+          if chord2 > (lim_chord * lim_chord)
+            raw_reasons = raw_reasons | vcd_mask_rot_jump
+          end
+        end
+      end
+
+      if cfg.fov_jump_deg > 0.0
+        fov_delta: F64 = vcd_abs_f64(snap.fov_y_deg.to_f64 - state.prev_fov_y_deg.to_f64)
+        if fov_delta > cfg.fov_jump_deg.to_f64
+          raw_reasons = raw_reasons | vcd_mask_fov_jump
+        end
+      end
+
+      if cfg.ev_jump_stops > 0.0
+        curr_e: F64 = snap.exposure.to_f64
+        prev_e: F64 = state.prev_exposure.to_f64
+        if curr_e > 0.0 and prev_e > 0.0
+          ev_delta: F64 = vcd_abs_f64(vcd_log2_f64(curr_e / prev_e))
+          if ev_delta > cfg.ev_jump_stops.to_f64
+            raw_reasons = raw_reasons | vcd_mask_exposure_jump
+          end
+        elsif curr_e > 0.0 or prev_e > 0.0
+          raw_reasons = raw_reasons | vcd_mask_exposure_jump
+        end
+      end
+
+      if cfg.tod_jump_hours > 0.0
+        tod_delta: F64 = vcd_tod_delta_hours(snap.tod_hours, state.prev_tod_hours)
+        if tod_delta > cfg.tod_jump_hours.to_f64
+          raw_reasons = raw_reasons | vcd_mask_tod_jump
+        end
+      end
+    end
+  end
+
+  next_since: U32 = state.frames_since_reset
+  if next_since < vcd_u32_max
+    next_since = next_since + 1
+  end
+
+  bypass_mask: U32 = vcd_mask_first_frame | vcd_mask_resize | vcd_mask_manual | vcd_mask_non_finite
+  should_reset: Bool = false
+  final_reasons: U32 = vcd_mask_none
+  suppressed: U32 = vcd_mask_none
+
+  if raw_reasons != vcd_mask_none
+    if (raw_reasons & bypass_mask) != 0 or next_since >= cfg.min_reset_cooldown_frames
+      should_reset = true
+      final_reasons = raw_reasons
+      state.frames_since_reset = 0
+      if non_finite
+        state.initialized = 0
+      else
+        vcd_store_snapshot(state, snap, nfx, nfy, nfz)
+      end
+    else
+      should_reset = false
+      final_reasons = vcd_mask_none
+      suppressed = raw_reasons
+      state.frames_since_reset = next_since
+    end
+  else
+    should_reset = false
+    final_reasons = vcd_mask_none
+    state.frames_since_reset = next_since
+    vcd_store_snapshot(state, snap, nfx, nfy, nfz)
+  end
+
+  suggested_flags: U32 = cfg.base_temporal_flags & vcd_clear_bit0_mask
+  if should_reset
+    suggested_flags = cfg.base_temporal_flags | vcd_flag_reset_history
+  end
+
+  VerglasCutResult {
+    reason_mask: final_reasons,
+    suppressed_reason_mask: suppressed,
+    suggested_temporal_flags: suggested_flags,
+    frames_since_reset: state.frames_since_reset,
+    should_reset: should_reset,
+    pad0: 0,
+    pad1: 0,
+    pad2: 0
+  }
+end

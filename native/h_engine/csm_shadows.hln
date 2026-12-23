@@ -1,0 +1,741 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# csm_shadows: pure-H @[nogc] Cascaded Shadow Map (CSM) practical split
+# scheme, rotation-invariant bounding-sphere ortho fitting, texel-grid
+# snapping, cascade blending, slope-scaled depth bias, and 4-tap rotated
+# Poisson PCF kernel helpers.
+#
+# Reference: Zhang et al. (2006), "Parallel-Split Shadow Maps for Large-Scale
+# Virtual Environments".
+# Zero heap allocations, zero libm/libc dependencies (--freestanding safe).
+
+priv const csm_pi_val: F32 = 3.14159265359.to_f32
+priv const csm_two_pi_val: F32 = 6.28318530718.to_f32
+priv const csm_half_pi_val: F32 = 1.57079632679.to_f32
+priv const csm_ln2_f64: F64 = 0.6931471805599453
+priv const csm_min_cascades: U32 = 3
+priv const csm_max_cascades: U32 = 4
+priv const csm_min_res: U32 = 16
+priv const csm_eps: F32 = 0.00001.to_f32
+
+# ── C-ABI Types ───────────────────────────────────────────────────────────────
+
+@[repr(C)]
+struct CsmVec2
+  x: F32
+  y: F32
+end
+
+@[repr(C)]
+struct CsmVec3
+  x: F32
+  y: F32
+  z: F32
+end
+
+@[repr(C)]
+struct CsmMat4
+  m: StaticArray[F32, 16]
+end
+
+@[repr(C)]
+struct CsmConfig
+  cascade_count: U32
+  shadow_map_res: U32
+  near_plane: F32
+  far_plane: F32
+  split_lambda: F32
+  blend_fraction: F32
+  base_bias: F32
+  slope_bias_scale: F32
+end
+
+@[repr(C)]
+struct CsmSplits
+  count: U32
+  pad0: U32
+  distances: StaticArray[F32, 4]
+end
+
+@[repr(C)]
+struct CsmCameraBasis
+  pos: CsmVec3
+  fov_y_rad: F32
+  fwd: CsmVec3
+  aspect: F32
+  right: CsmVec3
+  pad0: F32
+  up: CsmVec3
+  pad1: F32
+end
+
+@[repr(C)]
+struct CsmCascadeFit
+  view_proj: CsmMat4
+  center: CsmVec3
+  radius: F32
+  near_z: F32
+  far_z: F32
+  world_texel_size: F32
+  depth_near: F32
+  depth_far: F32
+  depth_bias: F32
+  split_far: F32
+  pad0: U32
+end
+
+@[repr(C)]
+struct CsmCascadeBlend
+  primary_idx: U32
+  secondary_idx: U32
+  primary_weight: F32
+  secondary_weight: F32
+  global_fade: F32
+  pad0: U32
+end
+
+static_assert(sizeof[CsmVec2]() == 8, "CsmVec2 must be 8 bytes")
+static_assert(sizeof[CsmVec3]() == 12, "CsmVec3 must be 12 bytes")
+static_assert(sizeof[CsmMat4]() == 64, "CsmMat4 must be 64 bytes")
+static_assert(sizeof[CsmConfig]() == 32, "CsmConfig must be 32 bytes")
+static_assert(sizeof[CsmSplits]() == 24, "CsmSplits must be 24 bytes")
+static_assert(sizeof[CsmCameraBasis]() == 64, "CsmCameraBasis must be 64 bytes")
+static_assert(sizeof[CsmCascadeFit]() == 112, "CsmCascadeFit must be 112 bytes")
+static_assert(sizeof[CsmCascadeBlend]() == 24, "CsmCascadeBlend must be 24 bytes")
+
+# ── Pure-H Math Helpers (Zero libm) ───────────────────────────────────────────
+
+@[nogc]
+def csm_absf(x: F32) -> F32
+  if x < 0.0.to_f32 return -x end
+  x
+end
+
+@[nogc]
+def csm_absd(x: F64) -> F64
+  if x < 0.0 return -x end
+  x
+end
+
+@[nogc]
+def csm_minf(a: F32, b: F32) -> F32
+  if a < b return a end
+  b
+end
+
+@[nogc]
+def csm_maxf(a: F32, b: F32) -> F32
+  if a > b return a end
+  b
+end
+
+@[nogc]
+def csm_clampf(x: F32, lo: F32, hi: F32) -> F32
+  if x < lo return lo end
+  if x > hi return hi end
+  x
+end
+
+@[nogc]
+def csm_fractf(x: F32) -> F32
+  x - csm_floorf(x)
+end
+
+@[nogc]
+def csm_floord(x: F64) -> F64
+  if x >= 9007199254740992.0 or x <= -9007199254740992.0 return x end
+  i = x.to_i64
+  f = i.to_f64
+  if f > x return f - 1.0 end
+  f
+end
+
+@[nogc]
+def csm_floorf(x: F32) -> F32
+  csm_floord(x.to_f64).to_f32
+end
+
+@[nogc]
+def csm_sqrtd(x: F64) -> F64
+  if x <= 0.0 return 0.0 end
+  g = x
+  if g < 1.0 g = 1.0 end
+  # Binary scale initial guess close to sqrt(x)
+  s = 1.0
+  tmp = x
+  steps: U32 = 0
+  while tmp >= 4.0 and steps < 512
+    tmp = tmp * 0.25
+    s = s * 2.0
+    steps += 1
+  end
+  steps = 0
+  while tmp < 0.25 and steps < 512
+    tmp = tmp * 4.0
+    s = s * 0.5
+    steps += 1
+  end
+  g = s * (0.5 + 0.5 * tmp)
+  i: U32 = 0
+  while i < 8
+    g = 0.5 * (g + x / g)
+    i += 1
+  end
+  g
+end
+
+@[nogc]
+def csm_sqrtf(x: F32) -> F32
+  if x <= 0.0.to_f32 return 0.0.to_f32 end
+  csm_sqrtd(x.to_f64).to_f32
+end
+
+@[nogc]
+def csm_lnd(x: F64) -> F64
+  if x <= 0.0 return -1000000000000000.0 end
+  m = x
+  k: I64 = 0
+  while m >= 1099511627776.0 and k < 1024
+    m = m * (1.0 / 1099511627776.0)
+    k += 40
+  end
+  while m >= 2.0 and k < 1024
+    m = m * 0.5
+    k += 1
+  end
+  while m < (1.0 / 1099511627776.0) and k > -1024
+    m = m * 1099511627776.0
+    k -= 40
+  end
+  while m < 0.5 and k > -1024
+    m = m * 2.0
+    k -= 1
+  end
+  # Reduce m into [sqrt(0.5), sqrt(2)] for rapid atanh series convergence
+  if m > 1.4142135623730951
+    m = m * 0.5
+    k += 1
+  end
+  t = (m - 1.0) / (m + 1.0)
+  t2 = t * t
+  term = t
+  sum = term
+  sum = sum + (term * t2) / 3.0
+  term = term * t2
+  sum = sum + (term * t2) / 5.0
+  term = term * t2
+  sum = sum + (term * t2) / 7.0
+  term = term * t2
+  sum = sum + (term * t2) / 9.0
+  term = term * t2
+  sum = sum + (term * t2) / 11.0
+  term = term * t2
+  sum = sum + (term * t2) / 13.0
+  2.0 * sum + k.to_f64 * csm_ln2_f64
+end
+
+@[nogc]
+def csm_expd(x: F64) -> F64
+  if x > 700.0 return 1000000000000000000.0 end
+  if x < -700.0 return 0.0 end
+  kd = csm_floord(x / csm_ln2_f64 + 0.5)
+  k = kd.to_i64
+  r = x - kd * csm_ln2_f64
+  # Degree-10 Taylor polynomial on |r| <= ln(2)/2
+  p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r / 362880.0))))))))
+  scale = 1.0
+  if k > 0
+    rem = k
+    base = 2.0
+    while rem > 0
+      if (rem & 1) != 0 scale = scale * base end
+      base = base * base
+      rem = rem >> 1
+    end
+  elsif k < 0
+    rem = -k
+    base = 0.5
+    while rem > 0
+      if (rem & 1) != 0 scale = scale * base end
+      base = base * base
+      rem = rem >> 1
+    end
+  end
+  p * scale
+end
+
+@[nogc]
+def csm_powf(base: F32, exp: F32) -> F32
+  if base <= 0.0.to_f32 return 0.0.to_f32 end
+  if exp == 0.0.to_f32 return 1.0.to_f32 end
+  csm_expd(exp.to_f64 * csm_lnd(base.to_f64)).to_f32
+end
+
+@[nogc]
+def csm_sin_cos_f32(rad: F32, out_sin: Ptr[F32], out_cos: Ptr[F32]) -> Void
+  two_pi = 6.283185307179586
+  pi = 3.141592653589793
+  half_pi = 1.5707963267948966
+  a = rad.to_f64
+  wraps = csm_floord((a + pi) / two_pi)
+  a = a - wraps * two_pi
+  sign_c = 1.0
+  if a > half_pi
+    a = pi - a
+    sign_c = -1.0
+  elsif a < -half_pi
+    a = -pi - a
+    sign_c = -1.0
+  end
+  x2 = a * a
+  s = a * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 / 362880.0))))
+  c = (1.0 - x2 * (0.5 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0 - x2 * (1.0 / 40320.0 - x2 / 3628800.0))))) * sign_c
+  out_sin.* = s.to_f32
+  out_cos.* = c.to_f32
+end
+
+@[nogc]
+def csm_tanf(rad: F32) -> F32
+  s: F32 = 0.0.to_f32
+  c: F32 = 1.0.to_f32
+  csm_sin_cos_f32(rad, &s, &c)
+  if csm_absf(c) < 0.00001.to_f32
+    if s >= 0.0.to_f32 return 100000.0.to_f32 end
+    return -100000.0.to_f32
+  end
+  s / c
+end
+
+# ── Vector Helpers ────────────────────────────────────────────────────────────
+
+@[nogc]
+def csm_vec3(x: F32, y: F32, z: F32) -> CsmVec3
+  CsmVec3 { x: x, y: y, z: z }
+end
+
+@[nogc]
+def csm_v3_add(a: CsmVec3, b: CsmVec3) -> CsmVec3
+  CsmVec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+end
+
+@[nogc]
+def csm_v3_sub(a: CsmVec3, b: CsmVec3) -> CsmVec3
+  CsmVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+end
+
+@[nogc]
+def csm_v3_scale(a: CsmVec3, s: F32) -> CsmVec3
+  CsmVec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+end
+
+@[nogc]
+def csm_v3_dot(a: CsmVec3, b: CsmVec3) -> F32
+  a.x * b.x + a.y * b.y + a.z * b.z
+end
+
+@[nogc]
+def csm_v3_cross(a: CsmVec3, b: CsmVec3) -> CsmVec3
+  CsmVec3 {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x
+  }
+end
+
+@[nogc]
+def csm_v3_normalize(a: CsmVec3, fallback: CsmVec3) -> CsmVec3
+  len2 = csm_v3_dot(a, a)
+  if len2 <= 0.0000000001.to_f32 return fallback end
+  inv = 1.0.to_f32 / csm_sqrtf(len2)
+  csm_v3_scale(a, inv)
+end
+
+# ── Configuration & Split Computation ─────────────────────────────────────────
+
+@[nogc]
+def csm_default_config() -> CsmConfig
+  CsmConfig {
+    cascade_count: 4,
+    shadow_map_res: 2048,
+    near_plane: 0.1.to_f32,
+    far_plane: 200.0.to_f32,
+    split_lambda: 0.72.to_f32,
+    blend_fraction: 0.10.to_f32,
+    base_bias: 1.5.to_f32,
+    slope_bias_scale: 2.0.to_f32
+  }
+end
+
+@[nogc]
+def csm_clamp_cascade_count(n: U32) -> U32
+  if n < csm_min_cascades return csm_min_cascades end
+  if n > csm_max_cascades return csm_max_cascades end
+  n
+end
+
+# Practical split scheme (Zhang et al. 2006):
+#   C_i = lambda * near * (far / near)^(i/N) + (1 - lambda) * (near + (far - near) * (i/N))
+# Writes far split distances for cascades 0..count-1; cascade 0 starts at cfg.near_plane.
+@[nogc]
+def csm_compute_splits(cfg: Ptr[CsmConfig]?, out_splits: Ptr[CsmSplits]?) -> Bool
+  if cfg == nil or out_splits == nil return false end
+  c: Ptr[CsmConfig] = cfg
+  out: Ptr[CsmSplits] = out_splits
+  out.* = CsmSplits.zero()
+
+  near_z = c.near_plane
+  far_z = c.far_plane
+  if near_z <= 0.0.to_f32 or far_z <= near_z return false end
+
+  n = csm_clamp_cascade_count(c.cascade_count)
+  lam = csm_clampf(c.split_lambda, 0.0.to_f32, 1.0.to_f32)
+  ratio = far_z / near_z
+  span = far_z - near_z
+  n_f = n.to_f32
+
+  out.count = n
+  i: U32 = 1
+  prev = near_z
+  while i <= n
+    p = i.to_f32 / n_f
+    c_log = near_z * csm_powf(ratio, p)
+    c_uni = near_z + span * p
+    d = lam * c_log + (1.0.to_f32 - lam) * c_uni
+    if d <= prev d = prev + csm_eps end
+    if i == n d = far_z end
+    out.distances[(i - 1).to_usize] = d
+    prev = d
+    i += 1
+  end
+  true
+end
+
+# ── Bounding-Sphere Frustum Slice & Light Basis ───────────────────────────────
+
+# Rotation-invariant bounding sphere of a perspective frustum slice [slice_near, slice_far].
+# Because the radius depends only on FOV, aspect, and slice depth range, rotating the
+# camera never alters the shadow map texel density or projection extents.
+@[nogc]
+def csm_frustum_slice_sphere(
+  cam: Ptr[CsmCameraBasis]?,
+  slice_near: F32,
+  slice_far: F32,
+  out_center: Ptr[CsmVec3]?,
+  out_radius: Ptr[F32]?
+) -> Bool
+  if cam == nil or out_center == nil or out_radius == nil return false end
+  cb: Ptr[CsmCameraBasis] = cam
+  if slice_far <= slice_near or slice_near < 0.0.to_f32 return false end
+
+  fov = csm_clampf(cb.fov_y_rad, 0.05.to_f32, 2.8.to_f32)
+  aspect = csm_maxf(cb.aspect, 0.05.to_f32)
+  tan_y = csm_tanf(fov * 0.5.to_f32)
+  tan_x = tan_y * aspect
+  sq_xy = tan_x * tan_x + tan_y * tan_y
+
+  # Analytical minimum enclosing sphere center along view forward axis
+  zn = slice_near
+  zf = slice_far
+  r_near_sq = zn * zn * sq_xy
+  r_far_sq = zf * zf * sq_xy
+  len = zf - zn
+  t = 0.5.to_f32 * (zn + zf) + (r_far_sq - r_near_sq) / (2.0.to_f32 * len)
+  if t > zf t = zf end
+  if t < zn t = zn end
+
+  df = zf - t
+  dn = t - zn
+  rad_f = csm_sqrtf(df * df + r_far_sq)
+  rad_n = csm_sqrtf(dn * dn + r_near_sq)
+  radius = csm_maxf(rad_f, rad_n)
+
+  fwd = csm_v3_normalize(cb.fwd, csm_vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32))
+  out_center.* = csm_v3_add(cb.pos, csm_v3_scale(fwd, t))
+  out_radius.* = radius
+  true
+end
+
+# Constructs an orthonormal right-handed light basis.
+# sun_dir points from the scene toward the sun; light looks along out_fwd = -sun_dir.
+@[nogc]
+def csm_build_light_basis(
+  sun_dir: CsmVec3,
+  out_right: Ptr[CsmVec3]?,
+  out_up: Ptr[CsmVec3]?,
+  out_fwd: Ptr[CsmVec3]?
+) -> Void
+  if out_right == nil or out_up == nil or out_fwd == nil return end
+  s = csm_v3_normalize(sun_dir, csm_vec3(0.3.to_f32, 0.85.to_f32, 0.43.to_f32))
+  fwd = csm_v3_scale(s, -1.0.to_f32)
+  up_hint = csm_vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  if csm_absf(csm_v3_dot(fwd, up_hint)) > 0.96.to_f32
+    up_hint = csm_vec3(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+  end
+  right = csm_v3_normalize(csm_v3_cross(fwd, up_hint), csm_vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32))
+  up = csm_v3_cross(right, fwd)
+  out_right.* = right
+  out_up.* = up
+  out_fwd.* = fwd
+end
+
+# Projects a world-space point through a CSM view-projection matrix into
+# normalized shadow coordinates: (uv.x, uv.y, depth_01).
+@[nogc]
+def csm_project_point(vp: Ptr[CsmMat4]?, p: CsmVec3) -> CsmVec3
+  if vp == nil return csm_vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32) end
+  m: Ptr[CsmMat4] = vp
+  cx = m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z + m.m[12]
+  cy = m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z + m.m[13]
+  cz = m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z + m.m[14]
+  cw = m.m[3] * p.x + m.m[7] * p.y + m.m[11] * p.z + m.m[15]
+  inv_w = 1.0.to_f32
+  if csm_absf(cw) > csm_eps inv_w = 1.0.to_f32 / cw end
+  csm_vec3(cx * inv_w * 0.5.to_f32 + 0.5.to_f32, cy * inv_w * 0.5.to_f32 + 0.5.to_f32, cz * inv_w)
+end
+
+# Computes cascade-scaled depth bias normalized to the cascade's depth range.
+@[nogc]
+def csm_compute_depth_bias(
+  base_bias: F32,
+  slope_scale: F32,
+  world_texel_size: F32,
+  depth_range: F32,
+  ndotl: F32
+) -> F32
+  if depth_range <= csm_eps return 0.0.to_f32 end
+  n_dot_l = csm_clampf(ndotl, 0.05.to_f32, 1.0.to_f32)
+  sin_t = csm_sqrtf(csm_maxf(0.0.to_f32, 1.0.to_f32 - n_dot_l * n_dot_l))
+  slope = csm_minf(sin_t / n_dot_l, 8.0.to_f32)
+  world_bias = csm_maxf(0.0.to_f32, base_bias + slope_scale * slope) * world_texel_size
+  csm_clampf(world_bias / depth_range, 0.0.to_f32, 0.05.to_f32)
+end
+
+# Fits a single texel-snapped orthographic cascade matrix (Vulkan [0, 1] depth, Y-flip).
+# Center is projected and snapped in F64 to exact multiples of world_texel_size so
+# sub-texel camera motion produces zero shadow edge swimming.
+@[nogc]
+def csm_fit_cascade(
+  cfg: Ptr[CsmConfig]?,
+  cam: Ptr[CsmCameraBasis]?,
+  sun_dir: CsmVec3,
+  slice_near: F32,
+  slice_far: F32,
+  depth_margin: F32,
+  out_fit: Ptr[CsmCascadeFit]?
+) -> Bool
+  if cfg == nil or cam == nil or out_fit == nil return false end
+  c: Ptr[CsmConfig] = cfg
+  out: Ptr[CsmCascadeFit] = out_fit
+  out.* = CsmCascadeFit.zero()
+
+  sphere_center = csm_vec3(0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  radius: F32 = 0.0.to_f32
+  if !csm_frustum_slice_sphere(cam, slice_near, slice_far, &sphere_center, &radius)
+    return false
+  end
+
+  res = c.shadow_map_res
+  if res < csm_min_res res = csm_min_res end
+
+  # Quantize radius to a small multiple of 1/16m to keep texel size rock-steady
+  radius_q = (csm_floorf(radius * 16.0.to_f32 + 1.0.to_f32)) / 16.0.to_f32
+  if radius_q < 0.25.to_f32 radius_q = 0.25.to_f32 end
+  texel_d = (2.0 * radius_q.to_f64) / res.to_f64
+  texel = texel_d.to_f32
+
+  l_right = csm_vec3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  l_up = csm_vec3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+  l_fwd = csm_vec3(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+  csm_build_light_basis(sun_dir, &l_right, &l_up, &l_fwd)
+
+  # Snap bounding-sphere center to world texel grid in light X/Y (F64 precision)
+  lx = sphere_center.x.to_f64 * l_right.x.to_f64 + sphere_center.y.to_f64 * l_right.y.to_f64 + sphere_center.z.to_f64 * l_right.z.to_f64
+  ly = sphere_center.x.to_f64 * l_up.x.to_f64 + sphere_center.y.to_f64 * l_up.y.to_f64 + sphere_center.z.to_f64 * l_up.z.to_f64
+  lz = sphere_center.x.to_f64 * l_fwd.x.to_f64 + sphere_center.y.to_f64 * l_fwd.y.to_f64 + sphere_center.z.to_f64 * l_fwd.z.to_f64
+
+  snap_x = csm_floord(lx / texel_d + 0.5) * texel_d
+  snap_y = csm_floord(ly / texel_d + 0.5) * texel_d
+
+  margin = csm_maxf(depth_margin, radius_q)
+  d_near = lz.to_f32 - radius_q - margin
+  d_far = lz.to_f32 + radius_q + margin
+  depth_range = d_far - d_near
+  if depth_range <= csm_eps return false end
+
+  # Combine right-handed light view (looking along +l_fwd -> -Z_view = -l_fwd)
+  # with Vulkan [0, 1] Y-flipped orthographic projection:
+  #   ndc.x = (dot(p, l_right) - snap_x) / radius_q
+  #   ndc.y = -(dot(p, l_up)   - snap_y) / radius_q
+  #   ndc.z = (dot(p, l_fwd)   - d_near) / (d_far - d_near)
+  sx = 1.0.to_f32 / radius_q
+  sy = -1.0.to_f32 / radius_q
+  sz = 1.0.to_f32 / depth_range
+
+  vp = CsmMat4.zero()
+  vp.m[0] = l_right.x * sx
+  vp.m[4] = l_right.y * sx
+  vp.m[8] = l_right.z * sx
+  vp.m[12] = (-snap_x * sx.to_f64).to_f32
+
+  vp.m[1] = l_up.x * sy
+  vp.m[5] = l_up.y * sy
+  vp.m[9] = l_up.z * sy
+  vp.m[13] = (-snap_y * sy.to_f64).to_f32
+
+  vp.m[2] = l_fwd.x * sz
+  vp.m[6] = l_fwd.y * sz
+  vp.m[10] = l_fwd.z * sz
+  vp.m[14] = -d_near * sz
+
+  vp.m[15] = 1.0.to_f32
+
+  snapped_world = csm_v3_add(
+    csm_v3_add(csm_v3_scale(l_right, snap_x.to_f32), csm_v3_scale(l_up, snap_y.to_f32)),
+    csm_v3_scale(l_fwd, lz.to_f32)
+  )
+
+  out.view_proj = vp
+  out.center = snapped_world
+  out.radius = radius_q
+  out.near_z = slice_near
+  out.far_z = slice_far
+  out.world_texel_size = texel
+  out.depth_near = d_near
+  out.depth_far = d_far
+  out.depth_bias = csm_compute_depth_bias(c.base_bias, c.slope_bias_scale, texel, depth_range, 1.0.to_f32)
+  out.split_far = slice_far
+  true
+end
+
+# Fits all configured cascades (3 or 4). Returns the number of cascades fitted.
+@[nogc]
+def csm_fit_all_cascades(
+  cfg: Ptr[CsmConfig]?,
+  cam: Ptr[CsmCameraBasis]?,
+  sun_dir: CsmVec3,
+  depth_margin: F32,
+  out_splits: Ptr[CsmSplits]?,
+  out_fits: Ptr[CsmCascadeFit]?
+) -> U32
+  if cfg == nil or cam == nil or out_splits == nil or out_fits == nil return 0 end
+  if !csm_compute_splits(cfg, out_splits) return 0 end
+  c: Ptr[CsmConfig] = cfg
+  sp: Ptr[CsmSplits] = out_splits
+  fits: Ptr[CsmCascadeFit] = out_fits
+  i: U32 = 0
+  prev = c.near_plane
+  while i < sp.count
+    sf = sp.distances[i.to_usize]
+    if !csm_fit_cascade(cfg, cam, sun_dir, prev, sf, depth_margin, &fits[i.to_usize])
+      return i
+    end
+    prev = sf
+    i += 1
+  end
+  sp.count
+end
+
+# ── Cascade Blend & Fade-Out ──────────────────────────────────────────────────
+
+@[nogc]
+def csm_compute_cascade_blend(
+  view_depth: F32,
+  cfg: Ptr[CsmConfig]?,
+  splits: Ptr[CsmSplits]?
+) -> CsmCascadeBlend
+  res = CsmCascadeBlend {
+    primary_idx: 0,
+    secondary_idx: 0,
+    primary_weight: 1.0.to_f32,
+    secondary_weight: 0.0.to_f32,
+    global_fade: 0.0.to_f32,
+    pad0: 0
+  }
+  if cfg == nil or splits == nil return res end
+  c: Ptr[CsmConfig] = cfg
+  sp: Ptr[CsmSplits] = splits
+  if sp.count == 0 or view_depth < 0.0.to_f32 return res end
+
+  last_idx = sp.count - 1
+  last_far = sp.distances[last_idx.to_usize]
+  if view_depth >= last_far
+    res.primary_idx = last_idx
+    res.secondary_idx = last_idx
+    res.global_fade = 0.0.to_f32
+    return res
+  end
+
+  blend_frac = csm_clampf(c.blend_fraction, 0.0.to_f32, 0.45.to_f32)
+  idx: U32 = 0
+  c_near = c.near_plane
+  while idx < sp.count
+    c_far = sp.distances[idx.to_usize]
+    if view_depth <= c_far or idx == last_idx
+      span = csm_maxf(c_far - c_near, csm_eps)
+      fade_w = span * blend_frac
+      res.primary_idx = idx
+      res.secondary_idx = idx
+      res.primary_weight = 1.0.to_f32
+      res.secondary_weight = 0.0.to_f32
+      res.global_fade = 1.0.to_f32
+
+      if fade_w > csm_eps and view_depth > (c_far - fade_w)
+        t = csm_clampf((view_depth - (c_far - fade_w)) / fade_w, 0.0.to_f32, 1.0.to_f32)
+        smooth_t = t * t * (3.0.to_f32 - 2.0.to_f32 * t)
+        if idx < last_idx
+          res.secondary_idx = idx + 1
+          res.secondary_weight = smooth_t
+          res.primary_weight = 1.0.to_f32 - smooth_t
+        else
+          res.global_fade = 1.0.to_f32 - smooth_t
+        end
+      end
+      return res
+    end
+    c_near = c_far
+    idx += 1
+  end
+  res
+end
+
+# ── 4-Tap Rotated Poisson PCF Kernel ──────────────────────────────────────────
+
+# 4 evenly-spaced asymmetric unit-disk offsets (zero center bias, low clumping).
+@[nogc]
+def csm_poisson_4tap(idx: U32) -> CsmVec2
+  slot = idx & 3
+  if slot == 0 return CsmVec2 { x: -0.94201624.to_f32, y: -0.39906216.to_f32 } end
+  if slot == 1 return CsmVec2 { x: 0.94558609.to_f32, y: -0.76890725.to_f32 } end
+  if slot == 2 return CsmVec2 { x: -0.09418410.to_f32, y: -0.92938870.to_f32 } end
+  CsmVec2 { x: 0.34495938.to_f32, y: 0.29387760.to_f32 }
+end
+
+@[nogc]
+def csm_poisson_4tap_rotated(idx: U32, angle_rad: F32) -> CsmVec2
+  p = csm_poisson_4tap(idx)
+  s: F32 = 0.0.to_f32
+  c: F32 = 1.0.to_f32
+  csm_sin_cos_f32(angle_rad, &s, &c)
+  CsmVec2 {
+    x: p.x * c - p.y * s,
+    y: p.x * s + p.y * c
+  }
+end
+
+# Per-pixel deterministic rotation angle in [0, 2*pi) via interleaved gradient noise.
+@[nogc]
+def csm_poisson_4tap_angle(px: U32, py: U32) -> F32
+  dot_xy = 0.06711056.to_f32 * px.to_f32 + 0.00583715.to_f32 * py.to_f32
+  h = csm_fractf(52.9829189.to_f32 * csm_fractf(dot_xy))
+  h * csm_two_pi_val
+end
+
+# Filter radius in shadow-map texels per cascade index.
+@[nogc]
+def csm_pcf_texel_radius(cascade_idx: U32) -> F32
+  if cascade_idx == 0 return 1.75.to_f32 end
+  if cascade_idx == 1 return 1.50.to_f32 end
+  if cascade_idx == 2 return 1.25.to_f32 end
+  1.00.to_f32
+end

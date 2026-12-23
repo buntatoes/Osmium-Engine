@@ -1,0 +1,1304 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Freestanding @[nogc] pacing, pyramid-prep, and push-constant bridge for
+# Verglas frame interpolation (verglas_luma_prep.comp + verglas_framegen.comp).
+# Zero heap allocations, zero libm imports, and exact byte-for-byte ABI parity
+# with the GLSL push-constant blocks and set=0 descriptor bindings.
+
+# ---------------------------------------------------------------------------
+# Shader constants (exposed via @[nogc] getters because top-level const is
+# module-private in H)
+# ---------------------------------------------------------------------------
+
+priv const vfg_wg_x: U32 = 8
+priv const vfg_wg_y: U32 = 8
+priv const vfg_wg_z: U32 = 1
+
+priv const vfg_desc_set_idx: U32 = 0
+
+# verglas_framegen.comp (set = 0)
+priv const vfg_fg_b_prev_frame: U32 = 0
+priv const vfg_fg_b_curr_frame: U32 = 1
+priv const vfg_fg_b_prev_depth: U32 = 2
+priv const vfg_fg_b_curr_depth: U32 = 3
+priv const vfg_fg_b_mv_p2c: U32 = 4
+priv const vfg_fg_b_mv_c2p: U32 = 5
+priv const vfg_fg_b_react_hud: U32 = 6
+priv const vfg_fg_b_out_interp: U32 = 7
+
+# verglas_luma_prep.comp (set = 0)
+priv const vfg_lp_b_src_luma: U32 = 0
+priv const vfg_lp_b_motion_vec: U32 = 1
+priv const vfg_lp_b_dst_pyramid: U32 = 2
+
+# verglas_framegen.comp push-constant flags bits
+priv const vfg_bit_reset_on_cut: U32 = 1
+priv const vfg_bit_reversed_z: U32 = 2
+
+priv const vfg_max_mip_count: U32 = 16
+priv const vfg_default_dt_ms: F32 = 16.6666667
+priv const vfg_min_dt_ms: F32 = 0.1
+priv const vfg_max_dt_ms: F32 = 10000.0
+priv const vfg_fps_ema_keep: F32 = 0.65
+priv const vfg_fps_ema_new: F32 = 0.35
+
+# ---------------------------------------------------------------------------
+# Public enums & ABI-verified structs
+# ---------------------------------------------------------------------------
+
+@[repr(U32)]
+enum VfgState
+  disabled = 0
+  warmup = 1
+  ready = 2
+  interpolated = 3
+  reset_on_cut = 4
+  fallback_low_conf = 5
+end
+
+@[repr(U32)]
+enum VfgReason
+  none = 0
+  disabled = 1
+  warmup = 2
+  scene_cut = 3
+  teleport = 4
+  resize = 5
+  menu_open = 6
+  low_fps = 7
+  low_confidence = 8
+  invalid_dt = 9
+  explicit_reset = 10
+end
+
+@[repr(C)]
+struct VfgExtent
+  width: U32
+  height: U32
+end
+
+@[repr(C)]
+struct VfgDispatch
+  x: U32
+  y: U32
+  z: U32
+end
+
+# Exact 48-byte match to FrameGenPush in verglas_framegen.comp and
+# VerglasFrameGenPush in verglas/src/verglas.hln.
+@[repr(C)]
+struct VfgFrameGenPush
+  output_width: U32
+  output_height: U32
+  inv_output_width: F32
+  inv_output_height: F32
+  motion_scale_x: F32
+  motion_scale_y: F32
+  interp_t: F32
+  near_plane: F32
+  far_plane: F32
+  global_confidence: F32
+  flags: U32
+  pad0: U32
+end
+
+# Exact 32-byte match to LumaPrepPush in verglas_luma_prep.comp and
+# VerglasLumaPrepPush in verglas/src/verglas.hln.
+@[repr(C)]
+struct VfgLumaPrepPush
+  src_width: U32
+  src_height: U32
+  dst_width: U32
+  dst_height: U32
+  motion_scale_x: F32
+  motion_scale_y: F32
+  level: U32
+  exposure_bias: F32
+end
+
+@[repr(C)]
+struct VfgConfig
+  enabled: U32
+  reversed_z: U32
+  warmup_frames: U32
+  min_real_fps: F32
+  recover_real_fps: F32
+  fps_recovery_frames: U32
+  min_confidence: F32
+  recover_confidence: F32
+  conf_recovery_frames: U32
+  cut_luma_thresh: F32
+  cut_motion_thresh: F32
+  teleport_dist_sq: F32
+  cam_fwd_dot_min: F32
+  near_plane: F32
+  far_plane: F32
+  motion_scale_x: F32
+  motion_scale_y: F32
+  exposure_bias: F32
+end
+
+# Per-real-frame telemetry input. Passing zero camera forward vectors on both
+# frames disables the forward-dot rotation cut check for callers without pose.
+@[repr(C)]
+struct VfgFrameInput
+  timestamp_ms: F64
+  real_dt_ms: F32
+  output_width: U32
+  output_height: U32
+  avg_luma: F32
+  motion_energy: F32
+  flow_confidence: F32
+  cam_pos_x: F64
+  cam_pos_y: F64
+  cam_pos_z: F64
+  cam_fwd_x: F32
+  cam_fwd_y: F32
+  cam_fwd_z: F32
+  menu_open: U32
+  explicit_reset: U32
+end
+
+@[repr(C)]
+struct VfgCadencePlan
+  state: VfgState
+  reason: VfgReason
+  emit_interpolated: U32
+  frame_count_out: U32
+  interp_t: F32
+  half_interval_ms: F32
+  effective_fps: F32
+  real_fps_ema: F32
+  interp_present_ms: F64
+  real_present_ms: F64
+  fg_push: VfgFrameGenPush
+  dispatch: VfgDispatch
+end
+
+@[repr(C)]
+struct VfgContext
+  config: VfgConfig
+  state: VfgState
+  last_reason: VfgReason
+  warmup_remaining: U32
+  has_prev_frame: U32
+  has_fps_sample: U32
+  low_fps_latched: U32
+  low_conf_latched: U32
+  fps_ok_streak: U32
+  conf_ok_streak: U32
+  prev_width: U32
+  prev_height: U32
+  prev_avg_luma: F32
+  prev_motion_energy: F32
+  real_fps_ema: F32
+  last_confidence: F32
+  prev_timestamp_ms: F64
+  prev_cam_pos_x: F64
+  prev_cam_pos_y: F64
+  prev_cam_pos_z: F64
+  prev_cam_fwd_x: F32
+  prev_cam_fwd_y: F32
+  prev_cam_fwd_z: F32
+  pad0: U32
+  real_frame_count: U64
+  interpolated_count: U64
+  cut_count: U64
+  fallback_count: U64
+  menu_paused_count: U64
+end
+
+static_assert(sizeof[VfgExtent]() == 8, "VfgExtent must be 8 bytes")
+static_assert(sizeof[VfgDispatch]() == 12, "VfgDispatch must be 12 bytes")
+static_assert(sizeof[VfgFrameGenPush]() == 48, "VfgFrameGenPush must be 48 bytes")
+static_assert(sizeof[VfgLumaPrepPush]() == 32, "VfgLumaPrepPush must be 32 bytes")
+
+# ---------------------------------------------------------------------------
+# Pure IEEE-754 helpers (no libm dependency)
+# ---------------------------------------------------------------------------
+
+priv @[nogc]
+def vfg_abs_f32(x: F32) -> F32
+  bitcast[F32](bitcast[U32](x) & 0x7FFFFFFF.to_u32)
+end
+
+priv @[nogc]
+def vfg_max_f32(a: F32, b: F32) -> F32
+  if a > b
+    return a
+  end
+  b
+end
+
+priv @[nogc]
+def vfg_clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+priv @[nogc]
+def vfg_isfinite_f32(x: F32) -> Bool
+  (bitcast[U32](x) & 0x7F800000.to_u32) != 0x7F800000.to_u32
+end
+
+priv @[nogc]
+def vfg_isfinite_f64(x: F64) -> Bool
+  (bitcast[U64](x) & 0x7FF0000000000000.to_u64) != 0x7FF0000000000000.to_u64
+end
+
+priv @[nogc]
+def vfg_floor_f64(x: F64) -> F64
+  if x >= 4503599627370496.0 or x <= -4503599627370496.0
+    return x
+  end
+  i: I64 = x.to_i64
+  f: F64 = i.to_f64
+  if f > x
+    return f - 1.0
+  end
+  f
+end
+
+# Converts RG16F mip log2-luminance channel back to linear average luminance
+# matching verglas_luma_prep.comp: log_lum = clamp(log2(max(lum, 1e-4)) + exposure_bias, -12, 12).
+@[nogc]
+@[export]
+def vfg_avg_luma_from_mip_r(log_lum: F32, exposure_bias: F32) -> F32
+  if !vfg_isfinite_f32(log_lum)
+    return 0.0
+  end
+  bias: F32 = 0.0
+  if vfg_isfinite_f32(exposure_bias)
+    bias = exposure_bias
+  end
+  x: F32 = vfg_clamp_f32(log_lum - bias, -16.0, 16.0)
+  xd: F64 = x.to_f64
+  k: F64 = vfg_floor_f64(xd + 0.5)
+  f: F64 = xd - k
+  t: F64 = f * 0.69314718055994530942
+  p: F64 = 1.0 / 362880.0
+  p = 1.0 / 40320.0 + t * p
+  p = 1.0 / 5040.0 + t * p
+  p = 1.0 / 720.0 + t * p
+  p = 1.0 / 120.0 + t * p
+  p = 1.0 / 24.0 + t * p
+  p = 1.0 / 6.0 + t * p
+  p = 0.5 + t * p
+  p = 1.0 + t * p
+  p = 1.0 + t * p
+  ki: I64 = k.to_i64 + 1023
+  scale: F64 = bitcast[F64](ki.to_u64 << 52)
+  (p * scale).to_f32
+end
+
+priv @[nogc]
+def vfg_safe_near(near_plane: F32) -> F32
+  if !vfg_isfinite_f32(near_plane) or near_plane < 0.0001
+    return 0.1
+  end
+  near_plane
+end
+
+priv @[nogc]
+def vfg_safe_far(near_safe: F32, far_plane: F32) -> F32
+  min_far: F32 = near_safe + 0.001
+  if !vfg_isfinite_f32(far_plane) or far_plane < min_far
+    if min_far > 1000.0
+      return min_far + 100.0
+    end
+    return 1000.0
+  end
+  far_plane
+end
+
+priv @[nogc]
+def vfg_safe_motion_scale(s: F32) -> F32
+  if !vfg_isfinite_f32(s)
+    return 1.0
+  end
+  s
+end
+
+priv @[nogc]
+def vfg_safe_exposure_bias(b: F32) -> F32
+  if !vfg_isfinite_f32(b)
+    return 0.0
+  end
+  b
+end
+
+priv @[nogc]
+def vfg_ceil_half(dim: U32) -> U32
+  if dim <= 1
+    return 1
+  end
+  ((dim - 1) / 2) + 1
+end
+
+# ---------------------------------------------------------------------------
+# Shader binding & flag getters
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export]
+def vfg_local_size_x() -> U32
+  vfg_wg_x
+end
+
+@[nogc]
+@[export]
+def vfg_local_size_y() -> U32
+  vfg_wg_y
+end
+
+@[nogc]
+@[export]
+def vfg_local_size_z() -> U32
+  vfg_wg_z
+end
+
+@[nogc]
+@[export]
+def vfg_descriptor_set() -> U32
+  vfg_desc_set_idx
+end
+
+@[nogc]
+@[export]
+def vfg_fg_bind_prev_frame() -> U32
+  vfg_fg_b_prev_frame
+end
+
+@[nogc]
+@[export]
+def vfg_fg_bind_curr_frame() -> U32
+  vfg_fg_b_curr_frame
+end
+
+@[nogc]
+@[export]
+def vfg_fg_bind_prev_depth() -> U32
+  vfg_fg_b_prev_depth
+end
+
+@[nogc]
+@[export]
+def vfg_fg_bind_curr_depth() -> U32
+  vfg_fg_b_curr_depth
+end
+
+@[nogc]
+@[export]
+def vfg_fg_bind_motion_prev_to_curr() -> U32
+  vfg_fg_b_mv_p2c
+end
+
+@[nogc]
+@[export]
+def vfg_fg_bind_motion_curr_to_prev() -> U32
+  vfg_fg_b_mv_c2p
+end
+
+@[nogc]
+@[export]
+def vfg_fg_bind_reactive_hud_mask() -> U32
+  vfg_fg_b_react_hud
+end
+
+@[nogc]
+@[export]
+def vfg_fg_bind_out_interp() -> U32
+  vfg_fg_b_out_interp
+end
+
+@[nogc]
+@[export]
+def vfg_lp_bind_src_luma() -> U32
+  vfg_lp_b_src_luma
+end
+
+@[nogc]
+@[export]
+def vfg_lp_bind_motion_vec() -> U32
+  vfg_lp_b_motion_vec
+end
+
+@[nogc]
+@[export]
+def vfg_lp_bind_dst_pyramid() -> U32
+  vfg_lp_b_dst_pyramid
+end
+
+@[nogc]
+@[export]
+def vfg_flag_reset_on_cut() -> U32
+  vfg_bit_reset_on_cut
+end
+
+@[nogc]
+@[export]
+def vfg_flag_reversed_z() -> U32
+  vfg_bit_reversed_z
+end
+
+@[nogc]
+@[export]
+def vfg_fg_push_bytes() -> U32
+  sizeof[VfgFrameGenPush]().to_u32
+end
+
+@[nogc]
+@[export]
+def vfg_lp_push_bytes() -> U32
+  sizeof[VfgLumaPrepPush]().to_u32
+end
+
+@[nogc]
+@[export]
+def vfg_max_luma_mip_levels() -> U32
+  vfg_max_mip_count
+end
+
+# ---------------------------------------------------------------------------
+# Workgroup dispatch & push-constant builders
+# ---------------------------------------------------------------------------
+
+# Overflow-safe equivalent of (dim + 7) / 8 for dim >= 1; returns 0 when dim == 0.
+@[nogc]
+@[export]
+def vfg_workgroup_count(dim: U32) -> U32
+  if dim == 0
+    return 0
+  end
+  ((dim - 1) / vfg_wg_x) + 1
+end
+
+@[nogc]
+@[export]
+def vfg_dispatch_2d(width: U32, height: U32) -> VfgDispatch
+  if width == 0 or height == 0
+    return VfgDispatch { x: 0, y: 0, z: 0 }
+  end
+  VfgDispatch {
+    x: vfg_workgroup_count(width),
+    y: vfg_workgroup_count(height),
+    z: vfg_wg_z
+  }
+end
+
+@[nogc]
+@[export]
+def vfg_build_framegen_flags(reset_on_cut: U32, reversed_z: U32) -> U32
+  flags: U32 = 0
+  if reset_on_cut != 0
+    flags = flags | vfg_bit_reset_on_cut
+  end
+  if reversed_z != 0
+    flags = flags | vfg_bit_reversed_z
+  end
+  flags
+end
+
+@[nogc]
+@[export]
+def vfg_build_framegen_push(
+  output_w: U32,
+  output_h: U32,
+  motion_scale_x: F32,
+  motion_scale_y: F32,
+  interp_t: F32,
+  near_plane: F32,
+  far_plane: F32,
+  global_confidence: F32,
+  flags: U32
+) -> VfgFrameGenPush
+  inv_w: F32 = 0.0
+  if output_w > 0
+    inv_w = 1.0 / output_w.to_f32
+  end
+  inv_h: F32 = 0.0
+  if output_h > 0
+    inv_h = 1.0 / output_h.to_f32
+  end
+  safe_t: F32 = 0.0
+  if vfg_isfinite_f32(interp_t)
+    safe_t = vfg_clamp_f32(interp_t, 0.0, 1.0)
+  end
+  safe_conf: F32 = 0.0
+  if vfg_isfinite_f32(global_confidence)
+    safe_conf = vfg_clamp_f32(global_confidence, 0.0, 1.0)
+  end
+  safe_near: F32 = vfg_safe_near(near_plane)
+  safe_far: F32 = vfg_safe_far(safe_near, far_plane)
+  valid_flags: U32 = flags & (vfg_bit_reset_on_cut | vfg_bit_reversed_z)
+  VfgFrameGenPush {
+    output_width: output_w,
+    output_height: output_h,
+    inv_output_width: inv_w,
+    inv_output_height: inv_h,
+    motion_scale_x: vfg_safe_motion_scale(motion_scale_x),
+    motion_scale_y: vfg_safe_motion_scale(motion_scale_y),
+    interp_t: safe_t,
+    near_plane: safe_near,
+    far_plane: safe_far,
+    global_confidence: safe_conf,
+    flags: valid_flags,
+    pad0: 0
+  }
+end
+
+@[nogc]
+@[export]
+def vfg_build_luma_prep_push(
+  src_w: U32,
+  src_h: U32,
+  dst_w: U32,
+  dst_h: U32,
+  motion_scale_x: F32,
+  motion_scale_y: F32,
+  level: U32,
+  exposure_bias: F32
+) -> VfgLumaPrepPush
+  VfgLumaPrepPush {
+    src_width: src_w,
+    src_height: src_h,
+    dst_width: dst_w,
+    dst_height: dst_h,
+    motion_scale_x: vfg_safe_motion_scale(motion_scale_x),
+    motion_scale_y: vfg_safe_motion_scale(motion_scale_y),
+    level: level,
+    exposure_bias: vfg_safe_exposure_bias(exposure_bias)
+  }
+end
+
+# Builds the 2x2 downsample destination mip extents matching
+# verglas_luma_prep.comp until reaching 1x1 (inclusive). When out_extents is nil,
+# returns the number of dispatch levels required without writing memory.
+@[nogc]
+@[export]
+def vfg_build_luma_pyramid_extents(
+  src_w: U32,
+  src_h: U32,
+  out_extents: Ptr[VfgExtent]?,
+  max_levels: U32
+) -> U32
+  if src_w == 0 or src_h == 0
+    return 0
+  end
+  cur_w: U32 = src_w
+  cur_h: U32 = src_h
+  count: U32 = 0
+  while count < vfg_max_mip_count
+    dst_w: U32 = vfg_ceil_half(cur_w)
+    dst_h: U32 = vfg_ceil_half(cur_h)
+    if out_extents != nil
+      if count >= max_levels
+        return count
+      end
+      out_p: Ptr[VfgExtent] = out_extents
+      out_p[count.to_usize] = VfgExtent { width: dst_w, height: dst_h }
+    end
+    count = count + 1
+    if dst_w == 1 and dst_h == 1
+      return count
+    end
+    cur_w = dst_w
+    cur_h = dst_h
+  end
+  count
+end
+
+# Populates per-mip LumaPrepPush constants and optional 8x8x1 dispatch counts
+# for the full luma/motion pyramid. Returns number of levels populated.
+@[nogc]
+@[export]
+def vfg_build_luma_pyramid_pushes(
+  src_w: U32,
+  src_h: U32,
+  motion_scale_x: F32,
+  motion_scale_y: F32,
+  exposure_bias: F32,
+  out_pushes: Ptr[VfgLumaPrepPush]?,
+  out_dispatches: Ptr[VfgDispatch]?,
+  max_levels: U32
+) -> U32
+  if src_w == 0 or src_h == 0
+    return 0
+  end
+  ms_x: F32 = vfg_safe_motion_scale(motion_scale_x)
+  ms_y: F32 = vfg_safe_motion_scale(motion_scale_y)
+  exp_b: F32 = vfg_safe_exposure_bias(exposure_bias)
+  cur_w: U32 = src_w
+  cur_h: U32 = src_h
+  count: U32 = 0
+  while count < vfg_max_mip_count
+    if (out_pushes != nil or out_dispatches != nil) and count >= max_levels
+      return count
+    end
+    dst_w: U32 = vfg_ceil_half(cur_w)
+    dst_h: U32 = vfg_ceil_half(cur_h)
+    if out_pushes != nil
+      p_out: Ptr[VfgLumaPrepPush] = out_pushes
+      p_out[count.to_usize] = VfgLumaPrepPush {
+        src_width: cur_w,
+        src_height: cur_h,
+        dst_width: dst_w,
+        dst_height: dst_h,
+        motion_scale_x: ms_x,
+        motion_scale_y: ms_y,
+        level: count,
+        exposure_bias: exp_b
+      }
+    end
+    if out_dispatches != nil
+      d_out: Ptr[VfgDispatch] = out_dispatches
+      d_out[count.to_usize] = vfg_dispatch_2d(dst_w, dst_h)
+    end
+    count = count + 1
+    if dst_w == 1 and dst_h == 1
+      return count
+    end
+    cur_w = dst_w
+    cur_h = dst_h
+  end
+  count
+end
+
+# ---------------------------------------------------------------------------
+# Cut / teleport detection
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export]
+def vfg_detect_scene_cut(
+  prev_luma: F32,
+  curr_luma: F32,
+  motion_energy: F32,
+  luma_thresh: F32,
+  motion_thresh: F32
+) -> U32
+  if !vfg_isfinite_f32(prev_luma) or !vfg_isfinite_f32(curr_luma) or !vfg_isfinite_f32(motion_energy)
+    return 1
+  end
+  lt: F32 = vfg_max_f32(luma_thresh, 0.05)
+  mt: F32 = vfg_max_f32(motion_thresh, 0.05)
+  delta: F32 = vfg_abs_f32(curr_luma - prev_luma)
+  denom: F32 = vfg_max_f32(vfg_max_f32(prev_luma, curr_luma), 0.05)
+  if (delta / denom) > lt and delta > 0.08
+    return 1
+  end
+  if motion_energy > mt
+    return 1
+  end
+  0
+end
+
+priv @[nogc]
+def vfg_detect_teleport(
+  prev_px: F64, prev_py: F64, prev_pz: F64,
+  curr_px: F64, curr_py: F64, curr_pz: F64,
+  prev_fx: F32, prev_fy: F32, prev_fz: F32,
+  curr_fx: F32, curr_fy: F32, curr_fz: F32,
+  teleport_dist_sq: F32,
+  cam_fwd_dot_min: F32
+) -> U32
+  if !vfg_isfinite_f64(prev_px) or !vfg_isfinite_f64(prev_py) or !vfg_isfinite_f64(prev_pz)
+    return 1
+  end
+  if !vfg_isfinite_f64(curr_px) or !vfg_isfinite_f64(curr_py) or !vfg_isfinite_f64(curr_pz)
+    return 1
+  end
+  if !vfg_isfinite_f32(prev_fx) or !vfg_isfinite_f32(prev_fy) or !vfg_isfinite_f32(prev_fz)
+    return 1
+  end
+  if !vfg_isfinite_f32(curr_fx) or !vfg_isfinite_f32(curr_fy) or !vfg_isfinite_f32(curr_fz)
+    return 1
+  end
+  dx: F64 = curr_px - prev_px
+  dy: F64 = curr_py - prev_py
+  dz: F64 = curr_pz - prev_pz
+  dist2: F64 = dx * dx + dy * dy + dz * dz
+  if !vfg_isfinite_f64(dist2) or dist2 > teleport_dist_sq.to_f64
+    return 1
+  end
+  p_len2: F64 = prev_fx.to_f64 * prev_fx.to_f64 + prev_fy.to_f64 * prev_fy.to_f64 + prev_fz.to_f64 * prev_fz.to_f64
+  c_len2: F64 = curr_fx.to_f64 * curr_fx.to_f64 + curr_fy.to_f64 * curr_fy.to_f64 + curr_fz.to_f64 * curr_fz.to_f64
+  if p_len2 > 0.000001 and c_len2 > 0.000001 and cam_fwd_dot_min > -1.0
+    dot: F64 = prev_fx.to_f64 * curr_fx.to_f64 + prev_fy.to_f64 * curr_fy.to_f64 + prev_fz.to_f64 * curr_fz.to_f64
+    min_d: F64 = cam_fwd_dot_min.to_f64
+    if min_d > 0.0
+      if dot <= 0.0 or (dot * dot) < (min_d * min_d * p_len2 * c_len2)
+        return 1
+      end
+    else
+      if dot < 0.0 and (dot * dot) > (min_d * min_d * p_len2 * c_len2)
+        return 1
+      end
+    end
+  end
+  0
+end
+
+# ---------------------------------------------------------------------------
+# Configuration & explicit pacing state machine
+# ---------------------------------------------------------------------------
+
+@[nogc]
+@[export]
+def vfg_default_config(enabled: U32) -> VfgConfig
+  en: U32 = 0
+  if enabled != 0
+    en = 1
+  end
+  VfgConfig {
+    enabled: en,
+    reversed_z: 0,
+    warmup_frames: 2,
+    min_real_fps: 30.0,
+    recover_real_fps: 34.0,
+    fps_recovery_frames: 4,
+    min_confidence: 0.35,
+    recover_confidence: 0.50,
+    conf_recovery_frames: 2,
+    cut_luma_thresh: 0.45,
+    cut_motion_thresh: 0.35,
+    teleport_dist_sq: 16.0,
+    cam_fwd_dot_min: 0.70,
+    near_plane: 0.1,
+    far_plane: 1000.0,
+    motion_scale_x: 1.0,
+    motion_scale_y: 1.0,
+    exposure_bias: 0.0
+  }
+end
+
+priv @[nogc]
+def vfg_sanitize_config(raw: VfgConfig) -> VfgConfig
+  en: U32 = 0
+  if raw.enabled != 0
+    en = 1
+  end
+  rev_z: U32 = 0
+  if raw.reversed_z != 0
+    rev_z = 1
+  end
+  warmup: U32 = raw.warmup_frames
+  if warmup < 1
+    warmup = 1
+  end
+  min_fps: F32 = 30.0
+  if vfg_isfinite_f32(raw.min_real_fps) and raw.min_real_fps >= 1.0
+    min_fps = raw.min_real_fps
+  end
+  rec_fps: F32 = min_fps + 4.0
+  if vfg_isfinite_f32(raw.recover_real_fps) and raw.recover_real_fps >= min_fps
+    rec_fps = raw.recover_real_fps
+  elsif vfg_isfinite_f32(raw.recover_real_fps) and raw.recover_real_fps > 0.0
+    rec_fps = min_fps
+  end
+  fps_rec_n: U32 = raw.fps_recovery_frames
+  if fps_rec_n < 1
+    fps_rec_n = 1
+  end
+  min_conf: F32 = 0.35
+  if vfg_isfinite_f32(raw.min_confidence)
+    min_conf = vfg_clamp_f32(raw.min_confidence, 0.0, 1.0)
+  end
+  rec_conf: F32 = vfg_clamp_f32(min_conf + 0.15, min_conf, 1.0)
+  if vfg_isfinite_f32(raw.recover_confidence)
+    rec_conf = vfg_clamp_f32(raw.recover_confidence, min_conf, 1.0)
+  end
+  conf_rec_n: U32 = raw.conf_recovery_frames
+  if conf_rec_n < 1
+    conf_rec_n = 1
+  end
+  lt: F32 = 0.45
+  if vfg_isfinite_f32(raw.cut_luma_thresh) and raw.cut_luma_thresh > 0.0
+    lt = vfg_max_f32(raw.cut_luma_thresh, 0.05)
+  end
+  mt: F32 = 0.35
+  if vfg_isfinite_f32(raw.cut_motion_thresh) and raw.cut_motion_thresh > 0.0
+    mt = vfg_max_f32(raw.cut_motion_thresh, 0.05)
+  end
+  tp_d2: F32 = 16.0
+  if vfg_isfinite_f32(raw.teleport_dist_sq) and raw.teleport_dist_sq > 0.0
+    tp_d2 = raw.teleport_dist_sq
+  end
+  dot_min: F32 = 0.70
+  if vfg_isfinite_f32(raw.cam_fwd_dot_min)
+    dot_min = vfg_clamp_f32(raw.cam_fwd_dot_min, -1.0, 1.0)
+  end
+  sn: F32 = vfg_safe_near(raw.near_plane)
+  sf: F32 = vfg_safe_far(sn, raw.far_plane)
+  VfgConfig {
+    enabled: en,
+    reversed_z: rev_z,
+    warmup_frames: warmup,
+    min_real_fps: min_fps,
+    recover_real_fps: rec_fps,
+    fps_recovery_frames: fps_rec_n,
+    min_confidence: min_conf,
+    recover_confidence: rec_conf,
+    conf_recovery_frames: conf_rec_n,
+    cut_luma_thresh: lt,
+    cut_motion_thresh: mt,
+    teleport_dist_sq: tp_d2,
+    cam_fwd_dot_min: dot_min,
+    near_plane: sn,
+    far_plane: sf,
+    motion_scale_x: vfg_safe_motion_scale(raw.motion_scale_x),
+    motion_scale_y: vfg_safe_motion_scale(raw.motion_scale_y),
+    exposure_bias: vfg_safe_exposure_bias(raw.exposure_bias)
+  }
+end
+
+@[nogc]
+@[export]
+def vfg_init(ctx: Ptr[VfgContext]?, cfg_in: Ptr[VfgConfig]?) -> Void
+  if ctx == nil
+    return
+  end
+  cfg: VfgConfig = vfg_default_config(0)
+  if cfg_in != nil
+    cfg_p: Ptr[VfgConfig] = cfg_in
+    cfg = vfg_sanitize_config(cfg_p[0])
+  end
+  init_state: VfgState = VfgState.disabled
+  init_reason: VfgReason = VfgReason.disabled
+  if cfg.enabled != 0
+    init_state = VfgState.warmup
+    init_reason = VfgReason.warmup
+  end
+  c: Ptr[VfgContext] = ctx
+  c[0] = VfgContext {
+    config: cfg,
+    state: init_state,
+    last_reason: init_reason,
+    warmup_remaining: cfg.warmup_frames,
+    has_prev_frame: 0,
+    has_fps_sample: 0,
+    low_fps_latched: 0,
+    low_conf_latched: 0,
+    fps_ok_streak: 0,
+    conf_ok_streak: 0,
+    prev_width: 0,
+    prev_height: 0,
+    prev_avg_luma: 0.0,
+    prev_motion_energy: 0.0,
+    real_fps_ema: 0.0,
+    last_confidence: 0.0,
+    prev_timestamp_ms: 0.0,
+    prev_cam_pos_x: 0.0,
+    prev_cam_pos_y: 0.0,
+    prev_cam_pos_z: 0.0,
+    prev_cam_fwd_x: 0.0,
+    prev_cam_fwd_y: 0.0,
+    prev_cam_fwd_z: 0.0,
+    pad0: 0,
+    real_frame_count: 0,
+    interpolated_count: 0,
+    cut_count: 0,
+    fallback_count: 0,
+    menu_paused_count: 0
+  }
+end
+
+@[nogc]
+@[export]
+def vfg_set_enabled(ctx: Ptr[VfgContext]?, enabled: U32) -> Void
+  if ctx == nil
+    return
+  end
+  c: Ptr[VfgContext] = ctx
+  if enabled == 0
+    c[0].config.enabled = 0
+    c[0].state = VfgState.disabled
+    c[0].last_reason = VfgReason.disabled
+    c[0].has_prev_frame = 0
+    c[0].last_confidence = 0.0
+    c[0].fps_ok_streak = 0
+    c[0].conf_ok_streak = 0
+    c[0].low_fps_latched = 0
+    c[0].low_conf_latched = 0
+    c[0].has_fps_sample = 0
+    c[0].real_fps_ema = 0.0
+    return
+  end
+  was_disabled: Bool = c[0].config.enabled == 0
+  c[0].config.enabled = 1
+  if was_disabled
+    c[0].state = VfgState.warmup
+    c[0].last_reason = VfgReason.warmup
+    c[0].warmup_remaining = c[0].config.warmup_frames
+    c[0].has_prev_frame = 0
+    c[0].has_fps_sample = 0
+    c[0].low_fps_latched = 0
+    c[0].low_conf_latched = 0
+    c[0].fps_ok_streak = 0
+    c[0].conf_ok_streak = 0
+    c[0].real_fps_ema = 0.0
+    c[0].last_confidence = 0.0
+  end
+end
+
+@[nogc]
+@[export]
+def vfg_force_reset(ctx: Ptr[VfgContext]?, reason: VfgReason) -> Void
+  if ctx == nil
+    return
+  end
+  c: Ptr[VfgContext] = ctx
+  if c[0].config.enabled == 0
+    c[0].state = VfgState.disabled
+    c[0].last_reason = VfgReason.disabled
+    return
+  end
+  r: VfgReason = reason
+  if r == VfgReason.none or r == VfgReason.disabled
+    r = VfgReason.explicit_reset
+  end
+  c[0].state = VfgState.reset_on_cut
+  c[0].last_reason = r
+  c[0].warmup_remaining = c[0].config.warmup_frames
+  c[0].has_prev_frame = 0
+  c[0].low_conf_latched = 0
+  c[0].conf_ok_streak = 0
+  c[0].last_confidence = 0.0
+  c[0].cut_count = c[0].cut_count + 1
+end
+
+priv @[nogc]
+def vfg_store_baseline(c: Ptr[VfgContext], inp: VfgFrameInput, real_ts_ms: F64) -> Void
+  safe_luma: F32 = 0.0
+  if vfg_isfinite_f32(inp.avg_luma)
+    safe_luma = vfg_max_f32(inp.avg_luma, 0.0)
+  end
+  safe_motion: F32 = 0.0
+  if vfg_isfinite_f32(inp.motion_energy)
+    safe_motion = vfg_max_f32(inp.motion_energy, 0.0)
+  end
+  c[0].prev_width = inp.output_width
+  c[0].prev_height = inp.output_height
+  c[0].prev_avg_luma = safe_luma
+  c[0].prev_motion_energy = safe_motion
+  c[0].prev_timestamp_ms = real_ts_ms
+  if vfg_isfinite_f64(inp.cam_pos_x) and vfg_isfinite_f64(inp.cam_pos_y) and vfg_isfinite_f64(inp.cam_pos_z)
+    c[0].prev_cam_pos_x = inp.cam_pos_x
+    c[0].prev_cam_pos_y = inp.cam_pos_y
+    c[0].prev_cam_pos_z = inp.cam_pos_z
+  else
+    c[0].prev_cam_pos_x = 0.0
+    c[0].prev_cam_pos_y = 0.0
+    c[0].prev_cam_pos_z = 0.0
+  end
+  if vfg_isfinite_f32(inp.cam_fwd_x) and vfg_isfinite_f32(inp.cam_fwd_y) and vfg_isfinite_f32(inp.cam_fwd_z)
+    c[0].prev_cam_fwd_x = inp.cam_fwd_x
+    c[0].prev_cam_fwd_y = inp.cam_fwd_y
+    c[0].prev_cam_fwd_z = inp.cam_fwd_z
+  else
+    c[0].prev_cam_fwd_x = 0.0
+    c[0].prev_cam_fwd_y = 0.0
+    c[0].prev_cam_fwd_z = 0.0
+  end
+  c[0].has_prev_frame = 1
+end
+
+priv @[nogc]
+def vfg_make_plan(
+  c: Ptr[VfgContext],
+  inp: VfgFrameInput,
+  st: VfgState,
+  rsn: VfgReason,
+  emit_interp: U32,
+  safe_dt_ms: F32,
+  conf_out: F32,
+  interp_ts_ms: F64,
+  real_ts_ms: F64
+) -> VfgCadencePlan
+  rev_z: U32 = c[0].config.reversed_z
+  reset_bit: U32 = 0
+  if st == VfgState.reset_on_cut or st == VfgState.disabled
+    reset_bit = 1
+  end
+  flags: U32 = vfg_build_framegen_flags(reset_bit, rev_z)
+  interp_t: F32 = 0.0
+  out_count: U32 = 1
+  half_ms: F32 = safe_dt_ms
+  eff_fps: F32 = 1000.0 / safe_dt_ms
+  fg_conf: F32 = 0.0
+  i_ts: F64 = real_ts_ms
+  if emit_interp != 0
+    interp_t = 0.5
+    out_count = 2
+    half_ms = safe_dt_ms * 0.5
+    eff_fps = 2000.0 / safe_dt_ms
+    fg_conf = vfg_clamp_f32(conf_out, 0.0, 1.0)
+    i_ts = interp_ts_ms
+  end
+  push: VfgFrameGenPush = vfg_build_framegen_push(
+    inp.output_width,
+    inp.output_height,
+    c[0].config.motion_scale_x,
+    c[0].config.motion_scale_y,
+    interp_t,
+    c[0].config.near_plane,
+    c[0].config.far_plane,
+    fg_conf,
+    flags
+  )
+  VfgCadencePlan {
+    state: st,
+    reason: rsn,
+    emit_interpolated: emit_interp,
+    frame_count_out: out_count,
+    interp_t: interp_t,
+    half_interval_ms: half_ms,
+    effective_fps: eff_fps,
+    real_fps_ema: c[0].real_fps_ema,
+    interp_present_ms: i_ts,
+    real_present_ms: real_ts_ms,
+    fg_push: push,
+    dispatch: vfg_dispatch_2d(inp.output_width, inp.output_height)
+  }
+end
+
+# Steps the pacing state machine once per real rendered frame and produces the
+# 2x cadence plan, midpoint timestamp, dispatch dimensions, and 48B push block.
+@[nogc]
+@[export]
+def vfg_step(ctx: Ptr[VfgContext]?, inp_ptr: Ptr[VfgFrameInput]?) -> VfgCadencePlan
+  empty_inp = VfgFrameInput {
+    timestamp_ms: 0.0,
+    real_dt_ms: vfg_default_dt_ms,
+    output_width: 0,
+    output_height: 0,
+    avg_luma: 0.0,
+    motion_energy: 0.0,
+    flow_confidence: 0.0,
+    cam_pos_x: 0.0,
+    cam_pos_y: 0.0,
+    cam_pos_z: 0.0,
+    cam_fwd_x: 0.0,
+    cam_fwd_y: 0.0,
+    cam_fwd_z: 0.0,
+    menu_open: 0,
+    explicit_reset: 0
+  }
+  if ctx == nil
+    return VfgCadencePlan {
+      state: VfgState.disabled,
+      reason: VfgReason.disabled,
+      emit_interpolated: 0,
+      frame_count_out: 1,
+      interp_t: 0.0,
+      half_interval_ms: vfg_default_dt_ms,
+      effective_fps: 1000.0 / vfg_default_dt_ms,
+      real_fps_ema: 0.0,
+      interp_present_ms: 0.0,
+      real_present_ms: 0.0,
+      fg_push: vfg_build_framegen_push(0, 0, 1.0, 1.0, 0.0, 0.1, 1000.0, 0.0, vfg_bit_reset_on_cut),
+      dispatch: VfgDispatch { x: 0, y: 0, z: 0 }
+    }
+  end
+  c: Ptr[VfgContext] = ctx
+  inp: VfgFrameInput = empty_inp
+  if inp_ptr != nil
+    ip: Ptr[VfgFrameInput] = inp_ptr
+    inp = ip[0]
+  end
+
+  dt_valid: Bool = vfg_isfinite_f32(inp.real_dt_ms) and inp.real_dt_ms > 0.0
+  safe_dt_ms: F32 = vfg_default_dt_ms
+  if dt_valid
+    safe_dt_ms = vfg_clamp_f32(inp.real_dt_ms, vfg_min_dt_ms, vfg_max_dt_ms)
+  end
+
+  real_ts_ms: F64 = 0.0
+  interp_ts_ms: F64 = 0.0
+  if c[0].has_prev_frame == 0
+    if vfg_isfinite_f64(inp.timestamp_ms)
+      real_ts_ms = inp.timestamp_ms
+    end
+    interp_ts_ms = real_ts_ms
+  elsif vfg_isfinite_f64(inp.timestamp_ms) and inp.timestamp_ms > c[0].prev_timestamp_ms
+    real_ts_ms = inp.timestamp_ms
+    interp_ts_ms = c[0].prev_timestamp_ms + (real_ts_ms - c[0].prev_timestamp_ms) * 0.5
+  else
+    real_ts_ms = c[0].prev_timestamp_ms + safe_dt_ms.to_f64
+    interp_ts_ms = c[0].prev_timestamp_ms + safe_dt_ms.to_f64 * 0.5
+  end
+
+  if c[0].config.enabled == 0
+    c[0].state = VfgState.disabled
+    c[0].last_reason = VfgReason.disabled
+    c[0].last_confidence = 0.0
+    return vfg_make_plan(c, inp, VfgState.disabled, VfgReason.disabled, 0, safe_dt_ms, 0.0, interp_ts_ms, real_ts_ms)
+  end
+
+  c[0].real_frame_count = c[0].real_frame_count + 1
+  prev_state: VfgState = c[0].state
+
+  # Update real FPS EMA and hysteresis gate only on finite positive frame times.
+  if dt_valid
+    inst_fps: F32 = 1000.0 / safe_dt_ms
+    if c[0].has_fps_sample == 0
+      c[0].real_fps_ema = inst_fps
+      c[0].has_fps_sample = 1
+    else
+      c[0].real_fps_ema = c[0].real_fps_ema * vfg_fps_ema_keep + inst_fps * vfg_fps_ema_new
+    end
+    if c[0].low_fps_latched == 0
+      if c[0].real_fps_ema < c[0].config.min_real_fps
+        c[0].low_fps_latched = 1
+        c[0].fps_ok_streak = 0
+      end
+    else
+      if c[0].real_fps_ema >= c[0].config.recover_real_fps and inst_fps >= c[0].config.min_real_fps
+        c[0].fps_ok_streak = c[0].fps_ok_streak + 1
+        if c[0].fps_ok_streak >= c[0].config.fps_recovery_frames
+          c[0].low_fps_latched = 0
+          c[0].fps_ok_streak = 0
+        end
+      else
+        c[0].fps_ok_streak = 0
+      end
+    end
+  end
+
+  # Hard resets take priority over menu, warmup, and fallback states.
+  cut_reason: VfgReason = VfgReason.none
+  if inp.explicit_reset != 0
+    cut_reason = VfgReason.explicit_reset
+  elsif inp.output_width == 0 or inp.output_height == 0
+    cut_reason = VfgReason.resize
+  elsif c[0].has_prev_frame != 0
+    if inp.output_width != c[0].prev_width or inp.output_height != c[0].prev_height
+      cut_reason = VfgReason.resize
+    elsif vfg_detect_teleport(
+      c[0].prev_cam_pos_x, c[0].prev_cam_pos_y, c[0].prev_cam_pos_z,
+      inp.cam_pos_x, inp.cam_pos_y, inp.cam_pos_z,
+      c[0].prev_cam_fwd_x, c[0].prev_cam_fwd_y, c[0].prev_cam_fwd_z,
+      inp.cam_fwd_x, inp.cam_fwd_y, inp.cam_fwd_z,
+      c[0].config.teleport_dist_sq,
+      c[0].config.cam_fwd_dot_min
+    ) != 0
+      cut_reason = VfgReason.teleport
+    elsif vfg_detect_scene_cut(
+      c[0].prev_avg_luma,
+      inp.avg_luma,
+      inp.motion_energy,
+      c[0].config.cut_luma_thresh,
+      c[0].config.cut_motion_thresh
+    ) != 0
+      cut_reason = VfgReason.scene_cut
+    end
+  end
+
+  if cut_reason != VfgReason.none
+    c[0].state = VfgState.reset_on_cut
+    c[0].last_reason = cut_reason
+    c[0].warmup_remaining = c[0].config.warmup_frames
+    c[0].low_conf_latched = 0
+    c[0].conf_ok_streak = 0
+    c[0].last_confidence = 0.0
+    c[0].cut_count = c[0].cut_count + 1
+    if inp.output_width > 0 and inp.output_height > 0
+      vfg_store_baseline(c, inp, real_ts_ms)
+    else
+      c[0].has_prev_frame = 0
+    end
+    return vfg_make_plan(c, inp, VfgState.reset_on_cut, cut_reason, 0, safe_dt_ms, 0.0, interp_ts_ms, real_ts_ms)
+  end
+
+  # Optical-flow confidence gating with hysteresis.
+  conf_finite: Bool = vfg_isfinite_f32(inp.flow_confidence)
+  safe_conf: F32 = 0.0
+  if conf_finite
+    safe_conf = vfg_clamp_f32(inp.flow_confidence, 0.0, 1.0)
+  end
+  c[0].last_confidence = safe_conf
+  if c[0].low_conf_latched == 0
+    if !conf_finite or safe_conf < c[0].config.min_confidence
+      c[0].low_conf_latched = 1
+      c[0].conf_ok_streak = 0
+    end
+  else
+    if conf_finite and safe_conf >= c[0].config.recover_confidence
+      c[0].conf_ok_streak = c[0].conf_ok_streak + 1
+      if c[0].conf_ok_streak >= c[0].config.conf_recovery_frames
+        c[0].low_conf_latched = 0
+        c[0].conf_ok_streak = 0
+      end
+    else
+      c[0].conf_ok_streak = 0
+    end
+  end
+
+  vfg_store_baseline(c, inp, real_ts_ms)
+
+  # Pause interpolation cleanly while HUD/pause menu is open.
+  if inp.menu_open != 0
+    c[0].menu_paused_count = c[0].menu_paused_count + 1
+    if prev_state == VfgState.reset_on_cut or prev_state == VfgState.warmup or c[0].warmup_remaining > 0
+      c[0].state = VfgState.warmup
+      c[0].last_reason = VfgReason.menu_open
+      return vfg_make_plan(c, inp, VfgState.warmup, VfgReason.menu_open, 0, safe_dt_ms, 0.0, interp_ts_ms, real_ts_ms)
+    end
+    c[0].state = VfgState.ready
+    c[0].last_reason = VfgReason.menu_open
+    return vfg_make_plan(c, inp, VfgState.ready, VfgReason.menu_open, 0, safe_dt_ms, 0.0, interp_ts_ms, real_ts_ms)
+  end
+
+  # Explicit ResetOnCut -> Warmup transition and warmup countdown.
+  if prev_state == VfgState.reset_on_cut or c[0].warmup_remaining > 0
+    if dt_valid and c[0].warmup_remaining > 0
+      c[0].warmup_remaining = c[0].warmup_remaining - 1
+    end
+    c[0].state = VfgState.warmup
+    rsn: VfgReason = VfgReason.warmup
+    if !dt_valid
+      rsn = VfgReason.invalid_dt
+    end
+    c[0].last_reason = rsn
+    return vfg_make_plan(c, inp, VfgState.warmup, rsn, 0, safe_dt_ms, 0.0, interp_ts_ms, real_ts_ms)
+  end
+
+  # Guard invalid dt, real-FPS floor, and optical-flow confidence.
+  if !dt_valid
+    c[0].state = VfgState.fallback_low_conf
+    c[0].last_reason = VfgReason.invalid_dt
+    c[0].fallback_count = c[0].fallback_count + 1
+    return vfg_make_plan(c, inp, VfgState.fallback_low_conf, VfgReason.invalid_dt, 0, safe_dt_ms, 0.0, interp_ts_ms, real_ts_ms)
+  end
+  if c[0].low_fps_latched != 0
+    c[0].state = VfgState.fallback_low_conf
+    c[0].last_reason = VfgReason.low_fps
+    c[0].fallback_count = c[0].fallback_count + 1
+    return vfg_make_plan(c, inp, VfgState.fallback_low_conf, VfgReason.low_fps, 0, safe_dt_ms, 0.0, interp_ts_ms, real_ts_ms)
+  end
+  if c[0].low_conf_latched != 0
+    c[0].state = VfgState.fallback_low_conf
+    c[0].last_reason = VfgReason.low_confidence
+    c[0].fallback_count = c[0].fallback_count + 1
+    return vfg_make_plan(c, inp, VfgState.fallback_low_conf, VfgReason.low_confidence, 0, safe_dt_ms, 0.0, interp_ts_ms, real_ts_ms)
+  end
+
+  # Always step through Ready once after Warmup or FallbackLowConf before
+  # emitting an interpolated midpoint frame.
+  if prev_state == VfgState.warmup or prev_state == VfgState.fallback_low_conf
+    c[0].state = VfgState.ready
+    c[0].last_reason = VfgReason.none
+    return vfg_make_plan(c, inp, VfgState.ready, VfgReason.none, 0, safe_dt_ms, 0.0, interp_ts_ms, real_ts_ms)
+  end
+
+  c[0].state = VfgState.interpolated
+  c[0].last_reason = VfgReason.none
+  c[0].interpolated_count = c[0].interpolated_count + 1
+  vfg_make_plan(c, inp, VfgState.interpolated, VfgReason.none, 1, safe_dt_ms, safe_conf, interp_ts_ms, real_ts_ms)
+end

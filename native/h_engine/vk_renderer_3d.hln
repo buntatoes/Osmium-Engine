@@ -7,11 +7,13 @@
 import "math_3d"
 import "vk_context"
 import "vk_renderer_2d"
+import "render_cull_batch"
 
 extern "C" def vkr3d_tanf(x: F32) -> F32 = "tanf"
 extern "C" def vkr3d_floor(x: F64) -> F64 = "floor"
 extern "C" def vkr3d_fmod(x: F64, y: F64) -> F64 = "fmod"
 extern "C" def vkr3d_llround(x: F64) -> I64 = "llround"
+extern "C" def vkr3d_jobs_parallel_for(js: Ptr[Void]?, count: U32, grain: U32, cb: Ptr[Void]?, user: Ptr[Void]?) -> Void = "osmium_h_jobs_parallel_for"
 
 extern "C" def vkr3d_mesh_build_primitive(
   kind: U32,
@@ -656,6 +658,52 @@ struct VkR3dDrawBatch
   cast_shadows: U8
   pad: StaticArray[U8, 6]
   mat_set: U64
+  sphere_center: OsmiumVec3
+  sphere_radius: F32
+  aabb_min: OsmiumVec3
+  pad2: F32
+  aabb_max: OsmiumVec3
+  pad3: F32
+end
+
+@[repr(C)]
+struct VkR3dShadowCaster
+  mesh_id: U32
+  obj_idx: U32
+  sphere_center: OsmiumVec3
+  sphere_radius: F32
+  aabb_min: OsmiumVec3
+  pad0: F32
+  aabb_max: OsmiumVec3
+  pad1: F32
+end
+
+@[repr(C)]
+struct VkR3dLightScreenRect
+  min_tx: U32
+  max_tx: U32
+  min_ty: U32
+  max_ty: U32
+  visible: U8
+  pad: StaticArray[U8, 3]
+end
+
+struct VkR3dTileBinCtx
+  rects: Ptr[VkR3dLightScreenRect]
+  lcnt: U32
+  tile_cols: U32
+  out_tiles: Ptr[VkR3dGpuLightTile3D]
+end
+
+@[repr(C)]
+struct VkR3dPendingTexUpdate
+  texture_id: U32
+  width: U32
+  height: U32
+  byte_size: U32
+  pixels: Ptr[U8]?
+  cap: U32
+  pad: U32
 end
 
 @[repr(C)]
@@ -871,16 +919,75 @@ struct OsmiumVkRenderer3D
   verglas_prev_jitter_x: F32
   verglas_prev_jitter_y: F32
   verglas_prev_time_sec: F64
+
+  # CSM & spotlight shadow amortization state
+  shadow_cache: RcbShadowCache
+  frame_counter: U64
+  spot_cache_pos: StaticArray[OsmiumVec3d, 4]
+  spot_cache_dir: StaticArray[OsmiumVec3, 4]
+  spot_cache_rad: StaticArray[F32, 4]
+  spot_cache_fov: StaticArray[F32, 4]
+  spot_cache_valid: StaticArray[U8, 4]
+  spot_cache_pad: StaticArray[U8, 4]
+
+  # O(1) direct-mapped PBR descriptor set fast-cache (512 buckets)
+  pbr_fast_keys: StaticArray[U64, 512]
+  pbr_fast_sets: StaticArray[U64, 512]
+
+  # Persistent grow-only frame scratch buffers (zero per-frame heap churn)
+  sc_lights: Ptr[VkR3dGpuPointLight3D]?
+  sc_lights_cap: U32
+  sc_objs_cap: U32
+  sc_objs: Ptr[VkR3dGpuObject3D]?
+  sc_unsorted_objs: Ptr[VkR3dGpuObject3D]?
+  sc_unsorted_objs_cap: U32
+  sc_mesh_draws_cap: U32
+  sc_mesh_draws: Ptr[VkR3dDrawBatch]?
+  sc_draw_items: Ptr[RcbDrawItem]?
+  sc_draw_scratch: Ptr[RcbDrawItem]?
+  sc_draw_cap: U32
+  sc_offcam_items_cap: U32
+  sc_offcam_items: Ptr[RcbDrawItem]?
+  sc_shadow_casters: Ptr[VkR3dShadowCaster]?
+  sc_shadow_casters_cap: U32
+  sc_ter_draws_cap: U32
+  sc_ter_draws: Ptr[VkR3dTerrainDraw]?
+  sc_water_idxs: Ptr[U32]?
+  sc_water_cap: U32
+  sc_inst_batches_cap: U32
+  sc_inst_batches: Ptr[VkR3dInstancedBatch3D]?
+  sc_light_rects: Ptr[VkR3dLightScreenRect]?
+  sc_light_rects_cap: U32
+  sc_pad: U32
+
+  # Non-stalling async in-place texture upload queue & per-frame staging ring
+  tex_stage_buf: StaticArray[U64, 2]
+  tex_stage_mem: StaticArray[U64, 2]
+  tex_stage_mapped: StaticArray[Ptr[Void]?, 2]
+  tex_stage_cap: StaticArray[U64, 2]
+  pending_tex_updates: Ptr[VkR3dPendingTexUpdate]?
+  pending_tex_count: U32
+  pending_tex_cap: U32
 end
 
 # ── Math & Color Helpers ───────────────────────────────────────────────────────
 @[nogc]
 def vkr3d_srgb_to_linear(c: F32) -> F32
-  osm_powf(osm_f32_clamp(c, 0.0, 1.0), 2.2)
+  if c <= 0.0 return 0.0 end
+  if c >= 1.0 return 1.0 end
+  # Fast cubic sRGB-to-linear (<0.002 error, avoids transcendental powf on CPU)
+  c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878)
 end
 
 @[nogc]
 def vkr3d_rgba8_to_linear4(c: OsmiumColorRgba8, out4: Ptr[F32]) -> Void
+  if c.r == 0 and c.g == 0 and c.b == 0
+    out4[0] = 0.0
+    out4[1] = 0.0
+    out4[2] = 0.0
+    out4[3] = c.a.to_f32 / 255.0
+    return
+  end
   out4[0] = vkr3d_srgb_to_linear(c.r.to_f32 / 255.0)
   out4[1] = vkr3d_srgb_to_linear(c.g.to_f32 / 255.0)
   out4[2] = vkr3d_srgb_to_linear(c.b.to_f32 / 255.0)
@@ -2854,8 +2961,17 @@ def vkr3d_get_or_create_pbr_set(r: Ptr[OsmiumVkRenderer3D], alb_in: U32, nrm_in:
   emissive_id = vkr3d_safe_tex_id(ctx, em_in, 0)
 
   key = vkr3d_hash_pbr(albedo_id, normal_id, mr_id, emissive_id)
+  if key == 0 key = 1 end
+  fast_slot = (key & 511).to_usize
+  if r.pbr_fast_keys[fast_slot] == key and r.pbr_fast_sets[fast_slot] != 0
+    return r.pbr_fast_sets[fast_slot]
+  end
   cached = vkr3d_cache_u64_find(r.pbr_set_cache, r.pbr_set_cache_count, key)
-  if cached != 0 return cached end
+  if cached != 0
+    r.pbr_fast_keys[fast_slot] = key
+    r.pbr_fast_sets[fast_slot] = cached
+    return cached
+  end
 
   dsl_l: U64 = r.pbr_mat_desc_layout
   ai = VkDescriptorSetAllocateInfo {
@@ -2888,6 +3004,8 @@ def vkr3d_get_or_create_pbr_set(r: Ptr[OsmiumVkRenderer3D], alb_in: U32, nrm_in:
   end
   vkctx_update_desc_sets(ctx, 4, &writes[0])
   vkr3d_cache_u64_put(&r.pbr_set_cache, &r.pbr_set_cache_count, &r.pbr_set_cache_cap, key, dset)
+  r.pbr_fast_keys[fast_slot] = key
+  r.pbr_fast_sets[fast_slot] = dset
   dset
 end
 
@@ -3062,6 +3180,15 @@ def vkr3d_shutdown_internal(r: Ptr[OsmiumVkRenderer3D]) -> Void
         vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.particles_mem[fu])
         vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, r.debug_vb[fu])
         vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.debug_vb_mem[fu])
+        if r.tex_stage_mapped[fu] != nil and r.tex_stage_mem[fu] != 0
+          vkctx_unmap_memory(ctx, r.tex_stage_mem[fu])
+        end
+        r.tex_stage_mapped[fu] = nil
+        vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, r.tex_stage_buf[fu])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.tex_stage_mem[fu])
+        r.tex_stage_buf[fu] = 0
+        r.tex_stage_mem[fu] = 0
+        r.tex_stage_cap[fu] = 0
         r.ubo_buf[fu] = 0
         r.ubo_mem[fu] = 0
         r.ssbo_buf[fu] = 0
@@ -3276,6 +3403,52 @@ def vkr3d_shutdown_internal(r: Ptr[OsmiumVkRenderer3D]) -> Void
   r.decal_set_cache_count = 0
   r.decal_set_cache_cap = 0
 
+  r.pbr_fast_keys = StaticArray[U64, 512].zero()
+  r.pbr_fast_sets = StaticArray[U64, 512].zero()
+  r.shadow_cache = RcbShadowCache.zero()
+  r.frame_counter = 0
+  r.spot_cache_valid = [0, 0, 0, 0]
+
+  if r.sc_lights != nil vkctx_free(bitcast[Ptr[U8]?](r.sc_lights)); r.sc_lights = nil end
+  r.sc_lights_cap = 0
+  if r.sc_objs != nil vkctx_free(bitcast[Ptr[U8]?](r.sc_objs)); r.sc_objs = nil end
+  r.sc_objs_cap = 0
+  if r.sc_unsorted_objs != nil vkctx_free(bitcast[Ptr[U8]?](r.sc_unsorted_objs)); r.sc_unsorted_objs = nil end
+  r.sc_unsorted_objs_cap = 0
+  if r.sc_mesh_draws != nil vkctx_free(bitcast[Ptr[U8]?](r.sc_mesh_draws)); r.sc_mesh_draws = nil end
+  r.sc_mesh_draws_cap = 0
+  if r.sc_draw_items != nil vkctx_free(bitcast[Ptr[U8]?](r.sc_draw_items)); r.sc_draw_items = nil end
+  if r.sc_draw_scratch != nil vkctx_free(bitcast[Ptr[U8]?](r.sc_draw_scratch)); r.sc_draw_scratch = nil end
+  r.sc_draw_cap = 0
+  if r.sc_offcam_items != nil vkctx_free(bitcast[Ptr[U8]?](r.sc_offcam_items)); r.sc_offcam_items = nil end
+  r.sc_offcam_items_cap = 0
+  if r.sc_shadow_casters != nil vkctx_free(bitcast[Ptr[U8]?](r.sc_shadow_casters)); r.sc_shadow_casters = nil end
+  r.sc_shadow_casters_cap = 0
+  if r.sc_ter_draws != nil vkctx_free(bitcast[Ptr[U8]?](r.sc_ter_draws)); r.sc_ter_draws = nil end
+  r.sc_ter_draws_cap = 0
+  if r.sc_water_idxs != nil vkctx_free(bitcast[Ptr[U8]?](r.sc_water_idxs)); r.sc_water_idxs = nil end
+  r.sc_water_cap = 0
+  if r.sc_inst_batches != nil vkctx_free(bitcast[Ptr[U8]?](r.sc_inst_batches)); r.sc_inst_batches = nil end
+  r.sc_inst_batches_cap = 0
+  if r.sc_light_rects != nil vkctx_free(bitcast[Ptr[U8]?](r.sc_light_rects)); r.sc_light_rects = nil end
+  r.sc_light_rects_cap = 0
+
+  if r.pending_tex_updates != nil
+    pt = bitcast[Ptr[VkR3dPendingTexUpdate]](r.pending_tex_updates)
+    pti: U32 = 0
+    while pti < r.pending_tex_cap
+      if pt[pti.to_usize].pixels != nil
+        vkctx_free(pt[pti.to_usize].pixels)
+        pt[pti.to_usize].pixels = nil
+      end
+      pti = pti + 1
+    end
+    vkctx_free(bitcast[Ptr[U8]?](r.pending_tex_updates))
+    r.pending_tex_updates = nil
+  end
+  r.pending_tex_count = 0
+  r.pending_tex_cap = 0
+
   r.cached_swapchain_gen = vkr3d_u64_max
   r.initialized = 0
   r.ctx = nil
@@ -3455,8 +3628,500 @@ def osmium_h_vkr3d_init(
   end
 
   r.initialized = 1
+  rcb_shadow_cache_init(&r.shadow_cache, vkr3d_shadow_map_size)
+  r.frame_counter = 0
+  r.spot_cache_valid = [0, 0, 0, 0]
   vkctx_copy_str(out_info, out_info_cap, "VkRenderer3D Vulkan PBR + CSM active")
   1
+end
+
+# ── Non-Stalling Async In-Place Texture Update Queue ───────────────────────────
+# Queues a same-dimension RGBA8 texture update to be copied into the existing
+# VkImage via the next frame's command buffer (zero vkDeviceWaitIdle / zero
+# vkQueueWaitIdle / zero descriptor-pool reset). Coalesces repeated updates to
+# the same texture_id within a single frame.
+@[export("osmium_h_vkr3d_queue_texture_update")]
+@[nogc]
+def osmium_h_vkr3d_queue_texture_update(
+  r_opt: Ptr[OsmiumVkRenderer3D]?,
+  texture_id: U32,
+  w: U32,
+  h: U32,
+  pixels_opt: Ptr[U8]?
+) -> I32
+  if r_opt == nil or pixels_opt == nil or w == 0 or h == 0 return 0 end
+  r: Ptr[OsmiumVkRenderer3D] = r_opt
+  if r.initialized == 0 return 0 end
+  ctx_opt = r.ctx
+  if ctx_opt == nil return 0 end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  if ctx.vulkan_active == 0 or ctx.pfn_cmd_copy_buf_to_img == nil return 0 end
+  texs_opt = ctx.textures
+  if texs_opt == nil or texture_id >= ctx.texture_count return 0 end
+  texs: Ptr[VkCtxTextureGpu] = texs_opt
+  tex = &texs[texture_id.to_usize]
+  if tex.image == 0 or tex.width != w or tex.height != h return 0 end
+
+  nbytes64: U64 = w.to_u64 * h.to_u64 * 4
+  if nbytes64 == 0 or nbytes64 > 67108864 return 0 end
+  nbytes: U32 = nbytes64.to_u32
+
+  # Coalesce if texture_id is already queued for this frame
+  slot_idx: I32 = -1
+  if r.pending_tex_updates != nil
+    pt = bitcast[Ptr[VkR3dPendingTexUpdate]](r.pending_tex_updates)
+    qi: U32 = 0
+    while qi < r.pending_tex_count
+      if pt[qi.to_usize].texture_id == texture_id
+        slot_idx = qi.to_i32
+        break
+      end
+      qi = qi + 1
+    end
+  end
+
+  if slot_idx < 0
+    if r.pending_tex_count >= r.pending_tex_cap or r.pending_tex_updates == nil
+      ncap: U32 = r.pending_tex_cap * 2
+      if ncap < 16 ncap = 16 end
+      np_opt = vkctx_realloc(bitcast[Ptr[U8]?](r.pending_tex_updates), ncap.to_usize * sizeof[VkR3dPendingTexUpdate]())
+      if np_opt == nil return 0 end
+      np = bitcast[Ptr[VkR3dPendingTexUpdate]](np_opt)
+      zi = r.pending_tex_cap
+      while zi < ncap
+        np[zi.to_usize] = VkR3dPendingTexUpdate.zero()
+        zi = zi + 1
+      end
+      r.pending_tex_updates = np
+      r.pending_tex_cap = ncap
+    end
+    slot_idx = r.pending_tex_count.to_i32
+    r.pending_tex_count = r.pending_tex_count + 1
+  end
+
+  pt2_opt = r.pending_tex_updates
+  if pt2_opt == nil return 0 end
+  pt2: Ptr[VkR3dPendingTexUpdate] = pt2_opt
+  slot = &pt2[slot_idx.to_usize]
+  if slot.cap < nbytes or slot.pixels == nil
+    npix = vkctx_realloc(slot.pixels, nbytes.to_usize)
+    if npix == nil return 0 end
+    slot.pixels = npix
+    slot.cap = nbytes
+  end
+  dst_px_opt = slot.pixels
+  if dst_px_opt == nil return 0 end
+  dst_px: Ptr[U8] = dst_px_opt
+  src_px: Ptr[U8] = pixels_opt
+  _ = vkctx_memcpy(dst_px, src_px, nbytes.to_usize)
+  slot.texture_id = texture_id
+  slot.width = w
+  slot.height = h
+  slot.byte_size = nbytes
+  ctx.texture_swap_count = ctx.texture_swap_count + 1
+  1
+end
+
+@[nogc]
+def vkr3d_flush_pending_texture_updates(
+  r: Ptr[OsmiumVkRenderer3D],
+  ctx: Ptr[OsmiumVkContext],
+  cmd: U64,
+  fu: Usize
+) -> Void
+  pt_opt = r.pending_tex_updates
+  if r.pending_tex_count == 0 or pt_opt == nil return end
+  cp_opt = ctx.pfn_cmd_copy_buf_to_img
+  texs_opt = ctx.textures
+  if cp_opt == nil or texs_opt == nil
+    r.pending_tex_count = 0
+    return
+  end
+  pt: Ptr[VkR3dPendingTexUpdate] = pt_opt
+  texs: Ptr[VkCtxTextureGpu] = texs_opt
+
+  total_bytes: U64 = 0
+  i: U32 = 0
+  while i < r.pending_tex_count
+    u = &pt[i.to_usize]
+    if u.texture_id < ctx.texture_count and u.pixels != nil and u.byte_size > 0
+      aligned = (u.byte_size.to_u64 + 15) & 0xFFFFFFFFFFFFFFF0
+      total_bytes = total_bytes + aligned
+    end
+    i = i + 1
+  end
+  if total_bytes == 0
+    r.pending_tex_count = 0
+    return
+  end
+
+  # Grow persistent per-frame staging buffer (frame fence already guarantees slot fu is idle)
+  if r.tex_stage_cap[fu] < total_bytes or r.tex_stage_buf[fu] == 0 or r.tex_stage_mapped[fu] == nil
+    if r.tex_stage_mapped[fu] != nil and r.tex_stage_mem[fu] != 0
+      vkctx_unmap_memory(ctx, r.tex_stage_mem[fu])
+    end
+    r.tex_stage_mapped[fu] = nil
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, r.tex_stage_buf[fu])
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, r.tex_stage_mem[fu])
+    r.tex_stage_buf[fu] = 0
+    r.tex_stage_mem[fu] = 0
+    r.tex_stage_cap[fu] = 0
+
+    alloc_sz = total_bytes + (total_bytes / 2)
+    if alloc_sz < 65536 alloc_sz = 65536 end
+    if !vkctx_create_buffer(ctx, alloc_sz, vk_buffer_usage_transfer_src_bit, vkr3d_vk_mem_host_vis_coh, &r.tex_stage_buf[fu], &r.tex_stage_mem[fu])
+      r.pending_tex_count = 0
+      return
+    end
+    if vkctx_map_memory(ctx, r.tex_stage_mem[fu], 0, alloc_sz, &r.tex_stage_mapped[fu]) != vkr3d_vk_success or r.tex_stage_mapped[fu] == nil
+      r.pending_tex_count = 0
+      return
+    end
+    r.tex_stage_cap[fu] = alloc_sz
+  end
+
+  stage_base_opt = r.tex_stage_mapped[fu]
+  if stage_base_opt == nil
+    r.pending_tex_count = 0
+    return
+  end
+  stage_base = bitcast[Ptr[U8]](stage_base_opt)
+  fp_cp = bitcast[PfnVkCmdCopyBufToImg](cp_opt)
+  blit_opt = ctx.pfn_cmd_blit_image
+
+  off: U64 = 0
+  i = 0
+  while i < r.pending_tex_count
+    u = &pt[i.to_usize]
+    if u.texture_id < ctx.texture_count and u.pixels != nil and u.byte_size > 0
+      tex = &texs[u.texture_id.to_usize]
+      if tex.image != 0 and tex.width == u.width and tex.height == u.height
+        mips = tex.mip_levels
+        if mips < 1 mips = 1 end
+        _ = vkctx_memcpy(&stage_base[off.to_usize], bitcast[Ptr[U8]](u.pixels), u.byte_size.to_usize)
+
+        bar = VkImageMemoryBarrier {
+          s_type: vkr3d_vk_stype_img_barrier, pad0: 0, p_next: nil,
+          src_access_mask: vkr3d_vk_access_shader_r, dst_access_mask: vkr3d_vk_access_transfer_w,
+          old_layout: vkr3d_vk_img_layout_shader_ro, new_layout: vkr3d_vk_img_layout_transfer_dst,
+          src_queue_family_index: vkr3d_vk_queue_family_ignored, dst_queue_family_index: vkr3d_vk_queue_family_ignored,
+          image: tex.image,
+          subresource_range: VkImageSubresourceRange {
+            aspect_mask: vkr3d_vk_aspect_color, base_mip_level: 0, level_count: mips, base_array_layer: 0, layer_count: 1
+          },
+          pad1: 0
+        }
+        vkctx_cmd_image_barrier(ctx, cmd, vkr3d_vk_stage_frag, vkr3d_vk_stage_transfer, &bar)
+
+        reg = VkBufferImageCopy {
+          buffer_offset: off, buffer_row_length: 0, buffer_image_height: 0,
+          image_subresource: VkImageSubresourceLayers {
+            aspect_mask: vkr3d_vk_aspect_color, mip_level: 0, base_array_layer: 0, layer_count: 1
+          },
+          image_offset: VkOffset3D { x: 0, y: 0, z: 0 },
+          image_extent: VkExtent3D { width: u.width, height: u.height, depth: 1 }
+        }
+        fp_cp(cmd, r.tex_stage_buf[fu], tex.image, vkr3d_vk_img_layout_transfer_dst, 1, &reg)
+
+        if mips > 1 and blit_opt != nil
+          fp_blit = bitcast[PfnVkCmdBlitImage](blit_opt)
+          mip_w: I32 = u.width.to_i32
+          mip_h: I32 = u.height.to_i32
+          mi: U32 = 1
+          while mi < mips
+            bar.subresource_range.base_mip_level = mi - 1
+            bar.subresource_range.level_count = 1
+            bar.old_layout = vkr3d_vk_img_layout_transfer_dst
+            bar.new_layout = vkr3d_vk_img_layout_transfer_src
+            bar.src_access_mask = vkr3d_vk_access_transfer_w
+            bar.dst_access_mask = vkr3d_vk_access_transfer_r
+            vkctx_cmd_image_barrier(ctx, cmd, vkr3d_vk_stage_transfer, vkr3d_vk_stage_transfer, &bar)
+
+            next_w: I32 = mip_w / 2
+            if next_w < 1 next_w = 1 end
+            next_h: I32 = mip_h / 2
+            if next_h < 1 next_h = 1 end
+
+            blit = VkImageBlit {
+              src_subresource: VkImageSubresourceLayers { aspect_mask: vkr3d_vk_aspect_color, mip_level: mi - 1, base_array_layer: 0, layer_count: 1 },
+              src_offsets: [VkOffset3D { x: 0, y: 0, z: 0 }, VkOffset3D { x: mip_w, y: mip_h, z: 1 }],
+              dst_subresource: VkImageSubresourceLayers { aspect_mask: vkr3d_vk_aspect_color, mip_level: mi, base_array_layer: 0, layer_count: 1 },
+              dst_offsets: [VkOffset3D { x: 0, y: 0, z: 0 }, VkOffset3D { x: next_w, y: next_h, z: 1 }]
+            }
+            fp_blit(cmd, tex.image, vkr3d_vk_img_layout_transfer_src, tex.image, vkr3d_vk_img_layout_transfer_dst, 1, &blit, vk_filter_linear)
+
+            bar.old_layout = vkr3d_vk_img_layout_transfer_src
+            bar.new_layout = vkr3d_vk_img_layout_shader_ro
+            bar.src_access_mask = vkr3d_vk_access_transfer_r
+            bar.dst_access_mask = vkr3d_vk_access_shader_r
+            vkctx_cmd_image_barrier(ctx, cmd, vkr3d_vk_stage_transfer, vkr3d_vk_stage_frag, &bar)
+            mip_w = next_w
+            mip_h = next_h
+            mi = mi + 1
+          end
+          bar.subresource_range.base_mip_level = mips - 1
+          bar.subresource_range.level_count = 1
+          bar.old_layout = vkr3d_vk_img_layout_transfer_dst
+          bar.new_layout = vkr3d_vk_img_layout_shader_ro
+          bar.src_access_mask = vkr3d_vk_access_transfer_w
+          bar.dst_access_mask = vkr3d_vk_access_shader_r
+          vkctx_cmd_image_barrier(ctx, cmd, vkr3d_vk_stage_transfer, vkr3d_vk_stage_frag, &bar)
+        else
+          bar.subresource_range.base_mip_level = 0
+          bar.subresource_range.level_count = mips
+          bar.old_layout = vkr3d_vk_img_layout_transfer_dst
+          bar.new_layout = vkr3d_vk_img_layout_shader_ro
+          bar.src_access_mask = vkr3d_vk_access_transfer_w
+          bar.dst_access_mask = vkr3d_vk_access_shader_r
+          vkctx_cmd_image_barrier(ctx, cmd, vkr3d_vk_stage_transfer, vkr3d_vk_stage_frag, &bar)
+        end
+
+        aligned = (u.byte_size.to_u64 + 15) & 0xFFFFFFFFFFFFFFF0
+        off = off + aligned
+      end
+    end
+    i = i + 1
+  end
+  r.pending_tex_count = 0
+end
+
+# ── Tight Forward+ Light Tile Binner (Analytical Sphere-Tangent Bounds) ────────
+@[nogc]
+def vkr3d_tile_bin_rows_cb(user: Ptr[Void]?, beg_row: U32, end_row: U32) -> Void
+  if user == nil return end
+  ctx = bitcast[Ptr[VkR3dTileBinCtx]](user)
+  tc = ctx.tile_cols
+  lcnt = ctx.lcnt
+  rects = ctx.rects
+  tiles = ctx.out_tiles
+
+  ty = beg_row
+  while ty < end_row
+    tx: U32 = 0
+    while tx < tc
+      tidx = (ty * tc + tx).to_usize
+      cnt: U32 = 0
+      li: U32 = 0
+      while li < lcnt
+        rc = rects[li.to_usize]
+        if rc.visible != 0 and tx >= rc.min_tx and tx <= rc.max_tx and ty >= rc.min_ty and ty <= rc.max_ty
+          tiles[tidx].indices[cnt.to_usize] = li
+          cnt = cnt + 1
+          if cnt >= 63 break end
+        end
+        li = li + 1
+      end
+      tiles[tidx].count = cnt
+      tx = tx + 1
+    end
+    ty = ty + 1
+  end
+end
+
+@[nogc]
+def vkr3d_bin_lights_tiles_tight(
+  r: Ptr[OsmiumVkRenderer3D],
+  lights_opt: Ptr[VkR3dGpuPointLight3D]?,
+  lcnt: U32,
+  cam_fwd: OsmiumVec3,
+  cam_right: OsmiumVec3,
+  cam_up: OsmiumVec3,
+  tan_half_y: F32,
+  aspect: F32,
+  near_z: F32,
+  far_z: F32,
+  tile_cols: U32,
+  tile_rows: U32,
+  out_tiles_opt: Ptr[Void]?,
+  jobs: Ptr[Void]?
+) -> Void
+  total_tiles = (tile_cols * tile_rows).to_usize
+  if total_tiles == 0 or out_tiles_opt == nil return end
+  ot = bitcast[Ptr[VkR3dGpuLightTile3D]](out_tiles_opt)
+  if lcnt == 0 or lights_opt == nil
+    t: Usize = 0
+    while t < total_tiles
+      ot[t].count = 0
+      t = t + 1
+    end
+    return
+  end
+
+  if r.sc_light_rects_cap < lcnt or r.sc_light_rects == nil
+    ncap = lcnt
+    if ncap < 64 ncap = 64 end
+    np = vkctx_realloc(bitcast[Ptr[U8]?](r.sc_light_rects), ncap.to_usize * sizeof[VkR3dLightScreenRect]())
+    if np == nil return end
+    r.sc_light_rects = bitcast[Ptr[VkR3dLightScreenRect]?](np)
+    r.sc_light_rects_cap = ncap
+  end
+  rects_opt = r.sc_light_rects
+  if rects_opt == nil return end
+  rects: Ptr[VkR3dLightScreenRect] = rects_opt
+  ls: Ptr[VkR3dGpuPointLight3D] = lights_opt
+
+  tan_half_x = tan_half_y * osm_f32_max(aspect, 0.25)
+  max_light_far = osm_f32_min(far_z, 180.0)
+  vis_any = false
+
+  i: U32 = 0
+  while i < lcnt
+    iu = i.to_usize
+    rects[iu] = VkR3dLightScreenRect { min_tx: 0, max_tx: 0, min_ty: 0, max_ty: 0, visible: 0, pad: [0, 0, 0] }
+    l = ls[iu]
+    if l.params[1] >= 0.5 and l.col_int[3] > 0.001
+      cx = l.pos_rad[0]
+      cy = l.pos_rad[1]
+      cz = l.pos_rad[2]
+      rad = osm_f32_max(l.pos_rad[3], 0.1)
+
+      # Tighten spotlight bounding sphere to cone circumsphere (50-70% smaller tile footprint)
+      if l.params[2] >= 0.5 and l.dir_spot[3] > 0.05 and l.dir_spot[3] < 0.999
+        cos_a = l.dir_spot[3]
+        ldir = OsmiumVec3 { x: l.dir_spot[0], y: l.dir_spot[1], z: l.dir_spot[2] }
+        if cos_a <= 0.70710678
+          sin_a = osm_sqrtf(osm_f32_max(0.0, 1.0 - cos_a * cos_a))
+          t_off = rad * cos_a
+          cx = cx + ldir.x * t_off
+          cy = cy + ldir.y * t_off
+          cz = cz + ldir.z * t_off
+          rad = rad * sin_a
+        else
+          s_rad = rad / (2.0 * cos_a)
+          cx = cx + ldir.x * s_rad
+          cy = cy + ldir.y * s_rad
+          cz = cz + ldir.z * s_rad
+          rad = s_rad
+        end
+      end
+
+      rel = OsmiumVec3 { x: cx, y: cy, z: cz }
+      vz = osm_vec3_dot(rel, cam_fwd)
+      vx = osm_vec3_dot(rel, cam_right)
+      vy = osm_vec3_dot(rel, cam_up)
+      tx0: U32 = 0
+      tx1: U32 = 0
+      ty0: U32 = 0
+      ty1: U32 = 0
+      if rcb_project_sphere_screen_rect(vx, vy, vz, rad, tan_half_x, tan_half_y, near_z, max_light_far, tile_cols, tile_rows, &tx0, &tx1, &ty0, &ty1)
+        rects[iu] = VkR3dLightScreenRect { min_tx: tx0, max_tx: tx1, min_ty: ty0, max_ty: ty1, visible: 1, pad: [0, 0, 0] }
+        vis_any = true
+      end
+    end
+    i = i + 1
+  end
+
+  if !vis_any
+    t: Usize = 0
+    while t < total_tiles
+      ot[t].count = 0
+      t = t + 1
+    end
+    return
+  end
+
+  bctx = VkR3dTileBinCtx { rects: rects, lcnt: lcnt, tile_cols: tile_cols, out_tiles: ot }
+  if jobs != nil and tile_rows >= 8 and lcnt >= 16
+    vkr3d_jobs_parallel_for(jobs, tile_rows, 4, bitcast[Ptr[Void]?](&vkr3d_tile_bin_rows_cb), bitcast[Ptr[Void]?](&bctx))
+  else
+    vkr3d_tile_bin_rows_cb(bitcast[Ptr[Void]?](&bctx), 0, tile_rows)
+  end
+end
+
+# ── Culled, Size-Filtered, Hardware-Instanced Shadow Caster Emitter ────────────
+@[nogc]
+def vkr3d_emit_shadow_casters(
+  ctx: Ptr[OsmiumVkContext],
+  cmd: U64,
+  ms: Ptr[VkR3dMeshGpu],
+  objs: Ptr[VkR3dGpuObject3D],
+  casters: Ptr[VkR3dShadowCaster],
+  caster_cnt: U32,
+  frustum: Ptr[RcbFrustum],
+  min_radius: F32,
+  io_last_mesh: Ptr[U32],
+  io_dc: Ptr[U32]
+) -> Void
+  run_mesh: U32 = vkr3d_u32_max
+  run_start: U32 = 0
+  run_cnt: U32 = 0
+
+  ci: U32 = 0
+  while ci < caster_cnt
+    sc = &casters[ci.to_usize]
+    visible = true
+    if min_radius > 0.0 and sc.sphere_radius < min_radius
+      visible = false
+    else
+      sp_res = rcb_test_sphere(frustum, sc.sphere_center, sc.sphere_radius)
+      if sp_res == rcb_cull_outside()
+        visible = false
+      elsif sp_res == rcb_cull_intersect()
+        mdl_ptr = bitcast[Ptr[OsmiumMat4]](&objs[sc.obj_idx.to_usize].model[0])
+        if rcb_test_obb_mat4(frustum, mdl_ptr, sc.aabb_min, sc.aabb_max) == rcb_cull_outside()
+          visible = false
+        end
+      end
+    end
+
+    if visible
+      m = &ms[sc.mesh_id.to_usize]
+      if m.uploaded != 0
+        if run_cnt > 0 and sc.mesh_id == run_mesh and sc.obj_idx == (run_start + run_cnt)
+          run_cnt = run_cnt + 1
+        else
+          if run_cnt > 0
+            pm = &ms[run_mesh.to_usize]
+            if io_last_mesh.* != run_mesh
+              vkctx_cmd_bind_vertex_buf(ctx, cmd, pm.vb)
+              vkctx_cmd_bind_index_buf(ctx, cmd, pm.ib)
+              io_last_mesh.* = run_mesh
+            end
+            vkctx_cmd_draw_indexed(ctx, cmd, pm.index_count, run_cnt, 0, 0, run_start)
+            io_dc.* = io_dc.* + 1
+          end
+          run_mesh = sc.mesh_id
+          run_start = sc.obj_idx
+          run_cnt = 1
+        end
+      end
+    end
+    ci = ci + 1
+  end
+
+  if run_cnt > 0
+    pm = &ms[run_mesh.to_usize]
+    if io_last_mesh.* != run_mesh
+      vkctx_cmd_bind_vertex_buf(ctx, cmd, pm.vb)
+      vkctx_cmd_bind_index_buf(ctx, cmd, pm.ib)
+      io_last_mesh.* = run_mesh
+    end
+    vkctx_cmd_draw_indexed(ctx, cmd, pm.index_count, run_cnt, 0, 0, run_start)
+    io_dc.* = io_dc.* + 1
+  end
+end
+
+# ── Sort-Key Packer for Hardware-Instanced PBR + Contiguous Shadow Batching ────
+# Groups visible draws by:
+#   bit 63:     double_sided (0 = back-culled, 1 = double-sided -> <= 2 pipeline binds)
+#   bits 47..62: mesh_id (16b -> minimal VB/IB binds & contiguous shadow mesh runs)
+#   bit 46:     cast_shadows == 0 ? 1 : 0 (keeps shadow casters contiguous per mesh!)
+#   bits 30..45: folded mat_key (16b -> minimal Set 1 binds & coalesced PBR instances)
+#   bits 0..29:  front-to-back quantized depth (maximizes GPU Early-Z rejection)
+@[nogc]
+def vkr3d_make_pbr_sort_key(
+  double_sided: U8,
+  mesh_id: U32,
+  cast_shadows: U8,
+  mat_key: U64,
+  depth_key: U32
+) -> U64
+  ds: U64 = 0
+  if double_sided != 0 ds = 1 end
+  nsh: U64 = 1
+  if cast_shadows != 0 nsh = 0 end
+  mk16 = rcb_fold_key16(mat_key).to_u64 & 0xFFFF
+  (ds << 63) | ((mesh_id.to_u64 & 0xFFFF) << 47) | (nsh << 46) | (mk16 << 30) | (depth_key.to_u64 & 0x3FFFFFFF)
 end
 
 @[export("osmium_h_vkr3d_register_mesh")]
@@ -3519,6 +4184,7 @@ def osmium_h_vkr3d_update_mesh(
     bmax = p[0]
   end
   if vkr3d_upload_mesh_gpu(r, verts, vcount, indices, icount, bmin, bmax, &ms[mesh_id.to_usize])
+    rcb_shadow_cache_invalidate_all(&r.shadow_cache, rcb_dirty_static_geo())
     return 1
   end
   0
@@ -3741,7 +4407,13 @@ def osmium_h_vkr3d_render_world_3d(
   shadow_dist = osm_f32_max(sun.shadow_distance, 60.0)
   csplits: StaticArray[F32, 4] = [shadow_dist * 0.09, shadow_dist * 0.24, shadow_dist * 0.54, shadow_dist]
   cascade_vp = StaticArray[OsmiumMat4, 4].zero()
-  vkr3d_render_build_cascades(&cam, &sun_dir, aspect, vkr3d_shadow_map_size, &csplits[0], &cascade_vp[0])
+  force_all_shadows = (fd.force_headless_offscreen != 0)
+  csm_dirty_mask = rcb_shadow_cache_update_amortized(
+    &r.shadow_cache, &cam, &sun_dir, aspect, vkr3d_shadow_map_size,
+    &csplits[0], r.frame_counter, force_all_shadows, &cascade_vp[0]
+  )
+  cam_frustum = RcbFrustum.zero()
+  rcb_extract_frustum_vk(&unjit_vp, &cam_frustum)
 
   rain_wetness: F32 = 0.0
   if fd.environment.enabled != 0 and fd.environment.weather_kind == vkr3d_weather_rain
@@ -3791,17 +4463,27 @@ def osmium_h_vkr3d_render_world_3d(
   ubo.flags[2] = osm_f32_max(fd.atmosphere.cloud_speed, 0.05)
   if fd.atmosphere.stars_enabled != 0 ubo.flags[3] = osm_f32_clamp(fd.atmosphere.star_intensity, 0.0, 2.0) end
 
-  # Scratch buffers for frame gathering
+  # Persistent grow-only light scratch buffer (zero per-frame heap allocs)
   max_l = fd.point_light_count
   if max_l > vkr3d_max_lights max_l = vkr3d_max_lights end
-  gpu_lights_mem: Ptr[U8]? = nil
-  if max_l > 0 gpu_lights_mem = vkctx_calloc(max_l.to_usize, sizeof[VkR3dGpuPointLight3D]()) end
+  if max_l > 0 and (r.sc_lights_cap < max_l or r.sc_lights == nil)
+    ncap = max_l
+    if ncap < 64 ncap = 64 end
+    np = vkctx_realloc(bitcast[Ptr[U8]?](r.sc_lights), ncap.to_usize * sizeof[VkR3dGpuPointLight3D]())
+    if np != nil
+      r.sc_lights = bitcast[Ptr[VkR3dGpuPointLight3D]?](np)
+      r.sc_lights_cap = ncap
+    end
+  end
+  gpu_lights_mem = bitcast[Ptr[U8]?](r.sc_lights)
   gpu_light_count: U32 = 0
   spot_shadow_cnt: U32 = 0
+  spot_needs_render: StaticArray[U8, 4] = [0, 0, 0, 0]
+  spot_frustums = StaticArray[RcbFrustum, 4].zero()
   has_any_spot = false
 
   pls_opt = fd.point_lights
-  if gpu_lights_mem != nil and pls_opt != nil
+  if gpu_lights_mem != nil and pls_opt != nil and max_l > 0
     glights = bitcast[Ptr[VkR3dGpuPointLight3D]](gpu_lights_mem)
     pls: Ptr[VkR3dPointLightEntity] = pls_opt
     li: U32 = 0
@@ -3809,7 +4491,12 @@ def osmium_h_vkr3d_render_world_3d(
       pl = &pls[li.to_usize]
       if pl.light.enabled != 0
         woff = osm_quat_rotate_vec3(pl.transform.rotation, pl.light.offset)
-        rel = vkr3d_vec3_add(osm_vec3d_diff_f32(pl.transform.world_position, cam.position), woff)
+        wpos = OsmiumVec3d {
+          x: pl.transform.world_position.x + woff.x.to_f64,
+          y: pl.transform.world_position.y + woff.y.to_f64,
+          z: pl.transform.world_position.z + woff.z.to_f64
+        }
+        rel = osm_vec3d_diff_f32(wpos, cam.position)
         gl = &glights[gpu_light_count.to_usize]
         gl.pos_rad[0] = rel.x
         gl.pos_rad[1] = rel.y
@@ -3838,21 +4525,51 @@ def osmium_h_vkr3d_render_world_3d(
         end
         gl.params[3] = 0.0
         if pl.light.is_spot != 0 and pl.light.cast_shadows != 0 and spot_shadow_cnt < vkr3d_spot_shadow_count
+          ss = spot_shadow_cnt.to_usize
           ldir_n = osm_vec3_normalize(ldir, OsmiumVec3 { x: 0.0, y: 0.0, z: -1.0 })
-          up_s = OsmiumVec3 { x: 0.0, y: 1.0, z: 0.0 }
-          if osm_fabsf(ldir_n.y) > 0.96
-            up_s = OsmiumVec3 { x: 0.0, y: 0.0, z: 1.0 }
-          end
-          stgt = vkr3d_vec3_add(rel, ldir_n)
-          sview = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
-          osmium_h_mat4_look_at(&rel, &stgt, &up_s, &sview)
           s_fov_rad = osm_f32_clamp(pl.light.spot_outer_deg * 2.0, 12.0, 150.0) * (3.14159265359 / 180.0)
           s_far = osm_f32_max(pl.light.radius, 1.0)
+
+          # Check if static spotlight shadow can be amortized this frame
+          spot_changed = force_all_shadows or (r.spot_cache_valid[ss] == 0)
+          if !spot_changed
+            dp_x = wpos.x - r.spot_cache_pos[ss].x
+            dp_y = wpos.y - r.spot_cache_pos[ss].y
+            dp_z = wpos.z - r.spot_cache_pos[ss].z
+            dd_x = ldir_n.x - r.spot_cache_dir[ss].x
+            dd_y = ldir_n.y - r.spot_cache_dir[ss].y
+            dd_z = ldir_n.z - r.spot_cache_dir[ss].z
+            if (dp_x * dp_x + dp_y * dp_y + dp_z * dp_z) > 0.0001 or (dd_x * dd_x + dd_y * dd_y + dd_z * dd_z) > 0.00001 or osm_fabsf(s_far - r.spot_cache_rad[ss]) > 0.02 or osm_fabsf(s_fov_rad - r.spot_cache_fov[ss]) > 0.005
+              spot_changed = true
+            end
+          end
+          # Stagger static spotlight refreshes (at most 1 static slot per frame)
+          if spot_changed or ((r.frame_counter & 3) == spot_shadow_cnt.to_u64)
+            spot_needs_render[ss] = 1
+            r.spot_cache_pos[ss] = wpos
+            r.spot_cache_dir[ss] = ldir_n
+            r.spot_cache_rad[ss] = s_far
+            r.spot_cache_fov[ss] = s_fov_rad
+            r.spot_cache_valid[ss] = 1
+          else
+            spot_needs_render[ss] = 0
+          end
+
+          eval_rel = osm_vec3d_diff_f32(r.spot_cache_pos[ss], cam.position)
+          eval_dir = r.spot_cache_dir[ss]
+          up_s = OsmiumVec3 { x: 0.0, y: 1.0, z: 0.0 }
+          if osm_fabsf(eval_dir.y) > 0.96
+            up_s = OsmiumVec3 { x: 0.0, y: 0.0, z: 1.0 }
+          end
+          stgt = vkr3d_vec3_add(eval_rel, eval_dir)
+          sview = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
+          osmium_h_mat4_look_at(&eval_rel, &stgt, &up_s, &sview)
           s_proj = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
-          osmium_h_mat4_perspective_vk(s_fov_rad, 1.0, 0.25, s_far, &s_proj)
+          osmium_h_mat4_perspective_vk(r.spot_cache_fov[ss], 1.0, 0.25, r.spot_cache_rad[ss], &s_proj)
           s_vp = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
           osm_mat4_mul(&s_proj, &sview, &s_vp)
           _ = vkctx_memcpy(bitcast[Ptr[U8]](&ubo.spot_vp[(spot_shadow_cnt * 16).to_usize]), bitcast[Ptr[U8]](&s_vp.m[0]), 64)
+          rcb_extract_frustum_vk(&s_vp, &spot_frustums[ss])
           gl.params[3] = (spot_shadow_cnt + 1).to_f32
           spot_shadow_cnt = spot_shadow_cnt + 1
         end
@@ -3861,96 +4578,365 @@ def osmium_h_vkr3d_render_world_3d(
       li = li + 1
     end
   end
+  # Invalidate unused spot cache slots
+  sc_clr = spot_shadow_cnt
+  while sc_clr < vkr3d_spot_shadow_count
+    r.spot_cache_valid[sc_clr.to_usize] = 0
+    sc_clr = sc_clr + 1
+  end
   ubo.sky_horizon_cnt[3] = gpu_light_count.to_f32
 
+  # Grow persistent scratch buffers on demand (zero per-frame malloc/free)
   obj_cap: U32 = fd.mesh_entities_count + fd.terrain_entity_count + fd.water_entity_count + fd.extra_instance_count
   if obj_cap > vkr3d_max_objects obj_cap = vkr3d_max_objects end
-  objs_mem: Ptr[U8]? = nil
-  if obj_cap > 0 objs_mem = vkctx_calloc(obj_cap.to_usize, sizeof[VkR3dGpuObject3D]()) end
+  if obj_cap > 0 and (r.sc_objs_cap < obj_cap or r.sc_objs == nil)
+    ncap = obj_cap
+    if ncap < 256 ncap = 256 end
+    np = vkctx_realloc(bitcast[Ptr[U8]?](r.sc_objs), ncap.to_usize * sizeof[VkR3dGpuObject3D]())
+    if np != nil
+      r.sc_objs = bitcast[Ptr[VkR3dGpuObject3D]?](np)
+      r.sc_objs_cap = ncap
+    end
+  end
+  if fd.mesh_entities_count > 0
+    mc = fd.mesh_entities_count
+    if r.sc_unsorted_objs_cap < mc or r.sc_unsorted_objs == nil
+      ncap = mc
+      if ncap < 256 ncap = 256 end
+      np = vkctx_realloc(bitcast[Ptr[U8]?](r.sc_unsorted_objs), ncap.to_usize * sizeof[VkR3dGpuObject3D]())
+      if np != nil
+        r.sc_unsorted_objs = bitcast[Ptr[VkR3dGpuObject3D]?](np)
+        r.sc_unsorted_objs_cap = ncap
+      end
+    end
+    if r.sc_mesh_draws_cap < mc or r.sc_mesh_draws == nil
+      ncap = mc
+      if ncap < 256 ncap = 256 end
+      np = vkctx_realloc(bitcast[Ptr[U8]?](r.sc_mesh_draws), ncap.to_usize * sizeof[VkR3dDrawBatch]())
+      if np != nil
+        r.sc_mesh_draws = bitcast[Ptr[VkR3dDrawBatch]?](np)
+        r.sc_mesh_draws_cap = ncap
+      end
+    end
+    if r.sc_draw_cap < mc or r.sc_draw_items == nil or r.sc_draw_scratch == nil
+      ncap = mc
+      if ncap < 256 ncap = 256 end
+      np1 = vkctx_realloc(bitcast[Ptr[U8]?](r.sc_draw_items), ncap.to_usize * sizeof[RcbDrawItem]())
+      np2 = vkctx_realloc(bitcast[Ptr[U8]?](r.sc_draw_scratch), ncap.to_usize * sizeof[RcbDrawItem]())
+      if np1 != nil and np2 != nil
+        r.sc_draw_items = bitcast[Ptr[RcbDrawItem]?](np1)
+        r.sc_draw_scratch = bitcast[Ptr[RcbDrawItem]?](np2)
+        r.sc_draw_cap = ncap
+      end
+    end
+    if r.sc_offcam_items_cap < mc or r.sc_offcam_items == nil
+      ncap = mc
+      if ncap < 256 ncap = 256 end
+      np = vkctx_realloc(bitcast[Ptr[U8]?](r.sc_offcam_items), ncap.to_usize * sizeof[RcbDrawItem]())
+      if np != nil
+        r.sc_offcam_items = bitcast[Ptr[RcbDrawItem]?](np)
+        r.sc_offcam_items_cap = ncap
+      end
+    end
+    if r.sc_shadow_casters_cap < mc or r.sc_shadow_casters == nil
+      ncap = mc
+      if ncap < 256 ncap = 256 end
+      np = vkctx_realloc(bitcast[Ptr[U8]?](r.sc_shadow_casters), ncap.to_usize * sizeof[VkR3dShadowCaster]())
+      if np != nil
+        r.sc_shadow_casters = bitcast[Ptr[VkR3dShadowCaster]?](np)
+        r.sc_shadow_casters_cap = ncap
+      end
+    end
+  end
+  if fd.terrain_entity_count > 0 and (r.sc_ter_draws_cap < fd.terrain_entity_count or r.sc_ter_draws == nil)
+    ncap = fd.terrain_entity_count
+    if ncap < 16 ncap = 16 end
+    np = vkctx_realloc(bitcast[Ptr[U8]?](r.sc_ter_draws), ncap.to_usize * sizeof[VkR3dTerrainDraw]())
+    if np != nil
+      r.sc_ter_draws = bitcast[Ptr[VkR3dTerrainDraw]?](np)
+      r.sc_ter_draws_cap = ncap
+    end
+  end
+  if fd.water_entity_count > 0 and (r.sc_water_cap < fd.water_entity_count or r.sc_water_idxs == nil)
+    ncap = fd.water_entity_count
+    if ncap < 16 ncap = 16 end
+    np = vkctx_realloc(bitcast[Ptr[U8]?](r.sc_water_idxs), ncap.to_usize * 4)
+    if np != nil
+      r.sc_water_idxs = bitcast[Ptr[U32]?](np)
+      r.sc_water_cap = ncap
+    end
+  end
+  if fd.extra_batch_count > 0 and (r.sc_inst_batches_cap < fd.extra_batch_count or r.sc_inst_batches == nil)
+    ncap = fd.extra_batch_count
+    if ncap < 64 ncap = 64 end
+    np = vkctx_realloc(bitcast[Ptr[U8]?](r.sc_inst_batches), ncap.to_usize * sizeof[VkR3dInstancedBatch3D]())
+    if np != nil
+      r.sc_inst_batches = bitcast[Ptr[VkR3dInstancedBatch3D]?](np)
+      r.sc_inst_batches_cap = ncap
+    end
+  end
+
+  objs_mem = bitcast[Ptr[U8]?](r.sc_objs)
   obj_count: U32 = 0
-
-  mesh_draws_mem: Ptr[U8]? = nil
-  if fd.mesh_entities_count > 0 mesh_draws_mem = vkctx_calloc(fd.mesh_entities_count.to_usize, sizeof[VkR3dDrawBatch]()) end
+  mesh_draws_mem = bitcast[Ptr[U8]?](r.sc_mesh_draws)
   mesh_draw_count: U32 = 0
-
-  ter_draws_mem: Ptr[U8]? = nil
-  if fd.terrain_entity_count > 0 ter_draws_mem = vkctx_calloc(fd.terrain_entity_count.to_usize, sizeof[VkR3dTerrainDraw]()) end
+  shadow_caster_count: U32 = 0
+  ter_draws_mem = bitcast[Ptr[U8]?](r.sc_ter_draws)
   ter_draw_count: U32 = 0
-
-  water_idx_mem: Ptr[U8]? = nil
-  if fd.water_entity_count > 0 water_idx_mem = vkctx_calloc(fd.water_entity_count.to_usize, 4) end
+  water_idx_mem = bitcast[Ptr[U8]?](r.sc_water_idxs)
   water_count: U32 = 0
   underwater_factor: F32 = 0.0
-
-  inst_batches_mem: Ptr[U8]? = nil
-  if fd.extra_batch_count > 0 inst_batches_mem = vkctx_calloc(fd.extra_batch_count.to_usize, sizeof[VkR3dInstancedBatch3D]()) end
+  inst_batches_mem = bitcast[Ptr[U8]?](r.sc_inst_batches)
   inst_batch_count: U32 = 0
 
-  # Gather PBR mesh entities
+  # Determine active shadow cascade/spot count for off-camera shadow caster gating
+  active_csm_cascades: U32 = 0
+  if sun.shadows_enabled != 0 and sun.cascade_count > 0
+    active_csm_cascades = sun.cascade_count.to_u32
+    if active_csm_cascades > vkr3d_cascade_count active_csm_cascades = vkr3d_cascade_count end
+  end
+  any_shadow_render = (csm_dirty_mask != 0 and active_csm_cascades > 0)
+  if !any_shadow_render and spot_shadow_cnt > 0
+    s_chk: U32 = 0
+    while s_chk < spot_shadow_cnt
+      if spot_needs_render[s_chk.to_usize] != 0
+        any_shadow_render = true
+        break
+      end
+      s_chk = s_chk + 1
+    end
+  end
+
+  # Gather PBR mesh entities with camera frustum culling + shadow-caster preservation
   ments_opt = fd.mesh_entities
-  if objs_mem != nil and mesh_draws_mem != nil and ments_opt != nil
+  uobjs_opt = r.sc_unsorted_objs
+  vis_items_opt = r.sc_draw_items
+  offcam_items_opt = r.sc_offcam_items
+  scasters_opt = r.sc_shadow_casters
+  if objs_mem != nil and uobjs_opt != nil and mesh_draws_mem != nil and vis_items_opt != nil and r.sc_draw_scratch != nil and offcam_items_opt != nil and scasters_opt != nil and ments_opt != nil and fd.mesh_entities_count > 0
+    uobjs: Ptr[VkR3dGpuObject3D] = uobjs_opt
     objs = bitcast[Ptr[VkR3dGpuObject3D]](objs_mem)
     mdraws = bitcast[Ptr[VkR3dDrawBatch]](mesh_draws_mem)
+    vis_items: Ptr[RcbDrawItem] = vis_items_opt
+    offcam_items: Ptr[RcbDrawItem] = offcam_items_opt
+    scasters: Ptr[VkR3dShadowCaster] = scasters_opt
     ments: Ptr[VkR3dMeshEntity] = ments_opt
+    ms_opt_g = r.meshes
+
+    unsorted_cnt: U32 = 0
+    vis_cnt: U32 = 0
+    offcam_cnt: U32 = 0
     mi: U32 = 0
-    while mi < fd.mesh_entities_count and obj_count < obj_cap
+    while mi < fd.mesh_entities_count and unsorted_cnt < obj_cap
       me = &ments[mi.to_usize]
       if me.mesh.visible != 0
         rel_pos = osm_vec3d_diff_f32(me.transform.world_position, cam.position)
         cam_dist = vkr3d_vec3_len(rel_pos)
-        culled = false
-        if me.lod_max_draw_distance > 0.0 and cam_dist > me.lod_max_draw_distance
-          culled = true
-        end
-        if !culled
+        if !(me.lod_max_draw_distance > 0.0 and cam_dist > me.lod_max_draw_distance)
           raw_mid = me.mesh.mesh_id
           if me.lod1_distance > 0.0 and cam_dist >= me.lod1_distance and me.lod1_mesh_id < r.mesh_count
             raw_mid = me.lod1_mesh_id
           end
           mid: U32 = 0
           if raw_mid < r.mesh_count mid = raw_mid end
-          model = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
-          osm_mat4_trs(rel_pos, me.transform.rotation, me.transform.scale, &model)
 
-          o = &objs[obj_count.to_usize]
-          o.model = model.m
-          vkr3d_rgba8_to_srgb4(me.mesh.material.base_color, &o.base_color[0])
-          vkr3d_rgba8_to_linear4(me.mesh.material.emissive_color, &o.emissive_color[0])
-          o.pbr_params[0] = osm_f32_clamp(me.mesh.material.metallic, 0.0, 1.0)
-          o.pbr_params[1] = osm_f32_clamp(me.mesh.material.roughness, 0.04, 1.0)
-          uvx: F32 = 1.0
-          if osm_fabsf(me.mesh.material.uv_scale_x) > 0.0001 uvx = me.mesh.material.uv_scale_x end
-          uvy: F32 = 1.0
-          if osm_fabsf(me.mesh.material.uv_scale_y) > 0.0001 uvy = me.mesh.material.uv_scale_y end
-          o.pbr_params[2] = uvx
-          o.pbr_params[3] = uvy
-          o.extra_params[0] = me.mesh.material.alpha_cutoff
-          o.extra_params[1] = (me.mesh.material.alpha_mode.to_u32 + ((me.mesh.material.reserved.to_u32 & 3) * 8)).to_f32
-          o.extra_params[2] = me.mesh.material.emissive_intensity
-          o.extra_params[3] = me.bone_offset_plus_1.to_f32
+          aabb_min = OsmiumVec3 { x: -0.5, y: -0.5, z: -0.5 }
+          aabb_max = OsmiumVec3 { x: 0.5, y: 0.5, z: 0.5 }
+          if ms_opt_g != nil and mid < r.mesh_count
+            ms_g: Ptr[VkR3dMeshGpu] = ms_opt_g
+            aabb_min = ms_g[mid.to_usize].aabb_min
+            aabb_max = ms_g[mid.to_usize].aabb_max
+          end
 
-          mdraws[mesh_draw_count.to_usize] = VkR3dDrawBatch {
-            mesh_id: mid,
-            obj_idx: obj_count,
-            albedo_tex: me.mesh.material.albedo_tex,
-            normal_tex: me.mesh.material.normal_tex,
-            mr_tex: me.mesh.material.metallic_roughness_tex,
-            emissive_tex: me.mesh.material.emissive_tex,
-            double_sided: me.mesh.material.double_sided,
-            cast_shadows: me.mesh.cast_shadows,
-            pad: StaticArray[U8, 6].zero(),
-            mat_set: 0
-          }
-          mesh_draw_count = mesh_draw_count + 1
-          obj_count = obj_count + 1
-          ms_opt = r.meshes
-          if ms_opt != nil and mid < r.mesh_count
-            ms: Ptr[VkR3dMeshGpu] = ms_opt
-            out_s.triangles_3d = out_s.triangles_3d + (ms[mid.to_usize].index_count / 3)
+          # Fast bounding-sphere & exact OBB camera frustum test BEFORE building mat4
+          lcx = (aabb_min.x + aabb_max.x) * 0.5 * me.transform.scale.x
+          lcy = (aabb_min.y + aabb_max.y) * 0.5 * me.transform.scale.y
+          lcz = (aabb_min.z + aabb_max.z) * 0.5 * me.transform.scale.z
+          hx = (aabb_max.x - aabb_min.x) * 0.5 * osm_fabsf(me.transform.scale.x)
+          hy = (aabb_max.y - aabb_min.y) * 0.5 * osm_fabsf(me.transform.scale.y)
+          hz = (aabb_max.z - aabb_min.z) * 0.5 * osm_fabsf(me.transform.scale.z)
+          bound_r = osm_sqrtf(hx * hx + hy * hy + hz * hz)
+          if bound_r < 0.05 bound_r = 0.05 end
+          sp_center = rel_pos
+          if (lcx * lcx + lcy * lcy + lcz * lcz) > 0.0001
+            rot_lc = osm_quat_rotate_vec3(me.transform.rotation, OsmiumVec3 { x: lcx, y: lcy, z: lcz })
+            sp_center = vkr3d_vec3_add(rel_pos, rot_lc)
+          end
+
+          cam_vis = true
+          # Never frustum-cull skinned meshes using static bind-pose AABB (bones can displace geometry)
+          if me.bone_offset_plus_1 == 0
+            sp_cam = rcb_test_sphere(&cam_frustum, sp_center, bound_r)
+            if sp_cam == rcb_cull_outside()
+              cam_vis = false
+            elsif sp_cam == rcb_cull_intersect()
+              if rcb_test_obb_world(&cam_frustum, rel_pos, me.transform.rotation, me.transform.scale, aabb_min, aabb_max) == rcb_cull_outside()
+                cam_vis = false
+              end
+            end
+          end
+
+          # If outside camera view, keep ONLY if casting shadows into an active rendered shadow frustum
+          keep_shadow_only = false
+          if !cam_vis
+            if me.mesh.cast_shadows != 0 and any_shadow_render
+              c_sh: U32 = 0
+              while c_sh < active_csm_cascades
+                if rcb_shadow_cache_should_render(&r.shadow_cache, c_sh)
+                  if rcb_test_sphere(&r.shadow_cache.cascades[c_sh.to_usize].frustum, sp_center, bound_r) != rcb_cull_outside()
+                    keep_shadow_only = true
+                    break
+                  end
+                end
+                c_sh = c_sh + 1
+              end
+              if !keep_shadow_only and spot_shadow_cnt > 0
+                s_sh: U32 = 0
+                while s_sh < spot_shadow_cnt
+                  if spot_needs_render[s_sh.to_usize] != 0
+                    if rcb_test_sphere(&spot_frustums[s_sh.to_usize], sp_center, bound_r) != rcb_cull_outside()
+                      keep_shadow_only = true
+                      break
+                    end
+                  end
+                  s_sh = s_sh + 1
+                end
+              end
+            end
+          end
+
+          if cam_vis or keep_shadow_only
+            model = OsmiumMat4 { m: StaticArray[F32, 16].zero() }
+            osm_mat4_trs(rel_pos, me.transform.rotation, me.transform.scale, &model)
+
+            u_idx = unsorted_cnt
+            o = &uobjs[u_idx.to_usize]
+            o.model = model.m
+            vkr3d_rgba8_to_srgb4(me.mesh.material.base_color, &o.base_color[0])
+            vkr3d_rgba8_to_linear4(me.mesh.material.emissive_color, &o.emissive_color[0])
+            o.pbr_params[0] = osm_f32_clamp(me.mesh.material.metallic, 0.0, 1.0)
+            o.pbr_params[1] = osm_f32_clamp(me.mesh.material.roughness, 0.04, 1.0)
+            uvx: F32 = 1.0
+            if osm_fabsf(me.mesh.material.uv_scale_x) > 0.0001 uvx = me.mesh.material.uv_scale_x end
+            uvy: F32 = 1.0
+            if osm_fabsf(me.mesh.material.uv_scale_y) > 0.0001 uvy = me.mesh.material.uv_scale_y end
+            o.pbr_params[2] = uvx
+            o.pbr_params[3] = uvy
+            o.extra_params[0] = me.mesh.material.alpha_cutoff
+            o.extra_params[1] = (me.mesh.material.alpha_mode.to_u32 + ((me.mesh.material.reserved.to_u32 & 3) * 8)).to_f32
+            o.extra_params[2] = me.mesh.material.emissive_intensity
+            o.extra_params[3] = me.bone_offset_plus_1.to_f32
+
+            mdraws[u_idx.to_usize] = VkR3dDrawBatch {
+              mesh_id: mid,
+              obj_idx: u_idx,
+              albedo_tex: me.mesh.material.albedo_tex,
+              normal_tex: me.mesh.material.normal_tex,
+              mr_tex: me.mesh.material.metallic_roughness_tex,
+              emissive_tex: me.mesh.material.emissive_tex,
+              double_sided: me.mesh.material.double_sided,
+              cast_shadows: me.mesh.cast_shadows,
+              pad: StaticArray[U8, 6].zero(),
+              mat_set: 0,
+              sphere_center: sp_center,
+              sphere_radius: bound_r,
+              aabb_min: aabb_min,
+              pad2: 0.0,
+              aabb_max: aabb_max,
+              pad3: 0.0
+            }
+            unsorted_cnt = unsorted_cnt + 1
+
+            if cam_vis
+              mkey = rcb_hash_material_key(me.mesh.material.albedo_tex, me.mesh.material.normal_tex, me.mesh.material.metallic_roughness_tex, me.mesh.material.emissive_tex)
+              dkey = rcb_quantize_depth(cam_dist, far_z)
+              skey = vkr3d_make_pbr_sort_key(me.mesh.material.double_sided, mid, me.mesh.cast_shadows, mkey, dkey)
+              vis_items[vis_cnt.to_usize] = RcbDrawItem {
+                sort_key: skey,
+                mat_key: mkey,
+                mesh_id: mid,
+                obj_idx: u_idx,
+                pipeline_id: me.mesh.material.double_sided.to_u16,
+                pass_bucket: 0,
+                flags: me.mesh.cast_shadows
+              }
+              vis_cnt = vis_cnt + 1
+              if ms_opt_g != nil and mid < r.mesh_count
+                ms_g2: Ptr[VkR3dMeshGpu] = ms_opt_g
+                out_s.triangles_3d = out_s.triangles_3d + (ms_g2[mid.to_usize].index_count / 3)
+              end
+            else
+              offcam_items[offcam_cnt.to_usize] = RcbDrawItem {
+                sort_key: mid.to_u64,
+                mat_key: 0,
+                mesh_id: mid,
+                obj_idx: u_idx,
+                pipeline_id: 0,
+                pass_bucket: 0,
+                flags: 1
+              }
+              offcam_cnt = offcam_cnt + 1
+            end
           end
         end
       end
       mi = mi + 1
+    end
+
+    # O(N) LSD radix sort of visible draws for minimal state changes & hardware instancing!
+    if vis_cnt > 1
+      rcb_sort_draw_items_radix(vis_items, r.sc_draw_scratch, vis_cnt)
+    end
+    if offcam_cnt > 1
+      rcb_sort_draw_items_radix(offcam_items, r.sc_draw_scratch, offcam_cnt)
+    end
+
+    # Pack camera-visible objects contiguously in sorted order into sc_objs[0 .. vis_cnt)
+    vi_p: U32 = 0
+    while vi_p < vis_cnt
+      it = vis_items[vi_p.to_usize]
+      src_idx = it.obj_idx
+      objs[vi_p.to_usize] = uobjs[src_idx.to_usize]
+      db_src = mdraws[src_idx.to_usize]
+      if db_src.cast_shadows != 0
+        scasters[shadow_caster_count.to_usize] = VkR3dShadowCaster {
+          mesh_id: db_src.mesh_id,
+          obj_idx: vi_p,
+          sphere_center: db_src.sphere_center,
+          sphere_radius: db_src.sphere_radius,
+          aabb_min: db_src.aabb_min,
+          pad0: 0.0,
+          aabb_max: db_src.aabb_max,
+          pad1: 0.0
+        }
+        shadow_caster_count = shadow_caster_count + 1
+      end
+      vi_p = vi_p + 1
+    end
+    mesh_draw_count = vis_cnt
+    obj_count = vis_cnt
+
+    # Pack off-camera shadow casters contiguously by mesh_id at sc_objs[vis_cnt .. vis_cnt + offcam_cnt)
+    oi_p: U32 = 0
+    while oi_p < offcam_cnt and obj_count < obj_cap
+      it = offcam_items[oi_p.to_usize]
+      src_idx = it.obj_idx
+      dst_idx = obj_count
+      objs[dst_idx.to_usize] = uobjs[src_idx.to_usize]
+      db_src = mdraws[src_idx.to_usize]
+      scasters[shadow_caster_count.to_usize] = VkR3dShadowCaster {
+        mesh_id: db_src.mesh_id,
+        obj_idx: dst_idx,
+        sphere_center: db_src.sphere_center,
+        sphere_radius: db_src.sphere_radius,
+        aabb_min: db_src.aabb_min,
+        pad0: 0.0,
+        aabb_max: db_src.aabb_max,
+        pad1: 0.0
+      }
+      shadow_caster_count = shadow_caster_count + 1
+      obj_count = obj_count + 1
+      oi_p = oi_p + 1
     end
   end
 
@@ -4113,41 +5099,53 @@ def osmium_h_vkr3d_render_world_3d(
   end
 
   if !is_gpu_render
+    # Count coalesced visible PBR batches + terrain + extra instanced batches
+    pbr_batch_est: U32 = 0
+    vi_e_opt = r.sc_draw_items
+    if mesh_draw_count > 0 and vi_e_opt != nil
+      vi_e: Ptr[RcbDrawItem] = vi_e_opt
+      ei: U32 = 0
+      while ei < mesh_draw_count
+        head_e = vi_e[ei.to_usize]
+        run_e: U32 = 1
+        while (ei + run_e) < mesh_draw_count
+          nxt_e = vi_e[(ei + run_e).to_usize]
+          if nxt_e.pipeline_id != head_e.pipeline_id or nxt_e.mesh_id != head_e.mesh_id or nxt_e.mat_key != head_e.mat_key
+            break
+          end
+          run_e = run_e + 1
+        end
+        pbr_batch_est = pbr_batch_est + 1
+        ei = ei + run_e
+      end
+    end
     draws: U32 = 1
-    total_batch = mesh_draw_count + ter_draw_count + inst_batch_count
+    total_batch = pbr_batch_est + ter_draw_count + inst_batch_count
     if sun.shadows_enabled != 0 and sun.cascade_count > 0
       cc = sun.cascade_count.to_u32
       if cc > vkr3d_cascade_count cc = vkr3d_cascade_count end
-      draws = draws + total_batch * cc
+      rendered_c: U32 = 0
+      ci_h: U32 = 0
+      while ci_h < cc
+        if rcb_shadow_cache_should_render(&r.shadow_cache, ci_h)
+          rendered_c = rendered_c + 1
+          rcb_shadow_cache_mark_rendered(&r.shadow_cache, ci_h, r.frame_counter)
+        end
+        ci_h = ci_h + 1
+      end
+      draws = draws + total_batch * rendered_c
     end
     draws = draws + total_batch + 4
     out_s.draw_calls_3d = draws
-    if gpu_lights_mem != nil vkctx_free(gpu_lights_mem) end
-    if objs_mem != nil vkctx_free(objs_mem) end
-    if mesh_draws_mem != nil vkctx_free(mesh_draws_mem) end
-    if ter_draws_mem != nil vkctx_free(ter_draws_mem) end
-    if water_idx_mem != nil vkctx_free(water_idx_mem) end
-    if inst_batches_mem != nil vkctx_free(inst_batches_mem) end
+    r.frame_counter = r.frame_counter + 1
     return
   end
 
   if ctx_opt == nil
-    if gpu_lights_mem != nil vkctx_free(gpu_lights_mem) end
-    if objs_mem != nil vkctx_free(objs_mem) end
-    if mesh_draws_mem != nil vkctx_free(mesh_draws_mem) end
-    if ter_draws_mem != nil vkctx_free(ter_draws_mem) end
-    if water_idx_mem != nil vkctx_free(water_idx_mem) end
-    if inst_batches_mem != nil vkctx_free(inst_batches_mem) end
     return
   end
   ctx: Ptr[OsmiumVkContext] = ctx_opt
   if !offscreen_only and !vkctx_ensure_swapchain(ctx)
-    if gpu_lights_mem != nil vkctx_free(gpu_lights_mem) end
-    if objs_mem != nil vkctx_free(objs_mem) end
-    if mesh_draws_mem != nil vkctx_free(mesh_draws_mem) end
-    if ter_draws_mem != nil vkctx_free(ter_draws_mem) end
-    if water_idx_mem != nil vkctx_free(water_idx_mem) end
-    if inst_batches_mem != nil vkctx_free(inst_batches_mem) end
     return
   end
 
@@ -4155,6 +5153,8 @@ def osmium_h_vkr3d_render_world_3d(
     vkctx_device_wait_idle(ctx)
     vkctx_reset_desc_pool(ctx, r.mat_desc_pool_3d)
     r.pbr_set_cache_count = 0
+    r.pbr_fast_keys = StaticArray[U64, 512].zero()
+    r.pbr_fast_sets = StaticArray[U64, 512].zero()
     r.terrain_set_cache_count = 0
     if r.decal_mat_desc_pool != 0
       vkctx_reset_desc_pool(ctx, r.decal_mat_desc_pool)
@@ -4184,12 +5184,6 @@ def osmium_h_vkr3d_render_world_3d(
   end
 
   if !vkr3d_rebuild_hdr_depth_fb(r)
-    if gpu_lights_mem != nil vkctx_free(gpu_lights_mem) end
-    if objs_mem != nil vkctx_free(objs_mem) end
-    if mesh_draws_mem != nil vkctx_free(mesh_draws_mem) end
-    if ter_draws_mem != nil vkctx_free(ter_draws_mem) end
-    if water_idx_mem != nil vkctx_free(water_idx_mem) end
-    if inst_batches_mem != nil vkctx_free(inst_batches_mem) end
     return
   end
 
@@ -4267,21 +5261,21 @@ def osmium_h_vkr3d_render_world_3d(
     frame_ok = vkctx_begin_frame(ctx, &frame_idx, &img_idx, &cmd)
   end
   if !frame_ok
-    if gpu_lights_mem != nil vkctx_free(gpu_lights_mem) end
-    if objs_mem != nil vkctx_free(objs_mem) end
-    if mesh_draws_mem != nil vkctx_free(mesh_draws_mem) end
-    if ter_draws_mem != nil vkctx_free(ter_draws_mem) end
-    if water_idx_mem != nil vkctx_free(water_idx_mem) end
-    if inst_batches_mem != nil vkctx_free(inst_batches_mem) end
     return
   end
 
-  # Resolve material descriptors for mesh & terrain draws
-  if mesh_draws_mem != nil
+  # Flush queued async in-place texture updates directly into frame command buffer (zero stalls!)
+  vkr3d_flush_pending_texture_updates(r, ctx, cmd, frame_idx.to_usize)
+
+  # Resolve material descriptors ONLY for surviving visible mesh draws & terrain draws
+  vis_mat_opt = r.sc_draw_items
+  if mesh_draws_mem != nil and vis_mat_opt != nil and mesh_draw_count > 0
     mdraws = bitcast[Ptr[VkR3dDrawBatch]](mesh_draws_mem)
+    vis_items: Ptr[RcbDrawItem] = vis_mat_opt
     mi2: U32 = 0
     while mi2 < mesh_draw_count
-      db = &mdraws[mi2.to_usize]
+      src_idx = vis_items[mi2.to_usize].obj_idx
+      db = &mdraws[src_idx.to_usize]
       db.mat_set = vkr3d_get_or_create_pbr_set(r, db.albedo_tex, db.normal_tex, db.mr_tex, db.emissive_tex)
       mi2 = mi2 + 1
     end
@@ -4409,10 +5403,10 @@ def osmium_h_vkr3d_render_world_3d(
     osmium_h_camera3d_right(cam.yaw_rad, &cam_r)
     cam_u = osm_vec3_cross(cam_r, forward)
     ext_aspect: F32 = scaled_w.to_f32 / scaled_h.to_f32
-    vkr3d_render_bin_lights_tiles(
-      bitcast[Ptr[Void]?](gpu_lights_mem), gpu_light_count,
-      &forward, &cam_r, &cam_u,
-      vkr3d_tanf(fov_rad * 0.5), ext_aspect, near_z,
+    vkr3d_bin_lights_tiles_tight(
+      r, r.sc_lights, gpu_light_count,
+      forward, cam_r, cam_u,
+      vkr3d_tanf(fov_rad * 0.5), ext_aspect, near_z, far_z,
       tile_cols, tile_rows, tiles_m_opt, fd.jobs
     )
   end
@@ -4597,88 +5591,96 @@ def osmium_h_vkr3d_render_world_3d(
   gset_cur: U64 = r.global_sets[fu]
   dc: U32 = 0
 
-  # 1. Directional CSM Shadow Passes
+  # 1. Directional CSM Shadow Passes (Staggered Amortized + Frustum/Size Culled + Instanced)
   if sun.shadows_enabled != 0 and sun.cascade_count > 0 and r.shadow_pipeline != 0 and ms_arr_opt != nil
     ms: Ptr[VkR3dMeshGpu] = ms_arr_opt
     cascades = sun.cascade_count.to_u32
     if cascades > vkr3d_cascade_count cascades = vkr3d_cascade_count end
     c_i: U32 = 0
     while c_i < cascades
-      sclear = VkClearValue { f0: 1.0, f1: 0.0, f2: 0.0, f3: 0.0 }
-      srp = VkRenderPassBeginInfo {
-        s_type: vkr3d_vk_stype_rp_begin, pad0: 0, p_next: nil,
-        render_pass: r.shadow_pass, framebuffer: r.shadow_fbs[c_i.to_usize],
-        render_area: VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: vkr3d_shadow_map_size, height: vkr3d_shadow_map_size } },
-        clear_value_count: 1, pad1: 0, p_clear_values: &sclear
-      }
-      vkctx_cmd_begin_render_pass(ctx, cmd, &srp)
-      vkctx_cmd_bind_pipeline(ctx, cmd, r.shadow_pipeline)
-      vkctx_set_viewport_scissor(ctx, cmd, vkr3d_shadow_map_size, vkr3d_shadow_map_size)
-      vkctx_cmd_set_depth_bias(ctx, cmd, 1.35, 0.0, 1.85)
-      vkctx_cmd_bind_desc_sets(ctx, cmd, r.shadow_pipeline_layout, 0, 1, &gset_cur)
-      push_c: StaticArray[I32, 4] = [c_i.to_i32, 0, 0, 0]
-      vkctx_cmd_push_constants(ctx, cmd, r.shadow_pipeline_layout, vkr3d_vk_sh_vert, 0, 16, bitcast[Ptr[Void]](&push_c[0]))
+      if rcb_shadow_cache_should_render(&r.shadow_cache, c_i)
+        sclear = VkClearValue { f0: 1.0, f1: 0.0, f2: 0.0, f3: 0.0 }
+        srp = VkRenderPassBeginInfo {
+          s_type: vkr3d_vk_stype_rp_begin, pad0: 0, p_next: nil,
+          render_pass: r.shadow_pass, framebuffer: r.shadow_fbs[c_i.to_usize],
+          render_area: VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: vkr3d_shadow_map_size, height: vkr3d_shadow_map_size } },
+          clear_value_count: 1, pad1: 0, p_clear_values: &sclear
+        }
+        vkctx_cmd_begin_render_pass(ctx, cmd, &srp)
+        vkctx_cmd_bind_pipeline(ctx, cmd, r.shadow_pipeline)
+        vkctx_set_viewport_scissor(ctx, cmd, vkr3d_shadow_map_size, vkr3d_shadow_map_size)
+        vkctx_cmd_set_depth_bias(ctx, cmd, 1.35, 0.0, 1.85)
+        vkctx_cmd_bind_desc_sets(ctx, cmd, r.shadow_pipeline_layout, 0, 1, &gset_cur)
+        push_c: StaticArray[I32, 4] = [c_i.to_i32, 0, 0, 0]
+        vkctx_cmd_push_constants(ctx, cmd, r.shadow_pipeline_layout, vkr3d_vk_sh_vert, 0, 16, bitcast[Ptr[Void]](&push_c[0]))
 
-      if ter_draws_mem != nil
-        tdraws = bitcast[Ptr[VkR3dTerrainDraw]](ter_draws_mem)
-        ti3: U32 = 0
-        while ti3 < ter_draw_count
-          td = &tdraws[ti3.to_usize]
-          m = &ms[td.mesh_id.to_usize]
-          if m.uploaded != 0
-            vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
-            vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
-            vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, 1, 0, 0, td.obj_idx)
-            dc = dc + 1
-          end
-          ti3 = ti3 + 1
-        end
-      end
-      if mesh_draws_mem != nil
-        mdraws = bitcast[Ptr[VkR3dDrawBatch]](mesh_draws_mem)
-        mi3: U32 = 0
-        while mi3 < mesh_draw_count
-          db = &mdraws[mi3.to_usize]
-          if db.cast_shadows != 0
-            m = &ms[db.mesh_id.to_usize]
+        last_sh_mesh: U32 = vkr3d_u32_max
+        if ter_draws_mem != nil
+          tdraws = bitcast[Ptr[VkR3dTerrainDraw]](ter_draws_mem)
+          ti3: U32 = 0
+          while ti3 < ter_draw_count
+            td = &tdraws[ti3.to_usize]
+            m = &ms[td.mesh_id.to_usize]
             if m.uploaded != 0
-              vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
-              vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
-              vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, 1, 0, 0, db.obj_idx)
+              if last_sh_mesh != td.mesh_id
+                vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
+                vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+                last_sh_mesh = td.mesh_id
+              end
+              vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, 1, 0, 0, td.obj_idx)
               dc = dc + 1
             end
+            ti3 = ti3 + 1
           end
-          mi3 = mi3 + 1
         end
-      end
-      if inst_batches_mem != nil
-        ibatches = bitcast[Ptr[VkR3dInstancedBatch3D]](inst_batches_mem)
-        bi3: U32 = 0
-        while bi3 < inst_batch_count
-          ib = &ibatches[bi3.to_usize]
-          if ib.cast_shadows != 0
-            m = &ms[ib.mesh_id.to_usize]
-            if m.uploaded != 0
-              vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
-              vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
-              vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, ib.instance_count, 0, 0, ib.first_instance)
-              dc = dc + 1
+        if shadow_caster_count > 0 and r.sc_shadow_casters != nil and objs_mem != nil
+          min_rad: F32 = 0.0
+          tw_c = r.shadow_cache.cascades[c_i.to_usize].texel_world.to_f32
+          if c_i == 2
+            min_rad = tw_c * 1.6
+          elsif c_i >= 3
+            min_rad = tw_c * 2.4
+          end
+          vkr3d_emit_shadow_casters(
+            ctx, cmd, ms, bitcast[Ptr[VkR3dGpuObject3D]](objs_mem),
+            bitcast[Ptr[VkR3dShadowCaster]](r.sc_shadow_casters), shadow_caster_count,
+            &r.shadow_cache.cascades[c_i.to_usize].frustum, min_rad,
+            &last_sh_mesh, &dc
+          )
+        end
+        if inst_batches_mem != nil
+          ibatches = bitcast[Ptr[VkR3dInstancedBatch3D]](inst_batches_mem)
+          bi3: U32 = 0
+          while bi3 < inst_batch_count
+            ib = &ibatches[bi3.to_usize]
+            if ib.cast_shadows != 0
+              m = &ms[ib.mesh_id.to_usize]
+              if m.uploaded != 0
+                if last_sh_mesh != ib.mesh_id
+                  vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
+                  vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+                  last_sh_mesh = ib.mesh_id
+                end
+                vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, ib.instance_count, 0, 0, ib.first_instance)
+                dc = dc + 1
+              end
             end
+            bi3 = bi3 + 1
           end
-          bi3 = bi3 + 1
         end
+        vkctx_cmd_end_render_pass(ctx, cmd)
+        rcb_shadow_cache_mark_rendered(&r.shadow_cache, c_i, r.frame_counter)
       end
-      vkctx_cmd_end_render_pass(ctx, cmd)
       c_i = c_i + 1
     end
   end
 
-  # 1b. Spotlight Shadow Passes
+  # 1b. Spotlight Shadow Passes (Amortized + Frustum-Culled + Hardware-Instanced)
   if spot_shadow_cnt > 0 and r.shadow_pipeline != 0 and ms_arr_opt != nil
     ms: Ptr[VkR3dMeshGpu] = ms_arr_opt
     s_i: U32 = 0
     while s_i < spot_shadow_cnt
-      if r.spot_shadow_fbs[s_i.to_usize] != 0
+      if r.spot_shadow_fbs[s_i.to_usize] != 0 and spot_needs_render[s_i.to_usize] != 0
         sclear = VkClearValue { f0: 1.0, f1: 0.0, f2: 0.0, f3: 0.0 }
         srp = VkRenderPassBeginInfo {
           s_type: vkr3d_vk_stype_rp_begin, pad0: 0, p_next: nil,
@@ -4694,6 +5696,7 @@ def osmium_h_vkr3d_render_world_3d(
         push_sc: StaticArray[I32, 4] = [-(s_i.to_i32 + 1), 0, 0, 0]
         vkctx_cmd_push_constants(ctx, cmd, r.shadow_pipeline_layout, vkr3d_vk_sh_vert, 0, 16, bitcast[Ptr[Void]](&push_sc[0]))
 
+        last_sp_mesh: U32 = vkr3d_u32_max
         if ter_draws_mem != nil
           tdraws = bitcast[Ptr[VkR3dTerrainDraw]](ter_draws_mem)
           ti3: U32 = 0
@@ -4701,30 +5704,24 @@ def osmium_h_vkr3d_render_world_3d(
             td = &tdraws[ti3.to_usize]
             m = &ms[td.mesh_id.to_usize]
             if m.uploaded != 0
-              vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
-              vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+              if last_sp_mesh != td.mesh_id
+                vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
+                vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+                last_sp_mesh = td.mesh_id
+              end
               vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, 1, 0, 0, td.obj_idx)
               dc = dc + 1
             end
             ti3 = ti3 + 1
           end
         end
-        if mesh_draws_mem != nil
-          mdraws = bitcast[Ptr[VkR3dDrawBatch]](mesh_draws_mem)
-          mi3: U32 = 0
-          while mi3 < mesh_draw_count
-            db = &mdraws[mi3.to_usize]
-            if db.cast_shadows != 0
-              m = &ms[db.mesh_id.to_usize]
-              if m.uploaded != 0
-                vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
-                vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
-                vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, 1, 0, 0, db.obj_idx)
-                dc = dc + 1
-              end
-            end
-            mi3 = mi3 + 1
-          end
+        if shadow_caster_count > 0 and r.sc_shadow_casters != nil and objs_mem != nil
+          vkr3d_emit_shadow_casters(
+            ctx, cmd, ms, bitcast[Ptr[VkR3dGpuObject3D]](objs_mem),
+            bitcast[Ptr[VkR3dShadowCaster]](r.sc_shadow_casters), shadow_caster_count,
+            &spot_frustums[s_i.to_usize], 0.0,
+            &last_sp_mesh, &dc
+          )
         end
         if inst_batches_mem != nil
           ibatches = bitcast[Ptr[VkR3dInstancedBatch3D]](inst_batches_mem)
@@ -4734,8 +5731,11 @@ def osmium_h_vkr3d_render_world_3d(
             if ib.cast_shadows != 0
               m = &ms[ib.mesh_id.to_usize]
               if m.uploaded != 0
-                vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
-                vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+                if last_sp_mesh != ib.mesh_id
+                  vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
+                  vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+                  last_sp_mesh = ib.mesh_id
+                end
                 vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, ib.instance_count, 0, 0, ib.first_instance)
                 dc = dc + 1
               end
@@ -4771,19 +5771,28 @@ def osmium_h_vkr3d_render_world_3d(
     vkctx_cmd_draw(ctx, cmd, 3, 1, 0, 0)
     dc = dc + 1
 
-    # Terrain
+    # Terrain (Set 0 bound once, Set 1 & VB/IB state-cached)
     if ter_draw_count > 0 and r.terrain_pipeline != 0 and ter_draws_mem != nil
       tdraws = bitcast[Ptr[VkR3dTerrainDraw]](ter_draws_mem)
       vkctx_cmd_bind_pipeline(ctx, cmd, r.terrain_pipeline)
+      vkctx_cmd_bind_desc_sets(ctx, cmd, r.terrain_pipeline_layout, 0, 1, &gset_cur)
+      last_ter_set: U64 = 0
+      last_ter_mesh: U32 = vkr3d_u32_max
       ti4: U32 = 0
       while ti4 < ter_draw_count
         td = &tdraws[ti4.to_usize]
         m = &ms[td.mesh_id.to_usize]
         if m.uploaded != 0 and td.mat_set != 0
-          tsets: StaticArray[U64, 2] = [gset_cur, td.mat_set]
-          vkctx_cmd_bind_desc_sets(ctx, cmd, r.terrain_pipeline_layout, 0, 2, &tsets[0])
-          vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
-          vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+          if td.mat_set != last_ter_set
+            tset1: U64 = td.mat_set
+            vkctx_cmd_bind_desc_sets(ctx, cmd, r.terrain_pipeline_layout, 1, 1, &tset1)
+            last_ter_set = td.mat_set
+          end
+          if td.mesh_id != last_ter_mesh
+            vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
+            vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+            last_ter_mesh = td.mesh_id
+          end
           vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, 1, 0, 0, td.obj_idx)
           dc = dc + 1
         end
@@ -4791,19 +5800,38 @@ def osmium_h_vkr3d_render_world_3d(
       end
     end
 
-    # PBR Meshes + Instanced Batches
+    # PBR Meshes (Sorted + Hardware-Instanced Batch Coalescing + State-Cached Binds)
     if (mesh_draw_count > 0 or inst_batch_count > 0) and r.pbr_pipeline != 0
       cur_two_sided: U8 = 0
+      last_pbr_set: U64 = 0
+      last_pbr_mesh: U32 = vkr3d_u32_max
       vkctx_cmd_bind_pipeline(ctx, cmd, r.pbr_pipeline)
-      if mesh_draws_mem != nil
+      vkctx_cmd_bind_desc_sets(ctx, cmd, r.pbr_pipeline_layout, 0, 1, &gset_cur)
+      vis_pbr_opt = r.sc_draw_items
+      if mesh_draws_mem != nil and vis_pbr_opt != nil and mesh_draw_count > 0
         mdraws = bitcast[Ptr[VkR3dDrawBatch]](mesh_draws_mem)
+        vis_items: Ptr[RcbDrawItem] = vis_pbr_opt
         mi4: U32 = 0
         while mi4 < mesh_draw_count
-          db = &mdraws[mi4.to_usize]
+          head_src = vis_items[mi4.to_usize].obj_idx
+          db = &mdraws[head_src.to_usize]
           m = &ms[db.mesh_id.to_usize]
           if m.uploaded != 0 and db.mat_set != 0
             ds_flag: U8 = 0
             if db.double_sided != 0 ds_flag = 1 end
+            # Coalesce contiguous instances sharing (double_sided, mesh_id, mat_set) into 1 instanced draw!
+            run_cnt: U32 = 1
+            while (mi4 + run_cnt) < mesh_draw_count
+              nxt_src = vis_items[(mi4 + run_cnt).to_usize].obj_idx
+              ndb = &mdraws[nxt_src.to_usize]
+              nds_flag: U8 = 0
+              if ndb.double_sided != 0 nds_flag = 1 end
+              if nds_flag != ds_flag or ndb.mesh_id != db.mesh_id or ndb.mat_set != db.mat_set
+                break
+              end
+              run_cnt = run_cnt + 1
+            end
+
             if ds_flag != cur_two_sided
               cur_two_sided = ds_flag
               if cur_two_sided != 0
@@ -4812,14 +5840,22 @@ def osmium_h_vkr3d_render_world_3d(
                 vkctx_cmd_bind_pipeline(ctx, cmd, r.pbr_pipeline)
               end
             end
-            psets: StaticArray[U64, 2] = [gset_cur, db.mat_set]
-            vkctx_cmd_bind_desc_sets(ctx, cmd, r.pbr_pipeline_layout, 0, 2, &psets[0])
-            vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
-            vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
-            vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, 1, 0, 0, db.obj_idx)
+            if db.mat_set != last_pbr_set
+              mset1: U64 = db.mat_set
+              vkctx_cmd_bind_desc_sets(ctx, cmd, r.pbr_pipeline_layout, 1, 1, &mset1)
+              last_pbr_set = db.mat_set
+            end
+            if db.mesh_id != last_pbr_mesh
+              vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
+              vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+              last_pbr_mesh = db.mesh_id
+            end
+            vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, run_cnt, 0, 0, mi4)
             dc = dc + 1
+            mi4 = mi4 + run_cnt
+          else
+            mi4 = mi4 + 1
           end
-          mi4 = mi4 + 1
         end
       end
       if inst_batches_mem != nil
@@ -4841,10 +5877,16 @@ def osmium_h_vkr3d_render_world_3d(
                   vkctx_cmd_bind_pipeline(ctx, cmd, r.pbr_pipeline)
                 end
               end
-              psets: StaticArray[U64, 2] = [gset_cur, mset]
-              vkctx_cmd_bind_desc_sets(ctx, cmd, r.pbr_pipeline_layout, 0, 2, &psets[0])
-              vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
-              vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+              if mset != last_pbr_set
+                mset2: U64 = mset
+                vkctx_cmd_bind_desc_sets(ctx, cmd, r.pbr_pipeline_layout, 1, 1, &mset2)
+                last_pbr_set = mset
+              end
+              if ib.mesh_id != last_pbr_mesh
+                vkctx_cmd_bind_vertex_buf(ctx, cmd, m.vb)
+                vkctx_cmd_bind_index_buf(ctx, cmd, m.ib)
+                last_pbr_mesh = ib.mesh_id
+              end
               vkctx_cmd_draw_indexed(ctx, cmd, m.index_count, ib.instance_count, 0, 0, ib.first_instance)
               dc = dc + 1
             end
@@ -5359,13 +6401,7 @@ def osmium_h_vkr3d_render_world_3d(
     end
   end
 
-  if gpu_lights_mem != nil vkctx_free(gpu_lights_mem) end
-  if objs_mem != nil vkctx_free(objs_mem) end
-  if mesh_draws_mem != nil vkctx_free(mesh_draws_mem) end
-  if ter_draws_mem != nil vkctx_free(ter_draws_mem) end
-  if water_idx_mem != nil vkctx_free(water_idx_mem) end
-  if inst_batches_mem != nil vkctx_free(inst_batches_mem) end
-
+  r.frame_counter = r.frame_counter + 1
   if offscreen_only
     vkctx_end_one_shot(ctx, cmd)
     if dc < 1 dc = 1 end

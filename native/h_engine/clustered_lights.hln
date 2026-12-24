@@ -148,7 +148,7 @@ def cl_sqrtd(x: F64) -> F64
   end
   g = s * (0.5 + 0.5 * tmp)
   i: U32 = 0
-  while i < 8
+  while i < 5
     g = 0.5 * (g + x / g)
     i += 1
   end
@@ -620,58 +620,147 @@ def cl_build_grid(
 
   cursor: U32 = 0
   max_per = c.max_lights_per_cluster
+  tan_half_y = cl_tanf(cl_clampf(c.fov_y_rad, 0.05.to_f32, 2.8.to_f32) * 0.5.to_f32)
+  tan_half_x = tan_half_y * cl_maxf(c.aspect, 0.05.to_f32)
+  inv_tiles_x = 2.0.to_f32 / c.tiles_x.to_f32
+  inv_tiles_y = 2.0.to_f32 / c.tiles_y.to_f32
+  valid_z = (c.near_z > 0.0.to_f32 and c.far_z > c.near_z)
+
+  # Stack-local active light index lists for Z-slice pre-filtering (zero heap)
+  slice_pts = StaticArray[U32, 256].zero()
+  slice_sps = StaticArray[U32, 256].zero()
+
   sz: U32 = 0
   while sz < c.slices_z
+    z_near = cl_slice_depth(cfg, sz)
+    z_far = cl_slice_depth(cfg, sz + 1)
+    box_z_min = -z_far
+    box_z_max = -z_near
+
+    # Pre-filter lights overlapping this Z slice once for all tiles_x * tiles_y cells
+    s_pt_cnt: U32 = 0
+    s_pt_overflow = false
+    if point_lights != nil
+      pts_z: Ptr[ClPointLight] = point_lights
+      pi_z: U32 = 0
+      while pi_z < point_count
+        pl_z = pts_z[pi_z.to_usize]
+        if pl_z.radius >= 0.0.to_f32 and (pl_z.view_pos.z + pl_z.radius) >= box_z_min and (pl_z.view_pos.z - pl_z.radius) <= box_z_max
+          if s_pt_cnt < 256
+            slice_pts[s_pt_cnt.to_usize] = pi_z
+            s_pt_cnt += 1
+          else
+            s_pt_overflow = true
+            break
+          end
+        end
+        pi_z += 1
+      end
+    end
+
+    s_sp_cnt: U32 = 0
+    s_sp_overflow = false
+    if spot_lights != nil
+      sps_z: Ptr[ClSpotLight] = spot_lights
+      si_z: U32 = 0
+      while si_z < spot_count
+        sl_z = sps_z[si_z.to_usize]
+        if sl_z.bound_radius >= 0.0.to_f32 and (sl_z.bound_center.z + sl_z.bound_radius) >= box_z_min and (sl_z.bound_center.z - sl_z.bound_radius) <= box_z_max
+          if s_sp_cnt < 256
+            slice_sps[s_sp_cnt.to_usize] = si_z
+            s_sp_cnt += 1
+          else
+            s_sp_overflow = true
+            break
+          end
+        end
+        si_z += 1
+      end
+    end
+
     ty: U32 = 0
     while ty < c.tiles_y
+      ny0 = ty.to_f32 * inv_tiles_y - 1.0.to_f32
+      ny1 = (ty + 1).to_f32 * inv_tiles_y - 1.0.to_f32
+      ry0 = ny0 * tan_half_y
+      ry1 = ny1 * tan_half_y
+      y0n = ry0 * z_near
+      y1n = ry1 * z_near
+      y0f = ry0 * z_far
+      y1f = ry1 * z_far
+      min_y = cl_minf(cl_minf(y0n, y1n), cl_minf(y0f, y1f))
+      max_y = cl_maxf(cl_maxf(y0n, y1n), cl_maxf(y0f, y1f))
+
       tx: U32 = 0
       while tx < c.tiles_x
         cid = cl_cluster_index(cfg, tx, ty, sz)
         if cid < cell_cap
-          aabb = ClAabb.zero()
-          _ = cl_compute_cluster_aabb(cfg, tx, ty, sz, &aabb)
-
           start = cursor
           cnt: U32 = 0
           overflowed = false
 
-          if point_lights != nil
-            pts: Ptr[ClPointLight] = point_lights
-            pi: U32 = 0
-            while pi < point_count
-              pl = pts[pi.to_usize]
-              if cl_sphere_intersects_aabb(pl.view_pos, pl.radius, &aabb)
-                if cnt < max_per and out_indices != nil and cursor < index_cap
-                  idx_buf: Ptr[U32] = out_indices
-                  idx_buf[cursor.to_usize] = cl_pack_point_ref(pi)
-                  cursor += 1
-                  cnt += 1
-                else
-                  overflowed = true
-                  stats.dropped_lights += 1
-                end
-              end
-              pi += 1
-            end
-          end
+          if valid_z and (s_pt_cnt > 0 or s_pt_overflow or s_sp_cnt > 0 or s_sp_overflow)
+            nx0 = tx.to_f32 * inv_tiles_x - 1.0.to_f32
+            nx1 = (tx + 1).to_f32 * inv_tiles_x - 1.0.to_f32
+            rx0 = nx0 * tan_half_x
+            rx1 = nx1 * tan_half_x
+            x0n = rx0 * z_near
+            x1n = rx1 * z_near
+            x0f = rx0 * z_far
+            x1f = rx1 * z_far
+            aabb = ClAabb {
+              min_pt: cl_vec3(cl_minf(cl_minf(x0n, x1n), cl_minf(x0f, x1f)), min_y, box_z_min),
+              pad0: 0.0.to_f32,
+              max_pt: cl_vec3(cl_maxf(cl_maxf(x0n, x1n), cl_maxf(x0f, x1f)), max_y, box_z_max),
+              pad1: 0.0.to_f32
+            }
 
-          if spot_lights != nil
-            sps: Ptr[ClSpotLight] = spot_lights
-            si: U32 = 0
-            while si < spot_count
-              sl = sps[si.to_usize]
-              if cl_sphere_intersects_aabb(sl.bound_center, sl.bound_radius, &aabb)
-                if cnt < max_per and out_indices != nil and cursor < index_cap
-                  idx_buf: Ptr[U32] = out_indices
-                  idx_buf[cursor.to_usize] = cl_pack_spot_ref(si)
-                  cursor += 1
-                  cnt += 1
-                else
-                  overflowed = true
-                  stats.dropped_lights += 1
+            if point_lights != nil and (s_pt_cnt > 0 or s_pt_overflow)
+              pts: Ptr[ClPointLight] = point_lights
+              p_end = s_pt_cnt
+              if s_pt_overflow p_end = point_count end
+              pi: U32 = 0
+              while pi < p_end
+                pidx = pi
+                if !s_pt_overflow pidx = slice_pts[pi.to_usize] end
+                pl = pts[pidx.to_usize]
+                if cl_sphere_intersects_aabb(pl.view_pos, pl.radius, &aabb)
+                  if cnt < max_per and out_indices != nil and cursor < index_cap
+                    idx_buf: Ptr[U32] = out_indices
+                    idx_buf[cursor.to_usize] = cl_pack_point_ref(pidx)
+                    cursor += 1
+                    cnt += 1
+                  else
+                    overflowed = true
+                    stats.dropped_lights += 1
+                  end
                 end
+                pi += 1
               end
-              si += 1
+            end
+
+            if spot_lights != nil and (s_sp_cnt > 0 or s_sp_overflow)
+              sps: Ptr[ClSpotLight] = spot_lights
+              s_end = s_sp_cnt
+              if s_sp_overflow s_end = spot_count end
+              si: U32 = 0
+              while si < s_end
+                sidx = si
+                if !s_sp_overflow sidx = slice_sps[si.to_usize] end
+                sl = sps[sidx.to_usize]
+                if cl_sphere_intersects_aabb(sl.bound_center, sl.bound_radius, &aabb)
+                  if cnt < max_per and out_indices != nil and cursor < index_cap
+                    idx_buf: Ptr[U32] = out_indices
+                    idx_buf[cursor.to_usize] = cl_pack_spot_ref(sidx)
+                    cursor += 1
+                    cnt += 1
+                  else
+                    overflowed = true
+                    stats.dropped_lights += 1
+                  end
+                end
+                si += 1
+              end
             end
           end
 

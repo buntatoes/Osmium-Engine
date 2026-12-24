@@ -2547,6 +2547,7 @@ extern "C" def osmium_h_vkr3d_update_mesh(r: Ptr[Void], mid: U32, verts: Ptr[Eng
 extern "C" def osmium_h_vkr3d_invalidate_terrain_cache(r: Ptr[Void]) -> Void = "osmium_h_vkr3d_invalidate_terrain_cache"
 extern "C" def osmium_h_vkr3d_pick_entity(r: Ptr[Void], cam: Ptr[OsmiumCamera3D], items: Ptr[EngVkR3dPickEntity], cnt: U32, nx: F32, ny: F32, out_e: Ptr[U64], out_d: Ptr[F32]) -> I32 = "osmium_h_vkr3d_pick_entity"
 extern "C" def osmium_h_vkr3d_render_world_3d(r: Ptr[Void], hud: Ptr[Void]?, fd: Ptr[EngVkR3dFrameDesc], out_st: Ptr[OsmiumWorldStats3D]) -> Void = "osmium_h_vkr3d_render_world_3d"
+extern "C" def osmium_h_vkr3d_queue_texture_update(r: Ptr[Void], tid: U32, w: U32, h: U32, px: Ptr[U8]?) -> I32 = "osmium_h_vkr3d_queue_texture_update"
 
 # --- Mesh 3D ---
 extern "C" def osmium_h_mesh_finalize_bounds_and_tangents(verts: Ptr[Void]?, vc: U32, idxs: Ptr[U32]?, ic: U32, out_min: Ptr[OsmiumVec3], out_max: Ptr[OsmiumVec3]) -> Void = "osmium_h_mesh_finalize_bounds_and_tangents"
@@ -3603,6 +3604,27 @@ struct OsmiumEngine
   skybox_exposure: F32
   skybox_rotation_rad: F32
   pad_sky: U32
+
+  # Persistent grow-only scratch buffers for zero-heap 3D frame gathering & hierarchy
+  r3d_pl_buf: Ptr[EngVkR3dPointLightEntity]?
+  r3d_pl_cap: U32
+  r3d_me_cap: U32
+  r3d_me_buf: Ptr[EngVkR3dMeshEntity]?
+  r3d_te_buf: Ptr[EngVkR3dTerrainEntity]?
+  r3d_te_cap: U32
+  r3d_we_cap: U32
+  r3d_we_buf: Ptr[EngVkR3dWaterEntity]?
+  r3d_dec_buf: Ptr[EngGpuDecal3D]?
+  r3d_dec_tex_buf: Ptr[U32]?
+  r3d_part_buf: Ptr[EngGpuParticle3D]?
+  r3d_part_cap: U32
+  r3d_dbg_cap: U32
+  r3d_dbg_buf: Ptr[EngDebugLine3D]?
+  r3d_skel_ents: Ptr[U64]?
+  r3d_skel_offs: Ptr[U32]?
+  r3d_skel_cap: U32
+  hier_res_cap: U32
+  hier_res_flags: Ptr[U8]?
 end
 
 @[nogc]
@@ -4009,15 +4031,60 @@ def eng_ecs_sync_summaries(e: Ptr[OsmiumEngine]) -> Void
 end
 
 @[nogc]
+def eng_resolve_hier_node_3d(
+  h: Ptr[Void],
+  recs: Ptr[EngEntityRecord],
+  count: U32,
+  idx: U32,
+  resolved: Ptr[U8],
+  depth: I32
+) -> Void
+  iu = idx.to_usize
+  if resolved[iu] != 0 or depth > 16 return end
+  r = &recs[iu].pod
+  if r.parent_id == eng_invalid_entity
+    resolved[iu] = 1
+    return
+  end
+  pidx = osmium_h_ecs_find_index(h, r.parent_id)
+  if pidx < 0 or pidx.to_u32 >= count
+    r.parent_id = eng_invalid_entity
+    resolved[iu] = 1
+    return
+  end
+  eng_resolve_hier_node_3d(h, recs, count, pidx.to_u32, resolved, depth + 1)
+  pw = recs[pidx.to_usize].pod.transform3d
+  scaled = OsmiumVec3 {
+    x: r.local_position3d.x.to_f32 * pw.scale.x,
+    y: r.local_position3d.y.to_f32 * pw.scale.y,
+    z: r.local_position3d.z.to_f32 * pw.scale.z
+  }
+  rotated = eng_quat_rotate_vec3(pw.rotation, scaled)
+  r.transform3d.world_position = OsmiumVec3d {
+    x: pw.world_position.x + rotated.x.to_f64,
+    y: pw.world_position.y + rotated.y.to_f64,
+    z: pw.world_position.z + rotated.z.to_f64
+  }
+  r.transform3d.rotation = eng_quat_normalize(eng_quat_mul(pw.rotation, r.local_rotation3d))
+  r.transform3d.scale = OsmiumVec3 {
+    x: pw.scale.x * r.local_scale3d.x,
+    y: pw.scale.y * r.local_scale3d.y,
+    z: pw.scale.z * r.local_scale3d.z
+  }
+  resolved[iu] = 1
+end
+
+@[nogc]
 def eng_ecs_propagate_hierarchy_3d(e: Ptr[OsmiumEngine]) -> Void
   h_opt = e.h_ecs
   recs_opt = e.records
-  if h_opt == nil or recs_opt == nil or e.record_count == 0 return end
+  rcnt = e.record_count
+  if h_opt == nil or recs_opt == nil or rcnt == 0 return end
   h: Ptr[Void] = h_opt
   recs: Ptr[EngEntityRecord] = recs_opt
   any_parented = false
   i: U32 = 0
-  while i < e.record_count
+  while i < rcnt
     if recs[i.to_usize].pod.parent_id != eng_invalid_entity
       any_parented = true
       break
@@ -4025,17 +4092,25 @@ def eng_ecs_propagate_hierarchy_3d(e: Ptr[OsmiumEngine]) -> Void
     i = i + 1
   end
   if !any_parented return end
-  i = 0
-  while i < e.record_count
-    r = &recs[i.to_usize].pod
-    osmium_h_ecs_set_entity_3d_state(h, i, r.parent_id, &r.transform3d, &r.local_position3d, &r.local_rotation3d, &r.local_scale3d)
-    i = i + 1
+
+  if e.hier_res_cap < rcnt or e.hier_res_flags == nil
+    ncap = rcnt
+    if ncap < 64 ncap = 64 end
+    np = eng_realloc(e.hier_res_flags, ncap.to_usize)
+    if np == nil return end
+    e.hier_res_flags = np
+    e.hier_res_cap = ncap
   end
-  osmium_h_ecs_propagate_hierarchy_3d_world(h)
+  res_opt = e.hier_res_flags
+  if res_opt == nil return end
+  res: Ptr[U8] = res_opt
+  _ = eng_memset(bitcast[Ptr[Void]](res), 0, rcnt.to_usize)
+
   i = 0
-  while i < e.record_count
-    r = &recs[i.to_usize].pod
-    _ = osmium_h_ecs_get_entity_3d_state(h, i, &r.parent_id, nil, &r.transform3d, nil, nil, nil)
+  while i < rcnt
+    if recs[i.to_usize].pod.parent_id != eng_invalid_entity and res[i.to_usize] == 0
+      eng_resolve_hier_node_3d(h, recs, rcnt, i, res, 0)
+    end
     i = i + 1
   end
 end
@@ -4912,9 +4987,18 @@ def eng_render_world_3d(e: Ptr[OsmiumEngine], force_headless_offscreen: U8) -> V
   dbg_buf_opt: Ptr[EngDebugLine3D]? = nil
   dbg_written: U32 = 0
   if dbg_total > 0
-    raw = eng_malloc(dbg_total.to_usize * sizeof[EngDebugLine3D]())
-    if raw != nil
-      dbg_buf = bitcast[Ptr[EngDebugLine3D]](raw)
+    if e.r3d_dbg_cap < dbg_total or e.r3d_dbg_buf == nil
+      ncap = dbg_total
+      if ncap < 128 ncap = 128 end
+      np = eng_realloc(bitcast[Ptr[U8]?](e.r3d_dbg_buf), ncap.to_usize * sizeof[EngDebugLine3D]())
+      if np != nil
+        e.r3d_dbg_buf = bitcast[Ptr[EngDebugLine3D]?](np)
+        e.r3d_dbg_cap = ncap
+      end
+    end
+    db_opt = e.r3d_dbg_buf
+    if db_opt != nil
+      dbg_buf: Ptr[EngDebugLine3D] = db_opt
       dbg_buf_opt = dbg_buf
       if dbg_phys_n > 0 and e.h_phys3d != nil
         p3 = bitcast[Ptr[Void]](e.h_phys3d)
@@ -4936,7 +5020,7 @@ def eng_render_world_3d(e: Ptr[OsmiumEngine], force_headless_offscreen: U8) -> V
     end
   end
 
-  # Skin palette
+  # Skin palette (persistent scratch buffers, zero per-frame allocs)
   e.frame_skin_bone_count = 0
   e.frame_bone_offset_count = 0
   if e.h_skeletons != nil
@@ -4960,12 +5044,21 @@ def eng_render_world_3d(e: Ptr[OsmiumEngine], force_headless_offscreen: U8) -> V
             e.frame_bone_offset_cap = total_entries
           end
         end
-        tmp_ents_raw = eng_malloc(total_entries.to_usize * 8)
-        tmp_offs_raw = eng_malloc(total_entries.to_usize * 4)
-        if e.frame_skin_bones != nil and e.frame_bone_offsets != nil and tmp_ents_raw != nil and tmp_offs_raw != nil
+        if total_entries > e.r3d_skel_cap or e.r3d_skel_ents == nil or e.r3d_skel_offs == nil
+          ncap = total_entries
+          if ncap < 32 ncap = 32 end
+          np_e = eng_realloc(bitcast[Ptr[U8]?](e.r3d_skel_ents), ncap.to_usize * 8)
+          np_o = eng_realloc(bitcast[Ptr[U8]?](e.r3d_skel_offs), ncap.to_usize * 4)
+          if np_e != nil and np_o != nil
+            e.r3d_skel_ents = bitcast[Ptr[U64]?](np_e)
+            e.r3d_skel_offs = bitcast[Ptr[U32]?](np_o)
+            e.r3d_skel_cap = ncap
+          end
+        end
+        if e.frame_skin_bones != nil and e.frame_bone_offsets != nil and e.r3d_skel_ents != nil and e.r3d_skel_offs != nil
           sb = bitcast[Ptr[OsmiumMat4]](e.frame_skin_bones)
-          te = bitcast[Ptr[U64]](tmp_ents_raw)
-          to = bitcast[Ptr[U32]](tmp_offs_raw)
+          te = bitcast[Ptr[U64]](e.r3d_skel_ents)
+          to = bitcast[Ptr[U32]](e.r3d_skel_offs)
           packed = osmium_h_skel_pack_palette(sk, sb, total_bones, te, to, total_entries)
           e.frame_skin_bone_count = total_bones
           bo = bitcast[Ptr[EngBoneOffsetEntry]](e.frame_bone_offsets)
@@ -4977,8 +5070,6 @@ def eng_render_world_3d(e: Ptr[OsmiumEngine], force_headless_offscreen: U8) -> V
           end
           e.frame_bone_offset_count = packed
         end
-        eng_free(tmp_ents_raw)
-        eng_free(tmp_offs_raw)
       end
     end
   end
@@ -5057,96 +5148,127 @@ def eng_render_world_3d(e: Ptr[OsmiumEngine], force_headless_offscreen: U8) -> V
     end
   end
 
-  # Gather 3D entity arrays
+  # Gather 3D entity arrays in a SINGLE linear pass using persistent grow-only buffers
   rcnt = e.record_count
-  pl_buf_opt: Ptr[EngVkR3dPointLightEntity]? = nil
   pl_cnt: U32 = 0
-  me_buf_opt: Ptr[EngVkR3dMeshEntity]? = nil
   me_cnt: U32 = 0
-  te_buf_opt: Ptr[EngVkR3dTerrainEntity]? = nil
   te_cnt: U32 = 0
-  we_buf_opt: Ptr[EngVkR3dWaterEntity]? = nil
   we_cnt: U32 = 0
+  has_bone_offsets = (e.frame_bone_offset_count > 0)
 
   if rcnt > 0 and e.records != nil
     recs = bitcast[Ptr[EngEntityRecord]](e.records)
-    n_pl: U32 = 0
-    n_me: U32 = 0
-    n_te: U32 = 0
-    n_we: U32 = 0
     i: U32 = 0
     while i < rcnt
       r = &recs[i.to_usize]
       if r.pod.active != 0
-        if r.pod.has_point_light3d != 0 and r.pod.point_light3d.enabled != 0 n_pl = n_pl + 1 end
-        if r.pod.has_mesh3d != 0 and r.pod.mesh3d.visible != 0 n_me = n_me + 1 end
-        if r.pod.has_terrain3d != 0 and r.terrain_height_count > 0 n_te = n_te + 1 end
-        if r.pod.has_water3d != 0 and r.pod.water3d.enabled != 0 n_we = n_we + 1 end
-      end
-      i = i + 1
-    end
-    if n_pl > 0 pl_buf_opt = bitcast[Ptr[EngVkR3dPointLightEntity]?](eng_malloc(n_pl.to_usize * sizeof[EngVkR3dPointLightEntity]())) end
-    if n_me > 0 me_buf_opt = bitcast[Ptr[EngVkR3dMeshEntity]?](eng_malloc(n_me.to_usize * sizeof[EngVkR3dMeshEntity]())) end
-    if n_te > 0 te_buf_opt = bitcast[Ptr[EngVkR3dTerrainEntity]?](eng_malloc(n_te.to_usize * sizeof[EngVkR3dTerrainEntity]())) end
-    if n_we > 0 we_buf_opt = bitcast[Ptr[EngVkR3dWaterEntity]?](eng_malloc(n_we.to_usize * sizeof[EngVkR3dWaterEntity]())) end
-
-    i = 0
-    while i < rcnt
-      r = &recs[i.to_usize]
-      if r.pod.active != 0
-        if r.pod.has_point_light3d != 0 and r.pod.point_light3d.enabled != 0 and pl_buf_opt != nil
-          pl_buf: Ptr[EngVkR3dPointLightEntity] = pl_buf_opt
-          pl = EngVkR3dPointLightEntity.zero()
-          pl.transform = r.pod.transform3d
-          pl.light = r.pod.point_light3d
-          pl_buf[pl_cnt.to_usize] = pl
-          pl_cnt = pl_cnt + 1
-        end
-        if r.pod.has_mesh3d != 0 and r.pod.mesh3d.visible != 0 and me_buf_opt != nil
-          me_buf: Ptr[EngVkR3dMeshEntity] = me_buf_opt
-          me = EngVkR3dMeshEntity.zero()
-          me.transform = r.pod.transform3d
-          me.mesh = r.pod.mesh3d
-          me.lod1_mesh_id = r.pod.lod1_mesh_id
-          me.lod1_distance = r.pod.lod1_distance
-          me.lod_max_draw_distance = r.pod.lod_max_draw_distance
-          boff: U32 = 0
-          if eng_lookup_bone_offset(e, r.pod.id, &boff)
-            me.bone_offset_plus_1 = boff + 1
+        if r.pod.has_point_light3d != 0 and r.pod.point_light3d.enabled != 0
+          if pl_cnt >= e.r3d_pl_cap or e.r3d_pl_buf == nil
+            ncap = e.r3d_pl_cap * 2
+            if ncap < 64 ncap = 64 end
+            np = eng_realloc(bitcast[Ptr[U8]?](e.r3d_pl_buf), ncap.to_usize * sizeof[EngVkR3dPointLightEntity]())
+            if np != nil
+              e.r3d_pl_buf = bitcast[Ptr[EngVkR3dPointLightEntity]?](np)
+              e.r3d_pl_cap = ncap
+            end
           end
-          me_buf[me_cnt.to_usize] = me
-          me_cnt = me_cnt + 1
+          plb_opt = e.r3d_pl_buf
+          if plb_opt != nil and pl_cnt < e.r3d_pl_cap
+            pl_buf: Ptr[EngVkR3dPointLightEntity] = plb_opt
+            pl = EngVkR3dPointLightEntity.zero()
+            pl.transform = r.pod.transform3d
+            pl.light = r.pod.point_light3d
+            pl_buf[pl_cnt.to_usize] = pl
+            pl_cnt = pl_cnt + 1
+          end
         end
-        if r.pod.has_terrain3d != 0 and r.terrain_height_count > 0 and te_buf_opt != nil
-          te_buf: Ptr[EngVkR3dTerrainEntity] = te_buf_opt
-          te = EngVkR3dTerrainEntity.zero()
-          te.entity_id = r.pod.id
-          te.transform = r.pod.transform3d
-          te.terrain = r.pod.terrain3d
-          te.heights = r.terrain_heights
-          te.height_count = r.terrain_height_count
-          te_buf[te_cnt.to_usize] = te
-          te_cnt = te_cnt + 1
+        if r.pod.has_mesh3d != 0 and r.pod.mesh3d.visible != 0
+          if me_cnt >= e.r3d_me_cap or e.r3d_me_buf == nil
+            ncap = e.r3d_me_cap * 2
+            if ncap < 256 ncap = 256 end
+            np = eng_realloc(bitcast[Ptr[U8]?](e.r3d_me_buf), ncap.to_usize * sizeof[EngVkR3dMeshEntity]())
+            if np != nil
+              e.r3d_me_buf = bitcast[Ptr[EngVkR3dMeshEntity]?](np)
+              e.r3d_me_cap = ncap
+            end
+          end
+          meb_opt = e.r3d_me_buf
+          if meb_opt != nil and me_cnt < e.r3d_me_cap
+            me_buf: Ptr[EngVkR3dMeshEntity] = meb_opt
+            me = EngVkR3dMeshEntity.zero()
+            me.transform = r.pod.transform3d
+            me.mesh = r.pod.mesh3d
+            me.lod1_mesh_id = r.pod.lod1_mesh_id
+            me.lod1_distance = r.pod.lod1_distance
+            me.lod_max_draw_distance = r.pod.lod_max_draw_distance
+            if has_bone_offsets
+              boff: U32 = 0
+              if eng_lookup_bone_offset(e, r.pod.id, &boff)
+                me.bone_offset_plus_1 = boff + 1
+              end
+            end
+            me_buf[me_cnt.to_usize] = me
+            me_cnt = me_cnt + 1
+          end
         end
-        if r.pod.has_water3d != 0 and r.pod.water3d.enabled != 0 and we_buf_opt != nil
-          we_buf: Ptr[EngVkR3dWaterEntity] = we_buf_opt
-          we = EngVkR3dWaterEntity.zero()
-          we.transform = r.pod.transform3d
-          we.water = r.pod.water3d
-          we.water_color = r.water_color
-          we.water_murkiness = r.water_murkiness
-          we.water_foam = r.water_foam
-          we.water_wave_scale = r.water_wave_scale
-          we.has_style = r.has_water_style
-          we_buf[we_cnt.to_usize] = we
-          we_cnt = we_cnt + 1
+        if r.pod.has_terrain3d != 0 and r.terrain_height_count > 0
+          if te_cnt >= e.r3d_te_cap or e.r3d_te_buf == nil
+            ncap = e.r3d_te_cap * 2
+            if ncap < 16 ncap = 16 end
+            np = eng_realloc(bitcast[Ptr[U8]?](e.r3d_te_buf), ncap.to_usize * sizeof[EngVkR3dTerrainEntity]())
+            if np != nil
+              e.r3d_te_buf = bitcast[Ptr[EngVkR3dTerrainEntity]?](np)
+              e.r3d_te_cap = ncap
+            end
+          end
+          teb_opt = e.r3d_te_buf
+          if teb_opt != nil and te_cnt < e.r3d_te_cap
+            te_buf: Ptr[EngVkR3dTerrainEntity] = teb_opt
+            te = EngVkR3dTerrainEntity.zero()
+            te.entity_id = r.pod.id
+            te.transform = r.pod.transform3d
+            te.terrain = r.pod.terrain3d
+            te.heights = r.terrain_heights
+            te.height_count = r.terrain_height_count
+            te_buf[te_cnt.to_usize] = te
+            te_cnt = te_cnt + 1
+          end
+        end
+        if r.pod.has_water3d != 0 and r.pod.water3d.enabled != 0
+          if we_cnt >= e.r3d_we_cap or e.r3d_we_buf == nil
+            ncap = e.r3d_we_cap * 2
+            if ncap < 16 ncap = 16 end
+            np = eng_realloc(bitcast[Ptr[U8]?](e.r3d_we_buf), ncap.to_usize * sizeof[EngVkR3dWaterEntity]())
+            if np != nil
+              e.r3d_we_buf = bitcast[Ptr[EngVkR3dWaterEntity]?](np)
+              e.r3d_we_cap = ncap
+            end
+          end
+          web_opt = e.r3d_we_buf
+          if web_opt != nil and we_cnt < e.r3d_we_cap
+            we_buf: Ptr[EngVkR3dWaterEntity] = web_opt
+            we = EngVkR3dWaterEntity.zero()
+            we.transform = r.pod.transform3d
+            we.water = r.pod.water3d
+            we.water_color = r.water_color
+            we.water_murkiness = r.water_murkiness
+            we.water_foam = r.water_foam
+            we.water_wave_scale = r.water_wave_scale
+            we.has_style = r.has_water_style
+            we_buf[we_cnt.to_usize] = we
+            we_cnt = we_cnt + 1
+          end
         end
       end
       i = i + 1
     end
   end
+  pl_buf_opt = e.r3d_pl_buf
+  me_buf_opt = e.r3d_me_buf
+  te_buf_opt = e.r3d_te_buf
+  we_buf_opt = e.r3d_we_buf
 
-  # GPU Decals
+  # GPU Decals (persistent scratch buffer)
   dec_buf_opt: Ptr[EngGpuDecal3D]? = nil
   dec_tex_buf_opt: Ptr[U32]? = nil
   dec_cnt: U32 = 0
@@ -5154,21 +5276,23 @@ def eng_render_world_3d(e: Ptr[OsmiumEngine], force_headless_offscreen: U8) -> V
     dmgr = bitcast[Ptr[Void]](e.h_decals3d)
     ac = osmium_h_decal_active_count(dmgr)
     if ac > 0
-      raw = eng_malloc(2048 * sizeof[EngGpuDecal3D]())
-      raw_t = eng_malloc(2048 * 4)
-      if raw != nil
-        dec_buf = bitcast[Ptr[EngGpuDecal3D]](raw)
+      if e.r3d_dec_buf == nil
+        e.r3d_dec_buf = bitcast[Ptr[EngGpuDecal3D]?](eng_malloc(2048 * sizeof[EngGpuDecal3D]()))
+      end
+      if e.r3d_dec_tex_buf == nil
+        e.r3d_dec_tex_buf = bitcast[Ptr[U32]?](eng_malloc(2048 * 4))
+      end
+      db_d_opt = e.r3d_dec_buf
+      if db_d_opt != nil
+        dec_buf: Ptr[EngGpuDecal3D] = db_d_opt
         dec_buf_opt = dec_buf
-        dec_tex_buf = bitcast[Ptr[U32]?](raw_t)
-        dec_tex_buf_opt = dec_tex_buf
-        dec_cnt = osmium_h_decal_build_gpu_ex(dmgr, &cam3d, dec_buf, dec_tex_buf, 2048)
-      elsif raw_t != nil
-        eng_free(raw_t)
+        dec_tex_buf_opt = e.r3d_dec_tex_buf
+        dec_cnt = osmium_h_decal_build_gpu_ex(dmgr, &cam3d, dec_buf, dec_tex_buf_opt, 2048)
       end
     end
   end
 
-  # Dedicated GPU 3D Particles (Alpha + Additive HDR)
+  # Dedicated GPU 3D Particles (persistent scratch buffer)
   part_buf_opt: Ptr[EngGpuParticle3D]? = nil
   part_alpha_cnt: U32 = 0
   part_add_cnt: U32 = 0
@@ -5177,11 +5301,21 @@ def eng_render_world_3d(e: Ptr[OsmiumEngine], force_headless_offscreen: U8) -> V
     if pac > 0
       p_cap = pac
       if p_cap > 16384 p_cap = 16384 end
-      praw = eng_malloc(p_cap.to_usize * sizeof[EngGpuParticle3D]())
-      if praw != nil
-        pbuf = bitcast[Ptr[EngGpuParticle3D]](praw)
+      if e.r3d_part_cap < p_cap or e.r3d_part_buf == nil
+        ncap = p_cap
+        if ncap < 256 ncap = 256 end
+        if ncap > 16384 ncap = 16384 end
+        np = eng_realloc(bitcast[Ptr[U8]?](e.r3d_part_buf), ncap.to_usize * sizeof[EngGpuParticle3D]())
+        if np != nil
+          e.r3d_part_buf = bitcast[Ptr[EngGpuParticle3D]?](np)
+          e.r3d_part_cap = ncap
+        end
+      end
+      pb_opt = e.r3d_part_buf
+      if pb_opt != nil
+        pbuf: Ptr[EngGpuParticle3D] = pb_opt
         part_buf_opt = pbuf
-        _ = osmium_h_particles_build_gpu(e.h_particles3d, &cam3d, pbuf, p_cap, &part_alpha_cnt, &part_add_cnt)
+        _ = osmium_h_particles_build_gpu(e.h_particles3d, &cam3d, pbuf, e.r3d_part_cap, &part_alpha_cnt, &part_add_cnt)
       end
     end
   end
@@ -5270,14 +5404,6 @@ def eng_render_world_3d(e: Ptr[OsmiumEngine], force_headless_offscreen: U8) -> V
   osmium_h_vkr3d_render_world_3d(r3d, e.vk_r2d, &fd, &e.stats3d)
 
   osmium_h_r2d_drawlist_destroy(ui_dl_opt)
-  eng_free(bitcast[Ptr[U8]?](part_buf_opt))
-  eng_free(bitcast[Ptr[U8]?](dec_tex_buf_opt))
-  eng_free(bitcast[Ptr[U8]?](dec_buf_opt))
-  eng_free(bitcast[Ptr[U8]?](we_buf_opt))
-  eng_free(bitcast[Ptr[U8]?](te_buf_opt))
-  eng_free(bitcast[Ptr[U8]?](me_buf_opt))
-  eng_free(bitcast[Ptr[U8]?](pl_buf_opt))
-  eng_free(bitcast[Ptr[U8]?](dbg_buf_opt))
 end
 
 # ==============================================================================
@@ -9395,6 +9521,16 @@ end
 def eng_api_swap_texture_rgba8(ep: Ptr[Void]?, tid: U32, w: U32, h: U32, px: Ptr[U8]?) -> I32
   if ep == nil return 0 end
   e = bitcast[Ptr[OsmiumEngine]](ep)
+  # Non-stalling async in-place texture upload in 3D Vulkan mode when dimensions match
+  r3d_opt = e.vk_r3d
+  h_opt = e.h_ecs
+  if r3d_opt != nil and h_opt != nil
+    if osmium_h_ecs_get_scene_mode(bitcast[Ptr[Void]](h_opt)) == eng_scene_3d
+      if osmium_h_vkr3d_queue_texture_update(bitcast[Ptr[Void]](r3d_opt), tid, w, h, px) != 0
+        return 1
+      end
+    end
+  end
   ctx_opt = e.vk_ctx
   if ctx_opt == nil return 0 end
   ctx: Ptr[Void] = ctx_opt
@@ -12302,6 +12438,17 @@ def osmium_engine_destroy(ep: Ptr[Void]?) -> Void
   eng_free(bitcast[Ptr[U8]?](e.army_batches))
   eng_free(bitcast[Ptr[U8]?](e.frame_skin_bones))
   eng_free(bitcast[Ptr[U8]?](e.frame_bone_offsets))
+  eng_free(bitcast[Ptr[U8]?](e.r3d_pl_buf))
+  eng_free(bitcast[Ptr[U8]?](e.r3d_me_buf))
+  eng_free(bitcast[Ptr[U8]?](e.r3d_te_buf))
+  eng_free(bitcast[Ptr[U8]?](e.r3d_we_buf))
+  eng_free(bitcast[Ptr[U8]?](e.r3d_dec_buf))
+  eng_free(bitcast[Ptr[U8]?](e.r3d_dec_tex_buf))
+  eng_free(bitcast[Ptr[U8]?](e.r3d_part_buf))
+  eng_free(bitcast[Ptr[U8]?](e.r3d_dbg_buf))
+  eng_free(bitcast[Ptr[U8]?](e.r3d_skel_ents))
+  eng_free(bitcast[Ptr[U8]?](e.r3d_skel_offs))
+  eng_free(e.hier_res_flags)
   osmium_arena_destroy(&e.frame_arena)
   eng_free(bitcast[Ptr[U8]?](e))
 end

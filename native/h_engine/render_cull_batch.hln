@@ -1249,3 +1249,348 @@ def rcb_build_shadow_batches(
   end
   batch_cnt
 end
+
+# ── 5. Staggered Far-Cascade Amortization & Tight Sphere-Tangent Tile Bounds ──
+# Amortizes far cascades (c2 every 2nd frame on even frames, c3 every 4th frame on
+# frame % 4 == 1 so c2 and c3 never both render in the same frame) while keeping
+# near cascades (c0, c1) responsive every frame. Skipped cascades retain their
+# exact world-space texel anchor and shift only relative to cam.position.
+@[nogc]
+def rcb_shadow_cache_update_amortized(
+  cache_opt: Ptr[RcbShadowCache]?,
+  cam_opt: Ptr[OsmiumCamera3D]?,
+  sun_dir_opt: Ptr[OsmiumVec3]?,
+  aspect: F32,
+  shadow_map_size: U32,
+  cascade_dist_opt: Ptr[F32]?,
+  frame_idx: U64,
+  force_all: Bool,
+  out_vp_opt: Ptr[OsmiumMat4]?
+) -> U32
+  if cache_opt == nil or cam_opt == nil or sun_dir_opt == nil or cascade_dist_opt == nil
+    return 0
+  end
+  cache: Ptr[RcbShadowCache] = cache_opt
+  if cache.initialized == 0
+    rcb_shadow_cache_init(cache, shadow_map_size)
+  end
+  cam: Ptr[OsmiumCamera3D] = cam_opt
+  cd: Ptr[F32] = cascade_dist_opt
+  sun_dir = osm_vec3_normalize(sun_dir_opt.*, OsmiumVec3 { x: 0.45.to_f32, y: 0.82.to_f32, z: 0.35.to_f32 })
+
+  sms = shadow_map_size
+  if sms == 0 sms = 2048 end
+  res_changed = (sms != cache.shadow_map_size)
+  if res_changed cache.shadow_map_size = sms end
+  sms_f64 = sms.to_f64
+
+  fwd = osm_camera3d_forward(cam.yaw_rad, cam.pitch_rad)
+  right = osm_vec3_normalize(
+    OsmiumVec3 { x: osm_cosf(cam.yaw_rad), y: 0.0.to_f32, z: osm_sinf(cam.yaw_rad) },
+    OsmiumVec3 { x: 1.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  )
+  up = osm_vec3_cross(right, fwd)
+  fov = osm_f32_clamp(cam.fov_y_deg, 15.0.to_f32, 120.0.to_f32) * (rcb_pi_rad / 180.0.to_f32)
+  tan_half_y = osm_tanf(fov * 0.5.to_f32)
+  tan_half_x = tan_half_y * osm_f32_max(aspect, 0.25.to_f32)
+
+  splits = StaticArray[F32, 5].zero()
+  splits[0] = osm_f32_max(cam.near_z, 0.05.to_f32)
+  si: Usize = 0
+  while si < 4
+    splits[si + 1] = cd[si]
+    si += 1
+  end
+
+  l_up_hint = rcb_light_up_hint(sun_dir)
+  zero_v = OsmiumVec3.zero()
+  neg_sun = rcb_v3_scale(sun_dir, -1.0.to_f32)
+  light_basis = OsmiumMat4.zero()
+  osmium_h_mat4_look_at(&zero_v, &neg_sun, &l_up_hint, &light_basis)
+  l_right = OsmiumVec3 { x: light_basis.m[0], y: light_basis.m[4], z: light_basis.m[8] }
+  l_up = OsmiumVec3 { x: light_basis.m[1], y: light_basis.m[5], z: light_basis.m[9] }
+
+  dirty_mask: U32 = 0
+  c: Usize = 0
+  while c < rcb_cascade_cnt
+    cs = &cache.cascades[c]
+    zn = splits[0]
+    if c > 0 zn = splits[c] * 0.86.to_f32 end
+    zf = splits[c + 1]
+
+    corners = StaticArray[OsmiumVec3, 8].zero()
+    k: Usize = 0
+    s: I32 = 0
+    while s < 2
+      z = zn
+      if s == 1 z = zf end
+      hy = z * tan_half_y
+      hx = z * tan_half_x
+      fc = rcb_v3_scale(fwd, z)
+      corners[k] = rcb_v3_add(fc, rcb_v3_add(rcb_v3_scale(right, -hx), rcb_v3_scale(up, -hy))); k += 1
+      corners[k] = rcb_v3_add(fc, rcb_v3_add(rcb_v3_scale(right,  hx), rcb_v3_scale(up, -hy))); k += 1
+      corners[k] = rcb_v3_add(fc, rcb_v3_add(rcb_v3_scale(right,  hx), rcb_v3_scale(up,  hy))); k += 1
+      corners[k] = rcb_v3_add(fc, rcb_v3_add(rcb_v3_scale(right, -hx), rcb_v3_scale(up,  hy))); k += 1
+      s += 1
+    end
+
+    center = OsmiumVec3.zero()
+    i: Usize = 0
+    while i < 8
+      center = rcb_v3_add(center, corners[i])
+      i += 1
+    end
+    center = rcb_v3_scale(center, 0.125.to_f32)
+
+    radius: F32 = 0.0.to_f32
+    i = 0
+    while i < 8
+      d = rcb_v3_sub(corners[i], center)
+      len = osm_sqrtf(osm_vec3_dot(d, d))
+      if len > radius radius = len end
+      i += 1
+    end
+    radius = osm_f32_max(rcb_ceilf(radius * 4.0.to_f32) * 0.25.to_f32, 0.25.to_f32)
+
+    sun_shifted = cs.static_valid != 0 and rcb_sun_dir_changed(sun_dir, cs.last_sun_dir, cache.sun_dir_eps)
+    eval_sun = sun_dir
+    eval_up_hint = l_up_hint
+    eval_right = l_right
+    eval_up = l_up
+    if cs.static_valid != 0 and !sun_shifted
+      eval_sun = cs.last_sun_dir
+      eval_up_hint = rcb_light_up_hint(eval_sun)
+      eval_neg_sun = rcb_v3_scale(eval_sun, -1.0.to_f32)
+      eval_basis = OsmiumMat4.zero()
+      osmium_h_mat4_look_at(&zero_v, &eval_neg_sun, &eval_up_hint, &eval_basis)
+      eval_right = OsmiumVec3 { x: eval_basis.m[0], y: eval_basis.m[4], z: eval_basis.m[8] }
+      eval_up = OsmiumVec3 { x: eval_basis.m[1], y: eval_basis.m[5], z: eval_basis.m[9] }
+    end
+
+    texel_world = (radius * 2.0.to_f32).to_f64 / sms_f64
+    wx = cam.position.x + center.x.to_f64
+    wy = cam.position.y + center.y.to_f64
+    wz = cam.position.z + center.z.to_f64
+    proj_u = wx * eval_right.x.to_f64 + wy * eval_right.y.to_f64 + wz * eval_right.z.to_f64
+    proj_v = wx * eval_up.x.to_f64 + wy * eval_up.y.to_f64 + wz * eval_up.z.to_f64
+    grid_u_f = rcb_floor(proj_u / texel_world)
+    grid_v_f = rcb_floor(proj_v / texel_world)
+    grid_u = grid_u_f.to_i64
+    grid_v = grid_v_f.to_i64
+    snap_u = grid_u_f * texel_world
+    snap_v = grid_v_f * texel_world
+    du = (snap_u - proj_u).to_f32
+    dv = (snap_v - proj_v).to_f32
+    snapped_rel = rcb_v3_add(center, rcb_v3_add(rcb_v3_scale(eval_right, du), rcb_v3_scale(eval_up, dv)))
+    snapped_world = OsmiumVec3d {
+      x: cam.position.x + snapped_rel.x.to_f64,
+      y: cam.position.y + snapped_rel.y.to_f64,
+      z: cam.position.z + snapped_rel.z.to_f64
+    }
+
+    reason: U32 = 0
+    if force_all or cs.static_valid == 0
+      reason = reason | rcb_dirty_init_bit
+    end
+    if res_changed
+      reason = reason | rcb_dirty_res_bit
+    end
+    if cs.dirty_static != 0
+      reason = reason | rcb_dirty_static_bit
+    end
+    if sun_shifted
+      reason = reason | rcb_dirty_sun_bit
+    end
+    if cs.static_valid != 0
+      split_diff = osm_fabsf(zn - cs.last_split_near) > 0.01.to_f32 or osm_fabsf(zf - cs.last_split_far) > 0.01.to_f32
+      rad_diff = osm_fabsf(radius - cs.radius) > 0.01.to_f32
+      if split_diff or rad_diff
+        reason = reason | rcb_dirty_snap_bit
+      end
+      if c < 2
+        # Near cascades (c0, c1): stay 100% responsive every frame
+        reason = reason | rcb_dirty_cadence_bit
+      else
+        # Far cascades (c2, c3): staggered cadence unless camera jumped significantly
+        dx_w = snapped_world.x - cs.snap_center_world.x
+        dy_w = snapped_world.y - cs.snap_center_world.y
+        dz_w = snapped_world.z - cs.snap_center_world.z
+        shift2 = dx_w * dx_w + dy_w * dy_w + dz_w * dz_w
+        max_shift = radius.to_f64 * 0.14
+        if shift2 > (max_shift * max_shift)
+          reason = reason | rcb_dirty_snap_bit
+        elsif c == 2
+          if (frame_idx & 1) == 0
+            reason = reason | rcb_dirty_cadence_bit
+          end
+        else
+          if (frame_idx & 3) == 1
+            reason = reason | rcb_dirty_cadence_bit
+          end
+        end
+      end
+    end
+
+    if reason != 0
+      cs.snap_center_world = snapped_world
+      cs.snap_texel_u = grid_u
+      cs.snap_texel_v = grid_v
+      cs.texel_world = texel_world
+      cs.radius = radius
+      cs.last_sun_dir = eval_sun
+      cs.last_split_near = zn
+      cs.last_split_far = zf
+      cs.dirty_reason = reason
+      cs.needs_render = 1
+      cs.miss_count += 1
+      dirty_mask = dirty_mask | ((1).to_u32 << c.to_u32)
+      rcb_build_light_vp_rel(snapped_rel, eval_sun, eval_up_hint, radius, &cs.vp)
+    else
+      cs.dirty_reason = rcb_dirty_none_bit
+      cs.needs_render = 0
+      cs.hit_count += 1
+      cached_rel = osm_vec3d_diff_f32(cs.snap_center_world, cam.position)
+      cached_up = rcb_light_up_hint(cs.last_sun_dir)
+      rcb_build_light_vp_rel(cached_rel, cs.last_sun_dir, cached_up, cs.radius, &cs.vp)
+    end
+
+    rcb_extract_frustum_vk(&cs.vp, &cs.frustum)
+    if out_vp_opt != nil
+      ovp: Ptr[OsmiumMat4] = out_vp_opt
+      ovp[c] = cs.vp
+    end
+    c += 1
+  end
+  dirty_mask
+end
+
+# Analytical view-space sphere-tangent screen-space tile bounds (Mara & McGuire).
+# View axes: vx along cam_right, vy along cam_up, vz along cam_fwd (vz > 0 in front).
+# Returns true if sphere overlaps the screen frustum and writes inclusive [tx0..tx1, ty0..ty1].
+@[nogc]
+def rcb_project_sphere_screen_rect(
+  vx: F32,
+  vy: F32,
+  vz: F32,
+  radius: F32,
+  tan_half_x: F32,
+  tan_half_y: F32,
+  near_z: F32,
+  far_z: F32,
+  tile_cols: U32,
+  tile_rows: U32,
+  out_tx0: Ptr[U32],
+  out_tx1: Ptr[U32],
+  out_ty0: Ptr[U32],
+  out_ty1: Ptr[U32]
+) -> Bool
+  if tile_cols == 0 or tile_rows == 0 or radius <= 0.0.to_f32 return false end
+  if (vz + radius) <= near_z or (vz - radius) >= far_z return false end
+
+  tc_m1 = tile_cols - 1
+  tr_m1 = tile_rows - 1
+  r2 = radius * radius
+  dist2 = vx * vx + vy * vy + vz * vz
+  near_thresh = radius + near_z
+  if dist2 <= (near_thresh * near_thresh)
+    out_tx0.* = 0
+    out_tx1.* = tc_m1
+    out_ty0.* = 0
+    out_ty1.* = tr_m1
+    return true
+  end
+
+  inv_tx = 1.0.to_f32 / osm_f32_max(tan_half_x, 0.0001.to_f32)
+  inv_ty = 1.0.to_f32 / osm_f32_max(tan_half_y, 0.0001.to_f32)
+
+  # Horizontal tangent bounds in XZ plane
+  ndc_min_x: F32 = -1.0.to_f32
+  ndc_max_x: F32 = 1.0.to_f32
+  xz2 = vx * vx + vz * vz
+  t_xz = xz2 - r2
+  if t_xz > 0.0001.to_f32
+    d_xz = osm_sqrtf(t_xz)
+    # Left tangent normal (nx_l, nz_l), right tangent normal (nx_r, nz_r)
+    inv_xz = 1.0.to_f32 / xz2
+    c_xz = d_xz * inv_xz
+    s_xz = radius * inv_xz
+    # Tangent point slopes x/z for left and right silhouettes
+    tl_x = vx * c_xz - vz * s_xz
+    tl_z = vz * c_xz + vx * s_xz
+    tr_x = vx * c_xz + vz * s_xz
+    tr_z = vz * c_xz - vx * s_xz
+    if tl_z > 0.0001.to_f32
+      ndc_min_x = (tl_x / tl_z) * inv_tx
+    end
+    if tr_z > 0.0001.to_f32
+      ndc_max_x = (tr_x / tr_z) * inv_tx
+    end
+    # Handle near-plane intersection cap when sphere straddles near_z
+    if (vz - radius) < near_z
+      dz_n = near_z - vz
+      cap_r2 = r2 - dz_n * dz_n
+      if cap_r2 > 0.0.to_f32
+        cap_r = osm_sqrtf(cap_r2)
+        c_min_x = ((vx - cap_r) / near_z) * inv_tx
+        c_max_x = ((vx + cap_r) / near_z) * inv_tx
+        if tl_z <= 0.0001.to_f32 or c_min_x < ndc_min_x ndc_min_x = c_min_x end
+        if tr_z <= 0.0001.to_f32 or c_max_x > ndc_max_x ndc_max_x = c_max_x end
+      end
+    end
+  end
+
+  if ndc_max_x < -1.0.to_f32 or ndc_min_x > 1.0.to_f32 return false end
+
+  # Vertical tangent bounds in YZ plane
+  ndc_min_y: F32 = -1.0.to_f32
+  ndc_max_y: F32 = 1.0.to_f32
+  yz2 = vy * vy + vz * vz
+  t_yz = yz2 - r2
+  if t_yz > 0.0001.to_f32
+    d_yz = osm_sqrtf(t_yz)
+    inv_yz = 1.0.to_f32 / yz2
+    c_yz = d_yz * inv_yz
+    s_yz = radius * inv_yz
+    tb_y = vy * c_yz - vz * s_yz
+    tb_z = vz * c_yz + vy * s_yz
+    tt_y = vy * c_yz + vz * s_yz
+    tt_z = vz * c_yz - vy * s_yz
+    if tb_z > 0.0001.to_f32
+      ndc_min_y = (tb_y / tb_z) * inv_ty
+    end
+    if tt_z > 0.0001.to_f32
+      ndc_max_y = (tt_y / tt_z) * inv_ty
+    end
+    if (vz - radius) < near_z
+      dz_n = near_z - vz
+      cap_r2 = r2 - dz_n * dz_n
+      if cap_r2 > 0.0.to_f32
+        cap_r = osm_sqrtf(cap_r2)
+        c_min_y = ((vy - cap_r) / near_z) * inv_ty
+        c_max_y = ((vy + cap_r) / near_z) * inv_ty
+        if tb_z <= 0.0001.to_f32 or c_min_y < ndc_min_y ndc_min_y = c_min_y end
+        if tt_z <= 0.0001.to_f32 or c_max_y > ndc_max_y ndc_max_y = c_max_y end
+      end
+    end
+  end
+
+  if ndc_max_y < -1.0.to_f32 or ndc_min_y > 1.0.to_f32 return false end
+
+  u0 = osm_f32_clamp(ndc_min_x * 0.5.to_f32 + 0.5.to_f32, 0.0.to_f32, 1.0.to_f32)
+  u1 = osm_f32_clamp(ndc_max_x * 0.5.to_f32 + 0.5.to_f32, 0.0.to_f32, 1.0.to_f32)
+  v0 = osm_f32_clamp(0.5.to_f32 - ndc_max_y * 0.5.to_f32, 0.0.to_f32, 1.0.to_f32)
+  v1 = osm_f32_clamp(0.5.to_f32 - ndc_min_y * 0.5.to_f32, 0.0.to_f32, 1.0.to_f32)
+  tx0 = (u0 * tile_cols.to_f32).to_u32
+  tx1 = (u1 * tile_cols.to_f32).to_u32
+  ty0 = (v0 * tile_rows.to_f32).to_u32
+  ty1 = (v1 * tile_rows.to_f32).to_u32
+  if tx0 > tc_m1 tx0 = tc_m1 end
+  if tx1 > tc_m1 tx1 = tc_m1 end
+  if ty0 > tr_m1 ty0 = tr_m1 end
+  if ty1 > tr_m1 ty1 = tr_m1 end
+  out_tx0.* = tx0
+  out_tx1.* = tx1
+  out_ty0.* = ty0
+  out_ty1.* = ty1
+  true
+end

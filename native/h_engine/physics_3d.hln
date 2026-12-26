@@ -5,6 +5,7 @@
 # ballistics, and radial shockwave engine in @[nogc] H.
 
 import "math_3d"
+import "jolt_physics_3d" as jlt
 
 extern "C" def osm_p3d_malloc(size: Usize) -> Ptr[U8]? = "malloc"
 extern "C" def osm_p3d_calloc(nmemb: Usize, size: Usize) -> Ptr[U8]? = "calloc"
@@ -13,6 +14,17 @@ extern "C" def osm_p3d_free(ptr: Ptr[U8]?) -> Void = "free"
 extern "C" def osm_p3d_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
 extern "C" def osm_p3d_fabs(x: F64) -> F64 = "fabs"
 extern "C" def osm_p3d_fmod(x: F64, y: F64) -> F64 = "fmod"
+extern "C" def osm_p3d_getenv(name: Ptr[U8]) -> Ptr[U8]? = "getenv"
+extern "C" def osm_p3d_puts(s: Ptr[U8]) -> I32 = "puts"
+
+# Selectable 3D physics backend modes
+const osm_p3d_req_default: U32 = 0
+const osm_p3d_req_builtin: U32 = 1
+const osm_p3d_req_jolt: U32    = 2
+const osm_p3d_req_auto: U32    = 3
+
+const osm_p3d_backend_builtin: U8 = 0
+const osm_p3d_backend_jolt: U8    = 1
 
 extern "C" def osm_p3d_terrain_sample(
   desc: Ptr[OsmiumTerrainChunk3D]?,
@@ -302,6 +314,8 @@ struct OsmP3dBody
   water_init: U8
   pad2: StaticArray[U8, 2]
   water_splash_cd: F32
+  jolt_body_id: U32
+  jolt_pad: U32
 end
 
 struct OsmP3dCharEntry
@@ -318,7 +332,9 @@ struct OsmP3dCharEntry
   water_flow: OsmiumVec3
   water_surface_y: F64
   ground_body_id: U32
-  pad0: U32
+  jolt_char_id: U32
+  jolt_inner_body_id: U32
+  jolt_pad: U32
 end
 
 struct OsmP3dWaterSplash
@@ -350,6 +366,7 @@ struct OsmP3dConstraint
   max_dist: F32
   accum_pos_imp: F32
   accum_rot_imp: F32
+  jolt_joint_id: U32
 end
 
 struct OsmP3dContact
@@ -449,6 +466,11 @@ struct OsmiumPhysicsWorld3D
   water_time: F64
   splash_events: StaticArray[OsmP3dWaterSplash, 16]
   splash_count: U32
+  backend_kind: U8
+  jolt_bp_dirty: U8
+  jolt_pad: U16
+  jolt_rt: Ptr[jlt.OsmJoltRuntime]?
+  jolt_world: Ptr[jlt.OsmJoltWorld]?
 end
 
 # ---------------------------------------------------------------------------
@@ -2860,6 +2882,7 @@ def osm_p3d_col_body_mesh(
   bmax_y = loc_c.y + rad
   bmax_z = loc_c.z + rad
 
+  # Approximates non-sphere bodies against the mesh as an inscribed sphere of radius eff_r.
   eff_r = bd.radius
   if bd.shape == osm_p3d_shape_box or bd.shape == osm_p3d_shape_convex_hull
     eff_r = osm_f32_min(bd.half_extents.x, osm_f32_min(bd.half_extents.y, bd.half_extents.z))
@@ -2879,13 +2902,18 @@ def osm_p3d_col_body_mesh(
     while sp > 0
       sp -= 1
       ni = stack[sp]
+      if ni >= bm.bvh_node_count next end
       nd = &nodes[ni.to_usize]
       if nd.bmax.x < bmin_x or nd.bmin.x > bmax_x or nd.bmax.y < bmin_y or nd.bmin.y > bmax_y or nd.bmax.z < bmin_z or nd.bmin.z > bmax_z
         next
       end
       if nd.tri_count > 0
         ti = nd.left_or_first
-        tend = ti + nd.tri_count
+        if ti >= bm.tri_count next end
+        rem = bm.tri_count - ti
+        cnt = nd.tri_count
+        if cnt > rem cnt = rem end
+        tend = ti + cnt
         while ti < tend
           tp = &tris[ti.to_usize]
           if tp.bmax.x >= bmin_x and tp.bmin.x <= bmax_x and tp.bmax.y >= bmin_y and tp.bmin.y <= bmax_y and tp.bmax.z >= bmin_z and tp.bmin.z <= bmax_z
@@ -2909,7 +2937,7 @@ def osm_p3d_col_body_mesh(
           ti += 1
         end
       else
-        if sp + 2 <= 64
+        if sp + 2 <= 64 and nd.left_or_first < bm.bvh_node_count - 1
           stack[sp] = nd.left_or_first
           stack[sp + 1] = nd.left_or_first + 1
           sp += 2
@@ -3538,7 +3566,8 @@ def osm_p3d_solve_constraint_iter(w: Ptr[OsmiumPhysicsWorld3D], con: Ptr[OsmP3dC
   err = osm_vec3d_diff_f32(wb, wa)
 
   # Sequential per-axis point-to-point impulse using exact angular effective mass
-  bias_scale = 0.25.to_f32 / sub_dt
+  safe_dt = osm_f32_max(sub_dt, 0.0005.to_f32)
+  bias_scale = 0.25.to_f32 / safe_dt
   max_bv: F32 = 6.0.to_f32
   axes: StaticArray[OsmiumVec3, 3] = [
     osm_p3d_v3(1.0.to_f32, 0.0.to_f32, 0.0.to_f32),
@@ -3577,7 +3606,8 @@ def osm_p3d_solve_constraint_iter(w: Ptr[OsmiumPhysicsWorld3D], con: Ptr[OsmP3dC
   end
   con.accum_pos_imp = con.accum_pos_imp + osm_p3d_v3_len(imp_acc)
 
-  # Rotational lock for FIXED constraints
+  # Rotational lock for FIXED constraints (direct unweighted angular velocity
+  # correction ignoring inertia tensors and mass ratios; eff_i only approximates accum_rot_imp).
   if con.desc.kind == osm_p3d_constr_fixed and con.is_subbody == 0
     target_qb = osm_quat_normalize(osm_quat_mul(ba.rot, con.rel_rot0))
     q_err = osm_quat_mul(target_qb, osm_p3d_q_conj(bb.rot))
@@ -3586,15 +3616,15 @@ def osm_p3d_solve_constraint_iter(w: Ptr[OsmiumPhysicsWorld3D], con: Ptr[OsmP3dC
     end
     ang_err = osm_p3d_v3(q_err.x * 2.0.to_f32, q_err.y * 2.0.to_f32, q_err.z * 2.0.to_f32)
     w_rel = osm_p3d_v3_sub(bb.ang_vel, ba.ang_vel)
-    ang_corr = osm_p3d_v3_sub(osm_p3d_v3_scale(ang_err, 0.22.to_f32 / sub_dt), osm_p3d_v3_scale(w_rel, 0.5.to_f32))
+    ang_corr = osm_p3d_v3_sub(osm_p3d_v3_scale(ang_err, 0.22.to_f32 / safe_dt), osm_p3d_v3_scale(w_rel, 0.5.to_f32))
     # Approximate angular impulse magnitude
     eff_i = osm_f32_max(0.05.to_f32, ba.mass * 0.2.to_f32 + bb.mass * 0.2.to_f32)
     if ba.motion_type == osm_p3d_motion_static eff_i = osm_f32_max(0.05.to_f32, bb.mass * 0.35.to_f32) end
     if bb.motion_type == osm_p3d_motion_static eff_i = osm_f32_max(0.05.to_f32, ba.mass * 0.35.to_f32) end
-    if bb.motion_type == osm_p3d_motion_dynamic
+    if dyn_b
       bb.ang_vel = osm_p3d_v3_add(bb.ang_vel, osm_p3d_v3_scale(ang_corr, 0.6.to_f32))
     end
-    if ba.motion_type == osm_p3d_motion_dynamic
+    if dyn_a
       ba.ang_vel = osm_p3d_v3_sub(ba.ang_vel, osm_p3d_v3_scale(ang_corr, 0.6.to_f32))
     end
     con.accum_rot_imp = con.accum_rot_imp + osm_p3d_v3_len(ang_corr) * eff_i
@@ -3637,19 +3667,683 @@ def osm_p3d_solve_constraint_pos(w: Ptr[OsmiumPhysicsWorld3D], con: Ptr[OsmP3dCo
 end
 
 # ---------------------------------------------------------------------------
+# Jolt Physics 3D Optional Runtime Backend Adapters
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def osm_p3d_cstr_eq_ci(a: Ptr[U8], b: Ptr[U8]) -> Bool
+  i: Usize = 0
+  while true
+    ca = a[i]
+    cb = b[i]
+    if ca >= 65 and ca <= 90 ca = ca + 32 end
+    if cb >= 65 and cb <= 90 cb = cb + 32 end
+    if ca != cb return false end
+    if ca == 0 return true end
+    i += 1
+  end
+end
+
+@[nogc]
+def osm_p3d_resolve_requested_backend(req: U32, out_warn: Ptr[U8]) -> U8
+  out_warn.* = 0
+  if req == osm_p3d_req_builtin
+    return osm_p3d_backend_builtin
+  end
+  if req == osm_p3d_req_jolt
+    out_warn.* = 1
+    return osm_p3d_backend_jolt
+  end
+  if req == osm_p3d_req_auto
+    return osm_p3d_backend_jolt
+  end
+  env_opt = osm_p3d_getenv("OSMIUM_PHYSICS".cstr)
+  if env_opt == nil return osm_p3d_backend_builtin end
+  env_s: Ptr[U8] = env_opt
+  if env_s[0] == 0 return osm_p3d_backend_builtin end
+  if osm_p3d_cstr_eq_ci(env_s, "jolt".cstr)
+    out_warn.* = 1
+    return osm_p3d_backend_jolt
+  end
+  if osm_p3d_cstr_eq_ci(env_s, "auto".cstr)
+    return osm_p3d_backend_jolt
+  end
+  osm_p3d_backend_builtin
+end
+
+@[nogc]
+def osm_p3d_jolt_create_world(rt: Ptr[jlt.OsmJoltRuntime], grav: OsmiumVec3) -> Ptr[jlt.OsmJoltWorld]?
+  cfg = jlt.OsmJoltWorldConfig {
+    max_bodies: 8192,
+    num_body_mutexes: 0,
+    max_body_pairs: 16384,
+    max_contact_constraints: 8192,
+    temp_allocator_bytes: 16 * 1024 * 1024,
+    worker_threads: 0,
+    gravity_x: grav.x,
+    gravity_y: grav.y,
+    gravity_z: grav.z,
+    baumgarte: 0.2.to_f32,
+    num_velocity_steps: 10,
+    num_position_steps: 2
+  }
+  jlt.jolt_world_create(rt, &cfg)
+end
+
+@[nogc]
+def osm_p3d_jolt_terrain_origin(b: Ptr[OsmP3dBody]) -> OsmiumVec3d
+  n = b.hf_desc.grid_size
+  cm = osm_f32_max(b.hf_desc.cell_meters, 0.1.to_f32)
+  hs = (n - 1).to_f32 * cm * 0.5.to_f32
+  off = osm_quat_rotate_vec3(b.rot, osm_p3d_v3(-hs, 0.0.to_f32, -hs))
+  OsmiumVec3d {
+    x: b.pos.x + off.x.to_f64,
+    y: b.pos.y + off.y.to_f64,
+    z: b.pos.z + off.z.to_f64
+  }
+end
+
+@[nogc]
+def osm_p3d_jolt_add_body(
+  w: Ptr[OsmiumPhysicsWorld3D],
+  b: Ptr[OsmP3dBody],
+  mesh_verts: Ptr[OsmiumVertex3D]?,
+  mesh_vcount: U32,
+  mesh_indices: Ptr[U32]?,
+  mesh_icount: U32
+) -> Bool
+  jw_opt = w.jolt_world
+  if jw_opt == nil return false end
+  jw: Ptr[jlt.OsmJoltWorld] = jw_opt
+
+  eff_mask = b.layer_mask
+  if eff_mask == 0 eff_mask = 0xFFFFFFFF end
+  allow_sleep: U8 = 1
+  if b.is_subbody != 0 allow_sleep = 0 end
+  mq = jlt.jolt_quality_discrete()
+  if b.raw_rb.use_ccd != 0 mq = jlt.jolt_quality_linear_cast() end
+
+  desc = jlt.OsmJoltBodyDesc.zero()
+  desc.pos_x = b.pos.x
+  desc.pos_y = b.pos.y
+  desc.pos_z = b.pos.z
+  desc.rot_x = b.rot.x
+  desc.rot_y = b.rot.y
+  desc.rot_z = b.rot.z
+  desc.rot_w = b.rot.w
+  desc.half_x = osm_f32_max(0.01.to_f32, b.half_extents.x)
+  desc.half_y = osm_f32_max(0.01.to_f32, b.half_extents.y)
+  desc.half_z = osm_f32_max(0.01.to_f32, b.half_extents.z)
+  desc.radius = osm_f32_max(0.01.to_f32, b.radius)
+  desc.mass = b.mass
+  desc.friction = b.friction
+  desc.restitution = b.restitution
+  desc.linear_damping = b.linear_damping
+  desc.angular_damping = b.angular_damping
+  desc.gravity_factor = 1.0.to_f32
+  desc.max_linear_velocity = 160.0.to_f32
+  desc.max_angular_velocity = 28.0.to_f32
+  desc.collision_layer = eff_mask
+  desc.collision_mask = eff_mask
+  desc.ragdoll_group_id = b.collision_group
+  desc.user_data = b.body_id.to_u64
+  desc.motion_type = b.motion_type
+  desc.motion_quality = mq
+  desc.is_sensor = b.is_trigger
+  desc.allow_sleeping = allow_sleep
+  desc.lock_rot_x = b.lock_rot_x
+  desc.lock_rot_y = b.lock_rot_y
+  desc.lock_rot_z = b.lock_rot_z
+
+  jbid = jlt.jolt_invalid_body_id()
+  if b.shape == osm_p3d_shape_mesh and mesh_verts != nil and mesh_vcount >= 3 and mesh_indices != nil and mesh_icount >= 3
+    if mesh_vcount <= 0x15555555
+      pmem = osm_p3d_malloc(mesh_vcount.to_usize * 3 * sizeof[F32]())
+      if pmem != nil
+        pts = bitcast[Ptr[F32]](pmem)
+        mv: Ptr[OsmiumVertex3D] = mesh_verts
+        vi: U32 = 0
+        while vi < mesh_vcount
+          p = mv[vi.to_usize].pos
+          pts[(vi * 3 + 0).to_usize] = p.x * b.scale.x
+          pts[(vi * 3 + 1).to_usize] = p.y * b.scale.y
+          pts[(vi * 3 + 2).to_usize] = p.z * b.scale.z
+          vi += 1
+        end
+        desc.flags = jlt.jolt_body_flag_enhance_internal_edges()
+        desc.motion_type = jlt.jolt_motion_static()
+        jbid = jlt.jolt_body_create_mesh(jw, &desc, pts, mesh_vcount, mesh_indices, mesh_icount)
+        osm_p3d_free(pmem)
+      end
+    end
+  elsif b.shape == osm_p3d_shape_convex_hull and b.hull_verts != nil and b.hull_vert_count >= 4
+    hv_opt = b.hull_verts
+    pmem = osm_p3d_malloc(b.hull_vert_count.to_usize * 3 * sizeof[F32]())
+    if pmem != nil and hv_opt != nil
+      hv: Ptr[OsmiumVec3] = hv_opt
+      pts = bitcast[Ptr[F32]](pmem)
+      hi: U32 = 0
+      while hi < b.hull_vert_count
+        p = hv[hi.to_usize]
+        pts[(hi * 3 + 0).to_usize] = p.x
+        pts[(hi * 3 + 1).to_usize] = p.y
+        pts[(hi * 3 + 2).to_usize] = p.z
+        hi += 1
+      end
+      jbid = jlt.jolt_body_create_convex_hull(jw, &desc, pts, b.hull_vert_count, 0.05.to_f32)
+      osm_p3d_free(pmem)
+    end
+    if jbid == jlt.jolt_invalid_body_id()
+      desc.shape_type = jlt.jolt_shape_box()
+      jbid = jlt.jolt_body_create(jw, &desc)
+    end
+  elsif b.shape == osm_p3d_shape_sphere
+    desc.shape_type = jlt.jolt_shape_sphere()
+    jbid = jlt.jolt_body_create(jw, &desc)
+  elsif b.shape == osm_p3d_shape_capsule
+    desc.shape_type = jlt.jolt_shape_capsule()
+    desc.half_y = osm_f32_max(0.005.to_f32, b.half_cyl)
+    jbid = jlt.jolt_body_create(jw, &desc)
+  else
+    desc.shape_type = jlt.jolt_shape_box()
+    jbid = jlt.jolt_body_create(jw, &desc)
+  end
+
+  if jbid == jlt.jolt_invalid_body_id()
+    return false
+  end
+  b.jolt_body_id = jbid
+  w.jolt_bp_dirty = 1
+  true
+end
+
+@[nogc]
+def osm_p3d_jolt_refresh_body(w: Ptr[OsmiumPhysicsWorld3D], b: Ptr[OsmP3dBody]) -> Void
+  jw_opt = w.jolt_world
+  if jw_opt == nil or b.jolt_body_id == jlt.jolt_invalid_body_id() return end
+  jw: Ptr[jlt.OsmJoltWorld] = jw_opt
+  st = jlt.OsmJoltBodyState.zero()
+  if jlt.jolt_body_get_state(jw, b.jolt_body_id, &st)
+    b.pos = OsmiumVec3d { x: st.pos_x, y: st.pos_y, z: st.pos_z }
+    if b.shape == osm_p3d_shape_heightfield
+      n = b.hf_desc.grid_size
+      cm = osm_f32_max(b.hf_desc.cell_meters, 0.1.to_f32)
+      hs = (n - 1).to_f32 * cm * 0.5.to_f32
+      q = osm_quat_normalize(OsmiumQuat { x: st.rot_x, y: st.rot_y, z: st.rot_z, w: st.rot_w })
+      off = osm_quat_rotate_vec3(q, osm_p3d_v3(hs, 0.0.to_f32, hs))
+      b.pos = OsmiumVec3d { x: st.pos_x + off.x.to_f64, y: st.pos_y + off.y.to_f64, z: st.pos_z + off.z.to_f64 }
+      b.rot = q
+    else
+      b.rot = osm_quat_normalize(OsmiumQuat { x: st.rot_x, y: st.rot_y, z: st.rot_z, w: st.rot_w })
+    end
+    b.lin_vel = osm_p3d_v3(st.lin_vel_x, st.lin_vel_y, st.lin_vel_z)
+    b.ang_vel = osm_p3d_v3(st.ang_vel_x, st.ang_vel_y, st.ang_vel_z)
+    if st.is_active != 0
+      b.sleeping = 0
+    else
+      b.sleeping = 1
+    end
+    osm_p3d_update_world_inv_inertia(b)
+    osm_p3d_update_aabb(b)
+  end
+end
+
+@[nogc]
+def osm_p3d_jolt_detach_joints_for_body_id(w: Ptr[OsmiumPhysicsWorld3D], bid: U32) -> Void
+  cs_opt = w.constraints
+  if cs_opt == nil return end
+  cs: Ptr[OsmP3dConstraint] = cs_opt
+  i: U32 = 0
+  while i < w.constraint_len
+    c = &cs[i.to_usize]
+    if c.alive != 0 and (c.body_id_a == bid or c.body_id_b == bid)
+      c.jolt_joint_id = 0
+      c.alive = 0
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def osm_p3d_jolt_find_body(w: Ptr[OsmiumPhysicsWorld3D], raw_jbid: U32, user_data: U64) -> I32
+  if user_data > 0 and user_data <= 0xFFFFFFFF
+    idx = osm_p3d_find_body_id(w, user_data.to_u32)
+    if idx >= 0 return idx end
+  end
+  if raw_jbid == jlt.jolt_invalid_body_id() return -1 end
+  bs_opt = w.bodies
+  if bs_opt == nil return -1 end
+  bs: Ptr[OsmP3dBody] = bs_opt
+  i: U32 = 0
+  while i < w.body_len
+    if bs[i.to_usize].alive != 0 and bs[i.to_usize].jolt_body_id == raw_jbid
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def osm_p3d_jolt_find_char_by_inner(w: Ptr[OsmiumPhysicsWorld3D], raw_jbid: U32) -> I32
+  if raw_jbid == jlt.jolt_invalid_body_id() return -1 end
+  cs_opt = w.chars
+  if cs_opt == nil return -1 end
+  cs: Ptr[OsmP3dCharEntry] = cs_opt
+  i: U32 = 0
+  while i < w.char_len
+    if cs[i.to_usize].alive != 0 and cs[i.to_usize].jolt_inner_body_id == raw_jbid
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+@[nogc]
+def osm_p3d_jolt_ignore_bid_for_entity(w: Ptr[OsmiumPhysicsWorld3D], ignore_entity: U64) -> U32
+  if ignore_entity == 0 return jlt.jolt_invalid_body_id() end
+  bidx = osm_p3d_find_entity_body(w, ignore_entity)
+  bs_opt = w.bodies
+  if bidx >= 0 and bs_opt != nil
+    bs: Ptr[OsmP3dBody] = bs_opt
+    if bs[bidx.to_usize].jolt_body_id != jlt.jolt_invalid_body_id()
+      return bs[bidx.to_usize].jolt_body_id
+    end
+  end
+  cidx = osm_p3d_find_char(w, ignore_entity)
+  cs_opt = w.chars
+  if cidx >= 0 and cs_opt != nil
+    cs: Ptr[OsmP3dCharEntry] = cs_opt
+    if cs[cidx.to_usize].jolt_inner_body_id != jlt.jolt_invalid_body_id()
+      return cs[cidx.to_usize].jolt_inner_body_id
+    end
+  end
+  jlt.jolt_invalid_body_id()
+end
+
+@[nogc]
+def osm_p3d_jolt_raycast_internal(
+  w: Ptr[OsmiumPhysicsWorld3D],
+  origin: OsmiumVec3d,
+  dir: OsmiumVec3,
+  max_dist: F32,
+  layer_mask: U32,
+  ignore_jbid: U32
+) -> OsmP3dRayInternal
+  out = OsmP3dRayInternal.zero()
+  jw_opt = w.jolt_world
+  if jw_opt == nil or !(max_dist > 0.0.to_f32) return out end
+  jw: Ptr[jlt.OsmJoltWorld] = jw_opt
+  dn = osm_vec3_normalize(dir, osm_p3d_v3(0.0.to_f32, -1.0.to_f32, 0.0.to_f32))
+  eff_mask = layer_mask
+  if eff_mask == 0 eff_mask = 0xFFFFFFFF end
+  jh = jlt.OsmJoltRaycastHit.zero()
+  if !jlt.jolt_raycast(jw, origin.x, origin.y, origin.z, dn.x * max_dist, dn.y * max_dist, dn.z * max_dist, eff_mask, ignore_jbid, &jh)
+    return out
+  end
+  out.hit = 1
+  out.point = OsmiumVec3d { x: jh.point_x, y: jh.point_y, z: jh.point_z }
+  out.normal = osm_vec3_normalize(osm_p3d_v3(jh.normal_x, jh.normal_y, jh.normal_z), osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
+  out.fraction = jh.fraction
+  out.distance = jh.fraction * max_dist
+  bidx = osm_p3d_jolt_find_body(w, jh.body_id, jh.user_data)
+  bs_rc_opt = w.bodies
+  if bidx >= 0 and bs_rc_opt != nil
+    bs: Ptr[OsmP3dBody] = bs_rc_opt
+    b = &bs[bidx.to_usize]
+    out.body_idx = bidx.to_u32
+    out.body_id = b.body_id
+    out.entity = b.owner_entity
+    out.is_trigger = b.is_trigger
+    out.surface_type = b.surface_type
+    out.limb_zone = b.limb_zone
+    return out
+  end
+  cidx = osm_p3d_jolt_find_char_by_inner(w, jh.body_id)
+  cs_rc_opt = w.chars
+  if cidx >= 0 and cs_rc_opt != nil
+    cs: Ptr[OsmP3dCharEntry] = cs_rc_opt
+    out.entity = cs[cidx.to_usize].entity
+  end
+  out
+end
+
+@[nogc]
+def osm_p3d_jolt_create_joint_for(
+  w: Ptr[OsmiumPhysicsWorld3D],
+  ba: Ptr[OsmP3dBody],
+  bb: Ptr[OsmP3dBody],
+  kind: U32,
+  pivot: OsmiumVec3d,
+  disable_collision: Bool
+) -> U32
+  jw_opt = w.jolt_world
+  if jw_opt == nil return jlt.jolt_invalid_handle() end
+  jw: Ptr[jlt.OsmJoltWorld] = jw_opt
+  if ba.jolt_body_id == jlt.jolt_invalid_body_id() or bb.jolt_body_id == jlt.jolt_invalid_body_id()
+    return jlt.jolt_invalid_handle()
+  end
+  if ba.jolt_body_id == bb.jolt_body_id
+    return jlt.jolt_invalid_handle()
+  end
+
+  jdesc = jlt.OsmJoltJointDesc.zero()
+  jdesc.body_a = ba.jolt_body_id
+  jdesc.body_b = bb.jolt_body_id
+  jdesc.anchor_a_x = pivot.x
+  jdesc.anchor_a_y = pivot.y
+  jdesc.anchor_a_z = pivot.z
+  jdesc.anchor_b_x = pivot.x
+  jdesc.anchor_b_y = pivot.y
+  jdesc.anchor_b_z = pivot.z
+  jdesc.axis_x_a = [0.0.to_f32, 1.0.to_f32, 0.0.to_f32]
+  jdesc.axis_y_a = [1.0.to_f32, 0.0.to_f32, 0.0.to_f32]
+  jdesc.axis_x_b = [0.0.to_f32, 1.0.to_f32, 0.0.to_f32]
+  jdesc.axis_y_b = [1.0.to_f32, 0.0.to_f32, 0.0.to_f32]
+  jdesc.flags = jlt.jolt_joint_flag_world_space()
+  if disable_collision
+    jdesc.flags = jdesc.flags | jlt.jolt_joint_flag_disable_collision()
+  end
+
+  if kind == osm_p3d_constr_fixed
+    jdesc.kind = jlt.jolt_joint_fixed()
+  elsif kind == osm_p3d_constr_hinge
+    jdesc.kind = jlt.jolt_joint_hinge()
+    jdesc.angular_limit_min[0] = 1.0.to_f32
+    jdesc.angular_limit_max[0] = -1.0.to_f32
+  elsif kind == osm_p3d_constr_cone
+    jdesc.kind = jlt.jolt_joint_swing_twist()
+    jdesc.angular_limit_max[0] = 1.05.to_f32
+    jdesc.angular_limit_max[1] = 1.05.to_f32
+    jdesc.angular_limit_min[2] = -0.8.to_f32
+    jdesc.angular_limit_max[2] = 0.8.to_f32
+  else
+    jdesc.kind = jlt.jolt_joint_six_dof()
+    jdesc.angular_limit_min[0] = 1.0.to_f32
+    jdesc.angular_limit_max[0] = -1.0.to_f32
+    jdesc.angular_limit_min[1] = 1.0.to_f32
+    jdesc.angular_limit_max[1] = -1.0.to_f32
+    jdesc.angular_limit_min[2] = 1.0.to_f32
+    jdesc.angular_limit_max[2] = -1.0.to_f32
+  end
+  jlt.jolt_joint_create(jw, &jdesc)
+end
+
+@[nogc]
+def osm_p3d_jolt_recreate_char(w: Ptr[OsmiumPhysicsWorld3D], c: Ptr[OsmP3dCharEntry]) -> Bool
+  jw_opt = w.jolt_world
+  if jw_opt == nil return false end
+  jw: Ptr[jlt.OsmJoltWorld] = jw_opt
+  if c.jolt_char_id != 0
+    jlt.jolt_char_destroy(jw, c.jolt_char_id)
+    c.jolt_char_id = 0
+    c.jolt_inner_body_id = jlt.jolt_invalid_body_id()
+  end
+
+  rad = c.desc.radius
+  if rad <= 0.0.to_f32 rad = 0.35.to_f32 end
+  rad = osm_f32_clamp(rad, 0.1.to_f32, 2.0.to_f32)
+  full_h = c.desc.height
+  if full_h <= 0.0.to_f32 full_h = 1.8.to_f32 end
+  full_h = osm_f32_max(rad * 2.1.to_f32, full_h)
+  if c.desc.is_crouching != 0
+    full_h = osm_f32_max(rad * 2.1.to_f32, full_h * 0.6.to_f32)
+  end
+  step_up = c.desc.step_up
+  if step_up <= 0.0.to_f32 step_up = 0.35.to_f32 end
+  step_up = osm_f32_clamp(step_up, 0.05.to_f32, 1.0.to_f32)
+  max_slope = c.desc.max_slope_deg
+  if max_slope <= 0.0.to_f32 max_slope = 48.0.to_f32 end
+  max_slope = osm_f32_clamp(max_slope, 5.0.to_f32, 85.0.to_f32)
+
+  cdesc = jlt.OsmJoltCharacterDesc.zero()
+  cdesc.pos_x = c.pos.x
+  cdesc.pos_y = c.pos.y
+  cdesc.pos_z = c.pos.z
+  cdesc.radius = rad
+  cdesc.height = full_h
+  cdesc.mass = 70.0.to_f32
+  cdesc.max_strength = 120.0.to_f32
+  cdesc.max_slope_deg = max_slope
+  cdesc.padding = 0.02.to_f32
+  cdesc.step_up_height = step_up
+  cdesc.stick_to_floor_dist = 0.45.to_f32
+  cdesc.collision_layer = 0xFFFFFFFF
+  cdesc.collision_mask = 0xFFFFFFFF
+  cdesc.flags = jlt.jolt_char_flag_create_inner_body()
+  cdesc.user_data = c.entity
+
+  cid = jlt.jolt_char_create(jw, &cdesc)
+  if cid == jlt.jolt_invalid_handle()
+    return false
+  end
+  c.jolt_char_id = cid
+  c.jolt_inner_body_id = jlt.jolt_char_get_inner_body_id(jw, cid)
+  true
+end
+
+@[nogc]
+def osm_p3d_jolt_step(
+  w: Ptr[OsmiumPhysicsWorld3D],
+  fixed_dt: F32,
+  event_cb_opt: Ptr[Void]?,
+  event_user: Ptr[Void]?
+) -> Void
+  jw_opt = w.jolt_world
+  if jw_opt == nil return end
+  jw: Ptr[jlt.OsmJoltWorld] = jw_opt
+
+  if w.jolt_bp_dirty != 0
+    jlt.jolt_world_optimize_broadphase(jw)
+    w.jolt_bp_dirty = 0
+  end
+
+  _ = jlt.jolt_world_step(jw, fixed_dt, 2)
+
+  bs_opt = w.bodies
+  if bs_opt != nil
+    bs: Ptr[OsmP3dBody] = bs_opt
+    bi: U32 = 0
+    while bi < w.body_len
+      b = &bs[bi.to_usize]
+      if b.alive != 0
+        osm_p3d_jolt_refresh_body(w, b)
+        b.force_acc = OsmiumVec3.zero()
+        b.torque_acc = OsmiumVec3.zero()
+      end
+      bi += 1
+    end
+  end
+
+  # Check breakable constraints via Jolt solver lambda impulse
+  inv_dt = 1.0.to_f32 / osm_f32_max(fixed_dt, 0.0001.to_f32)
+  cons_opt = w.constraints
+  if cons_opt != nil
+    cons: Ptr[OsmP3dConstraint] = cons_opt
+    ki: U32 = 0
+    while ki < w.constraint_len
+      c = &cons[ki.to_usize]
+      if c.alive != 0 and c.broken == 0 and c.is_subbody == 0 and c.jolt_joint_id != 0
+        lam = jlt.jolt_joint_get_total_lambda(jw, c.jolt_joint_id)
+        force = lam * inv_dt
+        over_f = (c.desc.break_force > 0.0.to_f32 and force > c.desc.break_force)
+        over_t = (c.desc.break_torque > 0.0.to_f32 and force > c.desc.break_torque)
+        if over_f or over_t
+          jlt.jolt_joint_set_enabled(jw, c.jolt_joint_id, false)
+          jlt.jolt_joint_destroy(jw, c.jolt_joint_id)
+          c.jolt_joint_id = 0
+          c.broken = 1
+          w.broken_constraints_count = w.broken_constraints_count + 1
+          bev = OsmP3dCollisionEvent3D.zero()
+          bev.entity_a = c.desc.entity_a
+          bev.entity_b = c.desc.entity_b
+          bev.normal = osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+          bev.impulse = lam
+          bev.is_break = 1
+          osm_p3d_push_event(w, bev)
+        end
+      end
+      ki += 1
+    end
+  end
+
+  # Drain Jolt contact events
+  ev_buf = StaticArray[jlt.OsmJoltContactEvent, 64].zero()
+  while true
+    got = jlt.jolt_pop_contacts(jw, &ev_buf[0], 64)
+    if got == 0 break end
+    ei: U32 = 0
+    while ei < got
+      jev = ev_buf[ei.to_usize]
+      ia = osm_p3d_jolt_find_body(w, jev.body_a, 0)
+      ib = osm_p3d_jolt_find_body(w, jev.body_b, 0)
+      bs2_opt = w.bodies
+      if ia >= 0 and ib >= 0 and bs2_opt != nil
+        bs2: Ptr[OsmP3dBody] = bs2_opt
+        ba = &bs2[ia.to_usize]
+        bb = &bs2[ib.to_usize]
+        ea = ba.owner_entity
+        eb = bb.owner_entity
+        if (ea != 0 or eb != 0) and !(ea == eb and ea != 0)
+          key = osm_p3d_pair_key(ba.body_id, bb.body_id)
+          n = osm_p3d_v3(jev.normal_x, jev.normal_y, jev.normal_z)
+          ev = OsmP3dCollisionEvent3D {
+            entity_a: ea,
+            entity_b: eb,
+            contact_point: OsmiumVec3d { x: jev.point_x, y: jev.point_y, z: jev.point_z },
+            normal: n,
+            impulse: jev.impulse,
+            is_trigger: jev.is_sensor,
+            is_exit: 0,
+            is_break: 0,
+            surface_type: ba.surface_type,
+            pad: 0
+          }
+          newly = osm_p3d_record_curr_pair(w, key, ev)
+          if newly and !osm_p3d_has_prev_pair(w, key)
+            osm_p3d_push_event(w, ev)
+          end
+          if jev.impulse > 0.0.to_f32
+            osm_p3d_record_entity_impulse(w, ea, jev.impulse, osm_p3d_v3(-n.x, -n.y, -n.z))
+            osm_p3d_record_entity_impulse(w, eb, jev.impulse, n)
+          end
+        end
+      end
+      ei += 1
+    end
+    if got < 64 break end
+  end
+
+  pp_opt = w.prev_pairs
+  bs3_opt = w.bodies
+  if pp_opt != nil and bs3_opt != nil
+    pp: Ptr[OsmP3dPairRec] = pp_opt
+    bs3: Ptr[OsmP3dBody] = bs3_opt
+    pi: U32 = 0
+    while pi < w.prev_pair_len
+      rec = pp[pi.to_usize]
+      if !osm_p3d_has_curr_pair(w, rec.key)
+        keep_sleeping = false
+        bid_a = (rec.key >> 32).to_u32
+        bid_b = (rec.key & 0xFFFFFFFF).to_u32
+        ia_p = osm_p3d_find_body_id(w, bid_a)
+        ib_p = osm_p3d_find_body_id(w, bid_b)
+        if ia_p >= 0 and ib_p >= 0
+          ba_p = &bs3[ia_p.to_usize]
+          bb_p = &bs3[ib_p.to_usize]
+          if (ba_p.sleeping != 0 or bb_p.sleeping != 0) and osm_p3d_aabb_overlap(ba_p, bb_p)
+            keep_sleeping = true
+          end
+        end
+        if keep_sleeping
+          _ = osm_p3d_record_curr_pair(w, rec.key, rec.ev)
+        else
+          ex = rec.ev
+          ex.is_exit = 1
+          ex.impulse = 0.0.to_f32
+          osm_p3d_push_event(w, ex)
+        end
+      end
+      pi += 1
+    end
+  end
+
+  tmp_p = w.prev_pairs
+  tmp_cap = w.prev_pair_cap
+  w.prev_pairs = w.curr_pairs
+  w.prev_pair_len = w.curr_pair_len
+  w.prev_pair_cap = w.curr_pair_cap
+  w.curr_pairs = tmp_p
+  w.curr_pair_len = 0
+  w.curr_pair_cap = tmp_cap
+
+  evs_opt = w.pending_events
+  if event_cb_opt != nil and w.pending_len > 0 and evs_opt != nil
+    evs: Ptr[OsmP3dCollisionEvent3D] = evs_opt
+    cb = bitcast[OsmP3dEventFn](event_cb_opt)
+    ei: U32 = 0
+    while ei < w.pending_len
+      cb(&evs[ei.to_usize], event_user)
+      ei += 1
+    end
+  end
+end
+
+# ---------------------------------------------------------------------------
 # Lifecycle & Gravity
 # ---------------------------------------------------------------------------
 
 @[nogc]
-@[export("osmium_h_phys3d_create")]
-def osmium_h_phys3d_create() -> Ptr[Void]?
+@[export("osmium_h_phys3d_create_with_backend")]
+def osmium_h_phys3d_create_with_backend(requested_backend: U32) -> Ptr[Void]?
   mem = osm_p3d_calloc(1, sizeof[OsmiumPhysicsWorld3D]())
   if mem == nil return nil end
   w = bitcast[Ptr[OsmiumPhysicsWorld3D]](mem)
   w.gravity = osm_p3d_v3(0.0.to_f32, -9.81.to_f32, 0.0.to_f32)
   w.next_body_id = 1
   w.next_constraint_id = 1
+  w.backend_kind = osm_p3d_backend_builtin
+
+  warn_fallback: U8 = 0
+  want = osm_p3d_resolve_requested_backend(requested_backend, &warn_fallback)
+  if want == osm_p3d_backend_jolt
+    rt_opt = jlt.jolt_runtime_open(nil)
+    if rt_opt != nil
+      rt: Ptr[jlt.OsmJoltRuntime] = rt_opt
+      jw_opt = osm_p3d_jolt_create_world(rt, w.gravity)
+      if jw_opt != nil
+        w.jolt_rt = rt_opt
+        w.jolt_world = jw_opt
+        w.backend_kind = osm_p3d_backend_jolt
+      else
+        jlt.jolt_runtime_close(rt_opt)
+        if warn_fallback != 0
+          _ = osm_p3d_puts("[osmium/physics] warning: Jolt world creation failed; falling back to pure-H physics_3d.".cstr)
+        end
+      end
+    elsif warn_fallback != 0
+      _ = osm_p3d_puts("[osmium/physics] warning: Jolt library (libosmium_jolt) unavailable; falling back to pure-H physics_3d.".cstr)
+    end
+  end
   bitcast[Ptr[Void]?](w)
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_create")]
+def osmium_h_phys3d_create() -> Ptr[Void]?
+  osmium_h_phys3d_create_with_backend(osm_p3d_req_default)
+end
+
+@[nogc]
+@[export("osmium_h_phys3d_backend_name")]
+def osmium_h_phys3d_backend_name(world_ptr: Ptr[Void]?) -> Ptr[U8]
+  if world_ptr == nil return "builtin".cstr end
+  w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  if w.backend_kind == osm_p3d_backend_jolt
+    return "jolt".cstr
+  end
+  "builtin".cstr
 end
 
 @[nogc]
@@ -3657,6 +4351,25 @@ end
 def osmium_h_phys3d_reset(world_ptr: Ptr[Void]?) -> Void
   if world_ptr == nil return end
   w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  if w.backend_kind == osm_p3d_backend_jolt and w.jolt_world != nil
+    jlt.jolt_world_destroy(w.jolt_world)
+    w.jolt_world = nil
+    rt_opt = w.jolt_rt
+    if rt_opt != nil
+      rt: Ptr[jlt.OsmJoltRuntime] = rt_opt
+      jw_opt = osm_p3d_jolt_create_world(rt, w.gravity)
+      if jw_opt != nil
+        w.jolt_world = jw_opt
+      else
+        jlt.jolt_runtime_close(rt_opt)
+        w.jolt_rt = nil
+        w.backend_kind = osm_p3d_backend_builtin
+      end
+    else
+      w.backend_kind = osm_p3d_backend_builtin
+    end
+  end
+  w.jolt_bp_dirty = 0
   if w.bodies != nil
     bs_opt = w.bodies
     if bs_opt != nil
@@ -3697,8 +4410,17 @@ end
 @[export("osmium_h_phys3d_destroy")]
 def osmium_h_phys3d_destroy(world_ptr: Ptr[Void]?) -> Void
   if world_ptr == nil return end
-  osmium_h_phys3d_reset(world_ptr)
   w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
+  if w.jolt_world != nil
+    jlt.jolt_world_destroy(w.jolt_world)
+    w.jolt_world = nil
+  end
+  if w.jolt_rt != nil
+    jlt.jolt_runtime_close(w.jolt_rt)
+    w.jolt_rt = nil
+  end
+  w.backend_kind = osm_p3d_backend_builtin
+  osmium_h_phys3d_reset(world_ptr)
   if w.bodies != nil osm_p3d_free(bitcast[Ptr[U8]?](w.bodies)) end
   if w.chars != nil osm_p3d_free(bitcast[Ptr[U8]?](w.chars)) end
   if w.waters != nil osm_p3d_free(bitcast[Ptr[U8]?](w.waters)) end
@@ -3719,6 +4441,11 @@ def osmium_h_phys3d_set_gravity(world_ptr: Ptr[Void]?, g: Ptr[OsmiumVec3]?) -> V
   if world_ptr == nil or g == nil return end
   w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
   w.gravity = g.*
+  jw_t_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_t_opt != nil
+    jw: Ptr[jlt.OsmJoltWorld] = jw_t_opt
+    jlt.jolt_world_set_gravity(jw, g.x, g.y, g.z)
+  end
 end
 
 @[nogc]
@@ -3754,6 +4481,7 @@ def osm_p3d_init_body_common(
 ) -> Void
   b.* = OsmP3dBody.zero()
   b.body_id = bid
+  b.jolt_body_id = jlt.jolt_invalid_body_id()
   b.alive = 1
   b.is_subbody = is_subbody
   b.owner_entity = owner_entity
@@ -4035,6 +4763,16 @@ def osmium_h_phys3d_remove_rigidbody(world_ptr: Ptr[Void]?, entity: U64) -> Void
   b = &bs[idx.to_usize]
   old_min = b.aabb_min
   old_max = b.aabb_max
+  if w.backend_kind == osm_p3d_backend_jolt and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    osm_p3d_jolt_detach_joints_for_body_id(w, b.body_id)
+    jw_opt = w.jolt_world
+    if jw_opt != nil
+      jw: Ptr[jlt.OsmJoltWorld] = jw_opt
+      jlt.jolt_body_destroy(jw, b.jolt_body_id)
+    end
+    b.jolt_body_id = jlt.jolt_invalid_body_id()
+    w.jolt_bp_dirty = 1
+  end
   osm_p3d_free_body_payload(b)
   b.alive = 0
   if w.alive_body_count > 0 w.alive_body_count = w.alive_body_count - 1 end
@@ -4064,6 +4802,13 @@ def osmium_h_phys3d_create_or_update_rigidbody(
   bid = w.next_body_id
   w.next_body_id = w.next_body_id + 1
   osm_p3d_init_body_common(&bs[slot.to_usize], bid, entity, 0, 255, 0, tx, rb, mesh_verts, mesh_vcount, mesh_indices, mesh_icount)
+  if w.backend_kind == osm_p3d_backend_jolt
+    if !osm_p3d_jolt_add_body(w, &bs[slot.to_usize], mesh_verts, mesh_vcount, mesh_indices, mesh_icount)
+      osm_p3d_free_body_payload(&bs[slot.to_usize])
+      bs[slot.to_usize].alive = 0
+      return 0
+    end
+  end
   w.alive_body_count = w.alive_body_count + 1
   1
 end
@@ -4116,6 +4861,7 @@ def osmium_h_phys3d_create_or_update_terrain_body(
   b = &bs[slot.to_usize]
   b.* = OsmP3dBody.zero()
   b.body_id = bid
+  b.jolt_body_id = jlt.jolt_invalid_body_id()
   b.alive = 1
   b.is_subbody = 0
   b.shape = osm_p3d_shape_heightfield
@@ -4133,6 +4879,34 @@ def osmium_h_phys3d_create_or_update_terrain_body(
   b.hf_desc = terrain.*
   b.half_extents = osm_p3d_v3(min_h, max_h, 0.0.to_f32)
   osm_p3d_update_aabb(b)
+  jw_t_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_t_opt != nil
+    jw: Ptr[jlt.OsmJoltWorld] = jw_t_opt
+    cm = osm_f32_max(terrain.cell_meters, 0.1.to_f32)
+    orig = osm_p3d_jolt_terrain_origin(b)
+    jdesc = jlt.OsmJoltBodyDesc.zero()
+    jdesc.pos_x = orig.x
+    jdesc.pos_y = orig.y
+    jdesc.pos_z = orig.z
+    jdesc.rot_x = b.rot.x
+    jdesc.rot_y = b.rot.y
+    jdesc.rot_z = b.rot.z
+    jdesc.rot_w = b.rot.w
+    jdesc.friction = b.friction
+    jdesc.restitution = b.restitution
+    jdesc.collision_layer = 0xFFFFFFFF
+    jdesc.collision_mask = 0xFFFFFFFF
+    jdesc.user_data = b.body_id.to_u64
+    jdesc.motion_type = jlt.jolt_motion_static()
+    jbid = jlt.jolt_body_create_heightfield(jw, &jdesc, hptr, n, cm, terrain.height_scale, cm)
+    if jbid == jlt.jolt_invalid_body_id()
+      osm_p3d_free_body_payload(b)
+      b.alive = 0
+      return 0
+    end
+    b.jolt_body_id = jbid
+    w.jolt_bp_dirty = 1
+  end
   w.alive_body_count = w.alive_body_count + 1
   1
 end
@@ -4157,6 +4931,9 @@ def osmium_h_phys3d_get_body_transform(world_ptr: Ptr[Void]?, entity: U64, out_t
   if bs_opt == nil return 0 end
   bs: Ptr[OsmP3dBody] = bs_opt
   b = &bs[idx.to_usize]
+  if w.backend_kind == osm_p3d_backend_jolt
+    osm_p3d_jolt_refresh_body(w, b)
+  end
   out_tx.world_position = b.pos
   out_tx.rotation = b.rot
   1
@@ -4178,6 +4955,15 @@ def osmium_h_phys3d_set_body_transform(world_ptr: Ptr[Void]?, entity: U64, tx: P
   b.pos = tx.world_position
   b.rot = osm_quat_normalize(tx.rotation)
   osm_p3d_update_aabb(b)
+  jw_st_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_st_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    jw: Ptr[jlt.OsmJoltWorld] = jw_st_opt
+    tp = b.pos
+    if b.shape == osm_p3d_shape_heightfield
+      tp = osm_p3d_jolt_terrain_origin(b)
+    end
+    jlt.jolt_body_set_transform(jw, b.jolt_body_id, tp.x, tp.y, tp.z, b.rot.x, b.rot.y, b.rot.z, b.rot.w, activate != 0)
+  end
   if activate != 0
     osm_p3d_wake_body(b)
     osm_p3d_wake_overlapping_aabb(w, old_min, old_max)
@@ -4197,6 +4983,9 @@ def osmium_h_phys3d_get_body_linear_velocity(world_ptr: Ptr[Void]?, entity: U64,
   bs_opt = w.bodies
   if bs_opt == nil return end
   bs: Ptr[OsmP3dBody] = bs_opt
+  if w.backend_kind == osm_p3d_backend_jolt
+    osm_p3d_jolt_refresh_body(w, &bs[idx.to_usize])
+  end
   out_vel.* = bs[idx.to_usize].lin_vel
 end
 
@@ -4212,6 +5001,9 @@ def osmium_h_phys3d_get_body_angular_velocity(world_ptr: Ptr[Void]?, entity: U64
   bs_opt = w.bodies
   if bs_opt == nil return end
   bs: Ptr[OsmP3dBody] = bs_opt
+  if w.backend_kind == osm_p3d_backend_jolt
+    osm_p3d_jolt_refresh_body(w, &bs[idx.to_usize])
+  end
   out_vel.* = bs[idx.to_usize].ang_vel
 end
 
@@ -4225,7 +5017,17 @@ def osmium_h_phys3d_set_body_linear_velocity(world_ptr: Ptr[Void]?, entity: U64,
   bs_opt = w.bodies
   if bs_opt == nil return end
   bs: Ptr[OsmP3dBody] = bs_opt
-  bs[idx.to_usize].lin_vel = osm_p3d_clamp_v3_len(vel.*, 160.0.to_f32)
+  b = &bs[idx.to_usize]
+  if w.backend_kind == osm_p3d_backend_jolt
+    osm_p3d_jolt_refresh_body(w, b)
+  end
+  b.lin_vel = osm_p3d_clamp_v3_len(vel.*, 160.0.to_f32)
+  jw_set_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_set_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    jw: Ptr[jlt.OsmJoltWorld] = jw_set_opt
+    jlt.jolt_body_set_velocity(jw, b.jolt_body_id, b.lin_vel.x, b.lin_vel.y, b.lin_vel.z, b.ang_vel.x, b.ang_vel.y, b.ang_vel.z)
+    jlt.jolt_body_activate(jw, b.jolt_body_id)
+  end
   osm_p3d_wake_island_from_idx(w, idx.to_u32)
 end
 
@@ -4239,7 +5041,17 @@ def osmium_h_phys3d_set_body_angular_velocity(world_ptr: Ptr[Void]?, entity: U64
   bs_opt = w.bodies
   if bs_opt == nil return end
   bs: Ptr[OsmP3dBody] = bs_opt
-  bs[idx.to_usize].ang_vel = osm_p3d_clamp_v3_len(ang_vel.*, 28.0.to_f32)
+  b = &bs[idx.to_usize]
+  if w.backend_kind == osm_p3d_backend_jolt
+    osm_p3d_jolt_refresh_body(w, b)
+  end
+  b.ang_vel = osm_p3d_clamp_v3_len(ang_vel.*, 28.0.to_f32)
+  jw_set_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_set_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    jw: Ptr[jlt.OsmJoltWorld] = jw_set_opt
+    jlt.jolt_body_set_velocity(jw, b.jolt_body_id, b.lin_vel.x, b.lin_vel.y, b.lin_vel.z, b.ang_vel.x, b.ang_vel.y, b.ang_vel.z)
+    jlt.jolt_body_activate(jw, b.jolt_body_id)
+  end
   osm_p3d_wake_island_from_idx(w, idx.to_u32)
 end
 
@@ -4255,7 +5067,14 @@ def osmium_h_phys3d_add_force(world_ptr: Ptr[Void]?, entity: U64, force: Ptr[Osm
   bs: Ptr[OsmP3dBody] = bs_opt
   b = &bs[idx.to_usize]
   if b.motion_type != osm_p3d_motion_dynamic return end
-  b.force_acc = osm_p3d_v3_add(b.force_acc, osm_p3d_sanitize_v3(force.*))
+  sf = osm_p3d_sanitize_v3(force.*)
+  b.force_acc = osm_p3d_v3_add(b.force_acc, sf)
+  jw_f_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_f_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    jw: Ptr[jlt.OsmJoltWorld] = jw_f_opt
+    jlt.jolt_body_activate(jw, b.jolt_body_id)
+    jlt.jolt_body_add_force(jw, b.jolt_body_id, sf.x, sf.y, sf.z)
+  end
   osm_p3d_wake_island_from_idx(w, idx.to_u32)
 end
 
@@ -4271,7 +5090,14 @@ def osmium_h_phys3d_add_torque(world_ptr: Ptr[Void]?, entity: U64, torque: Ptr[O
   bs: Ptr[OsmP3dBody] = bs_opt
   b = &bs[idx.to_usize]
   if b.motion_type != osm_p3d_motion_dynamic return end
-  b.torque_acc = osm_p3d_v3_add(b.torque_acc, osm_p3d_sanitize_v3(torque.*))
+  st = osm_p3d_sanitize_v3(torque.*)
+  b.torque_acc = osm_p3d_v3_add(b.torque_acc, st)
+  jw_tq_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_tq_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    jw: Ptr[jlt.OsmJoltWorld] = jw_tq_opt
+    jlt.jolt_body_activate(jw, b.jolt_body_id)
+    jlt.jolt_body_add_torque(jw, b.jolt_body_id, st.x, st.y, st.z)
+  end
   osm_p3d_wake_island_from_idx(w, idx.to_u32)
 end
 
@@ -4289,10 +5115,21 @@ def osmium_h_phys3d_add_force_at_point(
   bs: Ptr[OsmP3dBody] = bs_opt
   b = &bs[idx.to_usize]
   if b.motion_type != osm_p3d_motion_dynamic return end
+  if w.backend_kind == osm_p3d_backend_jolt
+    osm_p3d_jolt_refresh_body(w, b)
+  end
   f = osm_p3d_sanitize_v3(force.*)
   b.force_acc = osm_p3d_v3_add(b.force_acc, f)
   r = osm_p3d_sanitize_v3(osm_vec3d_diff_f32(world_pt.*, b.pos))
-  b.torque_acc = osm_p3d_v3_add(b.torque_acc, osm_vec3_cross(r, f))
+  tau = osm_vec3_cross(r, f)
+  b.torque_acc = osm_p3d_v3_add(b.torque_acc, tau)
+  jw_fp_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_fp_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    jw: Ptr[jlt.OsmJoltWorld] = jw_fp_opt
+    jlt.jolt_body_activate(jw, b.jolt_body_id)
+    jlt.jolt_body_add_force(jw, b.jolt_body_id, f.x, f.y, f.z)
+    jlt.jolt_body_add_torque(jw, b.jolt_body_id, tau.x, tau.y, tau.z)
+  end
   osm_p3d_wake_island_from_idx(w, idx.to_u32)
 end
 
@@ -4308,14 +5145,19 @@ def osmium_h_phys3d_add_impulse(world_ptr: Ptr[Void]?, entity: U64, impulse: Ptr
   bs: Ptr[OsmP3dBody] = bs_opt
   b = &bs[idx.to_usize]
   if b.motion_type != osm_p3d_motion_dynamic return end
-  dv = osm_p3d_clamp_v3_len(osm_p3d_v3_scale(osm_p3d_sanitize_v3(impulse.*), b.inv_mass), 60.0.to_f32)
-  b.lin_vel = osm_p3d_clamp_v3_len(osm_p3d_v3_add(b.lin_vel, dv), 160.0.to_f32)
+  si = osm_p3d_sanitize_v3(impulse.*)
+  jw_imp_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_imp_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    jw: Ptr[jlt.OsmJoltWorld] = jw_imp_opt
+    jlt.jolt_body_activate(jw, b.jolt_body_id)
+    jlt.jolt_body_add_impulse(jw, b.jolt_body_id, si.x, si.y, si.z)
+    osm_p3d_jolt_refresh_body(w, b)
+  else
+    dv = osm_p3d_clamp_v3_len(osm_p3d_v3_scale(si, b.inv_mass), 60.0.to_f32)
+    b.lin_vel = osm_p3d_clamp_v3_len(osm_p3d_v3_add(b.lin_vel, dv), 160.0.to_f32)
+  end
   osm_p3d_wake_island_from_idx(w, idx.to_u32)
 end
-
-# ---------------------------------------------------------------------------
-# Subbody API (for articulated ragdolls riding directly on PhysicsWorld3D)
-# ---------------------------------------------------------------------------
 
 @[nogc]
 @[export("osmium_h_phys3d_create_subbody")]
@@ -4337,6 +5179,13 @@ def osmium_h_phys3d_create_subbody(
   bid = w.next_body_id
   w.next_body_id = w.next_body_id + 1
   osm_p3d_init_body_common(&bs[slot.to_usize], bid, owner_entity, 1, limb_zone, collision_group, tx, rb, nil, 0, nil, 0)
+  if w.backend_kind == osm_p3d_backend_jolt
+    if !osm_p3d_jolt_add_body(w, &bs[slot.to_usize], nil, 0, nil, 0)
+      osm_p3d_free_body_payload(&bs[slot.to_usize])
+      bs[slot.to_usize].alive = 0
+      return 0
+    end
+  end
   w.alive_body_count = w.alive_body_count + 1
   bid
 end
@@ -4352,6 +5201,16 @@ def osmium_h_phys3d_remove_subbody(world_ptr: Ptr[Void]?, bid: U32) -> Void
   if bs_opt == nil return end
   bs: Ptr[OsmP3dBody] = bs_opt
   b = &bs[idx.to_usize]
+  if w.backend_kind == osm_p3d_backend_jolt and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    osm_p3d_jolt_detach_joints_for_body_id(w, b.body_id)
+    jw_opt = w.jolt_world
+    if jw_opt != nil
+      jw: Ptr[jlt.OsmJoltWorld] = jw_opt
+      jlt.jolt_body_destroy(jw, b.jolt_body_id)
+    end
+    b.jolt_body_id = jlt.jolt_invalid_body_id()
+    w.jolt_bp_dirty = 1
+  end
   osm_p3d_free_body_payload(b)
   b.alive = 0
   if w.alive_body_count > 0 w.alive_body_count = w.alive_body_count - 1 end
@@ -4368,6 +5227,9 @@ def osmium_h_phys3d_get_subbody_transform(world_ptr: Ptr[Void]?, bid: U32, out_t
   if bs_opt == nil return 0 end
   bs: Ptr[OsmP3dBody] = bs_opt
   b = &bs[idx.to_usize]
+  if w.backend_kind == osm_p3d_backend_jolt
+    osm_p3d_jolt_refresh_body(w, b)
+  end
   out_tx.world_position = b.pos
   out_tx.rotation = b.rot
   out_tx.scale = osm_p3d_v3(1.0.to_f32, 1.0.to_f32, 1.0.to_f32)
@@ -4389,6 +5251,11 @@ def osmium_h_phys3d_set_subbody_transform(world_ptr: Ptr[Void]?, bid: U32, tx: P
   b.pos = tx.world_position
   b.rot = osm_quat_normalize(tx.rotation)
   osm_p3d_update_aabb(b)
+  jw_ss_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_ss_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    jw: Ptr[jlt.OsmJoltWorld] = jw_ss_opt
+    jlt.jolt_body_set_transform(jw, b.jolt_body_id, b.pos.x, b.pos.y, b.pos.z, b.rot.x, b.rot.y, b.rot.z, b.rot.w, true)
+  end
   osm_p3d_wake_body(b)
 end
 
@@ -4404,6 +5271,9 @@ def osmium_h_phys3d_get_subbody_linvel(world_ptr: Ptr[Void]?, bid: U32, out_vel:
   bs_opt = w.bodies
   if bs_opt == nil return end
   bs: Ptr[OsmP3dBody] = bs_opt
+  if w.backend_kind == osm_p3d_backend_jolt
+    osm_p3d_jolt_refresh_body(w, &bs[idx.to_usize])
+  end
   out_vel.* = bs[idx.to_usize].lin_vel
 end
 
@@ -4419,6 +5289,9 @@ def osmium_h_phys3d_get_subbody_angvel(world_ptr: Ptr[Void]?, bid: U32, out_vel:
   bs_opt = w.bodies
   if bs_opt == nil return end
   bs: Ptr[OsmP3dBody] = bs_opt
+  if w.backend_kind == osm_p3d_backend_jolt
+    osm_p3d_jolt_refresh_body(w, &bs[idx.to_usize])
+  end
   out_vel.* = bs[idx.to_usize].ang_vel
 end
 
@@ -4434,7 +5307,14 @@ def osmium_h_phys3d_add_subbody_force(world_ptr: Ptr[Void]?, bid: U32, force: Pt
   bs: Ptr[OsmP3dBody] = bs_opt
   b = &bs[idx.to_usize]
   if b.motion_type != osm_p3d_motion_dynamic return end
-  b.force_acc = osm_p3d_v3_add(b.force_acc, force.*)
+  sf = osm_p3d_sanitize_v3(force.*)
+  b.force_acc = osm_p3d_v3_add(b.force_acc, sf)
+  jw_f_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_f_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    jw: Ptr[jlt.OsmJoltWorld] = jw_f_opt
+    jlt.jolt_body_activate(jw, b.jolt_body_id)
+    jlt.jolt_body_add_force(jw, b.jolt_body_id, sf.x, sf.y, sf.z)
+  end
   osm_p3d_wake_body(b)
 end
 
@@ -4450,7 +5330,14 @@ def osmium_h_phys3d_add_subbody_torque(world_ptr: Ptr[Void]?, bid: U32, torque: 
   bs: Ptr[OsmP3dBody] = bs_opt
   b = &bs[idx.to_usize]
   if b.motion_type != osm_p3d_motion_dynamic return end
-  b.torque_acc = osm_p3d_v3_add(b.torque_acc, torque.*)
+  st = osm_p3d_sanitize_v3(torque.*)
+  b.torque_acc = osm_p3d_v3_add(b.torque_acc, st)
+  jw_tq_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_tq_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    jw: Ptr[jlt.OsmJoltWorld] = jw_tq_opt
+    jlt.jolt_body_activate(jw, b.jolt_body_id)
+    jlt.jolt_body_add_torque(jw, b.jolt_body_id, st.x, st.y, st.z)
+  end
   osm_p3d_wake_body(b)
 end
 
@@ -4466,7 +5353,16 @@ def osmium_h_phys3d_add_subbody_impulse(world_ptr: Ptr[Void]?, bid: U32, imp: Pt
   bs: Ptr[OsmP3dBody] = bs_opt
   b = &bs[idx.to_usize]
   if b.motion_type != osm_p3d_motion_dynamic return end
-  b.lin_vel = osm_p3d_v3_add(b.lin_vel, osm_p3d_v3_scale(imp.*, b.inv_mass))
+  si = osm_p3d_sanitize_v3(imp.*)
+  jw_imp_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_imp_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    jw: Ptr[jlt.OsmJoltWorld] = jw_imp_opt
+    jlt.jolt_body_activate(jw, b.jolt_body_id)
+    jlt.jolt_body_add_impulse(jw, b.jolt_body_id, si.x, si.y, si.z)
+    osm_p3d_jolt_refresh_body(w, b)
+  else
+    b.lin_vel = osm_p3d_v3_add(b.lin_vel, osm_p3d_v3_scale(si, b.inv_mass))
+  end
   osm_p3d_wake_body(b)
 end
 
@@ -4482,8 +5378,17 @@ def osmium_h_phys3d_add_subbody_ang_impulse(world_ptr: Ptr[Void]?, bid: U32, ang
   bs: Ptr[OsmP3dBody] = bs_opt
   b = &bs[idx.to_usize]
   if b.motion_type != osm_p3d_motion_dynamic return end
-  dw = osm_p3d_world_inv_inertia_vec(b, ang_imp.*)
-  b.ang_vel = osm_p3d_v3_add(b.ang_vel, dw)
+  sai = osm_p3d_sanitize_v3(ang_imp.*)
+  jw_sai_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_sai_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+    jw: Ptr[jlt.OsmJoltWorld] = jw_sai_opt
+    jlt.jolt_body_activate(jw, b.jolt_body_id)
+    jlt.jolt_body_add_angular_impulse(jw, b.jolt_body_id, sai.x, sai.y, sai.z)
+    osm_p3d_jolt_refresh_body(w, b)
+  else
+    dw = osm_p3d_world_inv_inertia_vec(b, sai)
+    b.ang_vel = osm_p3d_v3_add(b.ang_vel, dw)
+  end
   osm_p3d_wake_body(b)
 end
 
@@ -4539,7 +5444,15 @@ def osmium_h_phys3d_remove_character(world_ptr: Ptr[Void]?, entity: U64) -> Void
   cs_opt = w.chars
   if cs_opt == nil return end
   cs: Ptr[OsmP3dCharEntry] = cs_opt
-  cs[idx.to_usize].alive = 0
+  c = &cs[idx.to_usize]
+  jw_rc_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_rc_opt != nil and c.jolt_char_id != 0
+    jw: Ptr[jlt.OsmJoltWorld] = jw_rc_opt
+    jlt.jolt_char_destroy(jw, c.jolt_char_id)
+    c.jolt_char_id = 0
+    c.jolt_inner_body_id = jlt.jolt_invalid_body_id()
+  end
+  c.alive = 0
 end
 
 @[nogc]
@@ -4583,6 +5496,12 @@ def osmium_h_phys3d_create_or_update_character(
   if cs2_opt == nil return 0 end
   cs2: Ptr[OsmP3dCharEntry] = cs2_opt
   c = &cs2[idx.to_usize]
+  prev_jcid = c.jolt_char_id
+  prev_jinner = c.jolt_inner_body_id
+  prev_rad = c.desc.radius
+  prev_h = c.desc.height
+  prev_crouch = c.has_crouch
+  prev_alive = c.alive
   c.entity = entity
   c.pos = tx.world_position
   c.vel = desc.velocity
@@ -4596,6 +5515,29 @@ def osmium_h_phys3d_create_or_update_character(
   c.water_flow = OsmiumVec3.zero()
   c.water_surface_y = 0.0
   c.ground_body_id = 0
+  jw_t_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_t_opt != nil
+    jw: Ptr[jlt.OsmJoltWorld] = jw_t_opt
+    need_recreate = (prev_alive == 0 or prev_jcid == 0 or osm_fabsf(prev_rad - desc.radius) > 0.01.to_f32 or osm_fabsf(prev_h - desc.height) > 0.01.to_f32 or prev_crouch != desc.is_crouching)
+    if need_recreate
+      c.jolt_char_id = 0
+      if prev_alive != 0 and prev_jcid != 0
+        jlt.jolt_char_destroy(jw, prev_jcid)
+      end
+      c.jolt_inner_body_id = jlt.jolt_invalid_body_id()
+      if !osm_p3d_jolt_recreate_char(w, c)
+        c.alive = 0
+        return 0
+      end
+    else
+      c.jolt_char_id = prev_jcid
+      c.jolt_inner_body_id = prev_jinner
+      jlt.jolt_char_set_position(jw, c.jolt_char_id, c.pos.x, c.pos.y, c.pos.z)
+    end
+  else
+    c.jolt_char_id = 0
+    c.jolt_inner_body_id = jlt.jolt_invalid_body_id()
+  end
   1
 end
 
@@ -5257,6 +6199,74 @@ def osmium_h_phys3d_update_character(
 
   was_grounded = (ch.desc.is_grounded != 0 and io_char.is_grounded != 0)
 
+  jw_t_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_t_opt != nil
+    jw: Ptr[jlt.OsmJoltWorld] = jw_t_opt
+    if ch.jolt_char_id == 0 or ch.has_crouch != io_char.is_crouching
+      ch.desc = io_char.*
+      ch.pos = prev_pos
+      if !osm_p3d_jolt_recreate_char(w, ch) return end
+    elsif was_teleported
+      jlt.jolt_char_set_position(jw, ch.jolt_char_id, prev_pos.x, prev_pos.y, prev_pos.z)
+    end
+    dv_j = desired_vel.*
+    if ch.water_splash_cd > 0.0.to_f32
+      ch.water_splash_cd = osm_f32_max(0.0.to_f32, ch.water_splash_cd - eff_dt)
+    end
+    g_mag_j = osm_fabsf(w.gravity.y)
+    if g_mag_j < 0.1.to_f32 g_mag_j = 9.81.to_f32 end
+    j_vy = ch.vel.y
+    if dv_j.y > 0.01.to_f32
+      j_vy = dv_j.y
+    elsif was_grounded
+      j_vy = -0.25.to_f32
+    else
+      j_vy = osm_f32_clamp(j_vy + w.gravity.y * gscale * eff_dt, -50.0.to_f32, 50.0.to_f32)
+    end
+    half_hj = stand_half_h
+    if io_char.is_crouching != 0 half_hj = crouch_half_h end
+    w_sub: F32 = 0.0.to_f32
+    w_sy: F64 = 0.0
+    w_buoy: F32 = 1.35.to_f32
+    w_ld: F32 = 1.5.to_f32
+    w_fl = OsmiumVec3.zero()
+    j_in_w = osm_p3d_query_char_water(w, prev_pos, rad, half_hj, &w_sub, &w_sy, &w_buoy, &w_ld, &w_fl)
+    if j_in_w and w_sub > 0.2.to_f32
+      j_vy = j_vy + g_mag_j * w_buoy * w_sub * 0.55.to_f32 * eff_dt
+    end
+    jst = jlt.OsmJoltCharacterState.zero()
+    if jlt.jolt_char_update(jw, ch.jolt_char_id, eff_dt, dv_j.x, j_vy, dv_j.z, &jst)
+      pos_j = OsmiumVec3d { x: jst.pos_x, y: jst.pos_y, z: jst.pos_z }
+      grounded_j: U8 = 0
+      gnorm_j = osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+      out_vy = jst.vel_y
+      if jst.ground_state == jlt.jolt_ground_on_ground()
+        grounded_j = 1
+        gnorm_j = osm_vec3_normalize(osm_p3d_v3(jst.ground_normal_x, jst.ground_normal_y, jst.ground_normal_z), gnorm_j)
+        if out_vy < 0.0.to_f32 out_vy = 0.0.to_f32 end
+      end
+      ch.water_sub = w_sub
+      ch.water_flow = w_fl
+      ch.water_surface_y = w_sy
+      if j_in_w and w_sub > 0.01.to_f32
+        ch.was_in_water = 1
+      else
+        ch.was_in_water = 0
+      end
+      ch.water_init = 1
+      ch.pos = pos_j
+      ch.vel = osm_p3d_v3(jst.vel_x, out_vy, jst.vel_z)
+      ch.has_crouch = io_char.is_crouching
+      ch.ground_body_id = jst.ground_body_id
+      io_tx.world_position = pos_j
+      io_char.is_grounded = grounded_j
+      io_char.ground_normal = gnorm_j
+      io_char.velocity = ch.vel
+      ch.desc = io_char.*
+    end
+    return
+  end
+
   # Smooth crouch / stand transitions with overhead headroom verification
   actual_crouch = io_char.is_crouching
   if !was_teleported
@@ -5836,6 +6846,9 @@ def osmium_h_phys3d_apply_buoyancy_step(world_ptr: Ptr[Void]?, dt: F32) -> Void
   while bi < w.body_len
     b = &bs[bi.to_usize]
     if b.alive != 0 and b.motion_type == osm_p3d_motion_dynamic
+      if w.backend_kind == osm_p3d_backend_jolt
+        osm_p3d_jolt_refresh_body(w, b)
+      end
       if b.water_splash_cd > 0.0.to_f32
         b.water_splash_cd = osm_f32_max(0.0.to_f32, b.water_splash_cd - eff_dt)
       end
@@ -5953,6 +6966,16 @@ def osmium_h_phys3d_apply_buoyancy_step(world_ptr: Ptr[Void]?, dt: F32) -> Void
               ang_damp = 1.0.to_f32 / (1.0.to_f32 + ang_rate * eff_dt)
               b.ang_vel = osm_p3d_v3_scale(b.ang_vel, ang_damp)
 
+              jw_b_opt = w.jolt_world
+              if w.backend_kind == osm_p3d_backend_jolt and jw_b_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+                jw_b: Ptr[jlt.OsmJoltWorld] = jw_b_opt
+                jlt.jolt_body_activate(jw_b, b.jolt_body_id)
+                jlt.jolt_body_add_force(jw_b, b.jolt_body_id, 0.0.to_f32, total_buoy_y, 0.0.to_f32)
+                st_b = osm_p3d_sanitize_v3(buoy_tau)
+                jlt.jolt_body_add_torque(jw_b, b.jolt_body_id, st_b.x, st_b.y, st_b.z)
+                jlt.jolt_body_set_velocity(jw_b, b.jolt_body_id, b.lin_vel.x, b.lin_vel.y, b.lin_vel.z, b.ang_vel.x, b.ang_vel.y, b.ang_vel.z)
+              end
+
               # Keep actively floating bodies awake so waves and flow continue moving them
               if total_sub > 0.30.to_f32 and b.is_subbody == 0
                 osm_p3d_wake_body(b)
@@ -6058,6 +7081,14 @@ def osmium_h_phys3d_create_constraint(world_ptr: Ptr[Void]?, desc: Ptr[OsmP3dCon
   c.anchor_a = osm_p3d_q_inv_rot(ba.rot, osm_vec3d_diff_f32(pivot, ba.pos))
   c.anchor_b = osm_p3d_q_inv_rot(bb.rot, osm_vec3d_diff_f32(pivot, bb.pos))
   c.rel_rot0 = osm_quat_normalize(osm_quat_mul(osm_p3d_q_conj(ba.rot), bb.rot))
+  if w.backend_kind == osm_p3d_backend_jolt
+    jid = osm_p3d_jolt_create_joint_for(w, ba, bb, desc.kind, pivot, true)
+    if jid == jlt.jolt_invalid_handle()
+      c.alive = 0
+      return 0
+    end
+    c.jolt_joint_id = jid
+  end
   cid
 end
 
@@ -6099,6 +7130,14 @@ def osmium_h_phys3d_create_subbody_constraint(
   c.anchor_a = osm_p3d_q_inv_rot(ba.rot, osm_vec3d_diff_f32(pv, ba.pos))
   c.anchor_b = osm_p3d_q_inv_rot(bb.rot, osm_vec3d_diff_f32(pv, bb.pos))
   c.rel_rot0 = osm_quat_normalize(osm_quat_mul(osm_p3d_q_conj(ba.rot), bb.rot))
+  if w.backend_kind == osm_p3d_backend_jolt
+    jid = osm_p3d_jolt_create_joint_for(w, ba, bb, osm_p3d_constr_cone, pv, true)
+    if jid == jlt.jolt_invalid_handle()
+      c.alive = 0
+      return 0
+    end
+    c.jolt_joint_id = jid
+  end
   cid
 end
 
@@ -6113,6 +7152,12 @@ def osmium_h_phys3d_remove_constraint(world_ptr: Ptr[Void]?, constraint_id: U32)
   i: U32 = 0
   while i < w.constraint_len
     if cs[i.to_usize].alive != 0 and cs[i.to_usize].id == constraint_id
+      jw_rm_opt = w.jolt_world
+      if w.backend_kind == osm_p3d_backend_jolt and jw_rm_opt != nil and cs[i.to_usize].jolt_joint_id != 0
+        jw: Ptr[jlt.OsmJoltWorld] = jw_rm_opt
+        jlt.jolt_joint_destroy(jw, cs[i.to_usize].jolt_joint_id)
+        cs[i.to_usize].jolt_joint_id = 0
+      end
       cs[i.to_usize].alive = 0
       return
     end
@@ -6132,6 +7177,13 @@ def osmium_h_phys3d_break_constraint(world_ptr: Ptr[Void]?, constraint_id: U32) 
   while i < w.constraint_len
     c = &cs[i.to_usize]
     if c.alive != 0 and c.broken == 0 and c.id == constraint_id
+      jw_bk_opt = w.jolt_world
+      if w.backend_kind == osm_p3d_backend_jolt and jw_bk_opt != nil and c.jolt_joint_id != 0
+        jw: Ptr[jlt.OsmJoltWorld] = jw_bk_opt
+        jlt.jolt_joint_set_enabled(jw, c.jolt_joint_id, false)
+        jlt.jolt_joint_destroy(jw, c.jolt_joint_id)
+        c.jolt_joint_id = 0
+      end
       c.broken = 1
       w.broken_constraints_count = w.broken_constraints_count + 1
       return 1
@@ -6166,7 +7218,12 @@ def osmium_h_phys3d_raycast(
   if out_hit != nil out_hit.* = OsmP3dRaycastHit3D.zero() end
   if world_ptr == nil or origin == nil or dir == nil or out_hit == nil return 0 end
   w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
-  r = osm_p3d_raycast_internal(w, origin.*, dir.*, max_dist, layer_mask, 0, 0)
+  r = OsmP3dRayInternal.zero()
+  if w.backend_kind == osm_p3d_backend_jolt
+    r = osm_p3d_jolt_raycast_internal(w, origin.*, dir.*, max_dist, layer_mask, jlt.jolt_invalid_body_id())
+  else
+    r = osm_p3d_raycast_internal(w, origin.*, dir.*, max_dist, layer_mask, 0, 0)
+  end
   if r.hit == 0 return 0 end
   out_hit.* = OsmP3dRaycastHit3D {
     entity: r.entity,
@@ -6196,7 +7253,13 @@ def osmium_h_phys3d_raycast_ignore(
   if out_hit != nil out_hit.* = OsmP3dRaycastHit3D.zero() end
   if world_ptr == nil or origin == nil or dir == nil or out_hit == nil return 0 end
   w = bitcast[Ptr[OsmiumPhysicsWorld3D]](world_ptr)
-  r = osm_p3d_raycast_internal(w, origin.*, dir.*, max_dist, layer_mask, ignore_entity, 0)
+  r = OsmP3dRayInternal.zero()
+  if w.backend_kind == osm_p3d_backend_jolt
+    ign = osm_p3d_jolt_ignore_bid_for_entity(w, ignore_entity)
+    r = osm_p3d_jolt_raycast_internal(w, origin.*, dir.*, max_dist, layer_mask, ign)
+  else
+    r = osm_p3d_raycast_internal(w, origin.*, dir.*, max_dist, layer_mask, ignore_entity, 0)
+  end
   if r.hit == 0 return 0 end
   out_hit.* = OsmP3dRaycastHit3D {
     entity: r.entity,
@@ -6256,6 +7319,51 @@ def osmium_h_phys3d_overlap_sphere(
   c = center.*
   eff_mask = layer_mask
   if eff_mask == 0 eff_mask = 0xFFFFFFFF end
+
+  jw_t_opt = w.jolt_world
+  if w.backend_kind == osm_p3d_backend_jolt and jw_t_opt != nil
+    jw: Ptr[jlt.OsmJoltWorld] = jw_t_opt
+    ids = StaticArray[U32, 256].zero()
+    got = jlt.jolt_overlap_sphere(jw, c.x, c.y, c.z, radius, eff_mask, &ids[0], 256)
+    jcnt: U32 = 0
+    gi: U32 = 0
+    while gi < got and gi < 256
+      ent_id: U64 = 0
+      bidx = osm_p3d_jolt_find_body(w, ids[gi.to_usize], 0)
+      if bidx >= 0
+        ent_id = bs[bidx.to_usize].owner_entity
+      else
+        cidx = osm_p3d_jolt_find_char_by_inner(w, ids[gi.to_usize])
+        cs_ov_opt = w.chars
+        if cidx >= 0 and cs_ov_opt != nil
+          cs_ov: Ptr[OsmP3dCharEntry] = cs_ov_opt
+          ent_id = cs_ov[cidx.to_usize].entity
+        end
+      end
+      if ent_id != 0
+        dup = false
+        if out_entities != nil
+          oe: Ptr[U64] = out_entities
+          k: U32 = 0
+          while k < jcnt and k < max_out
+            if oe[k.to_usize] == ent_id
+              dup = true
+              break
+            end
+            k += 1
+          end
+          if !dup and jcnt < max_out
+            oe[jcnt.to_usize] = ent_id
+            jcnt += 1
+          end
+        else
+          jcnt += 1
+        end
+      end
+      gi += 1
+    end
+    return jcnt
+  end
 
   out_cnt: U32 = 0
   i: U32 = 0
@@ -6325,17 +7433,23 @@ def osmium_h_phys3d_fire_ballistic_ray(
   cap: U32 = 6
   if out_hits != nil and max_hits > 0 cap = max_hits end
   ignore_bid: U32 = 0
+  ignore_jbid = jlt.jolt_invalid_body_id()
 
   step: U32 = 0
   while step < 6 and hit_count < cap and rem_dist > 0.05.to_f32 and cur_vel > 35.0.to_f32
-    r = osm_p3d_raycast_internal(w, cur_origin, cur_dir, rem_dist, layer_mask, 0, ignore_bid)
+    r = OsmP3dRayInternal.zero()
+    if w.backend_kind == osm_p3d_backend_jolt
+      r = osm_p3d_jolt_raycast_internal(w, cur_origin, cur_dir, rem_dist, layer_mask, ignore_jbid)
+    else
+      r = osm_p3d_raycast_internal(w, cur_origin, cur_dir, rem_dist, layer_mask, 0, ignore_bid)
+    end
     if r.hit == 0 break end
 
     traveled = traveled + r.distance
     rem_dist = osm_f32_max(0.0.to_f32, rem_dist - r.distance)
-    b = &bs[r.body_idx.to_usize]
+    has_body = (r.body_id != 0 and r.body_idx < w.body_len)
     is_dyn: U8 = 0
-    if b.motion_type == osm_p3d_motion_dynamic is_dyn = 1 end
+    if has_body and bs[r.body_idx.to_usize].motion_type == osm_p3d_motion_dynamic is_dyn = 1 end
     normal = osm_vec3_normalize(r.normal, osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
 
     vel_after: F32 = 0.0.to_f32
@@ -6348,11 +7462,20 @@ def osmium_h_phys3d_fire_ballistic_ray(
       &cur_dir, &normal, &vel_after, &imp_mag, &pen_u8, &ric_u8, &next_dir
     )
 
-    if is_dyn != 0 and imp_mag > 0.01.to_f32
-      osm_p3d_wake_island_from_idx(w, r.body_idx)
+    if has_body and is_dyn != 0 and imp_mag > 0.01.to_f32
+      b = &bs[r.body_idx.to_usize]
       imp_v = osm_p3d_v3_scale(cur_dir, imp_mag)
-      rel_pt = osm_vec3d_diff_f32(r.point, b.pos)
-      osm_p3d_apply_impulse_at(b, imp_v, rel_pt)
+      jw_bal_opt = w.jolt_world
+      if w.backend_kind == osm_p3d_backend_jolt and jw_bal_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+        jw_bal: Ptr[jlt.OsmJoltWorld] = jw_bal_opt
+        jlt.jolt_body_activate(jw_bal, b.jolt_body_id)
+        jlt.jolt_body_add_impulse_at(jw_bal, b.jolt_body_id, imp_v.x, imp_v.y, imp_v.z, r.point.x, r.point.y, r.point.z)
+        osm_p3d_jolt_refresh_body(w, b)
+      else
+        osm_p3d_wake_island_from_idx(w, r.body_idx)
+        rel_pt = osm_vec3d_diff_f32(r.point, b.pos)
+        osm_p3d_apply_impulse_at(b, imp_v, rel_pt)
+      end
       osm_p3d_record_entity_impulse(w, b.owner_entity, imp_mag, cur_dir)
     end
 
@@ -6383,6 +7506,7 @@ def osmium_h_phys3d_fire_ballistic_ray(
       }
       cur_vel = vel_after
       ignore_bid = r.body_id
+      if has_body ignore_jbid = bs[r.body_idx.to_usize].jolt_body_id end
     elsif pen_u8 != 0
       cur_origin = OsmiumVec3d {
         x: r.point.x + cur_dir.x.to_f64 * 0.06,
@@ -6391,6 +7515,7 @@ def osmium_h_phys3d_fire_ballistic_ray(
       }
       cur_vel = vel_after
       ignore_bid = r.body_id
+      if has_body ignore_jbid = bs[r.body_idx.to_usize].jolt_body_id end
     else
       break
     end
@@ -6429,17 +7554,27 @@ def osmium_h_phys3d_apply_radial_explosion(world_ptr: Ptr[Void]?, desc: Ptr[OsmP
         delta = osm_vec3d_diff_f32(b.pos, center)
         imp = OsmiumVec3.zero()
         if osm_p3d_explosion_eval(&delta, radius, peak, lift, &imp) != 0
-          osm_p3d_wake_island_from_idx(w, bi)
           safe_imp = osm_p3d_sanitize_v3(imp)
-          dv = osm_p3d_clamp_v3_len(osm_p3d_v3_scale(safe_imp, b.inv_mass), 28.0.to_f32)
-          b.lin_vel = osm_p3d_clamp_v3_len(osm_p3d_v3_add(b.lin_vel, dv), 160.0.to_f32)
-          # Apply off-center blast torque so explosions tumble objects naturally
           imp_dir = osm_vec3_normalize(safe_imp, osm_p3d_v3(0.0.to_f32, 1.0.to_f32, 0.0.to_f32))
           r_ext = osm_p3d_min_body_extent(b)
           r_blast = osm_p3d_v3(-imp_dir.x * r_ext * 0.45.to_f32, -osm_f32_max(0.10.to_f32, b.half_extents.y * 0.35.to_f32), -imp_dir.z * r_ext * 0.45.to_f32)
+          dv = osm_p3d_clamp_v3_len(osm_p3d_v3_scale(safe_imp, b.inv_mass), 28.0.to_f32)
           eff_imp = osm_p3d_v3_scale(dv, b.mass * 0.35.to_f32)
-          dw_blast = osm_p3d_world_inv_inertia_vec(b, osm_vec3_cross(r_blast, eff_imp))
-          b.ang_vel = osm_p3d_clamp_v3_len(osm_p3d_v3_add(b.ang_vel, dw_blast), 18.0.to_f32)
+          ang_imp_b = osm_vec3_cross(r_blast, eff_imp)
+          jw_ex_opt = w.jolt_world
+          if w.backend_kind == osm_p3d_backend_jolt and jw_ex_opt != nil and b.jolt_body_id != jlt.jolt_invalid_body_id()
+            jw_ex: Ptr[jlt.OsmJoltWorld] = jw_ex_opt
+            lin_imp_b = osm_p3d_v3_scale(dv, b.mass)
+            jlt.jolt_body_activate(jw_ex, b.jolt_body_id)
+            jlt.jolt_body_add_impulse(jw_ex, b.jolt_body_id, lin_imp_b.x, lin_imp_b.y, lin_imp_b.z)
+            jlt.jolt_body_add_angular_impulse(jw_ex, b.jolt_body_id, ang_imp_b.x, ang_imp_b.y, ang_imp_b.z)
+            osm_p3d_jolt_refresh_body(w, b)
+          else
+            osm_p3d_wake_island_from_idx(w, bi)
+            b.lin_vel = osm_p3d_clamp_v3_len(osm_p3d_v3_add(b.lin_vel, dv), 160.0.to_f32)
+            dw_blast = osm_p3d_world_inv_inertia_vec(b, ang_imp_b)
+            b.ang_vel = osm_p3d_clamp_v3_len(osm_p3d_v3_add(b.ang_vel, dw_blast), 18.0.to_f32)
+          end
           osm_p3d_record_entity_impulse(w, b.owner_entity, osm_p3d_v3_len(safe_imp), imp_dir)
           affected += 1
         end
@@ -6473,6 +7608,13 @@ def osmium_h_phys3d_apply_radial_explosion(world_ptr: Ptr[Void]?, desc: Ptr[OsmP
           end
         end
         if in_blast
+          jw_cb_opt = w.jolt_world
+          if w.backend_kind == osm_p3d_backend_jolt and jw_cb_opt != nil and c.jolt_joint_id != 0
+            jw_cb: Ptr[jlt.OsmJoltWorld] = jw_cb_opt
+            jlt.jolt_joint_set_enabled(jw_cb, c.jolt_joint_id, false)
+            jlt.jolt_joint_destroy(jw_cb, c.jolt_joint_id)
+            c.jolt_joint_id = 0
+          end
           c.broken = 1
           w.broken_constraints_count = w.broken_constraints_count + 1
           affected += 1
@@ -6777,6 +7919,11 @@ def osmium_h_phys3d_step(
   w.recent_imp_len = 0
 
   osmium_h_phys3d_apply_buoyancy_step(world_ptr, fixed_dt)
+
+  if w.backend_kind == osm_p3d_backend_jolt
+    osm_p3d_jolt_step(w, fixed_dt, event_cb_opt, event_user)
+    return
+  end
 
   bs_opt = w.bodies
   if bs_opt == nil return end

@@ -7,9 +7,10 @@ Osmium Engine builds against or distributes the external packages and media asse
 | Component | License | Scope |
 | :--- | :--- | :--- |
 | **`hllibs` (`hlwin`, `hlgraphics`, `hlgui`)** | Apache-2.0 | H windowing, 2D graphics, and immediate-mode GUI packages used by `tools/osmium_editor/` |
+| **Jolt Physics (`jrouwe/JoltPhysics`)** | MIT | Vendored upstream C++17 3D rigid-body, constraint, ragdoll, and character physics engine (`v5.7.0`, `third_party/jolt_physics/`) compiled into the optional `libosmium_jolt` runtime bridge |
 | **AMD FidelityFX FSR 1.0 (EASU / RCAS)** | MIT | Spatial upscaling and contrast-adaptive sharpening fallback formulas used in `native/shaders/tonemap3d.frag` |
 | **AgX Filmic Tonemapper (`minimal_agx_shader`, Benjamin Wrensch)** | MIT | AgX analytical contrast polynomial and inset/outset matrices used in `native/shaders/tonemap3d.frag` (based on Troy Sobotka's AgX color transform) |
-| **Godot Engine 4 (`godotengine/godot`)** | MIT | Design/math adaptations in pure H and GLSL for animation state machine, 1D/2D blend spaces, and one-shot transitions (`native/h_engine/anim_tree.hln`), `CharacterBody3D`-style floor/wall/platform-leave motion policy (`native/h_engine/character_motion_ext.hln`), and toon/rim/grow-outline shading (`native/shaders/toon3d.frag`, `native/shaders/outline3d.vert`, `native/shaders/outline3d.frag`) |
+| **Godot Engine 4 (`godotengine/godot`)** | MIT | Design and architecture adaptations for the Jolt Physics 3D bridge (`modules/jolt_physics/` layer encoding, group filtering, and 6DOF/SwingTwist joint bridge idioms in `native/jolt_bridge/osmium_jolt_bridge.cpp` and `native/h_engine/jolt_physics_3d.hln`), plus pure-H/GLSL adaptations for animation state machine/blend spaces (`native/h_engine/anim_tree.hln`), `CharacterBody3D`-style motion policy (`native/h_engine/character_motion_ext.hln`), and toon/rim/grow-outline shading (`native/shaders/toon3d.frag`, `native/shaders/outline3d.vert`, `native/shaders/outline3d.frag`) |
 | **Starter Assets (`starter_assets/`, `samples/sandbox_2d/assets/cc0/`)** | CC0 1.0 Universal (Public Domain) | Included sample textures, sprites, models, UI, and audio |
 
 ## Optional Runtime System Libraries & External Toolchains (Not Bundled)
@@ -91,9 +92,31 @@ THE SOFTWARE.
 
 ---
 
+## Jolt Physics (MIT License)
+
+Vendored upstream C++17 3D physics library in `third_party/jolt_physics/` (built into the optional `libosmium_jolt` dynamic bridge via `native/jolt_bridge/` and dynamically loaded by `native/h_engine/jolt_physics_3d.hln`).
+
+- Upstream repository: `https://github.com/jrouwe/JoltPhysics`
+- Vendored release: `v5.7.0` (`cf16769bb0ede9c45d57d06068ff0689e9702f5c`)
+- Source file copyright notices: `SPDX-FileCopyrightText: 2021-2026 Jorrit Rouwe`
+- Verbatim license (`third_party/jolt_physics/LICENSE`):
+
+```text
+Copyright 2021 Jorrit Rouwe
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+---
+
 ## Godot Engine 4 (MIT License)
 
-Design and mathematical adaptations reimplemented in pure H and GLSL:
+Design, bridge architecture, and mathematical adaptations derived from Godot Engine 4:
+- `native/jolt_bridge/osmium_jolt_bridge.cpp`, `native/jolt_bridge/osmium_jolt_bridge.h`, and `native/h_engine/jolt_physics_3d.hln` (adapted from Godot's `modules/jolt_physics/`: 5-broadphase-layer + 32-bit `(collision_layer, collision_mask)` `ObjectLayer` bit-packing from `spaces/jolt_layers.{h,cpp}`, group and body-pair collision exception filtering from `objects/jolt_group_filter.{h,cpp}`, and 6DOF/SwingTwist/Hinge joint bridge setup from `joints/jolt_generic_6dof_joint_3d.cpp`)
 - `native/h_engine/anim_tree.hln` (state machine transition semantics, 1D/2D blend space barycentric interpolation, and one-shot fade/retrigger behavior)
 - `native/h_engine/character_motion_ext.hln` (`CharacterBody3D`-style floor constant-speed projection, wall minimum slide angle suppression, platform-on-leave modes, and floor/wall/ceiling flag classification)
 - `native/shaders/toon3d.frag`, `native/shaders/outline3d.vert`, `native/shaders/outline3d.frag` (toon diffuse/specular band shaping, Fresnel rim tint, and vertex grow/extrusion outline convention)

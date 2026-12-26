@@ -1,13 +1,9 @@
 # Interactive 2D & 3D software scene viewport renderer, gizmo manipulator,
 # Play-in-Editor preview physics stepper, and pure-H PNG framebuffer exporter.
 
-import "std/compress/flate" as flate
-import "std/fs" as fs
-import "std/hash/adler32" as adler32
-import "std/hash/crc32" as crc32
 import "std/math" as math
-import "std/path" as path
 import "std/result"
+import "png_wav" as png_wav
 import "hlgraphics/color"
 import "hlgraphics/canvas"
 import "hlwin/events"
@@ -161,14 +157,8 @@ class ViewportState
     @sim_vy = Array[F32].new()
     @sim_vz = Array[F32].new()
 
-    @fps_display = 60
+    @fps_display = 0
     @frame_ms_history = Array[F32].new()
-    @frame_ms_history.push(16.6.to_f32)
-    @frame_ms_history.push(16.3.to_f32)
-    @frame_ms_history.push(16.8.to_f32)
-    @frame_ms_history.push(16.4.to_f32)
-    @frame_ms_history.push(16.5.to_f32)
-    @frame_ms_history.push(16.2.to_f32)
   end
 
   def push_frame_ms(ms: F32) -> Void
@@ -191,7 +181,7 @@ class ViewportState
       @frame_ms_history = next_arr
     end
     @frame_ms_history.push(clamped)
-    if clamped > 1.0.to_f32
+    if clamped > 0.0.to_f32
       fps_est = (1000.0.to_f32 / clamped + 0.5.to_f32).to_i32
       if fps_est < 1
         fps_est = 1
@@ -1334,26 +1324,23 @@ priv def max_f32_val(a: F32, b: F32) -> F32
   b
 end
 
-priv def rotate_local_euler_deg(lx: F32, ly: F32, lz: F32, rx_deg: F32, ry_deg: F32, rz_deg: F32) -> Array[F32]
-  out = Array[F32].new()
-  if rx_deg == 0.0.to_f32 and ry_deg == 0.0.to_f32 and rz_deg == 0.0.to_f32
-    out.push(lx)
-    out.push(ly)
-    out.push(lz)
-    return out
-  end
-  d2r = 3.141592653589793 / 180.0
-  cx = math.cos(rx_deg.to_f64 * d2r).to_f32
-  sx = math.sin(rx_deg.to_f64 * d2r).to_f32
-  cy = math.cos(ry_deg.to_f64 * d2r).to_f32
-  sy = math.sin(ry_deg.to_f64 * d2r).to_f32
-  cz = math.cos(rz_deg.to_f64 * d2r).to_f32
-  sz = math.sin(rz_deg.to_f64 * d2r).to_f32
+struct Vec3f
+  x: F32
+  y: F32
+  z: F32
+end
 
+@[nogc]
+priv def rotate_vec3_trig(
+    v: Vec3f,
+    cx: F32, sx: F32,
+    cy: F32, sy: F32,
+    cz: F32, sz: F32
+  ) -> Vec3f
   # Z -> X -> Y rotation
-  x1 = lx * cz - ly * sz
-  y1 = lx * sz + ly * cz
-  z1 = lz
+  x1 = v.x * cz - v.y * sz
+  y1 = v.x * sz + v.y * cz
+  z1 = v.z
 
   x2 = x1
   y2 = y1 * cx - z1 * sx
@@ -1363,14 +1350,34 @@ priv def rotate_local_euler_deg(lx: F32, ly: F32, lz: F32, rx_deg: F32, ry_deg: 
   y3 = y2
   z3 = 0.0.to_f32 - x2 * sy + z2 * cy
 
-  out.push(x3)
-  out.push(y3)
-  out.push(z3)
-  out
+  Vec3f.new(x3, y3, z3)
+end
+
+def rotate_vec3_euler_deg(v: Vec3f, rx_deg: F32, ry_deg: F32, rz_deg: F32) -> Vec3f
+  if rx_deg == 0.0.to_f32 and ry_deg == 0.0.to_f32 and rz_deg == 0.0.to_f32
+    return v
+  end
+  d2r = 3.141592653589793 / 180.0
+  cx = math.cos(rx_deg.to_f64 * d2r).to_f32
+  sx = math.sin(rx_deg.to_f64 * d2r).to_f32
+  cy = math.cos(ry_deg.to_f64 * d2r).to_f32
+  sy = math.sin(ry_deg.to_f64 * d2r).to_f32
+  cz = math.cos(rz_deg.to_f64 * d2r).to_f32
+  sz = math.sin(rz_deg.to_f64 * d2r).to_f32
+  rotate_vec3_trig(v, cx, sx, cy, sy, cz, sz)
 end
 
 @[nogc]
-priv def shade_face_color(base: Color, nx: F32, ny: F32, nz: F32, sun_dx: F32, sun_dy: F32, sun_dz: F32) -> Color
+def is_face_front_facing(
+    cam_x: F32, cam_y: F32, cam_z: F32,
+    face_cx: F32, face_cy: F32, face_cz: F32,
+    wnx: F32, wny: F32, wnz: F32
+  ) -> Bool
+  ((cam_x - face_cx) * wnx + (cam_y - face_cy) * wny + (cam_z - face_cz) * wnz) > 0.0.to_f32
+end
+
+@[nogc]
+def shade_face_color(base: Color, nx: F32, ny: F32, nz: F32, sun_dx: F32, sun_dy: F32, sun_dz: F32) -> Color
   # Light vector points toward sun = -sun_dir
   lx = 0.0.to_f32 - sun_dx
   ly = 0.0.to_f32 - sun_dy
@@ -1403,6 +1410,24 @@ priv def draw_shaded_box_3d(
     sun_dx: F32, sun_dy: F32, sun_dz: F32,
     fill_faces: Bool
   ) -> Rect
+  # Precompute Euler trig once so corners, face centers, and face normals share the exact rotation.
+  has_rot = rx_deg != 0.0.to_f32 or ry_deg != 0.0.to_f32 or rz_deg != 0.0.to_f32
+  cx: F32 = 1.0.to_f32
+  sx: F32 = 0.0.to_f32
+  cy: F32 = 1.0.to_f32
+  sy: F32 = 0.0.to_f32
+  cz: F32 = 1.0.to_f32
+  sz: F32 = 0.0.to_f32
+  if has_rot
+    d2r = 3.141592653589793 / 180.0
+    cx = math.cos(rx_deg.to_f64 * d2r).to_f32
+    sx = math.sin(rx_deg.to_f64 * d2r).to_f32
+    cy = math.cos(ry_deg.to_f64 * d2r).to_f32
+    sy = math.sin(ry_deg.to_f64 * d2r).to_f32
+    cz = math.cos(rz_deg.to_f64 * d2r).to_f32
+    sz = math.sin(rz_deg.to_f64 * d2r).to_f32
+  end
+
   # 8 corners of [-hx..hx] x [-hy..hy] x [-hz..hz]
   pts = Array[ProjectedPt3D].new()
   wxs = Array[F32].new()
@@ -1423,10 +1448,13 @@ priv def draw_shaded_box_3d(
     if (ci & 4) != 0
       lz = hz
     end
-    rot_p = rotate_local_euler_deg(lx, ly, lz, rx_deg, ry_deg, rz_deg)
-    px_w = wx + rot_p[0]
-    py_w = wy + rot_p[1]
-    pz_w = wz + rot_p[2]
+    rot_p = Vec3f.new(lx, ly, lz)
+    if has_rot
+      rot_p = rotate_vec3_trig(rot_p, cx, sx, cy, sy, cz, sz)
+    end
+    px_w = wx + rot_p.x
+    py_w = wy + rot_p.y
+    pz_w = wz + rot_p.z
     wxs.push(px_w)
     wys.push(py_w)
     wzs.push(pz_w)
@@ -1435,24 +1463,61 @@ priv def draw_shaded_box_3d(
   end
 
   if fill_faces
-    # 6 box faces (outward Winding)
-    # +Y top (2, 6, 7, 3)
-    if (cam.eye_y - wy) > (0.0.to_f32 - hy * 0.5.to_f32)
-      fill_quad_2d(c, pts[2], pts[6], pts[7], pts[3], shade_face_color(base_col, 0.0.to_f32, 1.0.to_f32, 0.0.to_f32, sun_dx, sun_dy, sun_dz))
-    else
-      fill_quad_2d(c, pts[0], pts[1], pts[5], pts[4], shade_face_color(base_col, 0.0.to_f32, -1.0.to_f32, 0.0.to_f32, sun_dx, sun_dy, sun_dz))
-    end
-    # +X / -X
-    if cam.eye_x >= wx
-      fill_quad_2d(c, pts[1], pts[3], pts[7], pts[5], shade_face_color(base_col, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32, sun_dx, sun_dy, sun_dz))
-    else
-      fill_quad_2d(c, pts[4], pts[6], pts[2], pts[0], shade_face_color(base_col, -1.0.to_f32, 0.0.to_f32, 0.0.to_f32, sun_dx, sun_dy, sun_dz))
-    end
-    # +Z / -Z
-    if cam.eye_z >= wz
-      fill_quad_2d(c, pts[4], pts[5], pts[7], pts[6], shade_face_color(base_col, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, sun_dx, sun_dy, sun_dz))
-    else
-      fill_quad_2d(c, pts[1], pts[0], pts[2], pts[3], shade_face_color(base_col, 0.0.to_f32, 0.0.to_f32, -1.0.to_f32, sun_dx, sun_dy, sun_dz))
+    # 6 box faces (outward winding): +Y, -Y, +X, -X, +Z, -Z
+    fi: I32 = 0
+    while fi < 6
+      q0: Usize = 2
+      q1: Usize = 6
+      q2: Usize = 7
+      q3: Usize = 3
+      fc_local = Vec3f.new(0.0.to_f32, hy, 0.0.to_f32)
+      fn_local = Vec3f.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+      if fi == 1
+        q0 = 0
+        q1 = 1
+        q2 = 5
+        q3 = 4
+        fc_local = Vec3f.new(0.0.to_f32, 0.0.to_f32 - hy, 0.0.to_f32)
+        fn_local = Vec3f.new(0.0.to_f32, -1.0.to_f32, 0.0.to_f32)
+      elsif fi == 2
+        q0 = 1
+        q1 = 3
+        q2 = 7
+        q3 = 5
+        fc_local = Vec3f.new(hx, 0.0.to_f32, 0.0.to_f32)
+        fn_local = Vec3f.new(1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+      elsif fi == 3
+        q0 = 4
+        q1 = 6
+        q2 = 2
+        q3 = 0
+        fc_local = Vec3f.new(0.0.to_f32 - hx, 0.0.to_f32, 0.0.to_f32)
+        fn_local = Vec3f.new(-1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+      elsif fi == 4
+        q0 = 4
+        q1 = 5
+        q2 = 7
+        q3 = 6
+        fc_local = Vec3f.new(0.0.to_f32, 0.0.to_f32, hz)
+        fn_local = Vec3f.new(0.0.to_f32, 0.0.to_f32, 1.0.to_f32)
+      elsif fi == 5
+        q0 = 1
+        q1 = 0
+        q2 = 2
+        q3 = 3
+        fc_local = Vec3f.new(0.0.to_f32, 0.0.to_f32, 0.0.to_f32 - hz)
+        fn_local = Vec3f.new(0.0.to_f32, 0.0.to_f32, -1.0.to_f32)
+      end
+      rc = fc_local
+      rn = fn_local
+      if has_rot
+        rc = rotate_vec3_trig(fc_local, cx, sx, cy, sy, cz, sz)
+        rn = rotate_vec3_trig(fn_local, cx, sx, cy, sy, cz, sz)
+      end
+      if is_face_front_facing(cam.eye_x, cam.eye_y, cam.eye_z, wx + rc.x, wy + rc.y, wz + rc.z, rn.x, rn.y, rn.z)
+        fill_quad_2d(c, pts[q0], pts[q1], pts[q2], pts[q3], shade_face_color(base_col, rn.x, rn.y, rn.z, sun_dx, sun_dy, sun_dz))
+      end
+      fi += 1
     end
   end
 
@@ -1541,7 +1606,16 @@ priv def draw_shaded_pillar_3d(
     nz = mz - wz
     view_dot = (cam.eye_x - mx) * nx + (cam.eye_z - mz) * nz
     if view_dot >= 0.0.to_f32
-      fcol = shade_face_color(base_col, nx, 0.1.to_f32, nz, sun_dx, sun_dy, sun_dz)
+      nlen = fast_sqrt_f32(nx * nx + 0.01.to_f32 + nz * nz)
+      unx = nx
+      uny = 0.1.to_f32
+      unz = nz
+      if nlen > 0.0001.to_f32
+        unx = nx / nlen
+        uny = 0.1.to_f32 / nlen
+        unz = nz / nlen
+      end
+      fcol = shade_face_color(base_col, unx, uny, unz, sun_dx, sun_dy, sun_dz)
       fill_quad_2d(c, bot_pts[k], bot_pts[nxt], top_pts[nxt], top_pts[k], fcol)
     end
     if cam.eye_y > wy + hy and top_center.valid and top_pts[k].valid and top_pts[nxt].valid
@@ -2106,11 +2180,11 @@ priv def render_viewport_hud(
   if vp.w > 260
     card_r = Rect.new(vp.x + vp.w - card_w - 10, vp.y + 10, card_w, card_h)
     canvas_fill_rounded_rect(c, card_r, 8, rgba(11, 15, 25, 215), 1, rgba(148, 163, 184, 80))
-    last_ms: F32 = 16.5.to_f32
+    fps_lbl = "-- FPS  -- ms"
     if vp_st.frame_ms_history.len > 0
       last_ms = vp_st.frame_ms_history[vp_st.frame_ms_history.len - 1]
+      fps_lbl = "#{vp_st.fps_display} FPS  #{wx.ui_format_f32_2(last_ms)}ms"
     end
-    fps_lbl = "#{vp_st.fps_display} FPS  #{wx.ui_format_f32_2(last_ms)}ms"
     canvas_draw_text_px(c, card_r.x + 8, card_r.y + 4, fps_lbl, 10, true, rgb(226, 232, 240))
     spark_r = Rect.new(card_r.x + 6, card_r.y + 18, card_r.w - 12, 21)
     wx.draw_sparkline_canvas(c, spark_r, vp_st.frame_ms_history, rgb(52, 211, 153))
@@ -2152,72 +2226,14 @@ def render_and_interact_viewport(
   canvas_pop_clip(c)
 end
 
-# Pure-H compressed RGBA8 PNG framebuffer exporter.
-priv def push_u32_be(buf: Array[U8], v: U32) -> Void
-  buf.push(((v >> 24) & 0xFF).to_u8)
-  buf.push(((v >> 16) & 0xFF).to_u8)
-  buf.push(((v >> 8) & 0xFF).to_u8)
-  buf.push((v & 0xFF).to_u8)
-end
-
-priv def write_png_chunk(out: Array[U8], tag: String, payload: Slice[U8]) -> Void
-  push_u32_be(out, payload.len.to_u32)
-  crc_buf = Array[U8].new()
-  crc_buf.push(tag[0])
-  crc_buf.push(tag[1])
-  crc_buf.push(tag[2])
-  crc_buf.push(tag[3])
-  i: Usize = 0
-  while i < payload.len
-    crc_buf.push(payload[i])
-    i += 1
-  end
-  ti: Usize = 0
-  while ti < crc_buf.len
-    out.push(crc_buf[ti])
-    ti += 1
-  end
-  push_u32_be(out, crc32.checksum(crc_buf.as_slice))
-end
-
+# Pure-H compressed RGBA8 PNG framebuffer exporter backed by png_wav.
 def export_canvas_png(c: Ptr[Canvas], out_path: String) -> Result[Bool, String]
   if c.width <= 0 or c.height <= 0
     return Result[Bool, String].err("invalid canvas dimensions #{c.width}x#{c.height}")
   end
-  parent_dir = path.dirname(out_path)
-  if parent_dir.len > 0 and parent_dir != "." and !fs.is_dir(parent_dir)
-    if !fs.mkdir_all(parent_dir)
-      return Result[Bool, String].err("failed creating directory '#{parent_dir}'")
-    end
-  end
-
-  out = Array[U8].new()
-  # 8-byte PNG signature
-  out.push(137)
-  out.push(80)
-  out.push(78)
-  out.push(71)
-  out.push(13)
-  out.push(10)
-  out.push(26)
-  out.push(10)
-
-  # IHDR chunk (13 bytes, 8-bit RGBA color_type=6)
-  ihdr = Array[U8].new()
-  push_u32_be(ihdr, c.width.to_u32)
-  push_u32_be(ihdr, c.height.to_u32)
-  ihdr.push(8)
-  ihdr.push(6)
-  ihdr.push(0)
-  ihdr.push(0)
-  ihdr.push(0)
-  write_png_chunk(out, "IHDR", ihdr.as_slice)
-
-  # Build raw scanlines with filter byte 0 (None)
-  raw = Array[U8].new()
+  rgba = Array[U8].new()
   y: I32 = 0
   while y < c.height
-    raw.push(0)
     row_off = y * c.stride
     x: I32 = 0
     while x < c.width
@@ -2229,34 +2245,13 @@ def export_canvas_png(c: Ptr[Canvas], out_path: String) -> Result[Bool, String]
       if a_raw == 0
         a_raw = 255
       end
-      raw.push(r)
-      raw.push(g)
-      raw.push(b)
-      raw.push(a_raw)
+      rgba.push(r)
+      rgba.push(g)
+      rgba.push(b)
+      rgba.push(a_raw)
       x += 1
     end
     y += 1
   end
-
-  # Zlib stream (0x78 0x9C + RFC 1951 fixed DEFLATE + Adler-32 BE)
-  deflated = flate.compress_fixed(raw.as_slice)
-  zlib_data = Array[U8].new()
-  zlib_data.push(0x78)
-  zlib_data.push(0x9C)
-  di: Usize = 0
-  while di < deflated.len
-    zlib_data.push(deflated[di])
-    di += 1
-  end
-  push_u32_be(zlib_data, adler32.checksum(raw.as_slice))
-  write_png_chunk(out, "IDAT", zlib_data.as_slice)
-
-  # IEND chunk
-  empty = Array[U8].new()
-  write_png_chunk(out, "IEND", empty.as_slice)
-
-  if !fs.write_bytes(out_path, out.as_slice)
-    return Result[Bool, String].err("failed writing PNG '#{out_path}'")
-  end
-  Result[Bool, String].ok(true)
+  png_wav.write_png_file(out_path, c.width, c.height, rgba.as_slice)
 end

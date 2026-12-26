@@ -1,0 +1,655 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit and ABI tests for standalone Verglas modules:
+# verglas_pacing, verglas_cut_detect, verglas_denoise,
+# verglas_framegen_bridge, verglas_masks, and verglas_optflow.
+
+import "std/test" as t
+import "verglas_pacing" as vpc
+import "verglas_cut_detect" as vcd
+import "verglas_denoise" as vdn
+import "verglas_framegen_bridge" as vfg
+import "verglas_masks" as vmask
+import "verglas_optflow" as vof
+
+def abs_f32(x: F32) -> F32
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+def abs_f64(x: F64) -> F64
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+def near_f32(a: F32, b: F32, eps: F32) -> Bool
+  abs_f32(a - b) <= eps
+end
+
+def near_f64(a: F64, b: F64, eps: F64) -> Bool
+  abs_f64(a - b) <= eps
+end
+
+def is_finite_f32(x: F32) -> Bool
+  (bitcast[U32](x) & 0x7F800000.to_u32) != 0x7F800000.to_u32
+end
+
+def f32_nan() -> F32
+  bitcast[F32](0x7FC00000.to_u32)
+end
+
+def f32_pos_inf() -> F32
+  bitcast[F32](0x7F800000.to_u32)
+end
+
+def f64_nan() -> F64
+  bitcast[F64](0x7FF8000000000000.to_u64)
+end
+
+def f64_pos_inf() -> F64
+  bitcast[F64](0x7FF0000000000000.to_u64)
+end
+
+def make_snap(
+  px: F64, py: F64, pz: F64,
+  fx: F32, fy: F32, fz: F32,
+  fov: F32, exp: F32, tod: F32,
+  rw: U32, rh: U32, ow: U32, oh: U32
+) -> vcd.VerglasCameraSnapshot
+  vcd.VerglasCameraSnapshot {
+    pos_x: px, pos_y: py, pos_z: pz,
+    fwd_x: fx, fwd_y: fy, fwd_z: fz,
+    fov_y_deg: fov, exposure: exp, tod_hours: tod,
+    render_w: rw, render_h: rh, output_w: ow, output_h: oh
+  }
+end
+
+def make_vfg_input(
+  ts_ms: F64, dt_ms: F32, w: U32, h: U32,
+  luma: F32, mot: F32, conf: F32,
+  px: F64, fx: F32, fz: F32,
+  menu: U32, reset: U32
+) -> vfg.VfgFrameInput
+  vfg.VfgFrameInput {
+    timestamp_ms: ts_ms,
+    real_dt_ms: dt_ms,
+    output_width: w,
+    output_height: h,
+    avg_luma: luma,
+    motion_energy: mot,
+    flow_confidence: conf,
+    cam_pos_x: px, cam_pos_y: 0.0, cam_pos_z: 0.0,
+    cam_fwd_x: fx, cam_fwd_y: 0.0, cam_fwd_z: fz,
+    menu_open: menu,
+    explicit_reset: reset
+  }
+end
+
+# ── ABI Struct Sizes & Shader Constant Parity ────────────────────────────────
+
+def test_verglas_standalone_abi_parity() -> Void
+  # verglas_pacing
+  t.assert_eq_u64(sizeof[vpc.VerglasPacerConfig]().to_u64, 48, "VerglasPacerConfig == 48B")
+  t.assert_eq_u64(sizeof[vpc.VerglasPacerState]().to_u64, 64, "VerglasPacerState == 64B")
+  t.assert_eq_u64(sizeof[vpc.VerglasPacerDecision]().to_u64, 40, "VerglasPacerDecision == 40B")
+  t.assert_eq_u64(sizeof[vpc.VerglasExposureCheck]().to_u64, 16, "VerglasExposureCheck == 16B")
+
+  # verglas_cut_detect (matches verglas_temporal.comp push flags)
+  t.assert_eq_u64(sizeof[vcd.VerglasCutConfig]().to_u64, 32, "VerglasCutConfig == 32B")
+  t.assert_eq_u64(sizeof[vcd.VerglasCameraSnapshot]().to_u64, 64, "VerglasCameraSnapshot == 64B")
+  t.assert_eq_u64(sizeof[vcd.VerglasCutState]().to_u64, 72, "VerglasCutState == 72B")
+  t.assert_eq_u64(sizeof[vcd.VerglasCutResult]().to_u64, 20, "VerglasCutResult == 20B")
+  t.assert_eq_u64(vcd.vcd_temporal_flag_reset_history().to_u64, 1, "temporal flag reset_history == 1")
+  t.assert_eq_u64(vcd.vcd_temporal_flag_reversed_z().to_u64, 2, "temporal flag reversed_z == 2")
+  t.assert_eq_u64(vcd.vcd_temporal_flag_disable_perceptual().to_u64, 4, "temporal flag disable_perceptual == 4")
+  t.assert_eq_u64(vcd.vcd_temporal_flag_disable_velocity_factor().to_u64, 8, "temporal flag disable_velocity_factor == 8")
+
+  # verglas_denoise (matches verglas_denoise_spec.comp DenoisePush 80B + bindings 0..9)
+  t.assert_eq_u64(sizeof[vdn.VerglasDenoisePush]().to_u64, 80, "VerglasDenoisePush == 80B")
+  t.assert_eq_u64(vdn.vdn_push_bytes().to_u64, 80, "vdn_push_bytes == 80")
+  t.assert_eq_u64(vdn.vdn_descriptor_count().to_u64, 10, "vdn descriptor count == 10")
+  t.assert_eq_u64(vdn.vdn_workgroup_size().to_u64, 8, "vdn workgroup == 8")
+  t.assert_eq_u64(vdn.vdn_bind_curr_signal().to_u64, 0, "vdn bind 0")
+  t.assert_eq_u64(vdn.vdn_bind_out_meta().to_u64, 9, "vdn bind 9")
+  t.assert_eq_u64(vdn.vdn_flag_reset_history().to_u64, 1, "vdn flag reset == 1")
+  t.assert_eq_u64(vdn.vdn_flag_reversed_z().to_u64, 2, "vdn flag rev_z == 2")
+  t.assert_eq_u64(vdn.vdn_flag_disable_perceptual().to_u64, 4, "vdn flag no_percep == 4")
+  t.assert_eq_u64(vdn.vdn_flag_disable_spatial().to_u64, 8, "vdn flag no_spatial == 8")
+
+  # verglas_framegen_bridge (matches verglas_framegen.comp 48B + verglas_luma_prep.comp 32B)
+  t.assert_eq_u64(sizeof[vfg.VfgExtent]().to_u64, 8, "VfgExtent == 8B")
+  t.assert_eq_u64(sizeof[vfg.VfgDispatch]().to_u64, 12, "VfgDispatch == 12B")
+  t.assert_eq_u64(sizeof[vfg.VfgFrameGenPush]().to_u64, 48, "VfgFrameGenPush == 48B")
+  t.assert_eq_u64(sizeof[vfg.VfgLumaPrepPush]().to_u64, 32, "VfgLumaPrepPush == 32B")
+  t.assert_eq_u64(vfg.vfg_fg_push_bytes().to_u64, 48, "vfg_fg_push_bytes == 48")
+  t.assert_eq_u64(vfg.vfg_lp_push_bytes().to_u64, 32, "vfg_lp_push_bytes == 32")
+  t.assert_eq_u64(vfg.vfg_fg_bind_prev_frame().to_u64, 0, "vfg fg bind 0")
+  t.assert_eq_u64(vfg.vfg_fg_bind_out_interp().to_u64, 7, "vfg fg bind 7")
+  t.assert_eq_u64(vfg.vfg_lp_bind_src_luma().to_u64, 0, "vfg lp bind 0")
+  t.assert_eq_u64(vfg.vfg_lp_bind_dst_pyramid().to_u64, 2, "vfg lp bind 2")
+  t.assert_eq_u64(vfg.vfg_flag_reset_on_cut().to_u64, 1, "vfg flag reset == 1")
+  t.assert_eq_u64(vfg.vfg_flag_reversed_z().to_u64, 2, "vfg flag rev_z == 2")
+
+  # verglas_masks (matches verglas_reactive_mask.comp 80B push + 96B std140 UBO)
+  t.assert_eq_u64(sizeof[vmask.VerglasReactiveMaskPush]().to_u64, 80, "VerglasReactiveMaskPush == 80B")
+  t.assert_eq_u64(sizeof[vmask.VerglasReactiveMaskUbo]().to_u64, 96, "VerglasReactiveMaskUbo == 96B")
+  t.assert_eq_u64(sizeof[vmask.VerglasRgb]().to_u64, 12, "VerglasRgb == 12B")
+  t.assert_eq_u64(sizeof[vmask.VerglasMaskRgba]().to_u64, 16, "VerglasMaskRgba == 16B")
+  t.assert_eq_u64(vmask.vmask_push_bytes().to_u64, 80, "vmask_push_bytes == 80")
+  t.assert_eq_u64(vmask.vmask_ubo_bytes().to_u64, 96, "vmask_ubo_bytes == 96")
+  t.assert_eq_u64(vmask.vmask_binding_curr_color().to_u64, 0, "vmask bind 0")
+  t.assert_eq_u64(vmask.vmask_binding_params_ubo().to_u64, 5, "vmask bind 5")
+  t.assert_eq_u64(vmask.vmask_flag_enable_thin_lock().to_u64, 16, "vmask flag thin_lock == 16")
+
+  # verglas_optflow (matches verglas_optflow_pyr.comp 48B + verglas_depth_dilate.comp 48B)
+  t.assert_eq_u64(sizeof[vof.VerglasOptFlowExtent]().to_u64, 8, "VerglasOptFlowExtent == 8B")
+  t.assert_eq_u64(sizeof[vof.VerglasOptFlowDispatch]().to_u64, 12, "VerglasOptFlowDispatch == 12B")
+  t.assert_eq_u64(sizeof[vof.VerglasOptFlowPush]().to_u64, 48, "VerglasOptFlowPush == 48B")
+  t.assert_eq_u64(sizeof[vof.VerglasDepthDilatePush]().to_u64, 48, "VerglasDepthDilatePush == 48B")
+  t.assert_eq_u64(sizeof[vof.VerglasOptFlowFallbackResult]().to_u64, 20, "VerglasOptFlowFallbackResult == 20B")
+  t.assert_eq_u64(vof.vof_optflow_push_bytes().to_u64, 48, "vof optflow push == 48")
+  t.assert_eq_u64(vof.vof_depth_dilate_push_bytes().to_u64, 48, "vof dilate push == 48")
+  t.assert_eq_u64(vof.vof_flag_coarsest().to_u64, 1, "vof flag coarsest == 1")
+  t.assert_eq_u64(vof.vof_flag_reverse_dir().to_u64, 2, "vof flag reverse_dir == 2")
+  t.assert_eq_u64(vof.vof_flag_pq_input().to_u64, 4, "vof flag pq_input == 4")
+  t.assert_eq_u64(vof.vof_dilate_flag_reversed_z().to_u64, 1, "vof dilate rev_z == 1")
+  t.assert_eq_u64(vof.vof_dilate_flag_cross5().to_u64, 2, "vof dilate cross5 == 2")
+  t.assert_eq_u64(vof.vof_fg_flag_legacy_curr_fallback().to_u64, 4, "vof fg legacy == 4")
+  t.assert_eq_u64(vof.vof_fg_flag_alpha_ui_mask().to_u64, 8, "vof fg alpha_ui == 8")
+end
+
+# ── verglas_pacing ───────────────────────────────────────────────────────────
+
+def test_verglas_pacing_cadence_and_catchup() -> Void
+  cfg0 = vpc.vpc_default_config(0, 0)
+  t.assert_eq_u64(cfg0.target_interval_ns, 16666666, "fps=0 defaults to 60Hz")
+  t.assert_eq_u64(cfg0.max_in_flight.to_u64, 1, "queue cap clamps low to 1")
+
+  cfg_hi = vpc.vpc_default_config(2000, 99)
+  t.assert_eq_u64(cfg_hi.target_interval_ns, 1000000, "interval clamps low to 1ms")
+  t.assert_eq_u64(cfg_hi.max_in_flight.to_u64, 8, "queue cap clamps high to 8")
+
+  # Nil state fails closed.
+  d_nil = vpc.vpc_step_frame(nil, cfg0, 1000, 0)
+  t.assert_eq_u64(d_nil.allow_submit.to_u64, 0, "nil state blocks submit")
+  t.assert_eq_u64(d_nil.drop_frame.to_u64, 1, "nil state drops frame")
+  t.assert_eq_u64(d_nil.reset_history.to_u64, 1, "nil state requests reset")
+  t.assert_eq_u64(vpc.vpc_record_complete(nil, 2).to_u64, 0, "nil record complete == 0")
+
+  cfg = vpc.vpc_default_config(60, 2)
+  cfg.target_interval_ns = 16000000
+  cfg.jitter_tolerance_ns = 1000000
+  cfg.max_catchup_ns = 32000000
+  st = vpc.vpc_init_state()
+
+  # Frame 0 anchors schedule.
+  d0 = vpc.vpc_step_frame(&st, cfg, 100000000, 0)
+  t.assert_eq_u64(d0.allow_submit.to_u64, 1, "first frame allowed")
+  t.assert_eq_u64(d0.present_ns, 100000000, "first frame anchored at now")
+  t.assert_eq_u64(d0.sleep_ns, 0, "first frame sleep == 0")
+  t.assert_eq_u64(d0.reset_history.to_u64, 0, "first frame reset_history == 0")
+  t.assert_eq_u64(st.next_present_ns, 116000000, "next ideal is +16ms")
+
+  # Early frame sleeps exact lead time.
+  d1 = vpc.vpc_step_frame(&st, cfg, 110000000, 0)
+  t.assert_eq_u64(d1.present_ns, 116000000, "early frame keeps ideal")
+  t.assert_eq_u64(d1.sleep_ns, 6000000, "early frame sleeps lead")
+  t.assert_eq_u64(st.next_present_ns, 132000000, "next ideal is 132ms")
+
+  # Minor jitter within tolerance keeps ideal cadence.
+  d2 = vpc.vpc_step_frame(&st, cfg, 132500000, 0)
+  t.assert_eq_u64(d2.present_ns, 132000000, "minor late keeps ideal")
+  t.assert_eq_u64(d2.sleep_ns, 0, "minor late sleep == 0")
+  t.assert_eq_u64(st.next_present_ns, 148000000, "next ideal is 148ms")
+
+  # Moderate hitch (late = 4ms, > 1ms tol and <= 32ms max_catchup): stays phase-locked at ideal_ns.
+  d3 = vpc.vpc_step_frame(&st, cfg, 152000000, 0)
+  t.assert_eq_u64(d3.present_ns, 148000000, "moderate hitch < 1 interval stays phase-locked at ideal")
+  t.assert_eq_u64(d3.sleep_ns, 0, "moderate hitch sleep == 0")
+  t.assert_eq_u64(st.next_present_ns, 164000000, "next ideal remains 164ms")
+
+  # Multi-interval moderate hitch (late = 20ms, > 16ms and <= 32ms): drops 1 missed slot, stays on grid.
+  d4 = vpc.vpc_step_frame(&st, cfg, 184000000, 0)
+  t.assert_eq_u64(d4.present_ns, 180000000, "20ms late snaps to ideal+interval (180ms), not now (184ms)")
+  t.assert_eq_u64(d4.sleep_ns, 0, "20ms late sleep == 0")
+  t.assert_eq_u64(st.next_present_ns, 196000000, "next ideal is 196ms (no burst)")
+
+  # Following fast frame sleeps instead of bursting back-to-back.
+  d5 = vpc.vpc_step_frame(&st, cfg, 185000000, 0)
+  t.assert_eq_u64(d5.present_ns, 196000000, "post-hitch fast frame locks to 196ms grid")
+  t.assert_eq_u64(d5.sleep_ns, 11000000, "post-hitch fast frame sleeps 11ms instead of bursting")
+  t.assert_eq_u64(st.next_present_ns, 212000000, "next ideal is 212ms")
+
+  # Major hitch (late = 40ms > 32ms max_catchup): re-anchors cleanly to now_ns.
+  d6 = vpc.vpc_step_frame(&st, cfg, 252000000, 0)
+  t.assert_eq_u64(d6.present_ns, 252000000, "major hitch re-anchors to now")
+  t.assert_eq_u64(d6.sleep_ns, 0, "major hitch sleep == 0")
+  t.assert_eq_u64(st.next_present_ns, 268000000, "next ideal re-anchored to now+interval")
+
+  # Misconfigured jitter_tolerance_ns > max_catchup_ns cannot bypass catch-up cap.
+  cfg_bad = cfg
+  cfg_bad.jitter_tolerance_ns = 200000000
+  cfg_bad.max_catchup_ns = 32000000
+  d7 = vpc.vpc_step_frame(&st, cfg_bad, 320000000, 0)
+  t.assert_eq_u64(d7.present_ns, 320000000, "clamped jitter_tol prevents unbounded lag behind now")
+
+  # Queue cap rejects submission and records counters.
+  d_cap = vpc.vpc_step_frame(&st, cfg, 336000000, 2)
+  t.assert_eq_u64(d_cap.allow_submit.to_u64, 0, "queue cap rejects at max_in_flight")
+  t.assert_eq_u64(d_cap.drop_frame.to_u64, 1, "queue cap marks drop")
+  t.assert_eq_u64(st.throttle_count.to_u64, 1, "throttle_count incremented")
+  t.assert_eq_u64(st.dropped_frames.to_u64, 1, "dropped_frames incremented")
+  t.assert_eq_u64(vpc.vpc_record_complete(&st, 1).to_u64, 1, "record_complete drains 1")
+  t.assert_eq_u64(vpc.vpc_record_complete(&st, 5).to_u64, 0, "record_complete saturates at 0")
+
+  # Backward timestamp requests history reset and re-anchors.
+  d_back = vpc.vpc_step_frame(&st, cfg, 100000000, 0)
+  t.assert_eq_u64(d_back.reset_history.to_u64, 1, "backward clock sets reset_history")
+  t.assert_eq_u64(st.reset_count.to_u64, 1, "reset_count incremented")
+
+  # Near-U64_MAX timestamp saturates next_present_ns cleanly without wrapping.
+  d_max = vpc.vpc_step_frame(&st, cfg, 0xFFFFFFFFFFFFFFF0.to_u64, 0)
+  t.assert_eq_u64(st.next_present_ns, 0xFFFFFFFFFFFFFFFF.to_u64, "next_present_ns saturates at U64_MAX")
+  t.assert_eq_u64(d_max.present_ns, 0xFFFFFFFFFFFFFFF0.to_u64, "near-max present_ns preserved")
+
+  # Exposure reset checks including extreme finite ratios and non-finite inputs.
+  e_ok = vpc.vpc_check_exposure_reset(1.0, 1.5, 2.5, 0.0001)
+  t.assert_eq_u64(e_ok.needs_reset.to_u64, 0, "1.5x exposure does not reset")
+  t.assert_eq_u64(e_ok.clamped.to_u64, 0, "1.5x exposure not clamped")
+  t.assert(near_f32(e_ok.ratio, 1.5, 0.001), "ratio == 1.5")
+
+  e_up = vpc.vpc_check_exposure_reset(1.0, 4.0, 2.5, 0.0001)
+  t.assert_eq_u64(e_up.needs_reset.to_u64, 1, "4x exposure resets")
+  t.assert(near_f32(e_up.log2_delta_ev, 2.0, 0.001), "log2(4) == 2.0")
+
+  e_dn = vpc.vpc_check_exposure_reset(4.0, 1.0, 2.5, 0.0001)
+  t.assert_eq_u64(e_dn.needs_reset.to_u64, 1, "0.25x exposure resets symmetrically")
+  t.assert(near_f32(e_dn.log2_delta_ev, -2.0, 0.001), "log2(0.25) == -2.0")
+
+  e_nan = vpc.vpc_check_exposure_reset(f32_nan(), 1.0, 2.5, 0.0001)
+  t.assert_eq_u64(e_nan.needs_reset.to_u64, 1, "NaN exposure forces reset")
+  t.assert_eq_u64(e_nan.clamped.to_u64, 1, "NaN exposure flagged clamped")
+
+  e_ov = vpc.vpc_check_exposure_reset(0.000001, 100000000000000000000000000000000000.0, 2.5, 0.000001)
+  t.assert_eq_u64(e_ov.needs_reset.to_u64, 1, "overflow ratio forces reset")
+  t.assert_eq_u64(e_ov.clamped.to_u64, 1, "overflow ratio clamped")
+  t.assert(is_finite_f32(e_ov.log2_delta_ev) and e_ov.log2_delta_ev > 100.0, "overflow log2_ev remains finite")
+
+  e_un = vpc.vpc_check_exposure_reset(100000000000000000000000000000000000.0, 0.000001, 2.5, 0.000001)
+  t.assert_eq_u64(e_un.needs_reset.to_u64, 1, "underflow ratio forces reset")
+  t.assert_eq_u64(e_un.clamped.to_u64, 1, "underflow ratio clamped")
+  t.assert(is_finite_f32(e_un.log2_delta_ev) and e_un.log2_delta_ev < -100.0, "underflow log2_ev remains finite")
+
+  vpc.vpc_reset_state(&st)
+  _ = vpc.vpc_step_exposure(&st, cfg, 2.0)
+  e_step = vpc.vpc_step_exposure(&st, cfg, 8.0)
+  t.assert_eq_u64(e_step.needs_reset.to_u64, 1, "step_exposure detects 4x jump")
+  t.assert_eq_u64(st.reset_count.to_u64, 1, "step_exposure increments reset_count")
+end
+
+# ── verglas_cut_detect ───────────────────────────────────────────────────────
+
+def test_verglas_cut_detect_triggers_and_cooldown() -> Void
+  st = vcd.vcd_init_state()
+  cfg = vcd.vcd_default_config()
+  cfg.base_temporal_flags = vcd.vcd_temporal_flag_reversed_z()
+
+  s0 = make_snap(0.0, 1.7, 0.0, 0.0, 0.0, -1.0, 60.0, 1.0, 12.0, 1280, 720, 1920, 1080)
+  r0 = vcd.vcd_evaluate(&st, &cfg, &s0)
+  t.assert(r0.should_reset, "first frame resets")
+  t.assert_eq_u64((r0.reason_mask & vcd.vcd_reason_first_frame()).to_u64, vcd.vcd_reason_first_frame().to_u64, "first_frame bit set")
+  t.assert_eq_u64(r0.suggested_temporal_flags.to_u64, 3, "reversed_z | reset_history")
+
+  # Smooth movement below thresholds does not reset.
+  s1 = make_snap(0.5, 1.7, 0.0, 0.1, 0.0, -0.995, 62.0, 1.5, 12.2, 1280, 720, 1920, 1080)
+  r1 = vcd.vcd_evaluate(&st, &cfg, &s1)
+  t.assert(!r1.should_reset, "normal locomotion does not reset")
+  t.assert_eq_u64(r1.suggested_temporal_flags.to_u64, 2, "reversed_z preserved without reset bit")
+
+  # Teleport fires when cooldown (2) is satisfied.
+  s_tp = make_snap(10.0, 1.7, 0.0, 0.1, 0.0, -0.995, 62.0, 1.5, 12.2, 1280, 720, 1920, 1080)
+  r_tp = vcd.vcd_evaluate(&st, &cfg, &s_tp)
+  t.assert(r_tp.should_reset, "teleport triggers reset")
+  t.assert_eq_u64((r_tp.reason_mask & vcd.vcd_reason_pos_jump()).to_u64, vcd.vcd_reason_pos_jump().to_u64, "pos_jump bit set")
+
+  # Cooldown suppresses persistent soft trigger while holding prev_*, then fires next frame.
+  s_rot = make_snap(10.0, 1.7, 0.0, 1.0, 0.0, 0.25, 62.0, 1.5, 12.2, 1280, 720, 1920, 1080)
+  r_sup = vcd.vcd_evaluate(&st, &cfg, &s_rot)
+  t.assert(!r_sup.should_reset, "soft rot_jump suppressed during cooldown")
+  t.assert_eq_u64((r_sup.suppressed_reason_mask & vcd.vcd_reason_rot_jump()).to_u64, vcd.vcd_reason_rot_jump().to_u64, "suppressed mask records rot_jump")
+  r_fire = vcd.vcd_evaluate(&st, &cfg, &s_rot)
+  t.assert(r_fire.should_reset, "held prev_* lets persistent rot_jump fire after cooldown")
+  t.assert_eq_u64((r_fire.reason_mask & vcd.vcd_reason_rot_jump()).to_u64, vcd.vcd_reason_rot_jump().to_u64, "rot_jump fires post-cooldown")
+
+  # Manual reset and extent_changed bypass cooldown.
+  cfg.manual_reset = true
+  r_man = vcd.vcd_evaluate(&st, &cfg, &s_rot)
+  t.assert(r_man.should_reset and (r_man.reason_mask & vcd.vcd_reason_manual()) != 0, "manual reset bypasses cooldown")
+  cfg.manual_reset = false
+  cfg.extent_changed = true
+  r_ext = vcd.vcd_evaluate(&st, &cfg, &s_rot)
+  t.assert(r_ext.should_reset and (r_ext.reason_mask & vcd.vcd_reason_resize()) != 0, "extent_changed bypasses cooldown")
+  cfg.extent_changed = false
+
+  # Wait cooldown and test FOV, EV, and ToD triggers.
+  _ = vcd.vcd_evaluate(&st, &cfg, &s_rot)
+  s_fov = make_snap(10.0, 1.7, 0.0, 1.0, 0.0, 0.0, 90.0, 1.5, 12.2, 1280, 720, 1920, 1080)
+  r_fov = vcd.vcd_evaluate(&st, &cfg, &s_fov)
+  t.assert(r_fov.should_reset and (r_fov.reason_mask & vcd.vcd_reason_fov_jump()) != 0, "fov_jump detected")
+
+  _ = vcd.vcd_evaluate(&st, &cfg, &s_fov)
+  s_ev = make_snap(10.0, 1.7, 0.0, 1.0, 0.0, 0.0, 90.0, 8.0, 12.2, 1280, 720, 1920, 1080)
+  r_ev = vcd.vcd_evaluate(&st, &cfg, &s_ev)
+  t.assert(r_ev.should_reset and (r_ev.reason_mask & vcd.vcd_reason_exposure_jump()) != 0, "exposure_jump detected")
+
+  # ToD wraparound across midnight.
+  t.assert(near_f64(vcd.vcd_tod_delta_hours(23.9, 0.1), 0.2, 0.001), "ToD wraps midnight smoothly")
+  t.assert(near_f64(vcd.vcd_tod_delta_hours(23.5, 2.0), 2.5, 0.001), "ToD wrap delta == 2.5h")
+  huge_delta = vcd.vcd_tod_delta_hours(1000000000000000000000000000000.0, 3.0)
+  t.assert(huge_delta >= 0.0 and huge_delta <= 12.0, "huge ToD input stays in [0, 12]")
+
+  _ = vcd.vcd_evaluate(&st, &cfg, &s_ev)
+  s_tod = make_snap(10.0, 1.7, 0.0, 1.0, 0.0, 0.0, 90.0, 8.0, 15.0, 1280, 720, 1920, 1080)
+  r_tod = vcd.vcd_evaluate(&st, &cfg, &s_tod)
+  t.assert(r_tod.should_reset and (r_tod.reason_mask & vcd.vcd_reason_tod_jump()) != 0, "tod_jump detected")
+
+  # Resize bypasses cooldown.
+  s_rsz = make_snap(10.0, 1.7, 0.0, 1.0, 0.0, 0.0, 90.0, 8.0, 15.0, 1024, 576, 1920, 1080)
+  r_rsz = vcd.vcd_evaluate(&st, &cfg, &s_rsz)
+  t.assert(r_rsz.should_reset and (r_rsz.reason_mask & vcd.vcd_reason_resize()) != 0, "resize bypasses cooldown")
+
+  # Non-finite snapshot bypasses cooldown and clears initialized so next valid frame resets too.
+  s_nan = make_snap(f64_nan(), 1.7, 0.0, 1.0, 0.0, 0.0, 90.0, 8.0, 15.0, 1024, 576, 1920, 1080)
+  r_nan = vcd.vcd_evaluate(&st, &cfg, &s_nan)
+  t.assert(r_nan.should_reset and (r_nan.reason_mask & vcd.vcd_reason_non_finite()) != 0, "non_finite detected")
+  t.assert_eq_u64(st.initialized.to_u64, 0, "non_finite clears initialized")
+  r_rec = vcd.vcd_evaluate(&st, &cfg, &s_rsz)
+  t.assert(r_rec.should_reset and (r_rec.reason_mask & vcd.vcd_reason_first_frame()) != 0, "first valid frame after NaN resets")
+
+  # Zero forward vector is treated as non-finite.
+  s_zf = make_snap(10.0, 1.7, 0.0, 0.0, 0.0, 0.0, 90.0, 8.0, 15.0, 1024, 576, 1920, 1080)
+  r_zf = vcd.vcd_evaluate(&st, &cfg, &s_zf)
+  t.assert(r_zf.should_reset and (r_zf.reason_mask & vcd.vcd_reason_non_finite()) != 0, "zero forward triggers non_finite")
+end
+
+# ── verglas_denoise ──────────────────────────────────────────────────────────
+
+def test_verglas_denoise_weights_and_push() -> Void
+  # Standard-Z vs Reversed-Z linearization parity.
+  z_std = vdn.vdn_linearize_depth(0.5, 0.1, 100.0, false)
+  z_rev = vdn.vdn_linearize_depth(0.5, 0.1, 100.0, true)
+  t.assert(near_f32(z_std, z_rev, 0.001), "midpoint std/rev Z match")
+  t.assert(near_f32(vdn.vdn_linearize_depth(0.0, 0.1, 100.0, false), 0.1, 0.001), "std Z=0 == near")
+  t.assert(near_f32(vdn.vdn_linearize_depth(1.0, 0.1, 100.0, true), 0.1, 0.001), "rev Z=1 == near")
+
+  # Roughness cap decreases monotonically.
+  c_smooth = vdn.vdn_roughness_hist_cap(0.0, 0.92)
+  c_rough = vdn.vdn_roughness_hist_cap(0.9, 0.92)
+  t.assert(c_smooth > c_rough and c_rough > 0.0, "smooth surface holds more history than rough")
+
+  # Disocclusion weight behavior + huge finite normal safety.
+  t.assert(near_f32(vdn.vdn_disocc_weight(0.5, 0.5, 0.1, 100.0, false, 0.08, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 16.0, 0.2, 0.2, true, true), 1.0, 0.001), "reset => disocc 1.0")
+  t.assert(near_f32(vdn.vdn_disocc_weight(0.5, 0.5, 0.1, 100.0, false, 0.08, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 16.0, 0.2, 0.2, false, false), 1.0, 0.001), "oob => disocc 1.0")
+  d_same = vdn.vdn_disocc_weight(0.5, 0.5, 0.1, 100.0, false, 0.08, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 16.0, 0.2, 0.2, true, false)
+  d_jump = vdn.vdn_disocc_weight(0.2, 0.9, 0.1, 100.0, false, 0.08, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 16.0, 0.2, 0.2, true, false)
+  d_norm = vdn.vdn_disocc_weight(0.5, 0.5, 0.1, 100.0, false, 0.08, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 16.0, 0.2, 0.2, true, false)
+  d_huge = vdn.vdn_disocc_weight(0.5, 0.5, 0.1, 100.0, false, 0.08, 10000000000000000000000000.0, 0.0, 0.0, 1.0, 0.0, 0.0, 16.0, 0.2, 0.2, true, false)
+  t.assert(near_f32(d_same, 0.0, 0.001), "matching state => disocc 0")
+  t.assert(d_jump > 0.9, "depth jump => high disocc")
+  t.assert(d_norm > 0.9, "orthogonal normal => high disocc")
+  t.assert(is_finite_f32(d_huge) and d_huge >= 0.0 and d_huge <= 1.0, "huge normal stays finite in [0,1]")
+
+  # Specular & volumetric history weights.
+  sw_calm = vdn.vdn_specular_hist_weight(0.1, 1.0, 0.0, 0.0, 1.0, 0.92)
+  sw_pan = vdn.vdn_specular_hist_weight(0.1, 1.0, 0.0, 40.0, 1.0, 0.92)
+  t.assert(sw_calm > sw_pan and sw_pan > 0.0, "specular weight drops during camera pan")
+  t.assert(near_f32(vdn.vdn_specular_hist_weight(0.1, 1.0, 1.0, 0.0, 1.0, 0.92), 0.0, 0.001), "specular weight 0 when fully disoccluded")
+
+  vw_calm = vdn.vdn_volumetric_hist_weight(1.0, 0.0, 0.0, 2.2, 0.84, 0.0)
+  vw_flux = vdn.vdn_volumetric_hist_weight(1.0, 0.0, 0.0, 2.2, 0.84, 0.8)
+  t.assert(vw_calm > vw_flux and vw_flux > 0.0, "volumetric weight drops under luma flux")
+
+  t.assert(!vdn.vdn_should_run_spatial(0.2, false), "spatial off below threshold")
+  t.assert(vdn.vdn_should_run_spatial(0.4, false), "spatial on above threshold")
+  t.assert(!vdn.vdn_should_run_spatial(0.9, true), "spatial respects disable flag")
+
+  # Dispatch groups overflow safety + push builders sanitization.
+  t.assert_eq_u64(vdn.vdn_dispatch_groups(0).to_u64, 0, "dispatch(0) == 0")
+  t.assert_eq_u64(vdn.vdn_dispatch_groups(1).to_u64, 1, "dispatch(1) == 1")
+  t.assert_eq_u64(vdn.vdn_dispatch_groups(9).to_u64, 2, "dispatch(9) == 2")
+  t.assert_eq_u64(vdn.vdn_dispatch_groups(0xFFFFFFFF.to_u32).to_u64, 536870912, "dispatch(U32_MAX) does not overflow")
+
+  sp = vdn.vdn_build_specular_push(640, 360, 1280, 720, f32_nan(), 1.0, 10.0, 5.0, 0.0, f32_pos_inf(), 7, true, true, false, false)
+  t.assert_eq_u64(sp.mode.to_u64, 0, "specular mode == 0")
+  t.assert_eq_u64(sp.flags.to_u64, 3, "reset | reversed_z")
+  t.assert(near_f32(sp.motion_scale_x, 0.0, 0.001), "NaN motion_scale sanitized")
+  t.assert(sp.far_plane > sp.near_plane, "inverted far clamped above near")
+  t.assert(near_f32(sp.pre_exposure, 1.0, 0.001), "zero pre_exposure defaults to 1")
+  t.assert(near_f32(sp.prev_pre_exposure, 1.0, 0.001), "Inf prev_pre_exposure defaults to 1")
+
+  vp = vdn.vdn_build_volumetric_push(640, 360, 1280, 720, 1.0, 1.0, 0.1, 200.0, 2.0, 2.0, 3, false, false, true, true)
+  t.assert_eq_u64(vp.mode.to_u64, 1, "volumetric mode == 1")
+  t.assert_eq_u64(vp.flags.to_u64, 12, "disable_perceptual | disable_spatial")
+end
+
+# ── verglas_framegen_bridge ──────────────────────────────────────────────────
+
+def test_verglas_framegen_state_machine_and_pyramid() -> Void
+  # Luma pyramid extents & pushes.
+  t.assert_eq_u64(vfg.vfg_build_luma_pyramid_extents(0, 1080, nil, 0).to_u64, 0, "0 width => 0 mip levels")
+  t.assert_eq_u64(vfg.vfg_build_luma_pyramid_extents(1, 1, nil, 0).to_u64, 1, "1x1 => 1 mip level")
+  exts = StaticArray[vfg.VfgExtent, 16].zero()
+  lvl_cnt = vfg.vfg_build_luma_pyramid_extents(1920, 1080, &exts[0], 16)
+  t.assert_eq_u64(lvl_cnt.to_u64, 11, "1920x1080 => 11 mip levels")
+  t.assert_eq_u64(exts[0].width.to_u64, 960, "mip 0 width == 960")
+  t.assert_eq_u64(exts[0].height.to_u64, 540, "mip 0 height == 540")
+  t.assert_eq_u64(exts[10].width.to_u64, 1, "last mip width == 1")
+  t.assert_eq_u64(exts[10].height.to_u64, 1, "last mip height == 1")
+
+  pushes = StaticArray[vfg.VfgLumaPrepPush, 16].zero()
+  disps = StaticArray[vfg.VfgDispatch, 16].zero()
+  pcnt = vfg.vfg_build_luma_pyramid_pushes(1920, 1080, 1.0, 1.0, 0.5, &pushes[0], &disps[0], 16)
+  t.assert_eq_u64(pcnt.to_u64, 11, "pyramid pushes == 11")
+  t.assert_eq_u64(pushes[0].src_width.to_u64, 1920, "push[0] src_width")
+  t.assert_eq_u64(pushes[0].dst_width.to_u64, 960, "push[0] dst_width")
+  t.assert_eq_u64(disps[0].x.to_u64, 120, "dispatch[0].x == 960/8")
+
+  # Log2 mip round-trip & push sanitization.
+  t.assert(near_f32(vfg.vfg_avg_luma_from_mip_r(2.0, 0.0), 4.0, 0.01), "exp2(2) == 4")
+  t.assert(near_f32(vfg.vfg_avg_luma_from_mip_r(f32_nan(), 0.0), 0.0, 0.001), "NaN mip luma == 0")
+  fg_p = vfg.vfg_build_framegen_push(0, 0, 1.0, 1.0, 2.5, 0.0, 0.0, -0.5, 0xFF.to_u32)
+  t.assert(near_f32(fg_p.inv_output_width, 0.0, 0.001), "0x0 inv_output_width == 0")
+  t.assert(near_f32(fg_p.interp_t, 1.0, 0.001), "interp_t clamped to 1")
+  t.assert(near_f32(fg_p.global_confidence, 0.0, 0.001), "confidence clamped to 0")
+  t.assert_eq_u64(fg_p.flags.to_u64, 3, "flags masked to bits 0|1")
+
+  # Scene cut detector.
+  t.assert_eq_u64(vfg.vfg_detect_scene_cut(0.5, 0.55, 0.1, 0.45, 0.35).to_u64, 0, "subtle change not a cut")
+  t.assert_eq_u64(vfg.vfg_detect_scene_cut(0.1, 0.9, 0.1, 0.45, 0.35).to_u64, 1, "large luma jump is a cut")
+  t.assert_eq_u64(vfg.vfg_detect_scene_cut(0.5, 0.5, 0.8, 0.45, 0.35).to_u64, 1, "high motion energy is a cut")
+  t.assert_eq_u64(vfg.vfg_detect_scene_cut(f32_nan(), 0.5, 0.0, 0.45, 0.35).to_u64, 1, "NaN luma is a cut")
+
+  # Full state machine: disabled -> warmup -> ready -> interpolated -> menu -> reset -> low_conf -> ready -> interpolated.
+  cfg = vfg.vfg_default_config(0)
+  ctx = vfg.VfgContext {
+    config: cfg, state: vfg.VfgState.disabled, last_reason: vfg.VfgReason.disabled,
+    warmup_remaining: 0, has_prev_frame: 0, has_fps_sample: 0, low_fps_latched: 0, low_conf_latched: 0,
+    fps_ok_streak: 0, conf_ok_streak: 0, prev_width: 0, prev_height: 0, prev_avg_luma: 0.0,
+    prev_motion_energy: 0.0, real_fps_ema: 0.0, last_confidence: 0.0, prev_timestamp_ms: 0.0,
+    prev_cam_pos_x: 0.0, prev_cam_pos_y: 0.0, prev_cam_pos_z: 0.0, prev_cam_fwd_x: 0.0,
+    prev_cam_fwd_y: 0.0, prev_cam_fwd_z: 0.0, pad0: 0, real_frame_count: 0,
+    interpolated_count: 0, cut_count: 0, fallback_count: 0, menu_paused_count: 0
+  }
+  vfg.vfg_init(&ctx, &cfg)
+  inp = make_vfg_input(16.0, 16.0, 1920, 1080, 0.5, 0.05, 0.9, 0.0, 0.0, -1.0, 0, 0)
+  p_dis = vfg.vfg_step(&ctx, &inp)
+  t.assert(p_dis.state == vfg.VfgState.disabled and p_dis.emit_interpolated == 0, "disabled emits nothing")
+
+  vfg.vfg_set_enabled(&ctx, 1)
+  p_w1 = vfg.vfg_step(&ctx, &inp)
+  inp.timestamp_ms = 32.0
+  p_w2 = vfg.vfg_step(&ctx, &inp)
+  inp.timestamp_ms = 48.0
+  p_rdy = vfg.vfg_step(&ctx, &inp)
+  inp.timestamp_ms = 64.0
+  p_int = vfg.vfg_step(&ctx, &inp)
+  t.assert(p_w1.state == vfg.VfgState.warmup and p_w2.state == vfg.VfgState.warmup, "2 warmup frames")
+  t.assert(p_rdy.state == vfg.VfgState.ready and p_rdy.emit_interpolated == 0, "ready frame precedes interp")
+  t.assert(p_int.state == vfg.VfgState.interpolated and p_int.emit_interpolated == 1, "emits interpolated frame")
+  t.assert_eq_u64(p_int.frame_count_out.to_u64, 2, "2x frame cadence output")
+  t.assert(near_f32(p_int.interp_t, 0.5, 0.001), "midpoint interp_t == 0.5")
+  t.assert(near_f64(p_int.interp_present_ms, 56.0, 0.001), "midpoint timestamp == 56ms")
+
+  # Menu open pauses interpolation cleanly.
+  inp.timestamp_ms = 80.0
+  inp.menu_open = 1
+  p_menu = vfg.vfg_step(&ctx, &inp)
+  t.assert(p_menu.state == vfg.VfgState.ready and p_menu.reason == vfg.VfgReason.menu_open, "menu pauses to ready")
+  inp.menu_open = 0
+
+  # Low confidence triggers fallback_low_conf and requires recovery streak before ready.
+  inp.timestamp_ms = 96.0
+  inp.flow_confidence = 0.1
+  p_lc = vfg.vfg_step(&ctx, &inp)
+  t.assert(p_lc.state == vfg.VfgState.fallback_low_conf and p_lc.reason == vfg.VfgReason.low_confidence, "low conf fallback")
+  inp.timestamp_ms = 112.0
+  inp.flow_confidence = 0.8
+  p_lc1 = vfg.vfg_step(&ctx, &inp)
+  t.assert(p_lc1.state == vfg.VfgState.fallback_low_conf, "1 good frame still latched by hysteresis")
+  inp.timestamp_ms = 128.0
+  p_lc2 = vfg.vfg_step(&ctx, &inp)
+  t.assert(p_lc2.state == vfg.VfgState.ready, "2nd good frame unlatches to ready")
+  inp.timestamp_ms = 144.0
+  p_lc3 = vfg.vfg_step(&ctx, &inp)
+  t.assert(p_lc3.state == vfg.VfgState.interpolated, "resumes interpolated after ready")
+
+  # Invalid dt triggers fallback_low_conf without poisoning EMA.
+  inp.timestamp_ms = 160.0
+  inp.real_dt_ms = f32_nan()
+  p_nan = vfg.vfg_step(&ctx, &inp)
+  t.assert(p_nan.state == vfg.VfgState.fallback_low_conf and p_nan.reason == vfg.VfgReason.invalid_dt, "NaN dt triggers invalid_dt fallback")
+  inp.real_dt_ms = 16.0
+
+  # Scene cut triggers reset_on_cut.
+  inp.timestamp_ms = 176.0
+  inp.cam_pos_x = 100.0
+  p_tp = vfg.vfg_step(&ctx, &inp)
+  t.assert(p_tp.state == vfg.VfgState.reset_on_cut and p_tp.reason == vfg.VfgReason.teleport, "teleport triggers reset_on_cut")
+  t.assert_eq_u64((p_tp.fg_push.flags & vfg.vfg_flag_reset_on_cut()).to_u64, 1, "push sets reset_on_cut bit")
+
+  # Explicit force_reset enters reset_on_cut.
+  vfg.vfg_force_reset(&ctx, vfg.VfgReason.explicit_reset)
+  t.assert(ctx.state == vfg.VfgState.reset_on_cut and ctx.last_reason == vfg.VfgReason.explicit_reset, "force_reset transitions cleanly")
+end
+
+# ── verglas_masks ────────────────────────────────────────────────────────────
+
+def test_verglas_reactive_masks() -> Void
+  pc = vmask.vmask_push_default(1280, 720, 1920, 1080)
+  pc_calm = vmask.vmask_push_calm_water(1280, 720, 1920, 1080)
+  pc_act = vmask.vmask_push_heavy_action(1280, 720, 1920, 1080)
+  t.assert(pc_calm.water_deep_react < pc.water_deep_react and pc.water_deep_react < pc_act.water_deep_react, "water preset ordering")
+
+  # Subnormal positive float sqrt accuracy.
+  sq_sub = vmask.vmask_sqrtf(0.0000000000000000000000000000000000000001.to_f32)
+  t.assert(sq_sub > 0.000000000000000000005.to_f32 and sq_sub < 0.00000000000000000002.to_f32, "subnormal sqrt accurate")
+  t.assert(near_f32(vmask.vmask_sqrtf(9.0), 3.0, 0.0001), "sqrt(9) == 3")
+  t.assert(near_f32(vmask.vmask_sqrtf(f32_nan()), 0.0, 0.0001), "sqrt(NaN) == 0")
+
+  # Emissive / HDR spike channel (.r).
+  gray = vmask.VerglasRgb { r: 0.5, g: 0.5, b: 0.5 }
+  spark = vmask.VerglasRgb { r: 12.0, g: 12.0, b: 12.0 }
+  r_flat = vmask.vmask_eval_emissive_r(gray, gray, gray, gray, gray, 0.0, &pc)
+  r_spike = vmask.vmask_eval_emissive_r(spark, gray, gray, gray, gray, 0.0, &pc)
+  t.assert(r_flat < 0.01, "flat gray has near-zero emissive mask")
+  t.assert(r_spike > 0.7, "HDR spark triggers strong emissive mask")
+  t.assert(near_f32(vmask.vmask_eval_emissive_r(spark, gray, gray, gray, gray, 1.0, nil), 0.0, 0.001), "nil push returns 0")
+
+  # Water plane & foliage channel (.g).
+  ubo = vmask.vmask_ubo_water(-20.0, 20.0, -20.0, 20.0, -1.0, true)
+  g_hit = vmask.vmask_eval_water_g(0.0, -3.0, 4.0, 0.6, 0.0, 0.0, &ubo, &pc)
+  g_out = vmask.vmask_eval_water_g(100.0, -3.0, 4.0, 0.6, 0.0, 0.0, &ubo, &pc)
+  t.assert(g_hit > 0.2, "ray intersecting water inside bounds is reactive")
+  t.assert(near_f32(g_out, 0.0, 0.001), "ray outside water bounds has 0 reactivity")
+
+  # Thin-geometry stability channel (.b) for 1-px and 2-px ridges.
+  b_flat = vmask.vmask_eval_thin_edge_b(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, &pc)
+  b_wire = vmask.vmask_eval_thin_edge_b(0.2, 0.9, 0.9, 0.9, 0.9, 0.9, 0.1, 0.1, 0.1, 0.1, 0.0, 0.0, 0.0, &pc)
+  b_2px = vmask.vmask_eval_thin_edge_b2(0.2, 0.9, 0.9, 0.2, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.1, 0.1, 0.9, 0.1, 0.0, 0.0, 0.0, &pc)
+  b_fast = vmask.vmask_eval_thin_edge_b(0.2, 0.9, 0.9, 0.9, 0.9, 0.9, 0.1, 0.1, 0.1, 0.1, 10.0, 0.0, 0.0, &pc)
+  t.assert(near_f32(b_flat, 0.0, 0.001), "flat surface has 0 thin-edge lock")
+  t.assert(b_wire > 0.5, "1-px close ridge triggers thin-edge lock")
+  t.assert(b_2px > 0.3, "2-px railing bracket triggers thin-edge lock")
+  t.assert(b_fast < b_wire, "rapid motion attenuates thin-edge lock")
+
+  # Confidence & history combination.
+  t.assert(near_f32(vmask.vmask_eval_confidence_a(0.0, 0.0, 0.0, true), 0.0, 0.001), "reset confidence == 0")
+  hw_clean = vmask.vmask_combine_history_weight(0.8, 0.0, 0.0, 0.5, 1.0, 0.0, 0.0)
+  hw_react = vmask.vmask_combine_history_weight(0.8, 0.9, 0.0, 0.0, 1.0, 0.0, 0.0)
+  hw_dis = vmask.vmask_combine_history_weight(0.8, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0)
+  t.assert(hw_clean > hw_react and hw_clean <= 0.86, "reactive mask strongly reduces history weight")
+  t.assert(near_f32(hw_dis, 0.0, 0.001), "full disocclusion zeroes history weight")
+end
+
+# ── verglas_optflow ──────────────────────────────────────────────────────────
+
+def test_verglas_optflow_push_confidence_and_fallback() -> Void
+  ext0 = vof.vof_level_extent(1920, 1080, 0)
+  ext2 = vof.vof_level_extent(1920, 1080, 2)
+  t.assert_eq_u64(ext0.width.to_u64, 1920, "level 0 width")
+  t.assert_eq_u64(ext2.width.to_u64, 480, "level 2 width")
+  t.assert_eq_u64(ext2.height.to_u64, 270, "level 2 height")
+  t.assert(vof.vof_recommended_levels(1920, 1080, 32) >= 5, "recommended levels for 1080p")
+
+  # Dispatch overflow safety.
+  dg0 = vof.vof_dispatch_groups(0, 100)
+  dg_max = vof.vof_dispatch_groups(0xFFFFFFFF.to_u32, 8)
+  t.assert_eq_u64(dg0.x.to_u64, 0, "0 width dispatch == 0")
+  t.assert_eq_u64(dg_max.x.to_u64, 536870912, "U32_MAX width dispatch does not overflow")
+  t.assert_eq_u64(dg_max.y.to_u64, 1, "height 8 dispatch == 1")
+
+  # Push builders sanitize NaN/Inf, clamp levels/iters, and mask flags.
+  ofp = vof.vof_build_optflow_push(0, 0, f32_nan(), 999.0, 0.0, 2.0, 99, 0, 0xFF.to_u32)
+  t.assert_eq_u64(ofp.level_width.to_u64, 1, "level_w clamped to 1")
+  t.assert_eq_u64(ofp.level.to_u64, 7, "level clamped to max-1")
+  t.assert_eq_u64(ofp.iterations.to_u64, 1, "iterations clamped low to 1")
+  t.assert_eq_u64(ofp.flags.to_u64, 7, "optflow flags masked to 0..2")
+  t.assert(near_f32(ofp.max_flow_px, 256.0, 0.001), "max_flow_px clamped to 256")
+
+  ddp = vof.vof_build_depth_dilate_push(1280, 720, 1.0, 1.0, 5.0, 1.0, f32_nan(), 9.0, 0xFF.to_u32)
+  t.assert(ddp.far_plane > ddp.near_plane, "dilate far clamped above near")
+  t.assert(near_f32(ddp.thin_boost, 4.0, 0.001), "thin_boost clamped to 4")
+  t.assert_eq_u64(ddp.flags.to_u64, 3, "dilate flags masked to 0..1")
+
+  # Reinhard perceptual weight & structure-tensor confidence.
+  t.assert(near_f32(vof.vof_reinhard_luma_weight(0.0, 0.0, 0.0), 1.0, 0.001), "black weight == 1")
+  t.assert(near_f32(vof.vof_reinhard_luma_weight(1.0, 1.0, 1.0), 0.5, 0.001), "unit white weight == 0.5")
+  t.assert(near_f32(vof.vof_structure_confidence(0.0, 0.0, 0.0, 0.001), 0.0, 0.001), "flat tensor conf == 0")
+  c_good = vof.vof_structure_confidence(0.01, 0.02, 0.0, 0.001)
+  c_bad = vof.vof_structure_confidence(0.01, 0.02, 0.5, 0.001)
+  t.assert(c_good > 0.9, "strong corner with low residual has high conf")
+  t.assert(c_bad < 0.05, "high residual collapses conf")
+  t.assert(near_f32(vof.vof_structure_confidence(f32_nan(), 1.0, 0.0, 0.001), 0.0, 0.001), "NaN eig conf == 0")
+
+  # Fallback blends toward nearest real frame on low confidence.
+  fb_hi = vof.vof_evaluate_fallback(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.95, 0.0, 0.0)
+  t.assert_eq_u64(fb_hi.used_nearest.to_u64, 0, "high conf uses warp")
+  t.assert(near_f32(fb_hi.r, 0.5, 0.01), "high conf returns warped color")
+
+  fb_lo_p = vof.vof_evaluate_fallback(0.2, 0.2, 0.2, 0.8, 0.8, 0.8, 0.5, 0.5, 0.5, 0.25, 0.0, 0.0, 0.0)
+  t.assert_eq_u64(fb_lo_p.used_nearest.to_u64, 1, "low conf falls back to nearest")
+  t.assert(near_f32(fb_lo_p.r, 0.2, 0.001), "t < 0.5 picks prev frame")
+
+  fb_lo_c = vof.vof_evaluate_fallback(0.2, 0.2, 0.2, 0.8, 0.8, 0.8, 0.5, 0.5, 0.5, 0.75, 0.0, 0.0, 0.0)
+  t.assert(near_f32(fb_lo_c.r, 0.8, 0.001), "t >= 0.5 picks curr frame")
+
+  # UI exclusion with and without alpha mask.
+  ui_no_a = vof.vof_blend_ui_exclusion(0.2, 0.2, 0.2, 1.0, 0.0, 0.0, 0.0, 1.0, 0)
+  t.assert(near_f32(ui_no_a.r, 0.2, 0.001) and ui_no_a.used_nearest == 0, "use_alpha=0 ignores ui_alpha")
+  ui_with_a = vof.vof_blend_ui_exclusion(0.2, 0.2, 0.2, 1.0, 0.0, 0.0, 0.0, 1.0, 1)
+  t.assert(near_f32(ui_with_a.r, 1.0, 0.001) and ui_with_a.used_nearest == 1, "use_alpha=1 preserves UI pixel")
+end

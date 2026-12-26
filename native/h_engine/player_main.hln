@@ -98,6 +98,7 @@ extern "C" def osmium_engine_set_playing(engine: Ptr[Void], playing: I32) -> Voi
 extern "C" def osmium_engine_should_close(engine: Ptr[Void]) -> I32 = "osmium_engine_should_close"
 extern "C" def osmium_engine_step(engine: Ptr[Void], dt: F32) -> I32 = "osmium_engine_step"
 extern "C" def osmium_engine_get_stats(engine: Ptr[Void], out_stats: Ptr[OsmiumFrameStats]) -> Void = "osmium_engine_get_stats"
+extern "C" def osmium_engine_physics_backend_name(engine: Ptr[Void]) -> Ptr[U8] = "osmium_engine_physics_backend_name"
 extern "C" def osmium_clock_now_seconds() -> F64 = "osmium_clock_now_seconds"
 
 @[nogc]
@@ -451,6 +452,38 @@ def pl_parse_backend(raw: Ptr[U8]?, out_be: Ptr[U8]) -> Bool
 end
 
 @[nogc]
+def pl_parse_physics_backend(raw: Ptr[U8]?, out_phys: Ptr[U8]) -> Bool
+  if raw == nil
+    out_phys.* = 0
+    return true
+  end
+  r: Ptr[U8] = raw
+  if r[0] == 0
+    out_phys.* = 0
+    return true
+  end
+  low = StaticArray[U8, 32].zero()
+  i: Usize = 0
+  while i < 31 and r[i] != 0
+    c = r[i]
+    if c >= 65 and c <= 90 c = c + 32 end
+    low[i] = c
+    i += 1
+  end
+  low[i] = 0
+  if pl_strcmp(&low[0], "builtin".cstr) == 0 or pl_strcmp(&low[0], "h".cstr) == 0 or pl_strcmp(&low[0], "pure-h".cstr) == 0
+    out_phys.* = 1; return true
+  end
+  if pl_strcmp(&low[0], "jolt".cstr) == 0
+    out_phys.* = 2; return true
+  end
+  if pl_strcmp(&low[0], "auto".cstr) == 0
+    out_phys.* = 3; return true
+  end
+  false
+end
+
+@[nogc]
 def pl_parse_u64(s: Ptr[U8], out_v: Ptr[U64]) -> Bool
   if s[0] == 0 return false end
   max_u64: U64 = 0xFFFFFFFFFFFFFFFF
@@ -505,7 +538,7 @@ end
 
 @[nogc]
 def pl_print_usage(exe: Ptr[U8]) -> Void
-  _ = pl_printf("Usage: %s [--scene <path>] [--backend auto|vulkan|d3d11] [--native-script <lib>] [--headless] [--fullscreen] [--windowed] [--max-frames N] [--fixed-dt SEC] [--fps HZ] [--width W] [--height H] [--title text] [--validation] [--help]\n".cstr, exe)
+  _ = pl_printf("Usage: %s [--scene <path>] [--backend auto|vulkan|d3d11] [--physics builtin|jolt|auto] [--native-script <lib>] [--headless] [--fullscreen] [--windowed] [--max-frames N] [--fixed-dt SEC] [--fps HZ] [--width W] [--height H] [--title text] [--validation] [--help]\n".cstr, exe)
 end
 
 @[nogc]
@@ -517,6 +550,7 @@ def player_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
   opt_scene: Ptr[U8]? = nil
   opt_native_script: Ptr[U8]? = nil
   opt_backend: Ptr[U8]? = nil
+  opt_physics: Ptr[U8]? = nil
   opt_title: Ptr[U8] = "Osmium Engine".cstr
   opt_w: U32 = 1280
   opt_h: U32 = 720
@@ -536,6 +570,8 @@ def player_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
       i += 1; opt_scene = argv[i.to_usize]
     elsif pl_strcmp(arg, "--backend".cstr) == 0 and i + 1 < argc
       i += 1; opt_backend = argv[i.to_usize]
+    elsif pl_strcmp(arg, "--physics".cstr) == 0 and i + 1 < argc
+      i += 1; opt_physics = argv[i.to_usize]
     elsif pl_strcmp(arg, "--native-script".cstr) == 0 and i + 1 < argc
       i += 1; opt_native_script = argv[i.to_usize]
     elsif pl_strcmp(arg, "--headless".cstr) == 0
@@ -598,6 +634,7 @@ def player_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
   mf_scene = StaticArray[U8, 1024].zero()
   mf_native_script = StaticArray[U8, 1024].zero()
   mf_backend = StaticArray[U8, 64].zero()
+  mf_physics = StaticArray[U8, 64].zero()
   mf_fullscreen: U8 = 0
   mf_path = StaticArray[U8, 1024].zero()
   mf_dir = StaticArray[U8, 1024].zero()
@@ -628,6 +665,7 @@ def player_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
           end
           _ = pl_extract_json_field(mbuf, "native_script".cstr, &mf_native_script[0], 1024)
           _ = pl_extract_json_field(mbuf, "backend".cstr, &mf_backend[0], 64)
+          _ = pl_extract_json_field(mbuf, "physics_backend".cstr, &mf_physics[0], 64)
           _ = pl_extract_json_bool(mbuf, "fullscreen".cstr, &mf_fullscreen)
           if opt_fixed_dt <= 0.0.to_f32
             fdt_buf = StaticArray[U8, 64].zero()
@@ -653,6 +691,16 @@ def player_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
   backend: U8 = 0
   if !pl_parse_backend(be_str, &backend)
     _ = pl_puts("Invalid graphics backend (expected auto, vulkan, or d3d11)".cstr)
+    return 1
+  end
+
+  phys_str: Ptr[U8]? = opt_physics
+  if phys_str == nil and mf_physics[0] != 0
+    phys_str = &mf_physics[0]
+  end
+  physics_backend: U8 = 0
+  if !pl_parse_physics_backend(phys_str, &physics_backend)
+    _ = pl_puts("Invalid physics backend (expected builtin, jolt, or auto)".cstr)
     return 1
   end
 
@@ -738,6 +786,7 @@ def player_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
   if opt_headless == 0 and use_fullscreen != 0
     desc.reserved[0] = 1
   end
+  desc.reserved[1] = physics_backend
 
   eng_opt = osmium_engine_create(&desc)
   if eng_opt == nil
@@ -799,7 +848,7 @@ def player_main(argc: I32, argv: Ptr[Ptr[U8]]) -> I32
   elsif stats.backend_d3d11 != 0
     active_be = "d3d11".cstr
   end
-  _ = pl_printf("OsmiumPlayer exited cleanly (frames=%llu, backend=%s)\n".cstr, frames_run, active_be)
+  _ = pl_printf("OsmiumPlayer exited cleanly (frames=%llu, backend=%s, physics=%s)\n".cstr, frames_run, active_be, osmium_engine_physics_backend_name(engine))
 
   osmium_engine_destroy(engine)
   0

@@ -1,0 +1,648 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# End-to-end tests for Osmium's Jolt Physics 3D bridge (native/h_engine/jolt_physics_3d.hln).
+
+import "std/test" as t
+import "jolt_physics_3d" as jolt
+
+def abs_f64(x: F64) -> F64
+  if x < 0.0 return -x end
+  x
+end
+
+def open_rt() -> Ptr[jolt.OsmJoltRuntime]
+  rt_opt = jolt.jolt_runtime_open(nil)
+  t.assert(rt_opt != nil, "libosmium_jolt failed to load")
+  rt_opt ?? bitcast[Ptr[jolt.OsmJoltRuntime]](0.to_usize)
+end
+
+def open_world(rt: Ptr[jolt.OsmJoltRuntime], cfg: Ptr[jolt.OsmJoltWorldConfig]) -> Ptr[jolt.OsmJoltWorld]
+  w_opt = jolt.jolt_world_create(rt, cfg)
+  t.assert(w_opt != nil, "world create failed")
+  w_opt ?? bitcast[Ptr[jolt.OsmJoltWorld]](0.to_usize)
+end
+
+def test_jolt_load_abi_and_fallback() -> Void
+  bad = jolt.jolt_runtime_open("definitely_nonexistent_osmium_jolt_999.so")
+  t.assert(bad == nil, "missing jolt library should cleanly return nil")
+
+  # Null-safe exported C-ABI entry points
+  jolt.jolt_runtime_close(nil)
+  jolt.jolt_world_destroy(nil)
+  t.assert(jolt.jolt_world_create(nil, nil) == nil, "null runtime world_create returns nil")
+  t.assert_eq_i64(jolt.jolt_world_step(nil, (1.0 / 60.0).to_f32, 1).to_i64, 0, "null world step returns 0")
+
+  rt = open_rt()
+  t.assert_eq_i64(jolt.jolt_runtime_abi_version(rt).to_i64, jolt.jolt_abi_version_expected().to_i64, "jolt ABI v1")
+  jver = jolt.jolt_runtime_jolt_version(rt)
+  t.assert_eq_i64(jver.to_i64, 0x050700, "vendored Jolt version 5.7.0")
+
+  # Concurrent / double runtime open-close preserves refcount
+  rt2 = open_rt()
+  jolt.jolt_runtime_close(rt2)
+  cfg = jolt.jolt_world_config_default()
+  cfg.worker_threads = 1
+  w = open_world(rt, &cfg)
+  t.assert_eq_i64(jolt.jolt_world_step(w, (1.0 / 60.0).to_f32, 1).to_i64, 0, "world still steps after second handle closes")
+  jolt.jolt_world_destroy(w)
+
+  jolt.jolt_runtime_close(rt)
+end
+
+def test_stack_sleep_and_double_precision() -> Void
+  rt = open_rt()
+  cfg = jolt.jolt_world_config_default()
+  cfg.worker_threads = 1
+  w = open_world(rt, &cfg)
+
+  # Test double-precision stability 100 km away from origin
+  ox: F64 = 100000.0
+  oz: F64 = -50000.0
+
+  floor_d = jolt.jolt_body_desc_box(ox, -0.5, oz, 20.0.to_f32, 0.5.to_f32, 20.0.to_f32, jolt.jolt_motion_static(), 0.0.to_f32)
+  floor_d.flags = jolt.jolt_body_flag_big_static()
+  floor_id = jolt.jolt_body_create(w, &floor_d)
+  t.assert(floor_id != jolt.jolt_invalid_body_id(), "floor body created")
+
+  b0_d = jolt.jolt_body_desc_box(ox, 1.0, oz, 0.5.to_f32, 0.5.to_f32, 0.5.to_f32, jolt.jolt_motion_dynamic(), 5.0.to_f32)
+  b1_d = jolt.jolt_body_desc_box(ox, 2.2, oz, 0.5.to_f32, 0.5.to_f32, 0.5.to_f32, jolt.jolt_motion_dynamic(), 5.0.to_f32)
+  b2_d = jolt.jolt_body_desc_box(ox, 3.4, oz, 0.5.to_f32, 0.5.to_f32, 0.5.to_f32, jolt.jolt_motion_dynamic(), 5.0.to_f32)
+  b0 = jolt.jolt_body_create(w, &b0_d)
+  b1 = jolt.jolt_body_create(w, &b1_d)
+  b2 = jolt.jolt_body_create(w, &b2_d)
+
+  jolt.jolt_world_optimize_broadphase(w)
+  t.assert_eq_i64(jolt.jolt_world_body_count(w).to_i64, 4, "4 bodies in world")
+
+  step: I32 = 0
+  while step < 240
+    err = jolt.jolt_world_step(w, (1.0 / 60.0).to_f32, 1)
+    t.assert_eq_i64(err.to_i64, 0, "step ok")
+    step += 1
+  end
+
+  s0 = jolt.OsmJoltBodyState.zero()
+  s1 = jolt.OsmJoltBodyState.zero()
+  s2 = jolt.OsmJoltBodyState.zero()
+  t.assert(jolt.jolt_body_get_state(w, b0, &s0), "get b0 state")
+  t.assert(jolt.jolt_body_get_state(w, b1, &s1), "get b1 state")
+  t.assert(jolt.jolt_body_get_state(w, b2, &s2), "get b2 state")
+
+  t.assert(abs_f64(s0.pos_y - 0.5) < 0.05, "b0 rests at y=0.5")
+  t.assert(abs_f64(s1.pos_y - 1.5) < 0.08, "b1 rests at y=1.5")
+  t.assert(abs_f64(s2.pos_y - 2.5) < 0.12, "b2 rests at y=2.5")
+  t.assert(abs_f64(s2.pos_x - ox) < 0.1, "double-precision X preserved at 100 km")
+  t.assert(abs_f64(s2.pos_z - oz) < 0.1, "double-precision Z preserved at -50 km")
+  t.assert_eq_i64(jolt.jolt_world_active_body_count(w).to_i64, 0, "settled box stack sleeps cleanly")
+
+  jolt.jolt_world_destroy(w)
+  jolt.jolt_runtime_close(rt)
+end
+
+def test_ccd_linear_cast_and_contacts() -> Void
+  rt = open_rt()
+  cfg = jolt.jolt_world_config_default()
+  cfg.worker_threads = 1
+  cfg.gravity_y = 0.0.to_f32
+  w = open_world(rt, &cfg)
+
+  # Thin 10 cm wall at x = 10.0
+  wall_d = jolt.jolt_body_desc_box(10.0, 2.0, 0.0, 0.05.to_f32, 5.0.to_f32, 5.0.to_f32, jolt.jolt_motion_static(), 0.0.to_f32)
+  wall_id = jolt.jolt_body_create(w, &wall_d)
+
+  # High-speed projectile (400 m/s = 6.67 m/frame -> 66x wall thickness per step!)
+  proj_d = jolt.jolt_body_desc_sphere(0.0, 2.0, 0.0, 0.12.to_f32, jolt.jolt_motion_dynamic(), 1.0.to_f32)
+  proj_d.motion_quality = jolt.jolt_quality_linear_cast()
+  proj_d.lin_vel_x = 400.0.to_f32
+  proj_d.restitution = 0.4.to_f32
+  proj_d.user_data = 0xCAFE
+  proj_id = jolt.jolt_body_create(w, &proj_d)
+
+  jolt.jolt_world_optimize_broadphase(w)
+
+  saw_contact = false
+  max_imp: F32 = 0.0.to_f32
+  events = StaticArray[jolt.OsmJoltContactEvent, 32].zero()
+
+  step: I32 = 0
+  while step < 10
+    _ = jolt.jolt_world_step(w, (1.0 / 60.0).to_f32, 1)
+    n = jolt.jolt_pop_contacts(w, &events[0], 32)
+    ci: U32 = 0
+    while ci < n
+      ev = events[ci.to_usize]
+      if (ev.body_a == proj_id and ev.body_b == wall_id) or (ev.body_a == wall_id and ev.body_b == proj_id)
+        saw_contact = true
+        t.assert_eq_i64(ev.event_type.to_i64, jolt.jolt_contact_added().to_i64, "contact event type is ADDED")
+        t.assert_eq_i64(ev.is_sensor.to_i64, 0, "projectile and wall are solid contacts")
+        if ev.impulse > max_imp max_imp = ev.impulse end
+      end
+      ci += 1
+    end
+    step += 1
+  end
+
+  st = jolt.OsmJoltBodyState.zero()
+  t.assert(jolt.jolt_body_get_state(w, proj_id, &st), "get projectile state")
+  t.assert(st.pos_x < 10.0, "CCD linear-cast projectile did not tunnel through thin wall")
+  t.assert(saw_contact, "contact listener recorded bullet vs wall impact")
+  t.assert(max_imp > 10.0.to_f32, "estimated collision impulse reported")
+
+  jolt.jolt_world_destroy(w)
+  jolt.jolt_runtime_close(rt)
+end
+
+def test_ragdoll_group_filter_joints_and_blasts() -> Void
+  rt = open_rt()
+  cfg = jolt.jolt_world_config_default()
+  cfg.worker_threads = 1
+  w = open_world(rt, &cfg)
+
+  floor_d = jolt.jolt_body_desc_box(0.0, -0.5, 0.0, 30.0.to_f32, 0.5.to_f32, 30.0.to_f32, jolt.jolt_motion_static(), 0.0.to_f32)
+  _ = jolt.jolt_body_create(w, &floor_d)
+
+  # Build 10-body articulated humanoid ragdoll in group A
+  grp_a = jolt.jolt_world_alloc_ragdoll_group(w)
+  t.assert(grp_a >= 1, "ragdoll group A allocated")
+
+  parts = StaticArray[U32, 10].zero()
+  # 0: pelvis, 1: torso, 2: head, 3: l_uarm, 4: l_farm, 5: r_uarm, 6: r_farm, 7: l_leg, 8: r_leg, 9: weapon/pack
+  d_pelvis = jolt.jolt_body_desc_box(0.0, 2.0, 0.0, 0.22.to_f32, 0.14.to_f32, 0.14.to_f32, jolt.jolt_motion_dynamic(), 14.0.to_f32)
+  d_pelvis.ragdoll_group_id = grp_a
+  parts[0] = jolt.jolt_body_create(w, &d_pelvis)
+
+  d_torso = jolt.jolt_body_desc_box(0.0, 2.45, 0.0, 0.24.to_f32, 0.28.to_f32, 0.16.to_f32, jolt.jolt_motion_dynamic(), 22.0.to_f32)
+  d_torso.ragdoll_group_id = grp_a
+  parts[1] = jolt.jolt_body_create(w, &d_torso)
+
+  d_head = jolt.jolt_body_desc_sphere(0.0, 2.92, 0.0, 0.16.to_f32, jolt.jolt_motion_dynamic(), 5.0.to_f32)
+  d_head.ragdoll_group_id = grp_a
+  parts[2] = jolt.jolt_body_create(w, &d_head)
+
+  d_lua = jolt.jolt_body_desc_capsule(-0.42, 2.55, 0.0, 0.08.to_f32, 0.14.to_f32, jolt.jolt_motion_dynamic(), 3.0.to_f32)
+  d_lua.ragdoll_group_id = grp_a
+  parts[3] = jolt.jolt_body_create(w, &d_lua)
+
+  d_lfa = jolt.jolt_body_desc_capsule(-0.42, 2.22, 0.0, 0.07.to_f32, 0.14.to_f32, jolt.jolt_motion_dynamic(), 2.2.to_f32)
+  d_lfa.ragdoll_group_id = grp_a
+  parts[4] = jolt.jolt_body_create(w, &d_lfa)
+
+  d_rua = jolt.jolt_body_desc_capsule(0.42, 2.55, 0.0, 0.08.to_f32, 0.14.to_f32, jolt.jolt_motion_dynamic(), 3.0.to_f32)
+  d_rua.ragdoll_group_id = grp_a
+  parts[5] = jolt.jolt_body_create(w, &d_rua)
+
+  d_rfa = jolt.jolt_body_desc_capsule(0.42, 2.22, 0.0, 0.07.to_f32, 0.14.to_f32, jolt.jolt_motion_dynamic(), 2.2.to_f32)
+  d_rfa.ragdoll_group_id = grp_a
+  parts[6] = jolt.jolt_body_create(w, &d_rfa)
+
+  d_ll = jolt.jolt_body_desc_capsule(-0.14, 1.45, 0.0, 0.10.to_f32, 0.32.to_f32, jolt.jolt_motion_dynamic(), 9.0.to_f32)
+  d_ll.ragdoll_group_id = grp_a
+  parts[7] = jolt.jolt_body_create(w, &d_ll)
+
+  d_rl = jolt.jolt_body_desc_capsule(0.14, 1.45, 0.0, 0.10.to_f32, 0.32.to_f32, jolt.jolt_motion_dynamic(), 9.0.to_f32)
+  d_rl.ragdoll_group_id = grp_a
+  parts[8] = jolt.jolt_body_create(w, &d_rl)
+
+  # Intentionally overlapping part 9 inside torso to verify intra-ragdoll self-collision exclusion
+  d_ov = jolt.jolt_body_desc_box(0.0, 2.45, 0.05, 0.15.to_f32, 0.15.to_f32, 0.10.to_f32, jolt.jolt_motion_dynamic(), 2.0.to_f32)
+  d_ov.ragdoll_group_id = grp_a
+  parts[9] = jolt.jolt_body_create(w, &d_ov)
+
+  j_spine = jolt.jolt_joint_desc_swing_twist(parts[0], parts[1], 0.0, 2.16, 0.0, 0.55.to_f32, 0.45.to_f32, -0.4.to_f32, 0.4.to_f32)
+  j_neck  = jolt.jolt_joint_desc_swing_twist(parts[1], parts[2], 0.0, 2.74, 0.0, 0.7.to_f32, 0.6.to_f32, -0.8.to_f32, 0.8.to_f32)
+  j_lsh   = jolt.jolt_joint_desc_six_dof(parts[1], parts[3], -0.28, 2.66, 0.0, -1.2.to_f32, 1.2.to_f32, -1.0.to_f32, 1.0.to_f32, -1.2.to_f32, 1.2.to_f32)
+  j_lelb  = jolt.jolt_joint_desc_hinge(parts[3], parts[4], -0.42, 2.38, 0.0, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32, -2.2.to_f32, 0.0.to_f32)
+  j_rsh   = jolt.jolt_joint_desc_six_dof(parts[1], parts[5], 0.28, 2.66, 0.0, -1.2.to_f32, 1.2.to_f32, -1.0.to_f32, 1.0.to_f32, -1.2.to_f32, 1.2.to_f32)
+  j_relb  = jolt.jolt_joint_desc_hinge(parts[5], parts[6], 0.42, 2.38, 0.0, 1.0.to_f32, 0.0.to_f32, 0.0.to_f32, -2.2.to_f32, 0.0.to_f32)
+  j_lhip  = jolt.jolt_joint_desc_swing_twist(parts[0], parts[7], -0.14, 1.88, 0.0, 1.1.to_f32, 0.8.to_f32, -0.5.to_f32, 0.5.to_f32)
+  j_rhip  = jolt.jolt_joint_desc_swing_twist(parts[0], parts[8], 0.14, 1.88, 0.0, 1.1.to_f32, 0.8.to_f32, -0.5.to_f32, 0.5.to_f32)
+  j_pack  = jolt.jolt_joint_desc_default()
+  j_pack.body_a = parts[1]; j_pack.body_b = parts[9]; j_pack.kind = jolt.jolt_joint_fixed()
+  j_pack.anchor_a_x = 0.0; j_pack.anchor_a_y = 2.45; j_pack.anchor_a_z = 0.0
+  j_pack.anchor_b_x = 0.0; j_pack.anchor_b_y = 2.45; j_pack.anchor_b_z = 0.0
+
+  id_spine = jolt.jolt_joint_create(w, &j_spine)
+  id_neck  = jolt.jolt_joint_create(w, &j_neck)
+  t.assert(id_spine != 0 and id_neck != 0, "spine & neck joints created")
+  t.assert(jolt.jolt_joint_create(w, &j_lsh) != 0, "left shoulder 6DOF created")
+  t.assert(jolt.jolt_joint_create(w, &j_lelb) != 0, "left elbow hinge created")
+  t.assert(jolt.jolt_joint_create(w, &j_rsh) != 0, "right shoulder 6DOF created")
+  t.assert(jolt.jolt_joint_create(w, &j_relb) != 0, "right elbow hinge created")
+  t.assert(jolt.jolt_joint_create(w, &j_lhip) != 0, "left hip swing-twist created")
+  t.assert(jolt.jolt_joint_create(w, &j_rhip) != 0, "right hip swing-twist created")
+  t.assert(jolt.jolt_joint_create(w, &j_pack) != 0, "fixed joint created")
+
+  # Drop a second ragdoll body (group B) directly onto ragdoll A to confirm ragdoll-on-ragdoll collision
+  grp_b = jolt.jolt_world_alloc_ragdoll_group(w)
+  t.assert(grp_b != grp_a, "distinct ragdoll group B")
+  d_other = jolt.jolt_body_desc_box(0.0, 4.2, 0.0, 0.3.to_f32, 0.3.to_f32, 0.3.to_f32, jolt.jolt_motion_dynamic(), 25.0.to_f32)
+  d_other.ragdoll_group_id = grp_b
+  other_id = jolt.jolt_body_create(w, &d_other)
+
+  jolt.jolt_world_optimize_broadphase(w)
+
+  saw_ragdoll_collision = false
+  saw_self_collision = false
+  events = StaticArray[jolt.OsmJoltContactEvent, 64].zero()
+  step: I32 = 0
+  while step < 120
+    _ = jolt.jolt_world_step(w, (1.0 / 60.0).to_f32, 1)
+    n = jolt.jolt_pop_contacts(w, &events[0], 64)
+    ci: U32 = 0
+    while ci < n
+      ev = events[ci.to_usize]
+      if (ev.body_a == parts[1] and ev.body_b == parts[9]) or (ev.body_a == parts[9] and ev.body_b == parts[1])
+        saw_self_collision = true
+      end
+      if ev.body_a == other_id or ev.body_b == other_id
+        other_hit = ev.body_a
+        if other_hit == other_id other_hit = ev.body_b end
+        pi: Usize = 0
+        while pi < 10
+          if parts[pi] == other_hit
+            saw_ragdoll_collision = true
+          end
+          pi += 1
+        end
+      end
+      ci += 1
+    end
+    step += 1
+  end
+
+  t.assert(!saw_self_collision, "overlapping ragdoll parts in same group excluded from self-collision")
+  t.assert(saw_ragdoll_collision, "ragdoll B collided cleanly with ragdoll A")
+
+  # Verify all 10 ragdoll limbs stayed intact & grounded (zero explosion / NaN)
+  p_st = jolt.OsmJoltBodyState.zero()
+  h_st = jolt.OsmJoltBodyState.zero()
+  t.assert(jolt.jolt_body_get_state(w, parts[0], &p_st), "pelvis state")
+  t.assert(jolt.jolt_body_get_state(w, parts[2], &h_st), "head state")
+  t.assert(p_st.pos_y > -0.2 and p_st.pos_y < 4.0, "pelvis bounded near floor")
+  t.assert(h_st.pos_y > -0.2 and h_st.pos_y < 4.0, "head bounded near floor")
+  dx = h_st.pos_x - p_st.pos_x
+  dy = h_st.pos_y - p_st.pos_y
+  dz = h_st.pos_z - p_st.pos_z
+  t.assert(dx * dx + dy * dy + dz * dz < 2.25, "head stayed attached to pelvis within anatomical length")
+
+  # Test outward radial explosion & constraint stress lambda
+  hit_cnt = jolt.jolt_apply_radial_impulse(w, p_st.pos_x - 1.5, 0.2, p_st.pos_z, 8.0.to_f32, 220.0.to_f32, 120.0.to_f32, 0xFFFFFFFF)
+  t.assert(hit_cnt >= 5, "radial explosion affected ragdoll parts")
+  _ = jolt.jolt_world_step(w, (1.0 / 60.0).to_f32, 1)
+  t.assert(jolt.jolt_body_get_state(w, parts[0], &p_st), "pelvis after blast")
+  t.assert(p_st.lin_vel_x > 1.0.to_f32 and p_st.lin_vel_y > 0.5.to_f32, "radial blast launched ragdoll")
+  t.assert(jolt.jolt_joint_get_total_lambda(w, id_spine) > 0.0.to_f32, "joint lambda reports solver force")
+
+  # Test inward black-hole pull (negative peak_impulse)
+  _ = jolt.jolt_apply_radial_impulse(w, p_st.pos_x + 4.0, 2.0, p_st.pos_z, 12.0.to_f32, -500.0.to_f32, 0.0.to_f32, 0xFFFFFFFF)
+  t.assert(jolt.jolt_body_get_state(w, parts[0], &p_st), "pelvis after vortex pull")
+  t.assert(p_st.lin_vel_x > 2.0.to_f32, "negative radial impulse pulls toward singularity")
+
+  jolt.jolt_world_destroy(w)
+  jolt.jolt_runtime_close(rt)
+end
+
+def test_character_virtual_step_wall_and_push() -> Void
+  rt = open_rt()
+  cfg = jolt.jolt_world_config_default()
+  cfg.worker_threads = 1
+  w = open_world(rt, &cfg)
+
+  # Floor
+  floor_d = jolt.jolt_body_desc_box(0.0, -0.5, 0.0, 30.0.to_f32, 0.5.to_f32, 30.0.to_f32, jolt.jolt_motion_static(), 0.0.to_f32)
+  _ = jolt.jolt_body_create(w, &floor_d)
+
+  # 0.25m high step platform at x in [3.5, 7.5]
+  step_d = jolt.jolt_body_desc_box(5.5, 0.125, 0.0, 2.0.to_f32, 0.125.to_f32, 4.0.to_f32, jolt.jolt_motion_static(), 0.0.to_f32)
+  _ = jolt.jolt_body_create(w, &step_d)
+
+  # Vertical wall at x = 6.2
+  wall_d = jolt.jolt_body_desc_box(6.2, 2.0, 0.0, 0.2.to_f32, 2.0.to_f32, 4.0.to_f32, jolt.jolt_motion_static(), 0.0.to_f32)
+  _ = jolt.jolt_body_create(w, &wall_d)
+
+  # Dynamic crate at x = 1.1 (with room to slide forward before the step at x = 3.5)
+  crate_d = jolt.jolt_body_desc_box(1.1, 0.35, 0.0, 0.35.to_f32, 0.35.to_f32, 0.35.to_f32, jolt.jolt_motion_dynamic(), 8.0.to_f32)
+  crate_d.friction = 0.2.to_f32
+  crate_id = jolt.jolt_body_create(w, &crate_d)
+
+  cd = jolt.jolt_char_desc_default(0.0, 1.0, 0.0, 0.35.to_f32, 1.8.to_f32)
+  cd.user_data = 0xBEEF
+  cid = jolt.jolt_char_create(w, &cd)
+  t.assert(cid != 0, "character virtual created")
+  inner_id = jolt.jolt_char_get_inner_body_id(w, cid)
+  t.assert(inner_id != jolt.jolt_invalid_body_id(), "character inner body created")
+
+  jolt.jolt_world_optimize_broadphase(w)
+
+  cst = jolt.OsmJoltCharacterState.zero()
+  # Settle onto floor
+  i: I32 = 0
+  while i < 20
+    t.assert(jolt.jolt_char_update(w, cid, (1.0 / 60.0).to_f32, 0.0.to_f32, -4.0.to_f32, 0.0.to_f32, &cst), "char settle")
+    _ = jolt.jolt_world_step(w, (1.0 / 60.0).to_f32, 1)
+    i += 1
+  end
+  t.assert_eq_i64(cst.is_supported.to_i64, 1, "character grounded on floor")
+  base_y = cst.pos_y
+
+  # Phase 1: push dynamic crate forward across flat floor
+  i = 0
+  while i < 35
+    _ = jolt.jolt_char_update(w, cid, (1.0 / 60.0).to_f32, 4.5.to_f32, -2.0.to_f32, 0.0.to_f32, &cst)
+    _ = jolt.jolt_world_step(w, (1.0 / 60.0).to_f32, 1)
+    i += 1
+  end
+  crate_st = jolt.OsmJoltBodyState.zero()
+  t.assert(jolt.jolt_body_get_state(w, crate_id, &crate_st), "crate state")
+  t.assert(crate_st.pos_x > 1.5, "character pushed dynamic crate forward")
+
+  # Remove crate and continue walking up the 0.25m step and into the vertical wall
+  jolt.jolt_body_destroy(w, crate_id)
+  i = 0
+  while i < 120
+    _ = jolt.jolt_char_update(w, cid, (1.0 / 60.0).to_f32, 4.5.to_f32, -2.0.to_f32, 0.0.to_f32, &cst)
+    _ = jolt.jolt_world_step(w, (1.0 / 60.0).to_f32, 1)
+    i += 1
+  end
+
+  t.assert(cst.pos_y > base_y + 0.18, "character climbed 0.25m stair step")
+  t.assert(cst.pos_x > 5.3 and cst.pos_x < 5.9, "character stopped cleanly at vertical wall")
+  t.assert_eq_i64(cst.hit_wall.to_i64, 1, "character detected wall contact")
+
+  # Raycast hits character's inner body
+  rhit = jolt.OsmJoltRaycastHit.zero()
+  hit_ok = jolt.jolt_raycast(w, cst.pos_x, cst.pos_y, 4.0, 0.0.to_f32, 0.0.to_f32, -8.0.to_f32, 0xFFFFFFFF, jolt.jolt_invalid_body_id(), &rhit)
+  t.assert(hit_ok and rhit.body_id == inner_id, "raycast hits character inner body")
+
+  jolt.jolt_char_destroy(w, cid)
+  jolt.jolt_world_destroy(w)
+  jolt.jolt_runtime_close(rt)
+end
+
+def test_mesh_heightfield_convex_and_layer_masks() -> Void
+  rt = open_rt()
+  cfg = jolt.jolt_world_config_default()
+  cfg.worker_threads = 1
+  w = open_world(rt, &cfg)
+
+  # Static triangle mesh quad on layer bit 1 (0x01)
+  verts: StaticArray[F32, 12] = [
+    -5.0.to_f32, 0.0.to_f32, -5.0.to_f32,
+     5.0.to_f32, 0.0.to_f32, -5.0.to_f32,
+     5.0.to_f32, 0.0.to_f32,  5.0.to_f32,
+    -5.0.to_f32, 0.0.to_f32,  5.0.to_f32
+  ]
+  idxs: StaticArray[U32, 6] = [0, 2, 1, 0, 3, 2]
+  mesh_d = jolt.jolt_body_desc_default()
+  mesh_d.collision_layer = 1
+  mesh_d.user_data = 101
+  mesh_id = jolt.jolt_body_create_mesh(w, &mesh_d, &verts[0], 4, &idxs[0], 6)
+  t.assert(mesh_id != jolt.jolt_invalid_body_id(), "mesh body created")
+
+  # Static 4x4 heightfield at x=20 on layer bit 2 (0x02)
+  h_samples = StaticArray[F32, 16].zero()
+  hi: Usize = 0
+  while hi < 16
+    h_samples[hi] = 1.0.to_f32
+    hi += 1
+  end
+  hf_d = jolt.jolt_body_desc_default()
+  hf_d.pos_x = 20.0
+  hf_d.collision_layer = 2
+  hf_d.user_data = 202
+  hf_id = jolt.jolt_body_create_heightfield(w, &hf_d, &h_samples[0], 4, 2.0.to_f32, 1.0.to_f32, 2.0.to_f32)
+  t.assert(hf_id != jolt.jolt_invalid_body_id(), "heightfield body created")
+
+  # Dynamic convex hull tetrahedron at (0, 2, 0) on layer bit 4 (0x04)
+  hull_pts: StaticArray[F32, 12] = [
+     0.0.to_f32,  0.5.to_f32,  0.0.to_f32,
+    -0.5.to_f32, -0.5.to_f32, -0.5.to_f32,
+     0.5.to_f32, -0.5.to_f32, -0.5.to_f32,
+     0.0.to_f32, -0.5.to_f32,  0.5.to_f32
+  ]
+  hull_d = jolt.jolt_body_desc_default()
+  hull_d.pos_y = 2.0
+  hull_d.collision_layer = 4
+  hull_d.collision_mask = 1
+  hull_d.mass = 4.0.to_f32
+  hull_d.user_data = 303
+  hull_id = jolt.jolt_body_create_convex_hull(w, &hull_d, &hull_pts[0], 4, 0.02.to_f32)
+  t.assert(hull_id != jolt.jolt_invalid_body_id(), "convex hull body created")
+
+  jolt.jolt_world_optimize_broadphase(w)
+
+  # Raycast filtered to layer 1 skips convex hull (layer 4) and hits mesh (layer 1)
+  hit = jolt.OsmJoltRaycastHit.zero()
+  t.assert(jolt.jolt_raycast(w, 0.0, 5.0, 0.0, 0.0.to_f32, -10.0.to_f32, 0.0.to_f32, 1, jolt.jolt_invalid_body_id(), &hit), "raycast layer 1 hits mesh")
+  t.assert_eq_i64(hit.body_id.to_i64, mesh_id.to_i64, "raycast layer 1 returned mesh")
+  t.assert_eq_i64(hit.user_data.to_i64, 101, "raycast user_data preserved")
+
+  # Sphere cast filtered to layer 4 hits convex hull
+  t.assert(jolt.jolt_sphere_cast(w, 0.0, 5.0, 0.0, 0.25.to_f32, 0.0.to_f32, -10.0.to_f32, 0.0.to_f32, 4, jolt.jolt_invalid_body_id(), &hit), "sphere cast layer 4 hits hull")
+  t.assert_eq_i64(hit.body_id.to_i64, hull_id.to_i64, "sphere cast returned convex hull")
+
+  # Raycast filtered to layer 2 hits heightfield at y=1.0
+  t.assert(jolt.jolt_raycast(w, 22.0, 5.0, 2.0, 0.0.to_f32, -10.0.to_f32, 0.0.to_f32, 2, jolt.jolt_invalid_body_id(), &hit), "raycast layer 2 hits heightfield")
+  t.assert_eq_i64(hit.body_id.to_i64, hf_id.to_i64, "raycast returned heightfield")
+  t.assert(abs_f64(hit.point_y - 1.0) < 0.05, "heightfield surface at y=1.0")
+
+  # Overlap sphere count-only query matches filled query
+  ov_count_only = jolt.jolt_overlap_sphere(w, 0.0, 2.0, 0.0, 1.0.to_f32, 4, nil, 0)
+  ov_ids = StaticArray[U32, 8].zero()
+  ov_n = jolt.jolt_overlap_sphere(w, 0.0, 2.0, 0.0, 1.0.to_f32, 4, &ov_ids[0], 8)
+  t.assert_eq_i64(ov_count_only.to_i64, 1, "overlap sphere count-only finds 1 hull on layer 4")
+  t.assert_eq_i64(ov_n.to_i64, 1, "overlap sphere finds 1 hull on layer 4")
+  t.assert_eq_i64(ov_ids[0].to_i64, hull_id.to_i64, "overlap sphere body id matches")
+
+  # ignore_body_id skips the mesh and misses on layer 1
+  t.assert(!jolt.jolt_raycast(w, 0.0, 5.0, 0.0, 0.0.to_f32, -10.0.to_f32, 0.0.to_f32, 1, mesh_id, &hit), "raycast ignores specified body")
+
+  jolt.jolt_world_destroy(w)
+  jolt.jolt_runtime_close(rt)
+end
+
+def test_exceptions_joints_body_ops_and_errors() -> Void
+  rt = open_rt()
+  cfg = jolt.jolt_world_config_default()
+  cfg.worker_threads = 1
+  w = open_world(rt, &cfg)
+
+  # Gravity getter/setter
+  jolt.jolt_world_set_gravity(w, 1.0.to_f32, -4.5.to_f32, -0.5.to_f32)
+  gx: F32 = 0.0.to_f32
+  gy: F32 = 0.0.to_f32
+  gz: F32 = 0.0.to_f32
+  jolt.jolt_world_get_gravity(w, &gx, &gy, &gz)
+  t.assert(abs_f64(gx.to_f64 - 1.0) < 0.001, "gravity x updated")
+  t.assert(abs_f64(gy.to_f64 + 4.5) < 0.001, "gravity y updated")
+  t.assert(abs_f64(gz.to_f64 + 0.5) < 0.001, "gravity z updated")
+  jolt.jolt_world_set_gravity(w, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+
+  # Invalid handle/body error paths
+  bad_st = jolt.OsmJoltBodyState.zero()
+  bad_cst = jolt.OsmJoltCharacterState.zero()
+  t.assert(!jolt.jolt_body_is_valid(w, jolt.jolt_invalid_body_id()), "invalid body id is not valid")
+  t.assert(!jolt.jolt_body_get_state(w, jolt.jolt_invalid_body_id(), &bad_st), "invalid body get_state fails")
+  t.assert(!jolt.jolt_char_get_state(w, jolt.jolt_invalid_handle(), &bad_cst), "invalid char get_state fails")
+  t.assert_eq_i64(jolt.jolt_char_get_inner_body_id(w, jolt.jolt_invalid_handle()).to_i64, jolt.jolt_invalid_body_id().to_i64, "invalid char inner body id")
+  t.assert(abs_f64(jolt.jolt_joint_get_total_lambda(w, jolt.jolt_invalid_handle()).to_f64) < 0.0001, "invalid joint lambda is 0")
+
+  # Hinge builder orthogonality on diagonal and degenerate axes
+  hd = jolt.jolt_joint_desc_hinge(1, 2, 0.0, 0.0, 0.0, 0.7071.to_f32, 0.7071.to_f32, 0.0.to_f32, -1.0.to_f32, 1.0.to_f32)
+  dot_xy = hd.axis_x_a[0] * hd.axis_y_a[0] + hd.axis_x_a[1] * hd.axis_y_a[1] + hd.axis_x_a[2] * hd.axis_y_a[2]
+  t.assert(abs_f64(dot_xy.to_f64) < 0.0001, "diagonal hinge axis_y is orthogonal to axis_x")
+  t.assert(hd.axis_y_a[0] * hd.axis_y_a[0] + hd.axis_y_a[1] * hd.axis_y_a[1] + hd.axis_y_a[2] * hd.axis_y_a[2] > 0.01.to_f32, "diagonal hinge axis_y is non-zero")
+  hz = jolt.jolt_joint_desc_hinge(1, 2, 0.0, 0.0, 0.0, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, -1.0.to_f32, 1.0.to_f32)
+  t.assert(abs_f64(hz.axis_x_a[0].to_f64 - 1.0) < 0.0001 and abs_f64(hz.axis_y_a[1].to_f64 - 1.0) < 0.0001, "zero hinge axis falls back to orthogonal X/Y")
+
+  # Cylinder shape, user_data, activation, velocity, forces, impulses, motion type, transform
+  cyl_d = jolt.jolt_body_desc_default()
+  cyl_d.shape_type = jolt.jolt_shape_cylinder()
+  cyl_d.radius = 0.4.to_f32
+  cyl_d.half_y = 0.6.to_f32
+  cyl_d.user_data = 42
+  cyl_id = jolt.jolt_body_create(w, &cyl_d)
+  t.assert(cyl_id != jolt.jolt_invalid_body_id() and jolt.jolt_body_is_valid(w, cyl_id), "cylinder body valid")
+  t.assert_eq_i64(jolt.jolt_body_get_user_data(w, cyl_id).to_i64, 42, "initial user_data matches")
+  jolt.jolt_body_set_user_data(w, cyl_id, 99)
+  t.assert_eq_i64(jolt.jolt_body_get_user_data(w, cyl_id).to_i64, 99, "updated user_data matches")
+  jolt.jolt_body_deactivate(w, cyl_id)
+  t.assert(jolt.jolt_body_get_state(w, cyl_id, &bad_st) and bad_st.is_active == 0, "deactivated body sleeps")
+  jolt.jolt_body_activate(w, cyl_id)
+  t.assert(jolt.jolt_body_get_state(w, cyl_id, &bad_st) and bad_st.is_active == 1, "activated body wakes")
+  jolt.jolt_body_add_impulse(w, cyl_id, 3.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  jolt.jolt_body_add_impulse_at(w, cyl_id, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, 0.0, 0.5, 0.0)
+  jolt.jolt_body_add_angular_impulse(w, cyl_id, 0.0.to_f32, 0.5.to_f32, 0.0.to_f32)
+  jolt.jolt_body_add_force(w, cyl_id, 5.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  jolt.jolt_body_add_torque(w, cyl_id, 0.0.to_f32, 2.0.to_f32, 0.0.to_f32)
+  jolt.jolt_body_set_motion_type(w, cyl_id, jolt.jolt_motion_kinematic(), true)
+  jolt.jolt_body_move_kinematic(w, cyl_id, 1.0, 0.0, 0.0, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, (1.0 / 60.0).to_f32)
+  _ = jolt.jolt_world_step(w, (1.0 / 60.0).to_f32, 1)
+  t.assert(jolt.jolt_body_get_state(w, cyl_id, &bad_st) and bad_st.motion_type == jolt.jolt_motion_kinematic() and bad_st.pos_x > 0.5, "kinematic move updated cylinder")
+  jolt.jolt_body_set_transform(w, cyl_id, -5.0, 0.0, 0.0, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, true)
+  jolt.jolt_body_set_velocity(w, cyl_id, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  jolt.jolt_body_set_motion_type(w, cyl_id, jolt.jolt_motion_dynamic(), true)
+
+  # Per-pair collision exception: add -> pass through, remove -> collide
+  a_d = jolt.jolt_body_desc_sphere(-0.8, 10.0, 0.0, 0.5.to_f32, jolt.jolt_motion_dynamic(), 1.0.to_f32)
+  b_d = jolt.jolt_body_desc_sphere(0.8, 10.0, 0.0, 0.5.to_f32, jolt.jolt_motion_dynamic(), 1.0.to_f32)
+  a_d.lin_vel_x = 8.0.to_f32
+  b_d.lin_vel_x = -8.0.to_f32
+  a_id = jolt.jolt_body_create(w, &a_d)
+  b_id = jolt.jolt_body_create(w, &b_d)
+  jolt.jolt_world_add_collision_exception(w, a_id, b_id)
+  jolt.jolt_world_optimize_broadphase(w)
+
+  events = StaticArray[jolt.OsmJoltContactEvent, 16].zero()
+  exc_hit = false
+  si: I32 = 0
+  while si < 20
+    _ = jolt.jolt_world_step(w, (1.0 / 60.0).to_f32, 1)
+    n = jolt.jolt_pop_contacts(w, &events[0], 16)
+    ci: U32 = 0
+    while ci < n
+      ev = events[ci.to_usize]
+      if (ev.body_a == a_id and ev.body_b == b_id) or (ev.body_a == b_id and ev.body_b == a_id)
+        exc_hit = true
+      end
+      ci += 1
+    end
+    si += 1
+  end
+  t.assert(!exc_hit, "collision exception prevented contact")
+
+  jolt.jolt_world_remove_collision_exception(w, a_id, b_id)
+  jolt.jolt_body_set_transform(w, a_id, -0.8, 10.0, 0.0, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, true)
+  jolt.jolt_body_set_transform(w, b_id, 0.8, 10.0, 0.0, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, true)
+  jolt.jolt_body_set_velocity(w, a_id, 8.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  jolt.jolt_body_set_velocity(w, b_id, -8.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  col_hit = false
+  si = 0
+  while si < 20
+    _ = jolt.jolt_world_step(w, (1.0 / 60.0).to_f32, 1)
+    n = jolt.jolt_pop_contacts(w, &events[0], 16)
+    ci: U32 = 0
+    while ci < n
+      ev = events[ci.to_usize]
+      if (ev.body_a == a_id and ev.body_b == b_id) or (ev.body_a == b_id and ev.body_b == a_id)
+        col_hit = true
+      end
+      ci += 1
+    end
+    si += 1
+  end
+  t.assert(col_hit, "removing collision exception restored contact")
+
+  # Sensor contact event flag
+  sens_d = jolt.jolt_body_desc_box(0.0, -10.0, 0.0, 2.0.to_f32, 2.0.to_f32, 2.0.to_f32, jolt.jolt_motion_static(), 0.0.to_f32)
+  sens_d.is_sensor = 1.to_u8
+  sens_id = jolt.jolt_body_create(w, &sens_d)
+  probe_d = jolt.jolt_body_desc_sphere(0.0, -10.0, 0.0, 0.5.to_f32, jolt.jolt_motion_dynamic(), 1.0.to_f32)
+  probe_id = jolt.jolt_body_create(w, &probe_d)
+  jolt.jolt_world_optimize_broadphase(w)
+  _ = jolt.jolt_world_step(w, (1.0 / 60.0).to_f32, 1)
+  sn = jolt.jolt_pop_contacts(w, &events[0], 16)
+  saw_sensor = false
+  si = 0
+  while si < sn.to_i32
+    ev = events[si.to_usize]
+    if (ev.body_a == sens_id and ev.body_b == probe_id) or (ev.body_a == probe_id and ev.body_b == sens_id)
+      if ev.is_sensor == 1 saw_sensor = true end
+    end
+    si += 1
+  end
+  t.assert(saw_sensor, "sensor overlap reports is_sensor=1")
+
+  # Point, slider, distance, and motorized hinge joints
+  ja_d = jolt.jolt_body_desc_box(20.0, 0.0, 0.0, 0.3.to_f32, 0.3.to_f32, 0.3.to_f32, jolt.jolt_motion_static(), 0.0.to_f32)
+  jb_d = jolt.jolt_body_desc_box(21.0, 0.0, 0.0, 0.3.to_f32, 0.3.to_f32, 0.3.to_f32, jolt.jolt_motion_dynamic(), 1.0.to_f32)
+  ja = jolt.jolt_body_create(w, &ja_d)
+  jb = jolt.jolt_body_create(w, &jb_d)
+
+  jd_pt = jolt.jolt_joint_desc_default()
+  jd_pt.body_a = ja; jd_pt.body_b = jb; jd_pt.kind = jolt.jolt_joint_point()
+  jd_pt.anchor_a_x = 20.5; jd_pt.anchor_b_x = 20.5
+  jid_pt = jolt.jolt_joint_create(w, &jd_pt)
+  t.assert(jid_pt != 0, "point joint created")
+  jolt.jolt_joint_destroy(w, jid_pt)
+
+  jd_sl = jolt.jolt_joint_desc_default()
+  jd_sl.body_a = ja; jd_sl.body_b = jb; jd_sl.kind = jolt.jolt_joint_slider()
+  jd_sl.anchor_a_x = 20.5; jd_sl.anchor_b_x = 20.5
+  jd_sl.linear_limit_min[0] = -1.0.to_f32; jd_sl.linear_limit_max[0] = 1.0.to_f32
+  jid_sl = jolt.jolt_joint_create(w, &jd_sl)
+  t.assert(jid_sl != 0, "slider joint created")
+  jolt.jolt_joint_destroy(w, jid_sl)
+
+  jd_ds = jolt.jolt_joint_desc_default()
+  jd_ds.body_a = ja; jd_ds.body_b = jb; jd_ds.kind = jolt.jolt_joint_distance()
+  jd_ds.anchor_a_x = 20.0; jd_ds.anchor_b_x = 21.0
+  jd_ds.linear_limit_min[0] = 0.5.to_f32; jd_ds.linear_limit_max[0] = 1.5.to_f32
+  jid_ds = jolt.jolt_joint_create(w, &jd_ds)
+  t.assert(jid_ds != 0, "distance joint created")
+  jolt.jolt_joint_destroy(w, jid_ds)
+
+  jd_hg = jolt.jolt_joint_desc_hinge(ja, jb, 20.0, 0.0, 0.0, 0.0.to_f32, 0.0.to_f32, 1.0.to_f32, -3.0.to_f32, 3.0.to_f32)
+  jid_hg = jolt.jolt_joint_create(w, &jd_hg)
+  t.assert(jid_hg != 0, "hinge joint created")
+  jolt.jolt_joint_set_motor_target_angular_vel(w, jid_hg, 5.0.to_f32, 0.0.to_f32, 0.0.to_f32, 50.0.to_f32)
+  _ = jolt.jolt_world_step(w, (1.0 / 60.0).to_f32, 1)
+  t.assert(jolt.jolt_body_get_state(w, jb, &bad_st) and bad_st.ang_vel_z > 0.1.to_f32, "hinge motor drove angular velocity")
+  jolt.jolt_joint_set_enabled(w, jid_hg, false)
+  jolt.jolt_joint_set_enabled(w, jid_hg, true)
+  jolt.jolt_joint_destroy(w, jid_hg)
+
+  # Ragdoll group reassignment + character get_state/set_position
+  grp = jolt.jolt_world_alloc_ragdoll_group(w)
+  jolt.jolt_body_set_ragdoll_group(w, jb, grp)
+  cd = jolt.jolt_char_desc_default(40.0, 2.0, 0.0, 0.35.to_f32, 1.8.to_f32)
+  cid = jolt.jolt_char_create(w, &cd)
+  t.assert(cid != 0, "char created")
+  jolt.jolt_char_set_position(w, cid, 45.0, 3.5, -2.0)
+  t.assert(jolt.jolt_char_get_state(w, cid, &bad_cst), "char get_state ok")
+  t.assert(abs_f64(bad_cst.pos_x - 45.0) < 0.01 and abs_f64(bad_cst.pos_y - 3.5) < 0.01 and abs_f64(bad_cst.pos_z + 2.0) < 0.01, "char set_position reflected")
+  jolt.jolt_char_destroy(w, cid)
+
+  jolt.jolt_world_destroy(w)
+  jolt.jolt_runtime_close(rt)
+end

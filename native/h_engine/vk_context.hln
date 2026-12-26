@@ -2522,6 +2522,14 @@ def vkctx_find_memory_type(c: Ptr[OsmiumVkContext], type_filter: U32, props: U32
   # Fallback for UMA / non-coherent integrated adapters when COHERENT was requested alongside HOST_VISIBLE.
   host_coh = vk_memory_property_host_visible_bit | vk_memory_property_host_coherent_bit
   if (props & host_coh) == host_coh
+    jc: U32 = 0
+    while jc < mem_props.memory_type_count and jc < 32
+      bit: U32 = 1 << jc
+      if (type_filter & bit) != 0 and (mem_props.memory_types[jc.to_usize].property_flags & host_coh) == host_coh
+        return jc
+      end
+      jc = jc + 1
+    end
     j: U32 = 0
     while j < mem_props.memory_type_count and j < 32
       bit: U32 = 1 << j
@@ -4414,9 +4422,11 @@ def osmium_h_vkctx_init(
   fp_epd2 = bitcast[PfnVkEnumPhysDevs](c.pfn_enum_phys_devs)
   _ = fp_epd2(c.instance, &gpu_count, gpus)
   fp_qprops = bitcast[PfnVkGetPhysDevQueueProps](c.pfn_get_phys_dev_queue_props)
+  fp_prop_sel = bitcast[PfnVkGetPhysDevProps](c.pfn_get_phys_dev_props)
+  best_score: U32 = 0
 
   gi: U32 = 0
-  while gi < gpu_count and c.physical_device == 0
+  while gi < gpu_count
     gpu = gpus[gi.to_usize]
     q_count: U32 = 0
     fp_qprops(gpu, &q_count, nil)
@@ -4425,6 +4435,8 @@ def osmium_h_vkctx_init(
       if qp_opt != nil
         qp = bitcast[Ptr[VkQueueFamilyProperties]](qp_opt)
         fp_qprops(gpu, &q_count, qp)
+        found_qi: U32 = 0
+        has_q = false
         qi: U32 = 0
         while qi < q_count
           if (qp[qi.to_usize].queue_flags & vk_queue_graphics_bit) != 0
@@ -4436,14 +4448,39 @@ def osmium_h_vkctx_init(
               if present_ok == 0 ok_q = false end
             end
             if ok_q
-              c.physical_device = gpu
-              c.graphics_family = qi
+              found_qi = qi
+              has_q = true
               break
             end
           end
           qi = qi + 1
         end
         vkctx_free(qp_opt)
+        if has_q
+          cand_props = VkPhysicalDeviceProperties { raw: StaticArray[U64, 103].zero() }
+          fp_prop_sel(gpu, &cand_props)
+          # offsetof(VkPhysicalDeviceProperties, deviceType) == 16
+          cp_bytes = bitcast[Ptr[U8]](&cand_props)
+          dev_type = bitcast[Ptr[U32]](&cp_bytes[16])[0]
+          score: U32 = 1
+          if dev_type == 2
+            score = 5
+          elsif dev_type == 1
+            score = 4
+          elsif dev_type == 3
+            score = 3
+          elsif dev_type == 0
+            score = 2
+          end
+          if score > best_score
+            best_score = score
+            c.physical_device = gpu
+            c.graphics_family = found_qi
+            if best_score == 5
+              break
+            end
+          end
+        end
       end
     end
     gi = gi + 1

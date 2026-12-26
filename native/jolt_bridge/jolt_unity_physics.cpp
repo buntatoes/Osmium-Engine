@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
+// Unity translation unit 3/3 for vendored Jolt Physics (MIT, third_party/jolt_physics).
+
+#include <Jolt/Jolt.h>
+
+#include <Jolt/Physics/Body/Body.cpp>
+#include <Jolt/Physics/Body/BodyCreationSettings.cpp>
+#include <Jolt/Physics/Body/BodyInterface.cpp>
+#include <Jolt/Physics/Body/BodyManager.cpp>
+#include <Jolt/Physics/Body/MassProperties.cpp>
+#include <Jolt/Physics/Body/MotionProperties.cpp>
+#include <Jolt/Physics/Character/Character.cpp>
+#include <Jolt/Physics/Character/CharacterBase.cpp>
+#include <Jolt/Physics/Character/CharacterVirtual.cpp>
+#include <Jolt/Physics/Constraints/ConeConstraint.cpp>
+#include <Jolt/Physics/Constraints/Constraint.cpp>
+#include <Jolt/Physics/Constraints/ConstraintManager.cpp>
+#include <Jolt/Physics/Constraints/ContactConstraintManager.cpp>
+#include <Jolt/Physics/Constraints/DistanceConstraint.cpp>
+#include <Jolt/Physics/Constraints/FixedConstraint.cpp>
+#include <Jolt/Physics/Constraints/GearConstraint.cpp>
+#include <Jolt/Physics/Constraints/HingeConstraint.cpp>
+#include <Jolt/Physics/Constraints/MotorSettings.cpp>
+#include <Jolt/Physics/Constraints/PathConstraint.cpp>
+#include <Jolt/Physics/Constraints/PathConstraintPath.cpp>
+#include <Jolt/Physics/Constraints/PathConstraintPathHermite.cpp>
+#include <Jolt/Physics/Constraints/PointConstraint.cpp>
+#include <Jolt/Physics/Constraints/PulleyConstraint.cpp>
+#include <Jolt/Physics/Constraints/RackAndPinionConstraint.cpp>
+#include <Jolt/Physics/Constraints/SixDOFConstraint.cpp>
+#include <Jolt/Physics/Constraints/SliderConstraint.cpp>
+#include <Jolt/Physics/Constraints/SpringSettings.cpp>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.cpp>
+#include <Jolt/Physics/Constraints/TwoBodyConstraint.cpp>
+#include <Jolt/Physics/DeterminismLog.cpp>
+#include <Jolt/Physics/Hair/Hair.cpp>
+#include <Jolt/Physics/Hair/HairSettings.cpp>
+#include <Jolt/Physics/Hair/HairShaders.cpp>
+#include <Jolt/Physics/Hair/RegisterHair.cpp>
+#include <Jolt/Physics/IslandBuilder.cpp>
+#include <Jolt/Physics/LargeIslandSplitter.cpp>
+#include <Jolt/Physics/PhysicsScene.cpp>
+#include <Jolt/Physics/PhysicsSystem.cpp>
+#include <Jolt/Physics/PhysicsUpdateContext.cpp>
+#include <Jolt/Physics/Ragdoll/Ragdoll.cpp>
+#include <Jolt/Physics/SoftBody/SoftBodyCreationSettings.cpp>
+#include <Jolt/Physics/SoftBody/SoftBodyMotionProperties.cpp>
+#include <Jolt/Physics/SoftBody/SoftBodyShape.cpp>
+#include <Jolt/Physics/SoftBody/SoftBodySharedSettings.cpp>
+#include <Jolt/Physics/StateRecorderImpl.cpp>
+#include <Jolt/Physics/Vehicle/MotorcycleController.cpp>
+#include <Jolt/Physics/Vehicle/TrackedVehicleController.cpp>
+#include <Jolt/Physics/Vehicle/VehicleAntiRollBar.cpp>
+#include <Jolt/Physics/Vehicle/VehicleCollisionTester.cpp>
+#include <Jolt/Physics/Vehicle/VehicleConstraint.cpp>
+#include <Jolt/Physics/Vehicle/VehicleController.cpp>
+#include <Jolt/Physics/Vehicle/VehicleDifferential.cpp>
+#include <Jolt/Physics/Vehicle/VehicleEngine.cpp>
+#include <Jolt/Physics/Vehicle/VehicleTrack.cpp>
+#include <Jolt/Physics/Vehicle/VehicleTransmission.cpp>
+#include <Jolt/Physics/Vehicle/Wheel.cpp>
+#include <Jolt/Physics/Vehicle/WheeledVehicleController.cpp>
+#include <Jolt/RegisterTypes.cpp>

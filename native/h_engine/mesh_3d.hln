@@ -1498,41 +1498,50 @@ def osm_glb_push_temp_key(bk: Ptr[OsmGlbBoneKeys], tk: OsmGlbTempKey) -> Ptr[Osm
 end
 
 # ── glTF 2.0 Binary (.glb) Loader ──────────────────────────────────────────────
-@[nogc]
-@[export("osmium_h_mesh_load_glb")]
-def osmium_h_mesh_load_glb(path_opt: Ptr[U8]?, out_err: Ptr[U8]?, err_cap: Usize) -> Ptr[OsmiumLoadedMesh]?
-  if path_opt == nil
-    osm_mesh_set_err(out_err, err_cap, "Empty .glb path".cstr)
-    return nil
-  end
-  path: Ptr[U8] = path_opt
-  if path[0] == 0
-    osm_mesh_set_err(out_err, err_cap, "Empty .glb path".cstr)
-    return nil
-  end
-  raw_opt: Ptr[U8]? = nil
-  raw_len: Usize = 0
-  if osm_mesh_read_file_bytes(path_opt, &raw_opt, &raw_len) == 0
-    osm_mesh_set_err2(out_err, err_cap, "Cannot open .glb file: ".cstr, path)
-    return nil
-  end
-  if raw_opt == nil
-    osm_mesh_set_err2(out_err, err_cap, "Cannot open .glb file: ".cstr, path)
-    return nil
-  end
-  raw = bitcast[Ptr[U8]]((&raw_opt).volatile_load())
+priv struct OsmGlbDoc
+  js: Ptr[U8]
+  jslen: Usize
+  root_start: Usize
+  root_end: Usize
+  bin: Ptr[U8]
+  bin_len: Usize
+  views: Ptr[OsmGlbView]
+  view_cnt: Usize
+  accs: Ptr[OsmGlbAcc]
+  acc_cnt: Usize
+end
+
+priv struct OsmGlbPrimAttr
+  pos_acc: I64
+  norm_acc: I64
+  uv_acc: I64
+  joints_acc: I64
+  weights_acc: I64
+  idx_acc: I64
+  mat_idx: I64
+end
+
+priv @[nogc]
+def osm_glb_parse_chunks(
+  raw: Ptr[U8],
+  raw_len: Usize,
+  out_js: Ptr[Ptr[U8]?],
+  out_jslen: Ptr[Usize],
+  out_bin: Ptr[Ptr[U8]?],
+  out_bin_len: Ptr[Usize],
+  out_err: Ptr[U8]?,
+  err_cap: Usize
+) -> Bool
   if raw_len < 12
-    osm_mesh_png_free(raw_opt)
     osm_mesh_set_err(out_err, err_cap, "Invalid glTF 2.0 binary header".cstr)
-    return nil
+    return false
   end
   magic = osm_mesh_read_u32_le(raw, 0)
   version = osm_mesh_read_u32_le(raw, 4)
   total_len = osm_mesh_read_u32_le(raw, 8).to_usize
   if magic != 0x46546C67 or version != 2
-    osm_mesh_png_free(raw_opt)
     osm_mesh_set_err(out_err, err_cap, "Invalid glTF 2.0 binary header".cstr)
-    return nil
+    return false
   end
   limit = raw_len
   if total_len < limit limit = total_len end
@@ -1547,9 +1556,8 @@ def osmium_h_mesh_load_glb(path_opt: Ptr[U8]?, out_err: Ptr[U8]?, err_cap: Usize
     ctype = osm_mesh_read_u32_le(raw, pos + 4)
     pos += 8
     if clen > 268435456
-      osm_mesh_png_free(raw_opt)
       osm_mesh_set_err(out_err, err_cap, "Oversized GLB chunk".cstr)
-      return nil
+      return false
     end
     if pos + clen > raw_len break end
     if ctype == 0x4E4F534A
@@ -1561,51 +1569,45 @@ def osmium_h_mesh_load_glb(path_opt: Ptr[U8]?, out_err: Ptr[U8]?, err_cap: Usize
     end
     pos += clen
   end
-
   if js_opt == nil or jslen == 0 or bin_opt == nil or bin_len == 0
-    osm_mesh_png_free(raw_opt)
     osm_mesh_set_err(out_err, err_cap, "GLB missing JSON or BIN chunk".cstr)
-    return nil
+    return false
   end
-  js: Ptr[U8] = js_opt
-  bin: Ptr[U8] = bin_opt
+  out_js.* = js_opt
+  out_jslen.* = jslen
+  out_bin.* = bin_opt
+  out_bin_len.* = bin_len
+  true
+end
 
+priv @[nogc]
+def osm_glb_find_root(js: Ptr[U8], jslen: Usize, out_root_start: Ptr[Usize]) -> Bool
   root_start: Usize = 0
-  found_root = false
   while root_start < jslen
     if js[root_start] == 123
-      found_root = true
-      break
+      out_root_start.* = root_start
+      return true
     end
     root_start += 1
   end
-  if !found_root
-    osm_mesh_png_free(raw_opt)
-    osm_mesh_set_err(out_err, err_cap, "Malformed GLB JSON".cstr)
-    return nil
-  end
-  root_end = jslen
+  false
+end
 
-  views_val: Usize = 0
-  acc_val: Usize = 0
-  meshes_val: Usize = 0
-  has_req = osm_json_find_key(js, root_start, root_end, "bufferViews".cstr, 11, &views_val)
-  if has_req has_req = osm_json_find_key(js, root_start, root_end, "accessors".cstr, 9, &acc_val) end
-  if has_req has_req = osm_json_find_key(js, root_start, root_end, "meshes".cstr, 6, &meshes_val) end
-  if !has_req
-    osm_mesh_png_free(raw_opt)
-    osm_mesh_set_err(out_err, err_cap, "GLB missing bufferViews/accessors/meshes".cstr)
-    return nil
-  end
-
+priv @[nogc]
+def osm_glb_parse_views(
+  js: Ptr[U8],
+  jslen: Usize,
+  views_val: Usize,
+  out_views: Ptr[Ptr[U8]?],
+  out_cnt: Ptr[Usize]
+) -> Bool
   view_objs_opt: Ptr[OsmGlbRange]? = nil
   view_cnt: Usize = 0
   _ = osm_json_split_array_objects(js, jslen, views_val, &view_objs_opt, &view_cnt)
   views_raw = osm_mesh_calloc(view_cnt + 1, sizeof[OsmGlbView]())
   if views_raw == nil
     if view_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](view_objs_opt)) end
-    osm_mesh_png_free(raw_opt)
-    return nil
+    return false
   end
   views = bitcast[Ptr[OsmGlbView]](views_raw)
   if view_objs_opt != nil
@@ -1620,16 +1622,26 @@ def osmium_h_mesh_load_glb(path_opt: Ptr[U8]?, out_err: Ptr[U8]?, err_cap: Usize
     end
     osm_mesh_free(bitcast[Ptr[U8]?](vo))
   end
+  out_views.* = views_raw
+  out_cnt.* = view_cnt
+  true
+end
 
+priv @[nogc]
+def osm_glb_parse_accessors(
+  js: Ptr[U8],
+  jslen: Usize,
+  acc_val: Usize,
+  out_accs: Ptr[Ptr[U8]?],
+  out_cnt: Ptr[Usize]
+) -> Bool
   acc_objs_opt: Ptr[OsmGlbRange]? = nil
   acc_cnt: Usize = 0
   _ = osm_json_split_array_objects(js, jslen, acc_val, &acc_objs_opt, &acc_cnt)
   accs_raw = osm_mesh_calloc(acc_cnt + 1, sizeof[OsmGlbAcc]())
   if accs_raw == nil
     if acc_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](acc_objs_opt)) end
-    osm_mesh_free(views_raw)
-    osm_mesh_png_free(raw_opt)
-    return nil
+    return false
   end
   accs = bitcast[Ptr[OsmGlbAcc]](accs_raw)
   if acc_objs_opt != nil
@@ -1651,17 +1663,28 @@ def osmium_h_mesh_load_glb(path_opt: Ptr[U8]?, out_err: Ptr[U8]?, err_cap: Usize
     end
     osm_mesh_free(bitcast[Ptr[U8]?](ao))
   end
+  out_accs.* = accs_raw
+  out_cnt.* = acc_cnt
+  true
+end
 
+priv @[nogc]
+def osm_glb_parse_first_primitive(
+  doc: Ptr[OsmGlbDoc],
+  meshes_val: Usize,
+  out_attr: Ptr[OsmGlbPrimAttr],
+  out_err: Ptr[U8]?,
+  err_cap: Usize
+) -> Bool
+  js = doc.js
+  jslen = doc.jslen
   mesh_objs_opt: Ptr[OsmGlbRange]? = nil
   mesh_cnt: Usize = 0
   _ = osm_json_split_array_objects(js, jslen, meshes_val, &mesh_objs_opt, &mesh_cnt)
   if mesh_objs_opt == nil or mesh_cnt == 0
     if mesh_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](mesh_objs_opt)) end
-    osm_mesh_free(accs_raw)
-    osm_mesh_free(views_raw)
-    osm_mesh_png_free(raw_opt)
     osm_mesh_set_err(out_err, err_cap, "GLB has no meshes".cstr)
-    return nil
+    return false
   end
   mo = bitcast[Ptr[OsmGlbRange]]((&mesh_objs_opt).volatile_load())
   m0_s0 = mo[0].s0
@@ -1670,22 +1693,16 @@ def osmium_h_mesh_load_glb(path_opt: Ptr[U8]?, out_err: Ptr[U8]?, err_cap: Usize
 
   prims_val: Usize = 0
   if !osm_json_find_key(js, m0_s0, m0_s1, "primitives".cstr, 10, &prims_val)
-    osm_mesh_free(accs_raw)
-    osm_mesh_free(views_raw)
-    osm_mesh_png_free(raw_opt)
     osm_mesh_set_err(out_err, err_cap, "GLB mesh missing primitives".cstr)
-    return nil
+    return false
   end
   prim_objs_opt: Ptr[OsmGlbRange]? = nil
   prim_cnt: Usize = 0
   _ = osm_json_split_array_objects(js, jslen, prims_val, &prim_objs_opt, &prim_cnt)
   if prim_objs_opt == nil or prim_cnt == 0
     if prim_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](prim_objs_opt)) end
-    osm_mesh_free(accs_raw)
-    osm_mesh_free(views_raw)
-    osm_mesh_png_free(raw_opt)
     osm_mesh_set_err(out_err, err_cap, "GLB primitive array empty".cstr)
-    return nil
+    return false
   end
   po = bitcast[Ptr[OsmGlbRange]]((&prim_objs_opt).volatile_load())
   p0 = po[0].s0
@@ -1694,41 +1711,783 @@ def osmium_h_mesh_load_glb(path_opt: Ptr[U8]?, out_err: Ptr[U8]?, err_cap: Usize
 
   attr_val: Usize = 0
   if !osm_json_find_key(js, p0, p1, "attributes".cstr, 10, &attr_val) or js[attr_val] != 123
-    osm_mesh_free(accs_raw)
-    osm_mesh_free(views_raw)
-    osm_mesh_png_free(raw_opt)
     osm_mesh_set_err(out_err, err_cap, "GLB primitive missing attributes".cstr)
-    return nil
+    return false
   end
   attr_end = osm_json_find_matching(js, jslen, attr_val, 123, 125)
   if attr_end >= jslen
-    osm_mesh_free(accs_raw)
-    osm_mesh_free(views_raw)
-    osm_mesh_png_free(raw_opt)
     osm_mesh_set_err(out_err, err_cap, "GLB primitive missing attributes".cstr)
+    return false
+  end
+
+  attr = OsmGlbPrimAttr {
+    pos_acc: -1,
+    norm_acc: -1,
+    uv_acc: -1,
+    joints_acc: -1,
+    weights_acc: -1,
+    idx_acc: -1,
+    mat_idx: 0
+  }
+  _ = osm_json_read_i64(js, attr_val, attr_end + 1, "POSITION".cstr, 8, &attr.pos_acc)
+  _ = osm_json_read_i64(js, attr_val, attr_end + 1, "NORMAL".cstr, 6, &attr.norm_acc)
+  _ = osm_json_read_i64(js, attr_val, attr_end + 1, "TEXCOORD_0".cstr, 10, &attr.uv_acc)
+  _ = osm_json_read_i64(js, attr_val, attr_end + 1, "JOINTS_0".cstr, 8, &attr.joints_acc)
+  _ = osm_json_read_i64(js, attr_val, attr_end + 1, "WEIGHTS_0".cstr, 9, &attr.weights_acc)
+  _ = osm_json_read_i64(js, p0, p1, "indices".cstr, 7, &attr.idx_acc)
+  _ = osm_json_read_i64(js, p0, p1, "material".cstr, 8, &attr.mat_idx)
+
+  if attr.pos_acc < 0 or attr.pos_acc.to_usize >= doc.acc_cnt
+    osm_mesh_set_err(out_err, err_cap, "GLB missing POSITION accessor".cstr)
+    return false
+  end
+  out_attr.* = attr
+  true
+end
+
+priv @[nogc]
+def osm_glb_read_vertex_skin(
+  doc: Ptr[OsmGlbDoc],
+  joints_acc: I64,
+  weights_acc: I64,
+  vi: Usize,
+  v: Ptr[OsmiumVertex3D]
+) -> Void
+  wf = StaticArray[F32, 4].zero()
+  wsum: F32 = 0.0.to_f32
+  k: Usize = 0
+  while k < 4
+    ji: U16 = 0
+    if osm_glb_read_u16(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, joints_acc, vi, k, &ji)
+      v.joints[k] = ji
+    end
+    wv: F32 = 0.0.to_f32
+    if osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, weights_acc, vi, k, &wv)
+      if wv < 0.0.to_f32 wv = 0.0.to_f32 end
+      wf[k] = wv
+      wsum = wsum + wv
+    end
+    k += 1
+  end
+  if wsum <= 0.00001.to_f32 return end
+  k = 0
+  while k < 4
+    nw = osm_f32_clamp(wf[k] / wsum, 0.0.to_f32, 1.0.to_f32)
+    qv = osm_mesh_llroundf(nw * 65535.0.to_f32)
+    if qv < 0 qv = 0 end
+    if qv > 65535 qv = 65535 end
+    v.weights[k] = qv.to_u16
+    k += 1
+  end
+end
+
+priv @[nogc]
+def osm_glb_load_vertices(
+  doc: Ptr[OsmGlbDoc],
+  attr: Ptr[OsmGlbPrimAttr],
+  m: Ptr[OsmiumLoadedMesh],
+  out_vcount: Ptr[Usize]
+) -> Bool
+  vcount = doc.accs[attr.pos_acc.to_usize].count.to_usize
+  out_vcount.* = vcount
+  if vcount == 0 return true end
+  vraw = osm_mesh_calloc(vcount, sizeof[OsmiumVertex3D]())
+  if vraw == nil return false end
+  m.vertices = bitcast[Ptr[OsmiumVertex3D]?](vraw)
+  m.vertex_count = vcount.to_u32
+  vs = bitcast[Ptr[OsmiumVertex3D]](vraw)
+  vi: Usize = 0
+  while vi < vcount
+    v = OsmiumVertex3D.zero()
+    _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, attr.pos_acc, vi, 0, &v.pos.x)
+    _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, attr.pos_acc, vi, 1, &v.pos.y)
+    _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, attr.pos_acc, vi, 2, &v.pos.z)
+    v.normal = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
+    if attr.norm_acc >= 0
+      _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, attr.norm_acc, vi, 0, &v.normal.x)
+      _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, attr.norm_acc, vi, 1, &v.normal.y)
+      _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, attr.norm_acc, vi, 2, &v.normal.z)
+    end
+    if attr.uv_acc >= 0
+      _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, attr.uv_acc, vi, 0, &v.u)
+      _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, attr.uv_acc, vi, 1, &v.v)
+    end
+    if attr.joints_acc >= 0 and attr.weights_acc >= 0
+      osm_glb_read_vertex_skin(doc, attr.joints_acc, attr.weights_acc, vi, &v)
+    end
+    vs[vi] = v
+    vi += 1
+  end
+  true
+end
+
+priv @[nogc]
+def osm_glb_load_indices(
+  doc: Ptr[OsmGlbDoc],
+  idx_acc: I64,
+  vcount: Usize,
+  m: Ptr[OsmiumLoadedMesh]
+) -> Void
+  if idx_acc >= 0 and idx_acc.to_usize < doc.acc_cnt
+    ia = &doc.accs[idx_acc.to_usize]
+    if ia.buffer_view < 0 or ia.buffer_view.to_usize >= doc.view_cnt or ia.count <= 0
+      return
+    end
+    ibv = &doc.views[ia.buffer_view.to_usize]
+    cs = osm_glb_comp_size(ia.component_type)
+    stride = cs
+    if ibv.byte_stride > 0 stride = ibv.byte_stride.to_usize end
+    icount = ia.count.to_usize
+    iraw = osm_mesh_calloc(icount, 4)
+    if iraw == nil return end
+    m.indices = bitcast[Ptr[U32]?](iraw)
+    m.index_count = icount.to_u32
+    ix = bitcast[Ptr[U32]](iraw)
+    base_off = (ibv.byte_offset + ia.byte_offset).to_usize
+    ii: Usize = 0
+    while ii < icount
+      off = base_off + ii * stride
+      if off + cs > doc.bin_len break end
+      if ia.component_type == 5123
+        ix[ii] = osm_mesh_read_u16_le(doc.bin, off).to_u32
+      elsif ia.component_type == 5125
+        ix[ii] = osm_mesh_read_u32_le(doc.bin, off)
+      elsif ia.component_type == 5121
+        ix[ii] = doc.bin[off].to_u32
+      end
+      ii += 1
+    end
+    return
+  end
+  if vcount == 0 return end
+  iraw = osm_mesh_calloc(vcount, 4)
+  if iraw == nil return end
+  m.indices = bitcast[Ptr[U32]?](iraw)
+  m.index_count = vcount.to_u32
+  ix = bitcast[Ptr[U32]](iraw)
+  ii: Usize = 0
+  while ii < vcount
+    ix[ii] = ii.to_u32
+    ii += 1
+  end
+end
+
+priv @[nogc]
+def osm_glb_load_material(doc: Ptr[OsmGlbDoc], mat_idx: I64, m: Ptr[OsmiumLoadedMesh]) -> Void
+  js = doc.js
+  jslen = doc.jslen
+  mats_val: Usize = 0
+  if !osm_json_find_key(js, doc.root_start, doc.root_end, "materials".cstr, 9, &mats_val)
+    return
+  end
+  mat_objs_opt: Ptr[OsmGlbRange]? = nil
+  mat_cnt: Usize = 0
+  _ = osm_json_split_array_objects(js, jslen, mats_val, &mat_objs_opt, &mat_cnt)
+  if mat_objs_opt == nil or mat_cnt == 0
+    if mat_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](mat_objs_opt)) end
+    return
+  end
+  mato: Ptr[OsmGlbRange] = mat_objs_opt
+  mi: Usize = 0
+  if mat_idx >= 0 and mat_idx.to_usize < mat_cnt mi = mat_idx.to_usize end
+  mr = mato[mi]
+
+  tex_objs_opt: Ptr[OsmGlbRange]? = nil
+  tex_cnt: Usize = 0
+  tex_val: Usize = 0
+  if osm_json_find_key(js, doc.root_start, doc.root_end, "textures".cstr, 8, &tex_val)
+    _ = osm_json_split_array_objects(js, jslen, tex_val, &tex_objs_opt, &tex_cnt)
+  end
+  img_objs_opt: Ptr[OsmGlbRange]? = nil
+  img_cnt: Usize = 0
+  img_val: Usize = 0
+  if osm_json_find_key(js, doc.root_start, doc.root_end, "images".cstr, 6, &img_val)
+    _ = osm_json_split_array_objects(js, jslen, img_val, &img_objs_opt, &img_cnt)
+  end
+
+  pbr_val: Usize = 0
+  if osm_json_find_key(js, mr.s0, mr.s1, "pbrMetallicRoughness".cstr, 20, &pbr_val)
+    pbr_end = osm_json_find_matching(js, jslen, pbr_val, 123, 125)
+    if pbr_end < jslen
+      _ = osm_json_read_f32(js, pbr_val, pbr_end + 1, "metallicFactor".cstr, 14, &m.default_material.metallic)
+      _ = osm_json_read_f32(js, pbr_val, pbr_end + 1, "roughnessFactor".cstr, 15, &m.default_material.roughness)
+      bcf_opt: Ptr[F32]? = nil
+      bcf_cnt: Usize = 0
+      _ = osm_json_read_f32_array(js, jslen, pbr_val, pbr_end + 1, "baseColorFactor".cstr, 15, &bcf_opt, &bcf_cnt)
+      if bcf_opt != nil
+        if bcf_cnt >= 4
+          bcf: Ptr[F32] = bcf_opt
+          m.default_material.base_color.r = osm_mesh_llroundf(osm_f32_clamp(bcf[0], 0.0.to_f32, 1.0.to_f32) * 255.0.to_f32).to_u8
+          m.default_material.base_color.g = osm_mesh_llroundf(osm_f32_clamp(bcf[1], 0.0.to_f32, 1.0.to_f32) * 255.0.to_f32).to_u8
+          m.default_material.base_color.b = osm_mesh_llroundf(osm_f32_clamp(bcf[2], 0.0.to_f32, 1.0.to_f32) * 255.0.to_f32).to_u8
+          m.default_material.base_color.a = osm_mesh_llroundf(osm_f32_clamp(bcf[3], 0.0.to_f32, 1.0.to_f32) * 255.0.to_f32).to_u8
+        end
+        osm_mesh_free(bitcast[Ptr[U8]?](bcf_opt))
+      end
+      m.albedo_path = osm_glb_extract_tex_uri(js, jslen, pbr_val, pbr_end + 1, "baseColorTexture".cstr, 16, tex_objs_opt, tex_cnt, img_objs_opt, img_cnt)
+      m.mr_path = osm_glb_extract_tex_uri(js, jslen, pbr_val, pbr_end + 1, "metallicRoughnessTexture".cstr, 24, tex_objs_opt, tex_cnt, img_objs_opt, img_cnt)
+    end
+  end
+  m.normal_path = osm_glb_extract_tex_uri(js, jslen, mr.s0, mr.s1, "normalTexture".cstr, 13, tex_objs_opt, tex_cnt, img_objs_opt, img_cnt)
+  if tex_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](tex_objs_opt)) end
+  if img_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](img_objs_opt)) end
+  osm_mesh_free(bitcast[Ptr[U8]?](mato))
+end
+
+priv @[nogc]
+def osm_glb_parse_nodes(
+  doc: Ptr[OsmGlbDoc],
+  ndo: Ptr[OsmGlbRange],
+  node_cnt: Usize
+) -> Ptr[U8]?
+  nodes_raw = osm_mesh_calloc(node_cnt, sizeof[OsmGlbNode]())
+  if nodes_raw == nil return nil end
+  nodes = bitcast[Ptr[OsmGlbNode]](nodes_raw)
+  js = doc.js
+  jslen = doc.jslen
+  ni: Usize = 0
+  while ni < node_cnt
+    nodes[ni].t = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+    nodes[ni].r = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
+    nodes[ni].s = OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
+    nodes[ni].parent_node = -1
+    nr = ndo[ni]
+    tv_opt: Ptr[F32]? = nil
+    tv_cnt: Usize = 0
+    _ = osm_json_read_f32_array(js, jslen, nr.s0, nr.s1, "translation".cstr, 11, &tv_opt, &tv_cnt)
+    if tv_opt != nil
+      if tv_cnt >= 3
+        tv: Ptr[F32] = tv_opt
+        nodes[ni].t = OsmiumVec3 { x: tv[0], y: tv[1], z: tv[2] }
+      end
+      osm_mesh_free(bitcast[Ptr[U8]?](tv_opt))
+    end
+    rv_opt: Ptr[F32]? = nil
+    rv_cnt: Usize = 0
+    _ = osm_json_read_f32_array(js, jslen, nr.s0, nr.s1, "rotation".cstr, 8, &rv_opt, &rv_cnt)
+    if rv_opt != nil
+      if rv_cnt >= 4
+        rv: Ptr[F32] = rv_opt
+        nodes[ni].r = osm_quat_normalize(OsmiumQuat { x: rv[0], y: rv[1], z: rv[2], w: rv[3] })
+      end
+      osm_mesh_free(bitcast[Ptr[U8]?](rv_opt))
+    end
+    sv_opt: Ptr[F32]? = nil
+    sv_cnt: Usize = 0
+    _ = osm_json_read_f32_array(js, jslen, nr.s0, nr.s1, "scale".cstr, 5, &sv_opt, &sv_cnt)
+    if sv_opt != nil
+      if sv_cnt >= 3
+        sv: Ptr[F32] = sv_opt
+        nodes[ni].s = OsmiumVec3 { x: sv[0], y: sv[1], z: sv[2] }
+      end
+      osm_mesh_free(bitcast[Ptr[U8]?](sv_opt))
+    end
+    ni += 1
+  end
+
+  ni = 0
+  while ni < node_cnt
+    nr = ndo[ni]
+    ch_opt: Ptr[I64]? = nil
+    ch_cnt: Usize = 0
+    _ = osm_json_read_i64_array(js, jslen, nr.s0, nr.s1, "children".cstr, 8, &ch_opt, &ch_cnt)
+    if ch_opt != nil
+      ch: Ptr[I64] = ch_opt
+      ci: Usize = 0
+      while ci < ch_cnt
+        cidx = ch[ci]
+        if cidx >= 0 and cidx.to_usize < node_cnt
+          nodes[cidx.to_usize].parent_node = ni.to_i32
+        end
+        ci += 1
+      end
+      osm_mesh_free(bitcast[Ptr[U8]?](ch_opt))
+    end
+    ni += 1
+  end
+  nodes_raw
+end
+
+priv @[nogc]
+def osm_glb_load_skin_bones(
+  doc: Ptr[OsmGlbDoc],
+  nodes: Ptr[OsmGlbNode],
+  node_cnt: Usize,
+  jnodes: Ptr[I64],
+  bone_cnt: Usize,
+  node_to_bone: Ptr[I32],
+  ibm_acc: I64,
+  m: Ptr[OsmiumLoadedMesh]
+) -> Bool
+  ni: Usize = 0
+  while ni < node_cnt
+    node_to_bone[ni] = -1
+    ni += 1
+  end
+  bi: Usize = 0
+  while bi < bone_cnt
+    jn = jnodes[bi]
+    if jn >= 0 and jn.to_usize < node_cnt
+      node_to_bone[jn.to_usize] = bi.to_i32
+    end
+    bi += 1
+  end
+
+  bones_raw = osm_mesh_calloc(bone_cnt, sizeof[OsmiumBoneDesc]())
+  ibms_raw = osm_mesh_calloc(bone_cnt, sizeof[OsmiumMat4]())
+  if bones_raw == nil or ibms_raw == nil
+    if bones_raw != nil osm_mesh_free(bones_raw) end
+    if ibms_raw != nil osm_mesh_free(ibms_raw) end
+    return false
+  end
+  m.bones = bitcast[Ptr[OsmiumBoneDesc]?](bones_raw)
+  m.inverse_bind_matrices = bitcast[Ptr[OsmiumMat4]?](ibms_raw)
+  m.bone_count = bone_cnt.to_u32
+  bones = bitcast[Ptr[OsmiumBoneDesc]](bones_raw)
+  ibms = bitcast[Ptr[OsmiumMat4]](ibms_raw)
+
+  bi = 0
+  while bi < bone_cnt
+    jn = jnodes[bi]
+    bd = OsmiumBoneDesc {
+      parent_index: -1,
+      rest_pos: OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 },
+      rest_rot: OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 },
+      rest_scale: OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 },
+      length: 0.5.to_f32
+    }
+    if jn >= 0 and jn.to_usize < node_cnt
+      nd = &nodes[jn.to_usize]
+      bd.rest_pos = nd.t
+      bd.rest_rot = nd.r
+      bd.rest_scale = nd.s
+      if nd.parent_node >= 0 and nd.parent_node.to_usize < node_cnt
+        bd.parent_index = node_to_bone[nd.parent_node.to_usize]
+      end
+    end
+    bones[bi] = bd
+
+    osm_mat4_identity(&ibms[bi])
+    if ibm_acc >= 0 and ibm_acc.to_usize < doc.acc_cnt and bi < doc.accs[ibm_acc.to_usize].count.to_usize
+      im = OsmiumMat4.zero()
+      osm_mat4_identity(&im)
+      ok_m = true
+      mk: Usize = 0
+      while mk < 16
+        if !osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, ibm_acc, bi, mk, &im.m[mk])
+          ok_m = false
+          break
+        end
+        mk += 1
+      end
+      if ok_m ibms[bi] = im end
+    end
+    bi += 1
+  end
+  true
+end
+
+priv @[nogc]
+def osm_glb_find_or_push_key(
+  bks: Ptr[OsmGlbBoneKeys],
+  kt: F32,
+  rest: Ptr[OsmiumBoneDesc]
+) -> Ptr[OsmGlbTempKey]?
+  bks_it_opt = bks.items
+  if bks_it_opt != nil
+    items: Ptr[OsmGlbTempKey] = bks_it_opt
+    ei: Usize = 0
+    while ei < bks.count
+      if osm_fabsf(items[ei].t - kt) < 0.0001.to_f32
+        return &items[ei]
+      end
+      ei += 1
+    end
+  end
+  osm_glb_push_temp_key(bks, OsmGlbTempKey {
+    t: kt, pos: rest.rest_pos, rot: rest.rest_rot, scale: rest.rest_scale
+  })
+end
+
+priv @[nogc]
+def osm_glb_read_channel_keys(
+  doc: Ptr[OsmGlbDoc],
+  node_cnt: Usize,
+  node_to_bone: Ptr[I32],
+  bones: Ptr[OsmiumBoneDesc],
+  per_bone: Ptr[OsmGlbBoneKeys],
+  bone_cnt: Usize,
+  cr: OsmGlbRange,
+  smo: Ptr[OsmGlbRange],
+  samp_cnt: Usize,
+  max_t: Ptr[F32]
+) -> Void
+  js = doc.js
+  jslen = doc.jslen
+  samp_idx: I64 = -1
+  _ = osm_json_read_i64(js, cr.s0, cr.s1, "sampler".cstr, 7, &samp_idx)
+  tgt_val: Usize = 0
+  if samp_idx < 0 or samp_idx.to_usize >= samp_cnt return end
+  if !osm_json_find_key(js, cr.s0, cr.s1, "target".cstr, 6, &tgt_val) return end
+  tgt_end = osm_json_find_matching(js, jslen, tgt_val, 123, 125)
+  if tgt_end >= jslen return end
+
+  tgt_node: I64 = -1
+  ps0: Usize = 0
+  ps1: Usize = 0
+  _ = osm_json_read_i64(js, tgt_val, tgt_end + 1, "node".cstr, 4, &tgt_node)
+  if !osm_json_read_str(js, tgt_val, tgt_end + 1, "path".cstr, 4, &ps0, &ps1) return end
+  if tgt_node < 0 or tgt_node.to_usize >= node_cnt return end
+  tbi = node_to_bone[tgt_node.to_usize]
+  if tbi < 0 or tbi.to_usize >= bone_cnt return end
+
+  smr = smo[samp_idx.to_usize]
+  in_acc: I64 = -1
+  out_acc: I64 = -1
+  _ = osm_json_read_i64(js, smr.s0, smr.s1, "input".cstr, 5, &in_acc)
+  _ = osm_json_read_i64(js, smr.s0, smr.s1, "output".cstr, 6, &out_acc)
+  if in_acc < 0 or out_acc < 0 or in_acc.to_usize >= doc.acc_cnt or out_acc.to_usize >= doc.acc_cnt
+    return
+  end
+  c_in = doc.accs[in_acc.to_usize].count
+  c_out = doc.accs[out_acc.to_usize].count
+  kcnt_i = c_in
+  if c_out < kcnt_i kcnt_i = c_out end
+  if kcnt_i <= 0 return end
+
+  kcnt = kcnt_i.to_usize
+  bks = &per_bone[tbi.to_usize]
+  rest = &bones[tbi.to_usize]
+  is_t = osm_json_str_eq(js, ps0, ps1, "translation".cstr, 11)
+  is_r = osm_json_str_eq(js, ps0, ps1, "rotation".cstr, 8)
+  is_s = osm_json_str_eq(js, ps0, ps1, "scale".cstr, 5)
+  ki: Usize = 0
+  while ki < kcnt
+    kt: F32 = 0.0.to_f32
+    if !osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, in_acc, ki, 0, &kt)
+      ki += 1
+      next
+    end
+    if kt > max_t.* max_t.* = kt end
+    tk_opt = osm_glb_find_or_push_key(bks, kt, rest)
+    if tk_opt != nil
+      tk: Ptr[OsmGlbTempKey] = tk_opt
+      if is_t
+        _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, out_acc, ki, 0, &tk.pos.x)
+        _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, out_acc, ki, 1, &tk.pos.y)
+        _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, out_acc, ki, 2, &tk.pos.z)
+      elsif is_r
+        _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, out_acc, ki, 0, &tk.rot.x)
+        _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, out_acc, ki, 1, &tk.rot.y)
+        _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, out_acc, ki, 2, &tk.rot.z)
+        _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, out_acc, ki, 3, &tk.rot.w)
+        tk.rot = osm_quat_normalize(tk.rot)
+      elsif is_s
+        _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, out_acc, ki, 0, &tk.scale.x)
+        _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, out_acc, ki, 1, &tk.scale.y)
+        _ = osm_glb_read_f32(doc.bin, doc.bin_len, doc.views, doc.view_cnt, doc.accs, doc.acc_cnt, out_acc, ki, 2, &tk.scale.z)
+      end
+    end
+    ki += 1
+  end
+end
+
+priv @[nogc]
+def osm_glb_flatten_keyframes(
+  per_bone: Ptr[OsmGlbBoneKeys],
+  bone_cnt: Usize,
+  out_total: Ptr[Usize]
+) -> Ptr[OsmiumBoneKeyframe]?
+  total_kf: Usize = 0
+  bi: Usize = 0
+  while bi < bone_cnt
+    total_kf += per_bone[bi].count
+    bi += 1
+  end
+  out_total.* = total_kf
+  if total_kf == 0 return nil end
+  kf_raw = osm_mesh_calloc(total_kf, sizeof[OsmiumBoneKeyframe]())
+  if kf_raw == nil return nil end
+  kfs = bitcast[Ptr[OsmiumBoneKeyframe]](kf_raw)
+  wp: Usize = 0
+  bi = 0
+  while bi < bone_cnt
+    bks = &per_bone[bi]
+    bks_it = bks.items
+    if bks_it != nil
+      items: Ptr[OsmGlbTempKey] = bks_it
+      ei: Usize = 0
+      while ei < bks.count
+        kfs[wp] = OsmiumBoneKeyframe {
+          bone_index: bi.to_u32,
+          time_sec: items[ei].t,
+          pos: items[ei].pos,
+          rot: items[ei].rot,
+          scale: items[ei].scale
+        }
+        wp += 1
+        ei += 1
+      end
+    end
+    bi += 1
+  end
+  bitcast[Ptr[OsmiumBoneKeyframe]?](kf_raw)
+end
+
+priv @[nogc]
+def osm_glb_build_clip(
+  doc: Ptr[OsmGlbDoc],
+  ar: OsmGlbRange,
+  anim_idx: Usize,
+  node_cnt: Usize,
+  node_to_bone: Ptr[I32],
+  bones: Ptr[OsmiumBoneDesc],
+  bone_cnt: Usize,
+  out_clip: Ptr[OsmMeshAnimClip]
+) -> Bool
+  js = doc.js
+  jslen = doc.jslen
+  samp_val: Usize = 0
+  chan_val: Usize = 0
+  has_sc = osm_json_find_key(js, ar.s0, ar.s1, "samplers".cstr, 8, &samp_val)
+  if has_sc has_sc = osm_json_find_key(js, ar.s0, ar.s1, "channels".cstr, 8, &chan_val) end
+  if !has_sc return false end
+
+  samp_objs_opt: Ptr[OsmGlbRange]? = nil
+  samp_cnt: Usize = 0
+  _ = osm_json_split_array_objects(js, jslen, samp_val, &samp_objs_opt, &samp_cnt)
+  chan_objs_opt: Ptr[OsmGlbRange]? = nil
+  chan_cnt: Usize = 0
+  _ = osm_json_split_array_objects(js, jslen, chan_val, &chan_objs_opt, &chan_cnt)
+
+  pb_raw = osm_mesh_calloc(bone_cnt, sizeof[OsmGlbBoneKeys]())
+  if pb_raw == nil
+    if samp_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](samp_objs_opt)) end
+    if chan_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](chan_objs_opt)) end
+    return false
+  end
+  per_bone = bitcast[Ptr[OsmGlbBoneKeys]](pb_raw)
+  max_t: F32 = 0.01.to_f32
+  if samp_objs_opt != nil and chan_objs_opt != nil
+    smo: Ptr[OsmGlbRange] = samp_objs_opt
+    cho: Ptr[OsmGlbRange] = chan_objs_opt
+    ci: Usize = 0
+    while ci < chan_cnt
+      osm_glb_read_channel_keys(doc, node_cnt, node_to_bone, bones, per_bone, bone_cnt, cho[ci], smo, samp_cnt, &max_t)
+      ci += 1
+    end
+  end
+
+  total_kf: Usize = 0
+  kf_ptr = osm_glb_flatten_keyframes(per_bone, bone_cnt, &total_kf)
+  cname_opt: Ptr[U8]? = nil
+  ns0: Usize = 0
+  ns1: Usize = 0
+  if osm_json_read_str(js, ar.s0, ar.s1, "name".cstr, 4, &ns0, &ns1) and ns1 > ns0
+    cname_opt = osm_glb_alloc_cstr(js, ns0, ns1)
+  else
+    cname_opt = osm_glb_alloc_clip_name(anim_idx)
+  end
+  out_clip.* = OsmMeshAnimClip {
+    name: cname_opt,
+    duration: max_t,
+    loop: 1,
+    keyframes: kf_ptr,
+    keyframe_count: total_kf.to_u32
+  }
+
+  bi: Usize = 0
+  while bi < bone_cnt
+    if per_bone[bi].items != nil osm_mesh_free(bitcast[Ptr[U8]?](per_bone[bi].items)) end
+    bi += 1
+  end
+  osm_mesh_free(pb_raw)
+  if samp_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](samp_objs_opt)) end
+  if chan_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](chan_objs_opt)) end
+  true
+end
+
+priv @[nogc]
+def osm_glb_load_animations(
+  doc: Ptr[OsmGlbDoc],
+  node_cnt: Usize,
+  node_to_bone: Ptr[I32],
+  bones: Ptr[OsmiumBoneDesc],
+  bone_cnt: Usize,
+  m: Ptr[OsmiumLoadedMesh]
+) -> Void
+  anims_val: Usize = 0
+  if !osm_json_find_key(doc.js, doc.root_start, doc.root_end, "animations".cstr, 10, &anims_val)
+    return
+  end
+  anim_objs_opt: Ptr[OsmGlbRange]? = nil
+  anim_cnt: Usize = 0
+  _ = osm_json_split_array_objects(doc.js, doc.jslen, anims_val, &anim_objs_opt, &anim_cnt)
+  if anim_objs_opt == nil or anim_cnt == 0
+    if anim_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](anim_objs_opt)) end
+    return
+  end
+  ano: Ptr[OsmGlbRange] = anim_objs_opt
+  clips_raw = osm_mesh_calloc(anim_cnt, sizeof[OsmMeshAnimClip]())
+  if clips_raw != nil
+    clips_arr = bitcast[Ptr[OsmMeshAnimClip]](clips_raw)
+    out_cc: U32 = 0
+    ani: Usize = 0
+    while ani < anim_cnt
+      if osm_glb_build_clip(doc, ano[ani], ani, node_cnt, node_to_bone, bones, bone_cnt, &clips_arr[out_cc.to_usize])
+        out_cc += 1
+      end
+      ani += 1
+    end
+    m.clips = bitcast[Ptr[OsmMeshAnimClip]?](clips_raw)
+    m.clip_count = out_cc
+  end
+  osm_mesh_free(bitcast[Ptr[U8]?](ano))
+end
+
+priv @[nogc]
+def osm_glb_load_skin_and_anims(doc: Ptr[OsmGlbDoc], m: Ptr[OsmiumLoadedMesh]) -> Void
+  js = doc.js
+  jslen = doc.jslen
+  skins_val: Usize = 0
+  nodes_val: Usize = 0
+  if !osm_json_find_key(js, doc.root_start, doc.root_end, "skins".cstr, 5, &skins_val) return end
+  if !osm_json_find_key(js, doc.root_start, doc.root_end, "nodes".cstr, 5, &nodes_val) return end
+
+  skin_objs_opt: Ptr[OsmGlbRange]? = nil
+  skin_cnt: Usize = 0
+  _ = osm_json_split_array_objects(js, jslen, skins_val, &skin_objs_opt, &skin_cnt)
+  node_objs_opt: Ptr[OsmGlbRange]? = nil
+  node_cnt: Usize = 0
+  _ = osm_json_split_array_objects(js, jslen, nodes_val, &node_objs_opt, &node_cnt)
+
+  if skin_objs_opt != nil and skin_cnt > 0 and node_objs_opt != nil and node_cnt > 0
+    sko: Ptr[OsmGlbRange] = skin_objs_opt
+    ndo: Ptr[OsmGlbRange] = node_objs_opt
+    nodes_raw = osm_glb_parse_nodes(doc, ndo, node_cnt)
+    if nodes_raw != nil
+      nodes = bitcast[Ptr[OsmGlbNode]](nodes_raw)
+      sk0 = sko[0].s0
+      sk1 = sko[0].s1
+      jnodes_opt: Ptr[I64]? = nil
+      jnode_cnt: Usize = 0
+      _ = osm_json_read_i64_array(js, jslen, sk0, sk1, "joints".cstr, 6, &jnodes_opt, &jnode_cnt)
+      ibm_acc: I64 = -1
+      _ = osm_json_read_i64(js, sk0, sk1, "inverseBindMatrices".cstr, 19, &ibm_acc)
+      bone_cnt = jnode_cnt
+      if bone_cnt > 64 bone_cnt = 64 end
+      ntb_raw = osm_mesh_malloc(node_cnt * 4)
+      if bone_cnt > 0 and jnodes_opt != nil and ntb_raw != nil
+        jnodes: Ptr[I64] = jnodes_opt
+        node_to_bone = bitcast[Ptr[I32]](ntb_raw)
+        if osm_glb_load_skin_bones(doc, nodes, node_cnt, jnodes, bone_cnt, node_to_bone, ibm_acc, m)
+          if m.bones != nil
+            bones_opt = m.bones
+            if bones_opt != nil
+              osm_glb_load_animations(doc, node_cnt, node_to_bone, bones_opt, bone_cnt, m)
+            end
+          end
+        end
+      end
+      if ntb_raw != nil osm_mesh_free(ntb_raw) end
+      if jnodes_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](jnodes_opt)) end
+      osm_mesh_free(nodes_raw)
+    end
+  end
+  if skin_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](skin_objs_opt)) end
+  if node_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](node_objs_opt)) end
+end
+
+@[nogc]
+@[export("osmium_h_mesh_load_glb")]
+def osmium_h_mesh_load_glb(path_opt: Ptr[U8]?, out_err: Ptr[U8]?, err_cap: Usize) -> Ptr[OsmiumLoadedMesh]?
+  if path_opt == nil
+    osm_mesh_set_err(out_err, err_cap, "Empty .glb path".cstr)
+    return nil
+  end
+  path: Ptr[U8] = path_opt
+  if path[0] == 0
+    osm_mesh_set_err(out_err, err_cap, "Empty .glb path".cstr)
+    return nil
+  end
+  raw_opt: Ptr[U8]? = nil
+  raw_len: Usize = 0
+  if osm_mesh_read_file_bytes(path_opt, &raw_opt, &raw_len) == 0 or raw_opt == nil
+    osm_mesh_set_err2(out_err, err_cap, "Cannot open .glb file: ".cstr, path)
+    return nil
+  end
+  raw = bitcast[Ptr[U8]]((&raw_opt).volatile_load())
+
+  js_opt: Ptr[U8]? = nil
+  jslen: Usize = 0
+  bin_opt: Ptr[U8]? = nil
+  bin_len: Usize = 0
+  if !osm_glb_parse_chunks(raw, raw_len, &js_opt, &jslen, &bin_opt, &bin_len, out_err, err_cap)
+    osm_mesh_png_free(raw_opt)
+    return nil
+  end
+  if js_opt == nil or bin_opt == nil
+    osm_mesh_png_free(raw_opt)
+    osm_mesh_set_err(out_err, err_cap, "GLB missing JSON or BIN chunk".cstr)
+    return nil
+  end
+  js: Ptr[U8] = js_opt
+  bin: Ptr[U8] = bin_opt
+
+  root_start: Usize = 0
+  if !osm_glb_find_root(js, jslen, &root_start)
+    osm_mesh_png_free(raw_opt)
+    osm_mesh_set_err(out_err, err_cap, "Malformed GLB JSON".cstr)
+    return nil
+  end
+  root_end = jslen
+
+  views_val: Usize = 0
+  acc_val: Usize = 0
+  meshes_val: Usize = 0
+  has_req = osm_json_find_key(js, root_start, root_end, "bufferViews".cstr, 11, &views_val)
+  if has_req has_req = osm_json_find_key(js, root_start, root_end, "accessors".cstr, 9, &acc_val) end
+  if has_req has_req = osm_json_find_key(js, root_start, root_end, "meshes".cstr, 6, &meshes_val) end
+  if !has_req
+    osm_mesh_png_free(raw_opt)
+    osm_mesh_set_err(out_err, err_cap, "GLB missing bufferViews/accessors/meshes".cstr)
     return nil
   end
 
-  pos_acc: I64 = -1
-  norm_acc: I64 = -1
-  uv_acc: I64 = -1
-  joints_acc: I64 = -1
-  weights_acc: I64 = -1
-  idx_acc: I64 = -1
-  mat_idx: I64 = 0
-  _ = osm_json_read_i64(js, attr_val, attr_end + 1, "POSITION".cstr, 8, &pos_acc)
-  _ = osm_json_read_i64(js, attr_val, attr_end + 1, "NORMAL".cstr, 6, &norm_acc)
-  _ = osm_json_read_i64(js, attr_val, attr_end + 1, "TEXCOORD_0".cstr, 10, &uv_acc)
-  _ = osm_json_read_i64(js, attr_val, attr_end + 1, "JOINTS_0".cstr, 8, &joints_acc)
-  _ = osm_json_read_i64(js, attr_val, attr_end + 1, "WEIGHTS_0".cstr, 9, &weights_acc)
-  _ = osm_json_read_i64(js, p0, p1, "indices".cstr, 7, &idx_acc)
-  _ = osm_json_read_i64(js, p0, p1, "material".cstr, 8, &mat_idx)
+  views_raw: Ptr[U8]? = nil
+  view_cnt: Usize = 0
+  if !osm_glb_parse_views(js, jslen, views_val, &views_raw, &view_cnt)
+    osm_mesh_png_free(raw_opt)
+    return nil
+  end
+  accs_raw: Ptr[U8]? = nil
+  acc_cnt: Usize = 0
+  if !osm_glb_parse_accessors(js, jslen, acc_val, &accs_raw, &acc_cnt)
+    osm_mesh_free(views_raw)
+    osm_mesh_png_free(raw_opt)
+    return nil
+  end
 
-  if pos_acc < 0 or pos_acc.to_usize >= acc_cnt
+  doc = OsmGlbDoc {
+    js: js,
+    jslen: jslen,
+    root_start: root_start,
+    root_end: root_end,
+    bin: bin,
+    bin_len: bin_len,
+    views: bitcast[Ptr[OsmGlbView]](views_raw),
+    view_cnt: view_cnt,
+    accs: bitcast[Ptr[OsmGlbAcc]](accs_raw),
+    acc_cnt: acc_cnt
+  }
+
+  attr = OsmGlbPrimAttr {
+    pos_acc: -1, norm_acc: -1, uv_acc: -1, joints_acc: -1, weights_acc: -1, idx_acc: -1, mat_idx: 0
+  }
+  if !osm_glb_parse_first_primitive(&doc, meshes_val, &attr, out_err, err_cap)
     osm_mesh_free(accs_raw)
     osm_mesh_free(views_raw)
     osm_mesh_png_free(raw_opt)
-    osm_mesh_set_err(out_err, err_cap, "GLB missing POSITION accessor".cstr)
     return nil
   end
 
@@ -1741,551 +2500,18 @@ def osmium_h_mesh_load_glb(path_opt: Ptr[U8]?, out_err: Ptr[U8]?, err_cap: Usize
   end
   m: Ptr[OsmiumLoadedMesh] = m_opt
 
-  vcount = accs[pos_acc.to_usize].count.to_usize
-  if vcount > 0
-    vraw = osm_mesh_calloc(vcount, sizeof[OsmiumVertex3D]())
-    if vraw == nil
-      osmium_h_mesh_destroy(m_opt)
-      osm_mesh_free(accs_raw)
-      osm_mesh_free(views_raw)
-      osm_mesh_png_free(raw_opt)
-      return nil
-    end
-    m.vertices = bitcast[Ptr[OsmiumVertex3D]?](vraw)
-    m.vertex_count = vcount.to_u32
-    vs = bitcast[Ptr[OsmiumVertex3D]](vraw)
-    vi: Usize = 0
-    while vi < vcount
-      v = OsmiumVertex3D.zero()
-      _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, pos_acc, vi, 0, &v.pos.x)
-      _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, pos_acc, vi, 1, &v.pos.y)
-      _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, pos_acc, vi, 2, &v.pos.z)
-      v.normal = OsmiumVec3 { x: 0.0.to_f32, y: 1.0.to_f32, z: 0.0.to_f32 }
-      if norm_acc >= 0
-        _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, norm_acc, vi, 0, &v.normal.x)
-        _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, norm_acc, vi, 1, &v.normal.y)
-        _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, norm_acc, vi, 2, &v.normal.z)
-      end
-      if uv_acc >= 0
-        _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, uv_acc, vi, 0, &v.u)
-        _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, uv_acc, vi, 1, &v.v)
-      end
-      if joints_acc >= 0 and weights_acc >= 0
-        wf = StaticArray[F32, 4].zero()
-        wsum: F32 = 0.0.to_f32
-        k: Usize = 0
-        while k < 4
-          ji: U16 = 0
-          if osm_glb_read_u16(bin, bin_len, views, view_cnt, accs, acc_cnt, joints_acc, vi, k, &ji)
-            v.joints[k] = ji
-          end
-          wv: F32 = 0.0.to_f32
-          if osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, weights_acc, vi, k, &wv)
-            if wv < 0.0.to_f32 wv = 0.0.to_f32 end
-            wf[k] = wv
-            wsum = wsum + wv
-          end
-          k += 1
-        end
-        if wsum > 0.00001.to_f32
-          k = 0
-          while k < 4
-            nw = osm_f32_clamp(wf[k] / wsum, 0.0.to_f32, 1.0.to_f32)
-            qv = osm_mesh_llroundf(nw * 65535.0.to_f32)
-            if qv < 0 qv = 0 end
-            if qv > 65535 qv = 65535 end
-            v.weights[k] = qv.to_u16
-            k += 1
-          end
-        end
-      end
-      vs[vi] = v
-      vi += 1
-    end
+  vcount: Usize = 0
+  if !osm_glb_load_vertices(&doc, &attr, m, &vcount)
+    osmium_h_mesh_destroy(m_opt)
+    osm_mesh_free(accs_raw)
+    osm_mesh_free(views_raw)
+    osm_mesh_png_free(raw_opt)
+    return nil
   end
 
-  if idx_acc >= 0 and idx_acc.to_usize < acc_cnt
-    ia = &accs[idx_acc.to_usize]
-    if ia.buffer_view >= 0 and ia.buffer_view.to_usize < view_cnt and ia.count > 0
-      ibv = &views[ia.buffer_view.to_usize]
-      cs = osm_glb_comp_size(ia.component_type)
-      stride = cs
-      if ibv.byte_stride > 0 stride = ibv.byte_stride.to_usize end
-      icount = ia.count.to_usize
-      iraw = osm_mesh_calloc(icount, 4)
-      if iraw != nil
-        m.indices = bitcast[Ptr[U32]?](iraw)
-        m.index_count = icount.to_u32
-        ix = bitcast[Ptr[U32]](iraw)
-        base_off = (ibv.byte_offset + ia.byte_offset).to_usize
-        ii: Usize = 0
-        while ii < icount
-          off = base_off + ii * stride
-          if off + cs > bin_len break end
-          if ia.component_type == 5123
-            ix[ii] = osm_mesh_read_u16_le(bin, off).to_u32
-          elsif ia.component_type == 5125
-            ix[ii] = osm_mesh_read_u32_le(bin, off)
-          elsif ia.component_type == 5121
-            ix[ii] = bin[off].to_u32
-          end
-          ii += 1
-        end
-      end
-    end
-  elsif vcount > 0
-    iraw = osm_mesh_calloc(vcount, 4)
-    if iraw != nil
-      m.indices = bitcast[Ptr[U32]?](iraw)
-      m.index_count = vcount.to_u32
-      ix = bitcast[Ptr[U32]](iraw)
-      ii: Usize = 0
-      while ii < vcount
-        ix[ii] = ii.to_u32
-        ii += 1
-      end
-    end
-  end
-
-  # Extract PBR material parameters and optional texture URIs
-  mats_val: Usize = 0
-  if osm_json_find_key(js, root_start, root_end, "materials".cstr, 9, &mats_val)
-    mat_objs_opt: Ptr[OsmGlbRange]? = nil
-    mat_cnt: Usize = 0
-    _ = osm_json_split_array_objects(js, jslen, mats_val, &mat_objs_opt, &mat_cnt)
-    if mat_objs_opt != nil and mat_cnt > 0
-      mato: Ptr[OsmGlbRange] = mat_objs_opt
-      mi: Usize = 0
-      if mat_idx >= 0 and mat_idx.to_usize < mat_cnt mi = mat_idx.to_usize end
-      mr = mato[mi]
-
-      tex_objs_opt: Ptr[OsmGlbRange]? = nil
-      tex_cnt: Usize = 0
-      tex_val: Usize = 0
-      if osm_json_find_key(js, root_start, root_end, "textures".cstr, 8, &tex_val)
-        _ = osm_json_split_array_objects(js, jslen, tex_val, &tex_objs_opt, &tex_cnt)
-      end
-      img_objs_opt: Ptr[OsmGlbRange]? = nil
-      img_cnt: Usize = 0
-      img_val: Usize = 0
-      if osm_json_find_key(js, root_start, root_end, "images".cstr, 6, &img_val)
-        _ = osm_json_split_array_objects(js, jslen, img_val, &img_objs_opt, &img_cnt)
-      end
-
-      pbr_val: Usize = 0
-      if osm_json_find_key(js, mr.s0, mr.s1, "pbrMetallicRoughness".cstr, 20, &pbr_val)
-        pbr_end = osm_json_find_matching(js, jslen, pbr_val, 123, 125)
-        if pbr_end < jslen
-          _ = osm_json_read_f32(js, pbr_val, pbr_end + 1, "metallicFactor".cstr, 14, &m.default_material.metallic)
-          _ = osm_json_read_f32(js, pbr_val, pbr_end + 1, "roughnessFactor".cstr, 15, &m.default_material.roughness)
-          bcf_opt: Ptr[F32]? = nil
-          bcf_cnt: Usize = 0
-          _ = osm_json_read_f32_array(js, jslen, pbr_val, pbr_end + 1, "baseColorFactor".cstr, 15, &bcf_opt, &bcf_cnt)
-          if bcf_opt != nil
-            if bcf_cnt >= 4
-              bcf: Ptr[F32] = bcf_opt
-              m.default_material.base_color.r = osm_mesh_llroundf(osm_f32_clamp(bcf[0], 0.0.to_f32, 1.0.to_f32) * 255.0.to_f32).to_u8
-              m.default_material.base_color.g = osm_mesh_llroundf(osm_f32_clamp(bcf[1], 0.0.to_f32, 1.0.to_f32) * 255.0.to_f32).to_u8
-              m.default_material.base_color.b = osm_mesh_llroundf(osm_f32_clamp(bcf[2], 0.0.to_f32, 1.0.to_f32) * 255.0.to_f32).to_u8
-              m.default_material.base_color.a = osm_mesh_llroundf(osm_f32_clamp(bcf[3], 0.0.to_f32, 1.0.to_f32) * 255.0.to_f32).to_u8
-            end
-            osm_mesh_free(bitcast[Ptr[U8]?](bcf_opt))
-          end
-          m.albedo_path = osm_glb_extract_tex_uri(js, jslen, pbr_val, pbr_end + 1, "baseColorTexture".cstr, 16, tex_objs_opt, tex_cnt, img_objs_opt, img_cnt)
-          m.mr_path = osm_glb_extract_tex_uri(js, jslen, pbr_val, pbr_end + 1, "metallicRoughnessTexture".cstr, 24, tex_objs_opt, tex_cnt, img_objs_opt, img_cnt)
-        end
-      end
-      m.normal_path = osm_glb_extract_tex_uri(js, jslen, mr.s0, mr.s1, "normalTexture".cstr, 13, tex_objs_opt, tex_cnt, img_objs_opt, img_cnt)
-      if tex_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](tex_objs_opt)) end
-      if img_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](img_objs_opt)) end
-      osm_mesh_free(bitcast[Ptr[U8]?](mato))
-    elsif mat_objs_opt != nil
-      osm_mesh_free(bitcast[Ptr[U8]?](mat_objs_opt))
-    end
-  end
-
-  # Extract optional glTF skin (nodes, joints, inverseBindMatrices) and animations
-  skins_val: Usize = 0
-  nodes_val: Usize = 0
-  has_skin = osm_json_find_key(js, root_start, root_end, "skins".cstr, 5, &skins_val)
-  if has_skin has_skin = osm_json_find_key(js, root_start, root_end, "nodes".cstr, 5, &nodes_val) end
-  if has_skin
-    skin_objs_opt: Ptr[OsmGlbRange]? = nil
-    skin_cnt: Usize = 0
-    _ = osm_json_split_array_objects(js, jslen, skins_val, &skin_objs_opt, &skin_cnt)
-    node_objs_opt: Ptr[OsmGlbRange]? = nil
-    node_cnt: Usize = 0
-    _ = osm_json_split_array_objects(js, jslen, nodes_val, &node_objs_opt, &node_cnt)
-
-    if skin_objs_opt != nil and skin_cnt > 0 and node_objs_opt != nil and node_cnt > 0
-      sko: Ptr[OsmGlbRange] = skin_objs_opt
-      ndo: Ptr[OsmGlbRange] = node_objs_opt
-      nodes_raw = osm_mesh_calloc(node_cnt, sizeof[OsmGlbNode]())
-      if nodes_raw != nil
-        nodes = bitcast[Ptr[OsmGlbNode]](nodes_raw)
-        ni: Usize = 0
-        while ni < node_cnt
-          nodes[ni].t = OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
-          nodes[ni].r = OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 }
-          nodes[ni].s = OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 }
-          nodes[ni].parent_node = -1
-          nr = ndo[ni]
-          tv_opt: Ptr[F32]? = nil
-          tv_cnt: Usize = 0
-          _ = osm_json_read_f32_array(js, jslen, nr.s0, nr.s1, "translation".cstr, 11, &tv_opt, &tv_cnt)
-          if tv_opt != nil
-            if tv_cnt >= 3
-              tv: Ptr[F32] = tv_opt
-              nodes[ni].t = OsmiumVec3 { x: tv[0], y: tv[1], z: tv[2] }
-            end
-            osm_mesh_free(bitcast[Ptr[U8]?](tv_opt))
-          end
-          rv_opt: Ptr[F32]? = nil
-          rv_cnt: Usize = 0
-          _ = osm_json_read_f32_array(js, jslen, nr.s0, nr.s1, "rotation".cstr, 8, &rv_opt, &rv_cnt)
-          if rv_opt != nil
-            if rv_cnt >= 4
-              rv: Ptr[F32] = rv_opt
-              nodes[ni].r = osm_quat_normalize(OsmiumQuat { x: rv[0], y: rv[1], z: rv[2], w: rv[3] })
-            end
-            osm_mesh_free(bitcast[Ptr[U8]?](rv_opt))
-          end
-          sv_opt: Ptr[F32]? = nil
-          sv_cnt: Usize = 0
-          _ = osm_json_read_f32_array(js, jslen, nr.s0, nr.s1, "scale".cstr, 5, &sv_opt, &sv_cnt)
-          if sv_opt != nil
-            if sv_cnt >= 3
-              sv: Ptr[F32] = sv_opt
-              nodes[ni].s = OsmiumVec3 { x: sv[0], y: sv[1], z: sv[2] }
-            end
-            osm_mesh_free(bitcast[Ptr[U8]?](sv_opt))
-          end
-          ni += 1
-        end
-
-        ni = 0
-        while ni < node_cnt
-          nr = ndo[ni]
-          ch_opt: Ptr[I64]? = nil
-          ch_cnt: Usize = 0
-          _ = osm_json_read_i64_array(js, jslen, nr.s0, nr.s1, "children".cstr, 8, &ch_opt, &ch_cnt)
-          if ch_opt != nil
-            ch: Ptr[I64] = ch_opt
-            ci: Usize = 0
-            while ci < ch_cnt
-              cidx = ch[ci]
-              if cidx >= 0 and cidx.to_usize < node_cnt
-                nodes[cidx.to_usize].parent_node = ni.to_i32
-              end
-              ci += 1
-            end
-            osm_mesh_free(bitcast[Ptr[U8]?](ch_opt))
-          end
-          ni += 1
-        end
-
-        sk0 = sko[0].s0
-        sk1 = sko[0].s1
-        jnodes_opt: Ptr[I64]? = nil
-        jnode_cnt: Usize = 0
-        _ = osm_json_read_i64_array(js, jslen, sk0, sk1, "joints".cstr, 6, &jnodes_opt, &jnode_cnt)
-        ibm_acc: I64 = -1
-        _ = osm_json_read_i64(js, sk0, sk1, "inverseBindMatrices".cstr, 19, &ibm_acc)
-        bone_cnt = jnode_cnt
-        if bone_cnt > 64 bone_cnt = 64 end
-
-        ntb_raw = osm_mesh_malloc(node_cnt * 4)
-        if bone_cnt > 0 and jnodes_opt != nil and ntb_raw != nil
-          jnodes: Ptr[I64] = jnodes_opt
-          node_to_bone = bitcast[Ptr[I32]](ntb_raw)
-          ni = 0
-          while ni < node_cnt
-            node_to_bone[ni] = -1
-            ni += 1
-          end
-          bi: Usize = 0
-          while bi < bone_cnt
-            jn = jnodes[bi]
-            if jn >= 0 and jn.to_usize < node_cnt
-              node_to_bone[jn.to_usize] = bi.to_i32
-            end
-            bi += 1
-          end
-
-          bones_raw = osm_mesh_calloc(bone_cnt, sizeof[OsmiumBoneDesc]())
-          ibms_raw = osm_mesh_calloc(bone_cnt, sizeof[OsmiumMat4]())
-          if bones_raw != nil and ibms_raw != nil
-            m.bones = bitcast[Ptr[OsmiumBoneDesc]?](bones_raw)
-            m.inverse_bind_matrices = bitcast[Ptr[OsmiumMat4]?](ibms_raw)
-            m.bone_count = bone_cnt.to_u32
-            bones = bitcast[Ptr[OsmiumBoneDesc]](bones_raw)
-            ibms = bitcast[Ptr[OsmiumMat4]](ibms_raw)
-
-            bi = 0
-            while bi < bone_cnt
-              jn = jnodes[bi]
-              bd = OsmiumBoneDesc {
-                parent_index: -1,
-                rest_pos: OsmiumVec3 { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 },
-                rest_rot: OsmiumQuat { x: 0.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32, w: 1.0.to_f32 },
-                rest_scale: OsmiumVec3 { x: 1.0.to_f32, y: 1.0.to_f32, z: 1.0.to_f32 },
-                length: 0.5.to_f32
-              }
-              if jn >= 0 and jn.to_usize < node_cnt
-                nd = &nodes[jn.to_usize]
-                bd.rest_pos = nd.t
-                bd.rest_rot = nd.r
-                bd.rest_scale = nd.s
-                if nd.parent_node >= 0 and nd.parent_node.to_usize < node_cnt
-                  bd.parent_index = node_to_bone[nd.parent_node.to_usize]
-                end
-              end
-              bones[bi] = bd
-
-              osm_mat4_identity(&ibms[bi])
-              if ibm_acc >= 0 and ibm_acc.to_usize < acc_cnt and bi < accs[ibm_acc.to_usize].count.to_usize
-                im = OsmiumMat4.zero()
-                osm_mat4_identity(&im)
-                ok_m = true
-                mk: Usize = 0
-                while mk < 16
-                  if !osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, ibm_acc, bi, mk, &im.m[mk])
-                    ok_m = false
-                    break
-                  end
-                  mk += 1
-                end
-                if ok_m ibms[bi] = im end
-              end
-              bi += 1
-            end
-
-            # Extract animations targeting skin bones
-            anims_val: Usize = 0
-            if osm_json_find_key(js, root_start, root_end, "animations".cstr, 10, &anims_val)
-              anim_objs_opt: Ptr[OsmGlbRange]? = nil
-              anim_cnt: Usize = 0
-              _ = osm_json_split_array_objects(js, jslen, anims_val, &anim_objs_opt, &anim_cnt)
-              if anim_objs_opt != nil and anim_cnt > 0
-                ano: Ptr[OsmGlbRange] = anim_objs_opt
-                clips_raw = osm_mesh_calloc(anim_cnt, sizeof[OsmMeshAnimClip]())
-                if clips_raw != nil
-                  clips_arr = bitcast[Ptr[OsmMeshAnimClip]](clips_raw)
-                  out_cc: U32 = 0
-                  ani: Usize = 0
-                  while ani < anim_cnt
-                    ar = ano[ani]
-                    samp_val: Usize = 0
-                    chan_val: Usize = 0
-                    has_sc = osm_json_find_key(js, ar.s0, ar.s1, "samplers".cstr, 8, &samp_val)
-                    if has_sc has_sc = osm_json_find_key(js, ar.s0, ar.s1, "channels".cstr, 8, &chan_val) end
-                    if !has_sc
-                      ani += 1
-                      next
-                    end
-                    samp_objs_opt: Ptr[OsmGlbRange]? = nil
-                    samp_cnt: Usize = 0
-                    _ = osm_json_split_array_objects(js, jslen, samp_val, &samp_objs_opt, &samp_cnt)
-                    chan_objs_opt: Ptr[OsmGlbRange]? = nil
-                    chan_cnt: Usize = 0
-                    _ = osm_json_split_array_objects(js, jslen, chan_val, &chan_objs_opt, &chan_cnt)
-
-                    pb_raw = osm_mesh_calloc(bone_cnt, sizeof[OsmGlbBoneKeys]())
-                    if pb_raw != nil
-                      per_bone = bitcast[Ptr[OsmGlbBoneKeys]](pb_raw)
-                      max_t: F32 = 0.01.to_f32
-                      if samp_objs_opt != nil and chan_objs_opt != nil
-                        smo: Ptr[OsmGlbRange] = samp_objs_opt
-                        cho: Ptr[OsmGlbRange] = chan_objs_opt
-                        ci: Usize = 0
-                        while ci < chan_cnt
-                          cr = cho[ci]
-                          samp_idx: I64 = -1
-                          _ = osm_json_read_i64(js, cr.s0, cr.s1, "sampler".cstr, 7, &samp_idx)
-                          tgt_val: Usize = 0
-                          ok_ch = samp_idx >= 0 and samp_idx.to_usize < samp_cnt
-                          if ok_ch ok_ch = osm_json_find_key(js, cr.s0, cr.s1, "target".cstr, 6, &tgt_val) end
-                          if !ok_ch
-                            ci += 1
-                            next
-                          end
-                          tgt_end = osm_json_find_matching(js, jslen, tgt_val, 123, 125)
-                          if tgt_end >= jslen
-                            ci += 1
-                            next
-                          end
-                          tgt_node: I64 = -1
-                          ps0: Usize = 0
-                          ps1: Usize = 0
-                          _ = osm_json_read_i64(js, tgt_val, tgt_end + 1, "node".cstr, 4, &tgt_node)
-                          has_path = osm_json_read_str(js, tgt_val, tgt_end + 1, "path".cstr, 4, &ps0, &ps1)
-                          if !has_path or tgt_node < 0 or tgt_node.to_usize >= node_cnt
-                            ci += 1
-                            next
-                          end
-                          tbi = node_to_bone[tgt_node.to_usize]
-                          if tbi < 0 or tbi.to_usize >= bone_cnt
-                            ci += 1
-                            next
-                          end
-                          smr = smo[samp_idx.to_usize]
-                          in_acc: I64 = -1
-                          out_acc: I64 = -1
-                          _ = osm_json_read_i64(js, smr.s0, smr.s1, "input".cstr, 5, &in_acc)
-                          _ = osm_json_read_i64(js, smr.s0, smr.s1, "output".cstr, 6, &out_acc)
-                          if in_acc < 0 or out_acc < 0 or in_acc.to_usize >= acc_cnt or out_acc.to_usize >= acc_cnt
-                            ci += 1
-                            next
-                          end
-                          c_in = accs[in_acc.to_usize].count
-                          c_out = accs[out_acc.to_usize].count
-                          kcnt_i = c_in
-                          if c_out < kcnt_i kcnt_i = c_out end
-                          if kcnt_i <= 0
-                            ci += 1
-                            next
-                          end
-                          kcnt = kcnt_i.to_usize
-                          bks = &per_bone[tbi.to_usize]
-                          rest = &bones[tbi.to_usize]
-                          ki: Usize = 0
-                          while ki < kcnt
-                            kt: F32 = 0.0.to_f32
-                            if !osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, in_acc, ki, 0, &kt)
-                              ki += 1
-                              next
-                            end
-                            if kt > max_t max_t = kt end
-                            tk_opt: Ptr[OsmGlbTempKey]? = nil
-                            bks_it_opt = bks.items
-                            if bks_it_opt != nil
-                              items: Ptr[OsmGlbTempKey] = bks_it_opt
-                              ei: Usize = 0
-                              while ei < bks.count
-                                if osm_fabsf(items[ei].t - kt) < 0.0001.to_f32
-                                  tk_opt = &items[ei]
-                                  break
-                                end
-                                ei += 1
-                              end
-                            end
-                            if tk_opt == nil
-                              tk_opt = osm_glb_push_temp_key(bks, OsmGlbTempKey {
-                                t: kt, pos: rest.rest_pos, rot: rest.rest_rot, scale: rest.rest_scale
-                              })
-                            end
-                            if tk_opt != nil
-                              tk: Ptr[OsmGlbTempKey] = tk_opt
-                              if osm_json_str_eq(js, ps0, ps1, "translation".cstr, 11)
-                                _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, out_acc, ki, 0, &tk.pos.x)
-                                _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, out_acc, ki, 1, &tk.pos.y)
-                                _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, out_acc, ki, 2, &tk.pos.z)
-                              elsif osm_json_str_eq(js, ps0, ps1, "rotation".cstr, 8)
-                                _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, out_acc, ki, 0, &tk.rot.x)
-                                _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, out_acc, ki, 1, &tk.rot.y)
-                                _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, out_acc, ki, 2, &tk.rot.z)
-                                _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, out_acc, ki, 3, &tk.rot.w)
-                                tk.rot = osm_quat_normalize(tk.rot)
-                              elsif osm_json_str_eq(js, ps0, ps1, "scale".cstr, 5)
-                                _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, out_acc, ki, 0, &tk.scale.x)
-                                _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, out_acc, ki, 1, &tk.scale.y)
-                                _ = osm_glb_read_f32(bin, bin_len, views, view_cnt, accs, acc_cnt, out_acc, ki, 2, &tk.scale.z)
-                              end
-                            end
-                            ki += 1
-                          end
-                          ci += 1
-                        end
-                      end
-
-                      total_kf: Usize = 0
-                      bi2: Usize = 0
-                      while bi2 < bone_cnt
-                        total_kf += per_bone[bi2].count
-                        bi2 += 1
-                      end
-
-                      cname_opt: Ptr[U8]? = nil
-                      ns0: Usize = 0
-                      ns1: Usize = 0
-                      if osm_json_read_str(js, ar.s0, ar.s1, "name".cstr, 4, &ns0, &ns1) and ns1 > ns0
-                        cname_opt = osm_glb_alloc_cstr(js, ns0, ns1)
-                      else
-                        cname_opt = osm_glb_alloc_clip_name(ani)
-                      end
-
-                      kf_ptr: Ptr[OsmiumBoneKeyframe]? = nil
-                      if total_kf > 0
-                        kf_raw = osm_mesh_calloc(total_kf, sizeof[OsmiumBoneKeyframe]())
-                        if kf_raw != nil
-                          kf_ptr = bitcast[Ptr[OsmiumBoneKeyframe]?](kf_raw)
-                          kfs = bitcast[Ptr[OsmiumBoneKeyframe]](kf_raw)
-                          wp: Usize = 0
-                          bi2 = 0
-                          while bi2 < bone_cnt
-                            bks = &per_bone[bi2]
-                            bks_it2 = bks.items
-                            if bks_it2 != nil
-                              items: Ptr[OsmGlbTempKey] = bks_it2
-                              ei: Usize = 0
-                              while ei < bks.count
-                                kfs[wp] = OsmiumBoneKeyframe {
-                                  bone_index: bi2.to_u32,
-                                  time_sec: items[ei].t,
-                                  pos: items[ei].pos,
-                                  rot: items[ei].rot,
-                                  scale: items[ei].scale
-                                }
-                                wp += 1
-                                ei += 1
-                              end
-                            end
-                            bi2 += 1
-                          end
-                        end
-                      end
-
-                      clips_arr[out_cc.to_usize] = OsmMeshAnimClip {
-                        name: cname_opt,
-                        duration: max_t,
-                        loop: 1,
-                        keyframes: kf_ptr,
-                        keyframe_count: total_kf.to_u32
-                      }
-                      out_cc += 1
-
-                      bi2 = 0
-                      while bi2 < bone_cnt
-                        if per_bone[bi2].items != nil osm_mesh_free(bitcast[Ptr[U8]?](per_bone[bi2].items)) end
-                        bi2 += 1
-                      end
-                      osm_mesh_free(pb_raw)
-                    end
-                    if samp_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](samp_objs_opt)) end
-                    if chan_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](chan_objs_opt)) end
-                    ani += 1
-                  end
-                  m.clips = bitcast[Ptr[OsmMeshAnimClip]?](clips_raw)
-                  m.clip_count = out_cc
-                end
-                osm_mesh_free(bitcast[Ptr[U8]?](ano))
-              elsif anim_objs_opt != nil
-                osm_mesh_free(bitcast[Ptr[U8]?](anim_objs_opt))
-              end
-            end
-          else
-            if bones_raw != nil osm_mesh_free(bones_raw) end
-            if ibms_raw != nil osm_mesh_free(ibms_raw) end
-          end
-        end
-        if ntb_raw != nil osm_mesh_free(ntb_raw) end
-        if jnodes_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](jnodes_opt)) end
-        osm_mesh_free(nodes_raw)
-      end
-    end
-    if skin_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](skin_objs_opt)) end
-    if node_objs_opt != nil osm_mesh_free(bitcast[Ptr[U8]?](node_objs_opt)) end
-  end
+  osm_glb_load_indices(&doc, attr.idx_acc, vcount, m)
+  osm_glb_load_material(&doc, attr.mat_idx, m)
+  osm_glb_load_skin_and_anims(&doc, m)
 
   osm_mesh_free(accs_raw)
   osm_mesh_free(views_raw)

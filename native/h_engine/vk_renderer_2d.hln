@@ -191,7 +191,46 @@ struct OsmiumVkRenderer2D
 
   cached_tex_sets: StaticArray[Ptr[U64]?, 2]
   cached_tex_set_cap: StaticArray[U32, 2]
-  cached_texture_gen: U64
+  cached_texture_gen: StaticArray[U64, 2]
+end
+
+@[nogc]
+def vkr2d_sync_tex_sets(r: Ptr[OsmiumVkRenderer2D], frame_idx: U32) -> Void
+  ctx_opt = r.ctx
+  if ctx_opt == nil return end
+  ctx: Ptr[OsmiumVkContext] = ctx_opt
+  if ctx.vulkan_active == 0 return end
+  fu = (frame_idx & 1).to_usize
+  if r.cached_texture_gen[fu] == ctx.texture_generation return end
+  texs_opt = ctx.textures
+  if texs_opt == nil return end
+  texs: Ptr[VkCtxTextureGpu] = texs_opt
+  sets_opt = r.cached_tex_sets[fu]
+  if sets_opt != nil
+    sets: Ptr[U64] = sets_opt
+    lim = r.cached_tex_set_cap[fu]
+    if ctx.texture_count < lim lim = ctx.texture_count end
+    i: U32 = 0
+    while i < lim
+      if sets[i.to_usize] != 0 and texs[i.to_usize].view != 0
+        dii = VkDescriptorImageInfo {
+          sampler: vkctx_get_sampler_for_texture(ctx, i, 1),
+          image_view: texs[i.to_usize].view,
+          image_layout: vkr2d_vk_image_layout_shader_read_only,
+          pad0: 0
+        }
+        w = VkWriteDescriptorSet {
+          s_type: vkr2d_vk_stype_write_desc_set, pad0: 0, p_next: nil,
+          dst_set: sets[i.to_usize], dst_binding: 0, dst_array_element: 0,
+          descriptor_count: 1, descriptor_type: vkr2d_vk_desc_type_sampler,
+          p_image_info: &dii, p_buffer_info: nil, p_texel_buffer_view: nil
+        }
+        vkctx_update_desc_sets(ctx, 1, &w)
+      end
+      i = i + 1
+    end
+  end
+  r.cached_texture_gen[fu] = ctx.texture_generation
 end
 
 @[nogc]
@@ -207,38 +246,8 @@ def vkr2d_get_or_create_tex_set(r: Ptr[OsmiumVkRenderer2D], tex_id: U32, frame_i
   texs: Ptr[VkCtxTextureGpu] = texs_opt
   fu = (frame_idx & 1).to_usize
 
-  if r.cached_texture_gen != ctx.texture_generation
-    vkctx_device_wait_idle(ctx)
-    fi: Usize = 0
-    while fi < 2
-      sets_opt = r.cached_tex_sets[fi]
-      if sets_opt != nil
-        sets: Ptr[U64] = sets_opt
-        lim = r.cached_tex_set_cap[fi]
-        if ctx.texture_count < lim lim = ctx.texture_count end
-        i: U32 = 0
-        while i < lim
-          if sets[i.to_usize] != 0 and texs[i.to_usize].view != 0
-            dii = VkDescriptorImageInfo {
-              sampler: vkctx_get_sampler_for_texture(ctx, i, 1),
-              image_view: texs[i.to_usize].view,
-              image_layout: vkr2d_vk_image_layout_shader_read_only,
-              pad0: 0
-            }
-            w = VkWriteDescriptorSet {
-              s_type: vkr2d_vk_stype_write_desc_set, pad0: 0, p_next: nil,
-              dst_set: sets[i.to_usize], dst_binding: 0, dst_array_element: 0,
-              descriptor_count: 1, descriptor_type: vkr2d_vk_desc_type_sampler,
-              p_image_info: &dii, p_buffer_info: nil, p_texel_buffer_view: nil
-            }
-            vkctx_update_desc_sets(ctx, 1, &w)
-          end
-          i = i + 1
-        end
-      end
-      fi = fi + 1
-    end
-    r.cached_texture_gen = ctx.texture_generation
+  if r.cached_texture_gen[fu] != ctx.texture_generation
+    vkr2d_sync_tex_sets(r, frame_idx)
   end
 
   if tex_id >= r.cached_tex_set_cap[fu] or r.cached_tex_sets[fu] == nil
@@ -517,6 +526,7 @@ def vkr2d_destroy_resources(r: Ptr[OsmiumVkRenderer2D]) -> Void
       r.cached_tex_sets[fi2] = nil
     end
     r.cached_tex_set_cap[fi2] = 0
+    r.cached_texture_gen[fi2] = 0
     r.light_ubo_buffer[fi2] = 0
     r.light_ubo_memory[fi2] = 0
     r.light_ubo_mapped[fi2] = nil
@@ -781,6 +791,8 @@ def osmium_h_vkr2d_render_world(
   if !vkctx_begin_frame(ctx, &frame, &img_idx, &cmd)
     return
   end
+
+  vkr2d_sync_tex_sets(r, frame)
 
   fu = (frame & 1).to_usize
   if total > 0 and r.ssbo_mapped[fu] != nil

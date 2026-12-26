@@ -1843,6 +1843,89 @@ def osm_ac_open_mpg123() -> Ptr[Void]?
   osm_ac_dyn_open("libmpg123-0.dll".cstr)
 end
 
+# Cached dynamic library handles (0 = unprobed, 1 = unavailable, else Ptr[Void]).
+# Handles remain loaded for process lifetime so concurrent decoders never race with unload.
+priv g_osm_ac_vorbis_lib: Usize = 0
+priv g_osm_ac_mpg123_lib: Usize = 0
+# mpg123_init state: 0 = uninit, 1 = initializing, 2 = ready, 3 = failed.
+priv g_osm_ac_mpg123_init_state: I32 = 0
+
+@[nogc]
+def osm_ac_open_vorbisfile_cached() -> Ptr[Void]?
+  cur = (&g_osm_ac_vorbis_lib).atomic_load(1)
+  if cur == 1 return nil end
+  if cur != 0 return bitcast[Ptr[Void]?](cur) end
+
+  lib_opt = osm_ac_open_vorbisfile()
+  if lib_opt == nil
+    _ = (&g_osm_ac_vorbis_lib).atomic_cas(0, 1, 3, 1)
+    recheck = (&g_osm_ac_vorbis_lib).atomic_load(1)
+    if recheck > 1 return bitcast[Ptr[Void]?](recheck) end
+    return nil
+  end
+  lib: Ptr[Void] = lib_opt
+  p_open = osm_ac_dyn_sym(lib, "ov_open_callbacks".cstr)
+  p_info = osm_ac_dyn_sym(lib, "ov_info".cstr)
+  p_read = osm_ac_dyn_sym(lib, "ov_read".cstr)
+  p_clear = osm_ac_dyn_sym(lib, "ov_clear".cstr)
+  if p_open == nil or p_info == nil or p_read == nil or p_clear == nil
+    osm_ac_dyn_close(lib)
+    _ = (&g_osm_ac_vorbis_lib).atomic_cas(0, 1, 3, 1)
+    recheck = (&g_osm_ac_vorbis_lib).atomic_load(1)
+    if recheck > 1 return bitcast[Ptr[Void]?](recheck) end
+    return nil
+  end
+
+  val = bitcast[Usize](lib)
+  if (&g_osm_ac_vorbis_lib).atomic_cas(0, val, 3, 1)
+    return lib_opt
+  end
+  osm_ac_dyn_close(lib)
+  winner = (&g_osm_ac_vorbis_lib).atomic_load(1)
+  if winner > 1 return bitcast[Ptr[Void]?](winner) end
+  nil
+end
+
+@[nogc]
+def osm_ac_open_mpg123_cached() -> Ptr[Void]?
+  cur = (&g_osm_ac_mpg123_lib).atomic_load(1)
+  if cur == 1 return nil end
+  if cur != 0 return bitcast[Ptr[Void]?](cur) end
+
+  lib_opt = osm_ac_open_mpg123()
+  if lib_opt == nil
+    _ = (&g_osm_ac_mpg123_lib).atomic_cas(0, 1, 3, 1)
+    recheck = (&g_osm_ac_mpg123_lib).atomic_load(1)
+    if recheck > 1 return bitcast[Ptr[Void]?](recheck) end
+    return nil
+  end
+  lib: Ptr[Void] = lib_opt
+  p_init = osm_ac_dyn_sym(lib, "mpg123_init".cstr)
+  p_new = osm_ac_dyn_sym(lib, "mpg123_new".cstr)
+  p_open_feed = osm_ac_dyn_sym(lib, "mpg123_open_feed".cstr)
+  p_feed = osm_ac_dyn_sym(lib, "mpg123_feed".cstr)
+  p_read = osm_ac_dyn_sym(lib, "mpg123_read".cstr)
+  p_getfmt = osm_ac_dyn_sym(lib, "mpg123_getformat".cstr)
+  p_close = osm_ac_dyn_sym(lib, "mpg123_close".cstr)
+  p_del = osm_ac_dyn_sym(lib, "mpg123_delete".cstr)
+  if p_init == nil or p_new == nil or p_open_feed == nil or p_feed == nil or p_read == nil or p_getfmt == nil or p_close == nil or p_del == nil
+    osm_ac_dyn_close(lib)
+    _ = (&g_osm_ac_mpg123_lib).atomic_cas(0, 1, 3, 1)
+    recheck = (&g_osm_ac_mpg123_lib).atomic_load(1)
+    if recheck > 1 return bitcast[Ptr[Void]?](recheck) end
+    return nil
+  end
+
+  val = bitcast[Usize](lib)
+  if (&g_osm_ac_mpg123_lib).atomic_cas(0, val, 3, 1)
+    return lib_opt
+  end
+  osm_ac_dyn_close(lib)
+  winner = (&g_osm_ac_mpg123_lib).atomic_load(1)
+  if winner > 1 return bitcast[Ptr[Void]?](winner) end
+  nil
+end
+
 # ---------------------------------------------------------------------------
 # OGG Vorbis Decoder (Optional Dynamic libvorbisfile)
 # ---------------------------------------------------------------------------
@@ -1875,10 +1958,9 @@ def osm_ac_ov_read_cb(ptr: Ptr[Void]?, sz: Usize, nmemb: Usize, ds: Ptr[Void]?) 
   ms = bitcast[Ptr[OsmAcMemStream]](ds)
   if ms.pos >= ms.size return 0 end
   avail = ms.size - ms.pos
-  req = sz * nmemb
-  to_copy = req
-  if to_copy > avail to_copy = avail end
-  items = to_copy / sz
+  max_items = avail / sz
+  items = nmemb
+  if items > max_items items = max_items end
   bytes = items * sz
   if bytes > 0
     _ = osm_ac_memcpy(bitcast[Ptr[U8]](ptr), &ms.data[ms.pos], bytes)
@@ -1891,19 +1973,25 @@ end
 def osm_ac_ov_seek_cb(ds: Ptr[Void]?, offset: I64, whence: I32) -> I32
   if ds == nil return -1 end
   ms = bitcast[Ptr[OsmAcMemStream]](ds)
+  sz_i64 = ms.size.to_i64
+  if sz_i64 < 0 return -1 end
   base: I64 = 0
   if whence == 0
     base = 0
   elsif whence == 1
     base = ms.pos.to_i64
   elsif whence == 2
-    base = ms.size.to_i64
+    base = sz_i64
   else
     return -1
   end
-  target = base + offset
-  if target < 0 or target > ms.size.to_i64 return -1 end
-  ms.pos = target.to_usize
+  if base < 0 or base > sz_i64 return -1 end
+  if offset >= 0
+    if offset > sz_i64 - base return -1 end
+  else
+    if offset < -base return -1 end
+  end
+  ms.pos = (base + offset).to_usize
   0
 end
 
@@ -1926,6 +2014,7 @@ end
 def osm_ac_ov_tell_cb_w(ds: Ptr[Void]?) -> I32
   if ds == nil return -1 end
   ms = bitcast[Ptr[OsmAcMemStream]](ds)
+  if ms.pos > 0x7FFFFFFF return -1 end
   ms.pos.to_i32
 end
 
@@ -1953,7 +2042,7 @@ def osm_ac_decode_ogg(
   if size < 4 or !osm_ac_tag_eq(data, 79, 103, 103, 83)
     return 0
   end
-  lib_opt = osm_ac_open_vorbisfile()
+  lib_opt = osm_ac_open_vorbisfile_cached()
   if lib_opt == nil
     return 0
   end
@@ -1963,7 +2052,6 @@ def osm_ac_decode_ogg(
   p_read = osm_ac_dyn_sym(lib, "ov_read".cstr)
   p_clear = osm_ac_dyn_sym(lib, "ov_clear".cstr)
   if p_open == nil or p_info == nil or p_read == nil or p_clear == nil
-    osm_ac_dyn_close(lib)
     return 0
   end
 
@@ -1974,7 +2062,6 @@ def osm_ac_decode_ogg(
 
   vf_raw = osm_ac_calloc(1, 2048)
   if vf_raw == nil
-    osm_ac_dyn_close(lib)
     return 0
   end
   vf = bitcast[Ptr[Void]](vf_raw)
@@ -1989,7 +2076,6 @@ def osm_ac_decode_ogg(
 
   if f_open(bitcast[Ptr[Void]](&ms), vf, nil, 0, cbs) != 0
     osm_ac_free(vf_raw)
-    osm_ac_dyn_close(lib)
     return 0
   end
 
@@ -1997,7 +2083,6 @@ def osm_ac_decode_ogg(
   if vi_opt == nil
     _ = f_clear(vf)
     osm_ac_free(vf_raw)
-    osm_ac_dyn_close(lib)
     return 0
   end
   vi: Ptr[OsmAcVorbisInfo] = vi_opt
@@ -2006,7 +2091,6 @@ def osm_ac_decode_ogg(
   if ch_i32 <= 0 or ch_i32 > osm_ac_max_channels.to_i32 or sr_i64 <= 0 or sr_i64 > osm_ac_max_rate.to_i64
     _ = f_clear(vf)
     osm_ac_free(vf_raw)
-    osm_ac_dyn_close(lib)
     return 0
   end
   channels = ch_i32.to_u16
@@ -2027,6 +2111,9 @@ def osm_ac_decode_ogg(
         ok = false
         break
       end
+    elsif got > 4096
+      ok = false
+      break
     else
       n_i16 = (got / 2).to_usize
       if n_i16 > 0
@@ -2050,7 +2137,6 @@ def osm_ac_decode_ogg(
 
   _ = f_clear(vf)
   osm_ac_free(vf_raw)
-  osm_ac_dyn_close(lib)
 
   frames = out_buf.len / channels.to_usize
   if !ok or frames == 0
@@ -2079,7 +2165,7 @@ def osm_ac_decode_mp3(
   out_frame_count: Ptr[U32]
 ) -> I32
   if size < 4 return 0 end
-  lib_opt = osm_ac_open_mpg123()
+  lib_opt = osm_ac_open_mpg123_cached()
   if lib_opt == nil
     return 0
   end
@@ -2095,7 +2181,6 @@ def osm_ac_decode_mp3(
   p_close = osm_ac_dyn_sym(lib, "mpg123_close".cstr)
   p_del = osm_ac_dyn_sym(lib, "mpg123_delete".cstr)
   if p_init == nil or p_new == nil or p_open_feed == nil or p_feed == nil or p_read == nil or p_getfmt == nil or p_close == nil or p_del == nil
-    osm_ac_dyn_close(lib)
     return 0
   end
 
@@ -2108,29 +2193,43 @@ def osm_ac_decode_mp3(
   f_close = bitcast[@[nogc] Fn(Ptr[Void]) -> I32](p_close)
   f_del = bitcast[@[nogc] Fn(Ptr[Void]) -> Void](p_del)
 
-  if f_init() != 0
-    osm_ac_dyn_close(lib)
+  init_st = (&g_osm_ac_mpg123_init_state).atomic_load(1)
+  if init_st == 0
+    if (&g_osm_ac_mpg123_init_state).atomic_cas(0, 1, 3, 1)
+      if f_init() == 0
+        (&g_osm_ac_mpg123_init_state).atomic_store(2, 2)
+        init_st = 2
+      else
+        (&g_osm_ac_mpg123_init_state).atomic_store(3, 2)
+        init_st = 3
+      end
+    else
+      while true
+        init_st = (&g_osm_ac_mpg123_init_state).atomic_load(1)
+        if init_st != 1 break end
+        Atomic.pause()
+      end
+    end
+  end
+  if init_st != 2
     return 0
   end
 
   err_code: I32 = 0
   mh_opt = f_new(nil, &err_code)
   if mh_opt == nil
-    osm_ac_dyn_close(lib)
     return 0
   end
   mh: Ptr[Void] = mh_opt
 
   if f_open_feed(mh) != 0
     f_del(mh)
-    osm_ac_dyn_close(lib)
     return 0
   end
 
   if f_feed(mh, data, size) != 0
     _ = f_close(mh)
     f_del(mh)
-    osm_ac_dyn_close(lib)
     return 0
   end
 
@@ -2182,7 +2281,7 @@ def osm_ac_decode_mp3(
         rate_l: OsmAcCLong = 0
         ch_i: I32 = 0
         enc_i: I32 = 0
-        if f_getfmt(mh, &rate_l, &ch_i, &enc_i) == 0 and ch_i > 0 and rate_l.to_i64 > 0
+        if f_getfmt(mh, &rate_l, &ch_i, &enc_i) == 0 and ch_i > 0 and ch_i <= osm_ac_max_channels.to_i32 and rate_l.to_i64 > 0 and rate_l.to_i64 <= osm_ac_max_rate.to_i64 and enc_i == 0xD0
           sample_rate = rate_l.to_i64.to_u32
           channels = ch_i.to_u16
           got_format = true
@@ -2221,7 +2320,6 @@ def osm_ac_decode_mp3(
 
   _ = f_close(mh)
   f_del(mh)
-  osm_ac_dyn_close(lib)
 
   if !ok or !got_format or channels == 0
     osm_ac_pcm_free(&out_buf)

@@ -7,10 +7,14 @@
 #   - editor_prefab.hln (instantiation, diff, apply, revert, nested cycle detection)
 #   - editor_inspector.hln (field schemas, asset browser filter/sort/deps, reimport queue)
 
+import "std/fs" as fs
 import "std/json" as json
 import "std/math" as math
 import "std/test" as t
+import "hlgraphics/color"
+import "hlgui/ui"
 import "scene_doc" as sd
+import "viewport_canvas" as vc
 import "editor_commands" as ec
 import "editor_gizmo" as eg
 import "editor_prefab" as ep
@@ -390,4 +394,80 @@ def test_editor_app_foundation_wiring() -> Void
   t.assert(!app.cmd_stack.is_dirty(), "EditorApp cmd_stack clean after undo")
   t.assert(app.redo_action(), "EditorApp redo succeeds")
   t.assert(app.cmd_stack.is_dirty(), "EditorApp cmd_stack dirty after redo")
+end
+
+def test_viewport_rotated_box_and_empty_sparkline() -> Void
+  # Fresh ViewportState must not fabricate frame-time samples.
+  vp_st = vc.ViewportState.new()
+  t.assert_eq_i64(vp_st.frame_ms_history.len.to_i64, 0, "fresh frame_ms_history is empty")
+  t.assert_eq_i64(vp_st.fps_display.to_i64, 0, "fresh fps_display starts at 0")
+  vp_st.push_frame_ms(16.0.to_f32)
+  t.assert_eq_i64(vp_st.frame_ms_history.len.to_i64, 1, "push_frame_ms records first sample")
+  t.assert_eq_i64(vp_st.fps_display.to_i64, 63, "16ms maps to 63 FPS")
+  vp_st.push_frame_ms(0.5.to_f32)
+  t.assert_eq_i64(vp_st.fps_display.to_i64, 999, "sub-ms frame clamps FPS display to 999")
+
+  # Rotate local +Y face normal (0, 1, 0) by -90 deg around Z -> (+1, 0, 0).
+  n_rot = vc.rotate_vec3_euler_deg(vc.Vec3f.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.0.to_f32, 0.0.to_f32, -90.0.to_f32)
+  c_rot = vc.rotate_vec3_euler_deg(vc.Vec3f.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32), 0.0.to_f32, 0.0.to_f32, -90.0.to_f32)
+  t.assert(approx_eq(n_rot.x, 1.0.to_f32, 0.001.to_f32), "rotated +Y normal points +X")
+  t.assert(approx_eq(n_rot.y, 0.0.to_f32, 0.001.to_f32), "rotated +Y normal clears Y")
+  t.assert(vc.is_face_front_facing(10.0.to_f32, 0.0.to_f32, 0.0.to_f32, c_rot.x, c_rot.y, c_rot.z, n_rot.x, n_rot.y, n_rot.z), "rotated +Y face visible from +X camera")
+  t.assert(!vc.is_face_front_facing(10.0.to_f32, 0.0.to_f32, 0.0.to_f32, 0.0.to_f32 - c_rot.x, 0.0.to_f32 - c_rot.y, 0.0.to_f32 - c_rot.z, 0.0.to_f32 - n_rot.x, 0.0.to_f32 - n_rot.y, 0.0.to_f32 - n_rot.z), "opposite rotated -Y face culled from +X camera")
+
+  # Lambert shading responds to rotated normal rather than unrotated (0, 1, 0).
+  base = rgb(100, 100, 100)
+  lit_rot = vc.shade_face_color(base, n_rot.x, n_rot.y, n_rot.z, -1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  lit_unrot = vc.shade_face_color(base, 0.0.to_f32, 1.0.to_f32, 0.0.to_f32, -1.0.to_f32, 0.0.to_f32, 0.0.to_f32)
+  t.assert(lit_rot.r > lit_unrot.r + 50, "rotated face normal receives direct Lambert lighting")
+end
+
+def test_editor_app_theme_indices_and_command_meta() -> Void
+  app = ea.EditorApp.new()
+  cnt = theme_preset_count()
+  t.assert(cnt >= 11, "hlgui exposes preset themes")
+  ti: I32 = 0
+  while ti < cnt
+    expected = theme_pack_by_index(ti)
+    t.assert(app.set_theme_by_name(expected.slug), "set_theme_by_name accepts #{expected.slug}")
+    t.assert_eq_i64(app.theme_mode.to_i64, ti.to_i64, "theme_mode matches canonical index for #{expected.slug}")
+    t.assert_eq_str(app.active_theme_pack().slug, expected.slug, "active_theme_pack slug matches #{expected.slug}")
+    ti += 1
+  end
+
+  app.clear_history()
+  app.set_document(sd.new_scene_3d())
+  app.add_preset_action("prop3d")
+  top = app.cmd_stack.peek_undo()
+  t.assert(top != nil, "cmd_stack recorded command for add_preset_action")
+  if top != nil
+    t.assert_eq_str(top.label, "Add Entity (prop3d)", "command label recorded")
+    t.assert_eq_str(top.entity_name, "Prop3D", "command entity_name recorded")
+    t.assert_eq_str(top.property_key, "scene.entities", "command property_key recorded")
+    t.assert(top.before_payload.len > 0 and top.after_payload.len > 0, "before/after payloads populated")
+    t.assert(top.before_payload != top.after_payload, "after payload differs from before payload")
+  end
+
+  tmp_scene = "/tmp/osmium_editor_cmd_meta_test.osmium.json"
+  defer fs.remove(tmp_scene)
+  app.doc.file_path = tmp_scene
+  t.assert(app.save_current_scene(), "save_current_scene succeeds")
+  t.assert(!app.doc.dirty and !app.cmd_stack.is_dirty(), "doc and cmd_stack both clean after save")
+  t.assert(app.undo_action(), "undo after save succeeds")
+  t.assert(app.doc.dirty and app.cmd_stack.is_dirty(), "doc and cmd_stack both dirty after undo past save")
+  t.assert(app.redo_action(), "redo back to saved revision succeeds")
+  t.assert(!app.doc.dirty and !app.cmd_stack.is_dirty(), "doc and cmd_stack both clean at saved revision")
+
+  # Pre-edit push_undo_snapshot populates real metadata and updates after_payload on undo.
+  app.push_undo_snapshot()
+  app.doc.entities[app.selected_idx.to_usize].pos3d_x = 9.0.to_f32
+  app.mark_dirty()
+  t.assert(app.undo_action(), "undo pre-edit snapshot succeeds")
+  redone_meta = app.cmd_stack.peek_redo()
+  t.assert(redone_meta != nil, "pre-edit snapshot moved to redo stack")
+  if redone_meta != nil
+    t.assert(redone_meta.entity_name.len > 0, "pre-edit entity_name non-empty")
+    t.assert_eq_str(redone_meta.property_key, "scene.snapshot", "pre-edit property_key set")
+    t.assert(redone_meta.after_payload != redone_meta.before_payload, "pre-edit after_payload finalized on undo")
+  end
 end

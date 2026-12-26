@@ -257,6 +257,7 @@ end
 
 @[repr(C)]
 struct VkVerglasPtState
+  owner_ctx: Ptr[OsmiumVkContext]?
   ready: U8
   targets_ready: U8
   has_history: U8
@@ -633,7 +634,7 @@ def vkpt_init(ctx: Ptr[OsmiumVkContext]) -> Ptr[VkVerglasPtState]?
   mem_opt = vkctx_calloc(1, sizeof[VkVerglasPtState]())
   if mem_opt == nil return nil end
   pt = bitcast[Ptr[VkVerglasPtState]](mem_opt)
-
+  pt.owner_ctx = ctx
   pt.hw_rq_active = ctx.ray_query_active
 
   # Samplers
@@ -994,6 +995,53 @@ end
 # ── BLAS Mesh Registration & Lazy GPU Upload / HW BLAS Build ──────────────────
 
 @[nogc]
+priv def vkpt_release_entry_hw(ctx_opt: Ptr[OsmiumVkContext]?, be: Ptr[VkPtBlasEntry]) -> Void
+  if ctx_opt != nil
+    ctx: Ptr[OsmiumVkContext] = ctx_opt
+    if be.hw_as != 0
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_as_khr, be.hw_as)
+    end
+    vkpt_destroy_buf(ctx, &be.hw_buf, &be.hw_mem, nil)
+  end
+  be.hw_as = 0
+  be.hw_buf = 0
+  be.hw_mem = 0
+  be.hw_built = 0
+  be.hw_bda = 0
+end
+
+@[nogc]
+def vkpt_invalidate_mesh_blas(
+  ctx_opt: Ptr[OsmiumVkContext]?,
+  pt_opt: Ptr[VkVerglasPtState]?,
+  mesh_id: U32,
+  wait_idle: Bool
+) -> Void
+  if pt_opt == nil return end
+  pt: Ptr[VkVerglasPtState] = pt_opt
+  mt_opt = pt.mesh_table
+  if mt_opt == nil or mesh_id >= pt.mesh_table_cap return end
+  mt: Ptr[VkPtBlasEntry] = mt_opt
+  be = &mt[mesh_id.to_usize]
+  use_ctx = ctx_opt
+  if use_ctx == nil use_ctx = pt.owner_ctx end
+  if be.hw_as != 0 or be.hw_buf != 0 or be.hw_mem != 0
+    if wait_idle and use_ctx != nil
+      ctx_w: Ptr[OsmiumVkContext] = use_ctx
+      vkctx_device_wait_idle(ctx_w)
+    end
+    vkpt_release_entry_hw(use_ctx, be)
+  end
+  be.node_offset = 0
+  be.node_count = 0
+  be.tri_offset = 0
+  be.tri_count = 0
+  be.valid = 0
+  pt.blas_dirty = 1
+  pt.has_history = 0
+end
+
+@[nogc]
 def vkpt_register_mesh(
   pt_opt: Ptr[VkVerglasPtState]?,
   mesh_id: U32,
@@ -1003,13 +1051,43 @@ def vkpt_register_mesh(
   indices: Ptr[U32]?,
   index_count: U32
 ) -> Void
-  if pt_opt == nil or verts_bytes == nil or indices == nil or vert_count < 3 or index_count < 3 return end
+  if pt_opt == nil or verts_bytes == nil or indices == nil or vert_count < 3 or index_count < 3 or vert_stride < 12 or mesh_id >= 1048576
+    return
+  end
   pt: Ptr[VkVerglasPtState] = pt_opt
+
+  tri_cap_need = index_count / 3
+  if tri_cap_need == 0 or tri_cap_need > 0x1FFFFFFF return end
+  node_cap_need = tri_cap_need * 2 + 2
+
+  reuse_slot = false
+  reuse_n_off: U32 = 0
+  reuse_t_off: U32 = 0
+
+  mt_old_opt = pt.mesh_table
+  if mesh_id < pt.mesh_table_cap and mt_old_opt != nil
+    mt_old: Ptr[VkPtBlasEntry] = mt_old_opt
+    old_be = &mt_old[mesh_id.to_usize]
+    if old_be.valid != 0 or old_be.hw_as != 0 or old_be.hw_buf != 0 or old_be.hw_mem != 0
+      if old_be.valid != 0 and old_be.node_count >= node_cap_need and old_be.tri_count >= tri_cap_need and (old_be.node_offset + node_cap_need <= pt.cpu_blas_node_cnt) and (old_be.tri_offset + tri_cap_need <= pt.cpu_blas_tri_cnt)
+        reuse_slot = true
+        reuse_n_off = old_be.node_offset
+        reuse_t_off = old_be.tri_offset
+      end
+      vkpt_invalidate_mesh_blas(pt.owner_ctx, pt, mesh_id, true)
+    end
+  end
 
   if mesh_id >= pt.mesh_table_cap or pt.mesh_table == nil
     ncap = pt.mesh_table_cap * 2
     if ncap < 64 ncap = 64 end
-    while ncap <= mesh_id ncap = ncap * 2 end
+    while ncap <= mesh_id
+      if ncap >= 1048576
+        ncap = mesh_id + 1
+        break
+      end
+      ncap = ncap * 2
+    end
     np_opt = vkctx_realloc(bitcast[Ptr[U8]?](pt.mesh_table), ncap.to_usize * sizeof[VkPtBlasEntry]())
     if np_opt == nil return end
     old_cap = pt.mesh_table_cap
@@ -1021,27 +1099,39 @@ def vkpt_register_mesh(
     pt.mesh_table_cap = ncap
   end
 
-  tri_cap_need = index_count / 3
-  if tri_cap_need == 0 return end
-  node_cap_need = tri_cap_need * 2 + 2
-
-  if pt.cpu_blas_tri_cnt + tri_cap_need > pt.cpu_blas_tri_cap or pt.cpu_blas_tris == nil
-    nc = pt.cpu_blas_tri_cap * 2
-    if nc < 4096 nc = 4096 end
-    while nc < pt.cpu_blas_tri_cnt + tri_cap_need nc = nc * 2 end
-    nt_opt = vkctx_realloc(bitcast[Ptr[U8]?](pt.cpu_blas_tris), nc.to_usize * sizeof[VerglasPtTri]())
-    if nt_opt == nil return end
-    pt.cpu_blas_tris = bitcast[Ptr[VerglasPtTri]?](nt_opt)
-    pt.cpu_blas_tri_cap = nc
-  end
-  if pt.cpu_blas_node_cnt + node_cap_need > pt.cpu_blas_node_cap or pt.cpu_blas_nodes == nil
-    nc = pt.cpu_blas_node_cap * 2
-    if nc < 8192 nc = 8192 end
-    while nc < pt.cpu_blas_node_cnt + node_cap_need nc = nc * 2 end
-    nn_opt = vkctx_realloc(bitcast[Ptr[U8]?](pt.cpu_blas_nodes), nc.to_usize * sizeof[VerglasPtBvhNode]())
-    if nn_opt == nil return end
-    pt.cpu_blas_nodes = bitcast[Ptr[VerglasPtBvhNode]?](nn_opt)
-    pt.cpu_blas_node_cap = nc
+  if !reuse_slot
+    if pt.cpu_blas_tri_cnt + tri_cap_need > pt.cpu_blas_tri_cap or pt.cpu_blas_tris == nil
+      need_t = pt.cpu_blas_tri_cnt + tri_cap_need
+      nc = pt.cpu_blas_tri_cap * 2
+      if nc < 4096 nc = 4096 end
+      while nc < need_t
+        if nc >= 0x3FFFFFFF
+          nc = need_t
+          break
+        end
+        nc = nc * 2
+      end
+      nt_opt = vkctx_realloc(bitcast[Ptr[U8]?](pt.cpu_blas_tris), nc.to_usize * sizeof[VerglasPtTri]())
+      if nt_opt == nil return end
+      pt.cpu_blas_tris = bitcast[Ptr[VerglasPtTri]?](nt_opt)
+      pt.cpu_blas_tri_cap = nc
+    end
+    if pt.cpu_blas_node_cnt + node_cap_need > pt.cpu_blas_node_cap or pt.cpu_blas_nodes == nil
+      need_n = pt.cpu_blas_node_cnt + node_cap_need
+      nc = pt.cpu_blas_node_cap * 2
+      if nc < 8192 nc = 8192 end
+      while nc < need_n
+        if nc >= 0x3FFFFFFF
+          nc = need_n
+          break
+        end
+        nc = nc * 2
+      end
+      nn_opt = vkctx_realloc(bitcast[Ptr[U8]?](pt.cpu_blas_nodes), nc.to_usize * sizeof[VerglasPtBvhNode]())
+      if nn_opt == nil return end
+      pt.cpu_blas_nodes = bitcast[Ptr[VerglasPtBvhNode]?](nn_opt)
+      pt.cpu_blas_node_cap = nc
+    end
   end
 
   bn_opt = pt.cpu_blas_nodes
@@ -1054,6 +1144,10 @@ def vkpt_register_mesh(
 
   n_off = pt.cpu_blas_node_cnt
   t_off = pt.cpu_blas_tri_cnt
+  if reuse_slot
+    n_off = reuse_n_off
+    t_off = reuse_t_off
+  end
   built_tris: U32 = 0
   built_nodes = vpt_build_blas(
     verts_bytes, vert_count, vert_stride, indices, index_count,
@@ -1068,9 +1162,12 @@ def vkpt_register_mesh(
       valid: 1, hw_built: 0, pad: [0, 0],
       hw_as: 0, hw_buf: 0, hw_mem: 0, hw_bda: 0
     }
-    pt.cpu_blas_node_cnt = n_off + built_nodes
-    pt.cpu_blas_tri_cnt = t_off + built_tris
+    if !reuse_slot
+      pt.cpu_blas_node_cnt = n_off + built_nodes
+      pt.cpu_blas_tri_cnt = t_off + built_tris
+    end
     pt.blas_dirty = 1
+    pt.has_history = 0
   end
 end
 
@@ -1238,8 +1335,10 @@ def vkpt_sync_blas_gpu(ctx: Ptr[OsmiumVkContext], pt: Ptr[VkVerglasPtState]) -> 
   if pt.blas_dirty == 0 and pt.blas_gpu_ready != 0 return true end
 
   tb_req: U64 = pt.cpu_blas_tri_cnt.to_u64 * sizeof[VerglasPtTri]().to_u64
+  waited = false
   if tb_req > pt.blas_tris_bytes or pt.blas_tris_buf == 0
     vkctx_device_wait_idle(ctx)
+    waited = true
     vkpt_destroy_buf(ctx, &pt.blas_tris_buf, &pt.blas_tris_mem, nil)
     alloc_t = tb_req + (tb_req / 2)
     if alloc_t < 262144 alloc_t = 262144 end
@@ -1247,6 +1346,9 @@ def vkpt_sync_blas_gpu(ctx: Ptr[OsmiumVkContext], pt: Ptr[VkVerglasPtState]) -> 
       return false
     end
     pt.blas_tris_bytes = alloc_t
+  elsif pt.blas_gpu_ready != 0
+    vkctx_device_wait_idle(ctx)
+    waited = true
   end
 
   p: Ptr[Void]? = nil
@@ -1266,7 +1368,9 @@ def vkpt_sync_blas_gpu(ctx: Ptr[OsmiumVkContext], pt: Ptr[VkVerglasPtState]) -> 
   else
     nb_req: U64 = pt.cpu_blas_node_cnt.to_u64 * sizeof[VerglasPtBvhNode]().to_u64
     if nb_req > pt.blas_nodes_bytes or pt.blas_nodes_buf == 0
-      vkctx_device_wait_idle(ctx)
+      if !waited
+        vkctx_device_wait_idle(ctx)
+      end
       vkpt_destroy_buf(ctx, &pt.blas_nodes_buf, &pt.blas_nodes_mem, nil)
       alloc_n = nb_req + (nb_req / 2)
       if alloc_n < 262144 alloc_n = 262144 end
@@ -1481,7 +1585,6 @@ def vkpt_run_passes(
   scene_ubo: Ptr[VerglasPtSceneUbo],
   pt_mode: U32,
   rt_flags: U32,
-  hybrid_base: U32,
   has_hiz: Bool,
   ibl_gain: F32,
   rain_wetness: F32,
@@ -1494,7 +1597,6 @@ def vkpt_run_passes(
   if pt.ready == 0 or pt.targets_ready == 0 or pt.blas_gpu_ready == 0 return end
   eff_rt_flags = rt_flags & 7
   if eff_rt_flags == 0 eff_rt_flags = 7 end
-  _ = hybrid_base
 
   qp = vpt_quality_params(pt_mode)
   need_probes = ((eff_rt_flags & 6) != 0)

@@ -206,6 +206,14 @@ elif [ -f "$SRC_DIR/build/bin/libosmium_core.dylib" ]; then
   chmod 755 "$INST_BIN_DIR/libosmium_core.dylib"
 fi
 
+if [ -f "$SRC_DIR/build/bin/libosmium_jolt.so" ]; then
+  cp "$SRC_DIR/build/bin/libosmium_jolt.so" "$INST_BIN_DIR/libosmium_jolt.so"
+  chmod 755 "$INST_BIN_DIR/libosmium_jolt.so"
+elif [ -f "$SRC_DIR/build/bin/libosmium_jolt.dylib" ]; then
+  cp "$SRC_DIR/build/bin/libosmium_jolt.dylib" "$INST_BIN_DIR/libosmium_jolt.dylib"
+  chmod 755 "$INST_BIN_DIR/libosmium_jolt.dylib"
+fi
+
 HAS_EDITOR=0
 if [ -f "$SRC_DIR/build/bin/osmium_editor" ]; then
   cp "$SRC_DIR/build/bin/osmium_editor" "$INST_BIN_DIR/osmium_editor"

@@ -206,6 +206,7 @@ class EditorApp
   inspector_registry: ei.InspectorRegistry
   reimport_queue: ei.ReimportQueue
   inspector_edit_active: Bool
+  pending_cmd_after: Bool
   drag_start_json: String
   drag_start_sel: I32
   drag_start_dirty: Bool
@@ -250,6 +251,7 @@ class EditorApp
     @inspector_registry.register_builtin_osmium_schemas()
     @reimport_queue = ei.ReimportQueue.new()
     @inspector_edit_active = false
+    @pending_cmd_after = false
     @drag_start_json = ""
     @drag_start_sel = -1
     @drag_start_dirty = false
@@ -279,15 +281,7 @@ class EditorApp
     if @custom_theme_active
       return @custom_theme_pack
     end
-    if @theme_mode == 1
-      return theme_pack_by_index(1)
-    elsif @theme_mode == 2
-      return theme_pack_by_index(4)
-    elsif @theme_mode == 3
-      return theme_pack_by_index(2)
-    elsif @theme_mode == 4
-      return theme_pack_by_index(3)
-    elsif @theme_mode >= 5 and @theme_mode < theme_preset_count()
+    if @theme_mode >= 0 and @theme_mode < theme_preset_count()
       return theme_pack_by_index(@theme_mode)
     end
     theme_pack_by_index(0)
@@ -301,15 +295,7 @@ class EditorApp
     ti = theme_index_from_name(name)
     if ti >= 0
       @custom_theme_active = false
-      if ti == 2
-        @theme_mode = 3
-      elsif ti == 3
-        @theme_mode = 4
-      elsif ti == 4
-        @theme_mode = 2
-      else
-        @theme_mode = ti
-      end
+      @theme_mode = ti
       return true
     end
     match theme_resolve_spec(name, "osmium-editor")
@@ -371,12 +357,40 @@ class EditorApp
     @redo_stack = Array[HistorySnapshot].new()
     @cmd_stack.clear()
     @inspector_edit_active = false
+    @pending_cmd_after = false
     @drag_start_json = ""
     @drag_start_sel = -1
     @drag_start_dirty = false
   end
 
-  def push_raw_undo_snapshot(snap: HistorySnapshot) -> Void
+  def selected_entity_name() -> String
+    if @selected_idx >= 0 and @selected_idx < @doc.entities.len.to_i32
+      return @doc.entities[@selected_idx.to_usize].name
+    end
+    @doc.name
+  end
+
+  priv def finalize_pending_cmd(after_json: String, sel_after: I32) -> Void
+    if !@pending_cmd_after
+      return
+    end
+    @pending_cmd_after = false
+    if @cmd_stack.undo_len > 0 and after_json.len > 0
+      top_idx = @cmd_stack.phys_index(@cmd_stack.undo_len - 1)
+      @cmd_stack.slots[top_idx].after_payload = after_json
+      @cmd_stack.slots[top_idx].selected_after = sel_after
+    end
+  end
+
+  def push_raw_undo_snapshot_meta(
+      snap: HistorySnapshot,
+      label: String,
+      entity_name: String,
+      property_key: String,
+      after_json: String,
+      pending_after: Bool
+    ) -> Void
+    self.finalize_pending_cmd(snap.json_text, snap.selected_idx)
     if @undo_stack.len >= 64
       trimmed = Array[HistorySnapshot].new()
       i: Usize = 1
@@ -388,7 +402,28 @@ class EditorApp
     end
     @undo_stack.push(snap)
     @redo_stack = Array[HistorySnapshot].new()
-    _ = @cmd_stack.push_edit("Scene Edit", "", "", 0, snap.json_text, "", snap.selected_idx, @selected_idx)
+    eff_label = label
+    if eff_label.len == 0
+      eff_label = "Scene Edit"
+    end
+    eff_entity = entity_name
+    if eff_entity.len == 0
+      eff_entity = self.selected_entity_name()
+    end
+    eff_prop = property_key
+    if eff_prop.len == 0
+      eff_prop = "scene.snapshot"
+    end
+    eff_after = after_json
+    if eff_after.len == 0
+      eff_after = snap.json_text
+    end
+    _ = @cmd_stack.push_edit(eff_label, eff_entity, eff_prop, 0, snap.json_text, eff_after, snap.selected_idx, @selected_idx)
+    @pending_cmd_after = pending_after
+  end
+
+  def push_raw_undo_snapshot(snap: HistorySnapshot) -> Void
+    self.push_raw_undo_snapshot_meta(snap, "Scene Edit", self.selected_entity_name(), "scene.snapshot", snap.json_text, true)
   end
 
   def push_undo_snapshot() -> Void
@@ -398,7 +433,8 @@ class EditorApp
 
   def record_inspector_edit() -> Void
     if !@vp_state.playing and !@inspector_edit_active
-      self.push_undo_snapshot()
+      snap = HistorySnapshot.new(sd.serialize_scene_json(@doc), @selected_idx, @doc.dirty)
+      self.push_raw_undo_snapshot_meta(snap, "Inspector Edit", self.selected_entity_name(), "inspector", snap.json_text, true)
       @inspector_edit_active = true
     end
   end
@@ -412,6 +448,7 @@ class EditorApp
       return false
     end
     cur_snap = HistorySnapshot.new(sd.serialize_scene_json(@doc), @selected_idx, @doc.dirty)
+    self.finalize_pending_cmd(cur_snap.json_text, cur_snap.selected_idx)
     if @redo_stack.len >= 64
       trimmed_r = Array[HistorySnapshot].new()
       ri: Usize = 1
@@ -435,7 +472,8 @@ class EditorApp
     old_mode = @doc.mode
     match sd.parse_scene_json_str(prev.json_text, @doc.file_path)
     when .ok(restored)
-      restored.dirty = prev.dirty
+      u_cmd = @cmd_stack.undo()
+      restored.dirty = @cmd_stack.is_dirty()
       @doc = restored
       sel = prev.selected_idx
       if sel >= @doc.entities.len.to_i32
@@ -446,9 +484,13 @@ class EditorApp
       if @doc.mode != old_mode
         vc.sync_camera_from_doc(@vp_state, @doc)
       end
-      _ = @cmd_stack.undo()
-      self.log_info("Undo applied (#{@undo_stack.len} remaining)")
-      self.notify("Undo (#{@undo_stack.len} left)", ToastKind.info)
+      if u_cmd != nil and u_cmd.label.len > 0
+        self.log_info("Undo #{u_cmd.label} (#{@undo_stack.len} remaining)")
+        self.notify("Undo #{u_cmd.label} (#{@undo_stack.len} left)", ToastKind.info)
+      else
+        self.log_info("Undo applied (#{@undo_stack.len} remaining)")
+        self.notify("Undo (#{@undo_stack.len} left)", ToastKind.info)
+      end
       return true
     when .err(e)
       self.log_err("Undo restore failed: #{e}")
@@ -489,7 +531,8 @@ class EditorApp
     old_mode = @doc.mode
     match sd.parse_scene_json_str(nxt.json_text, @doc.file_path)
     when .ok(restored)
-      restored.dirty = nxt.dirty
+      r_cmd = @cmd_stack.redo()
+      restored.dirty = @cmd_stack.is_dirty()
       @doc = restored
       sel = nxt.selected_idx
       if sel >= @doc.entities.len.to_i32
@@ -500,9 +543,13 @@ class EditorApp
       if @doc.mode != old_mode
         vc.sync_camera_from_doc(@vp_state, @doc)
       end
-      _ = @cmd_stack.redo()
-      self.log_info("Redo applied (#{@redo_stack.len} remaining)")
-      self.notify("Redo (#{@redo_stack.len} left)", ToastKind.info)
+      if r_cmd != nil and r_cmd.label.len > 0
+        self.log_info("Redo #{r_cmd.label} (#{@redo_stack.len} remaining)")
+        self.notify("Redo #{r_cmd.label} (#{@redo_stack.len} left)", ToastKind.info)
+      else
+        self.log_info("Redo applied (#{@redo_stack.len} remaining)")
+        self.notify("Redo (#{@redo_stack.len} left)", ToastKind.info)
+      end
       return true
     when .err(e)
       self.log_err("Redo restore failed: #{e}")
@@ -527,13 +574,15 @@ class EditorApp
     if @selected_idx < 0 or @selected_idx >= @doc.entities.len.to_i32 or @vp_state.playing
       return
     end
-    self.push_undo_snapshot()
+    before_snap = HistorySnapshot.new(sd.serialize_scene_json(@doc), @selected_idx, @doc.dirty)
     ent = @doc.entities[@selected_idx.to_usize]
     step = 0.5.to_f32
     if @vp_state.snap_enabled and @vp_state.snap_step > 0.0001.to_f32
       step = @vp_state.snap_step
     end
+    prop_key = "transform2d.pos"
     if @doc.is_3d()
+      prop_key = "transform3d.pos"
       ent.has_transform3d = true
       nx = ent.pos3d_x + dx_units * step
       ny = ent.pos3d_y + dy_units * step
@@ -558,6 +607,7 @@ class EditorApp
       ent.ty = ny
     end
     self.mark_dirty()
+    self.push_raw_undo_snapshot_meta(before_snap, "Nudge Entity", ent.name, prop_key, sd.serialize_scene_json(@doc), false)
   end
 
   def default_prefab_path_for_selected() -> String
@@ -606,7 +656,7 @@ class EditorApp
       self.notify("Prefab error: #{e}", ToastKind.error)
       return false
     when .ok(ent)
-      self.push_undo_snapshot()
+      before_snap = HistorySnapshot.new(sd.serialize_scene_json(@doc), @selected_idx, @doc.dirty)
       ent.name = sd.make_unique_entity_name(@doc, ent.name)
       if @doc.is_3d()
         ent.has_transform3d = true
@@ -646,6 +696,7 @@ class EditorApp
       @selected_idx = (@doc.entities.len - 1).to_i32
       @inspector_tab = 0
       @json_cache_dirty = true
+      self.push_raw_undo_snapshot_meta(before_snap, "Instantiate Prefab", ent.name, "scene.entities", sd.serialize_scene_json(@doc), false)
       self.log_ok("Instantiated prefab #{path.basename(prefab_path)} as '#{ent.name}'")
       self.notify("Spawned #{ent.name}", ToastKind.success)
       return true
@@ -661,12 +712,13 @@ class EditorApp
     if @vp_state.playing
       vc.stop_play_preview(@vp_state, @doc)
     end
-    self.push_undo_snapshot()
+    before_snap = HistorySnapshot.new(sd.serialize_scene_json(@doc), @selected_idx, @doc.dirty)
     rel = sd.make_project_rel_path(@doc.project_root, asset_path)
     ent = @doc.entities[@selected_idx.to_usize]
     ent.audio_clip = rel
     ent.had_audio = true
     self.mark_dirty()
+    self.push_raw_undo_snapshot_meta(before_snap, "Assign Audio Clip", ent.name, "audio.clip", sd.serialize_scene_json(@doc), false)
     self.log_ok("Assigned audio '#{rel}' -> #{ent.name}")
     self.notify("Audio -> #{ent.name}", ToastKind.success)
     true
@@ -681,12 +733,13 @@ class EditorApp
     if @vp_state.playing
       vc.stop_play_preview(@vp_state, @doc)
     end
-    self.push_undo_snapshot()
+    before_snap = HistorySnapshot.new(sd.serialize_scene_json(@doc), @selected_idx, @doc.dirty)
     rel = sd.make_project_rel_path(@doc.project_root, asset_path)
     ent = @doc.entities[@selected_idx.to_usize]
     ent.has_mesh3d = true
     ent.mesh_asset = rel
     self.mark_dirty()
+    self.push_raw_undo_snapshot_meta(before_snap, "Assign Mesh Asset", ent.name, "mesh3d.mesh", sd.serialize_scene_json(@doc), false)
     self.log_ok("Assigned mesh '#{rel}' -> #{ent.name}")
     self.notify("Mesh -> #{ent.name}", ToastKind.success)
     true
@@ -863,6 +916,9 @@ class EditorApp
     when .ok(_)
       @save_path_input = target
       @json_cache_dirty = true
+      if @pending_cmd_after
+        self.finalize_pending_cmd(sd.serialize_scene_json(@doc), @selected_idx)
+      end
       @cmd_stack.mark_saved()
       self.log_ok("Saved scene JSON to #{target}")
       self.notify("Saved #{path.basename(target)}", ToastKind.success)
@@ -966,12 +1022,13 @@ class EditorApp
     if @vp_state.playing
       vc.stop_play_preview(@vp_state, @doc)
     end
-    self.push_undo_snapshot()
+    before_snap = HistorySnapshot.new(sd.serialize_scene_json(@doc), @selected_idx, @doc.dirty)
     idx = sd.add_entity_preset(@doc, kind)
     @selected_idx = idx
     @inspector_tab = 0
     @json_cache_dirty = true
     ename = @doc.entities[idx.to_usize].name
+    self.push_raw_undo_snapshot_meta(before_snap, "Add Entity (#{kind})", ename, "scene.entities", sd.serialize_scene_json(@doc), false)
     self.log_ok("Added entity '#{ename}' (#{kind})")
     self.notify("Added #{ename}", ToastKind.info)
   end
@@ -983,12 +1040,13 @@ class EditorApp
     if @vp_state.playing
       vc.stop_play_preview(@vp_state, @doc)
     end
-    self.push_undo_snapshot()
+    before_snap = HistorySnapshot.new(sd.serialize_scene_json(@doc), @selected_idx, @doc.dirty)
     new_idx = sd.duplicate_entity(@doc, @selected_idx)
     if new_idx >= 0
       @selected_idx = new_idx
       @json_cache_dirty = true
       ename = @doc.entities[new_idx.to_usize].name
+      self.push_raw_undo_snapshot_meta(before_snap, "Duplicate Entity", ename, "scene.entities", sd.serialize_scene_json(@doc), false)
       self.log_ok("Duplicated entity -> '#{ename}'")
       self.notify("Duplicated #{ename}", ToastKind.info)
     end
@@ -1001,13 +1059,14 @@ class EditorApp
     if @vp_state.playing
       vc.stop_play_preview(@vp_state, @doc)
     end
-    self.push_undo_snapshot()
+    before_snap = HistorySnapshot.new(sd.serialize_scene_json(@doc), @selected_idx, @doc.dirty)
     old_name = @doc.entities[@selected_idx.to_usize].name
     if sd.delete_entity(@doc, @selected_idx)
       if @selected_idx >= @doc.entities.len.to_i32
         @selected_idx = @doc.entities.len.to_i32 - 1
       end
       @json_cache_dirty = true
+      self.push_raw_undo_snapshot_meta(before_snap, "Delete Entity", old_name, "scene.entities", sd.serialize_scene_json(@doc), false)
       self.log_warn("Deleted entity '#{old_name}'")
       self.notify("Deleted #{old_name}", ToastKind.warning)
     end
@@ -1017,7 +1076,7 @@ class EditorApp
     if @vp_state.playing
       vc.stop_play_preview(@vp_state, @doc)
     end
-    self.push_undo_snapshot()
+    before_snap = HistorySnapshot.new(sd.serialize_scene_json(@doc), @selected_idx, @doc.dirty)
     if @doc.is_3d()
       @doc.mode = "2d"
       @doc.has_camera2d = true
@@ -1032,6 +1091,7 @@ class EditorApp
     @doc.dirty = true
     @json_cache_dirty = true
     vc.sync_camera_from_doc(@vp_state, @doc)
+    self.push_raw_undo_snapshot_meta(before_snap, "Toggle Scene Mode", @doc.name, "scene.mode", sd.serialize_scene_json(@doc), false)
     self.log_info("Switched viewport & scene mode to #{str.to_upper(@doc.mode)}")
   end
 end
@@ -1300,15 +1360,15 @@ priv def render_menubar_and_toolbar(u: Ui, app: EditorApp) -> Void
         app.custom_theme_active = false
         app.theme_mode = 1
       end
-      if m.menu_item("High-Contrast Theme")
+      if m.menu_item("Midnight Theme")
         app.custom_theme_active = false
         app.theme_mode = 2
       end
-      if m.menu_item("Midnight Theme")
+      if m.menu_item("Warm Paper Theme")
         app.custom_theme_active = false
         app.theme_mode = 3
       end
-      if m.menu_item("Warm Paper Theme")
+      if m.menu_item("High-Contrast Theme")
         app.custom_theme_active = false
         app.theme_mode = 4
       end
@@ -1565,7 +1625,18 @@ priv def render_center_viewport_pane(u: Ui, app: EditorApp) -> Void
   )
   if was_entity_drag and app.vp_state.drag_mode == 0
     if app.vp_state.drag_did_move and app.drag_start_json.len > 0
-      app.push_raw_undo_snapshot(HistorySnapshot.new(app.drag_start_json, app.drag_start_sel, app.drag_start_dirty))
+      drag_prop = "transform2d.pos"
+      if app.doc.is_3d()
+        drag_prop = "transform3d.pos"
+      end
+      app.push_raw_undo_snapshot_meta(
+        HistorySnapshot.new(app.drag_start_json, app.drag_start_sel, app.drag_start_dirty),
+        "Drag Entity",
+        app.selected_entity_name(),
+        drag_prop,
+        sd.serialize_scene_json(app.doc),
+        false
+      )
       app.vp_state.drag_did_move = false
       app.json_cache_dirty = true
     end
@@ -2088,9 +2159,10 @@ priv def render_bottom_pane(u: Ui, app: EditorApp) -> Void
         if hdr.compact_button("Apply JSON")
           match sd.parse_scene_json_str(app.json_preview, app.doc.file_path)
           when .ok(parsed)
-            app.push_undo_snapshot()
+            before_snap = HistorySnapshot.new(sd.serialize_scene_json(app.doc), app.selected_idx, app.doc.dirty)
             parsed.dirty = true
             app.set_document(parsed)
+            app.push_raw_undo_snapshot_meta(before_snap, "Apply Scene JSON", app.doc.name, "scene.json", sd.serialize_scene_json(app.doc), false)
             app.log_ok("Applied live JSON edits to scene")
             app.notify("Applied JSON edits", ToastKind.success)
           when .err(e)

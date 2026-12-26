@@ -2311,6 +2311,7 @@ extern "C" def osmium_clock_now_seconds() -> F64 = "osmium_clock_now_seconds"
 extern "C" def osmium_arena_init(arena: Ptr[OsmiumArena], cap: Usize) -> I32 = "osmium_arena_init"
 extern "C" def osmium_arena_destroy(arena: Ptr[OsmiumArena]) -> Void = "osmium_arena_destroy"
 extern "C" def osmium_arena_reset(arena: Ptr[OsmiumArena]) -> Void = "osmium_arena_reset"
+extern "C" def osmium_arena_alloc(arena: Ptr[OsmiumArena], size: Usize, alignment: Usize) -> Ptr[U8]? = "osmium_arena_alloc"
 
 extern "C" def osmium_dynlib_open(path_utf8: Ptr[U8]?) -> Ptr[Void]? = "osmium_dynlib_open"
 extern "C" def osmium_dynlib_close(lib: Ptr[Void]?) -> Void = "osmium_dynlib_close"
@@ -2565,6 +2566,8 @@ extern "C" def osmium_h_mesh_get_clip(mesh: Ptr[Void], idx: U32, out_n: Ptr[Ptr[
 
 # --- Physics 3D, Vehicles, Ragdolls ---
 extern "C" def osmium_h_phys3d_create() -> Ptr[Void]? = "osmium_h_phys3d_create"
+extern "C" def osmium_h_phys3d_create_with_backend(backend: U32) -> Ptr[Void]? = "osmium_h_phys3d_create_with_backend"
+extern "C" def osmium_h_phys3d_backend_name(w: Ptr[Void]?) -> Ptr[U8] = "osmium_h_phys3d_backend_name"
 extern "C" def osmium_h_phys3d_destroy(w: Ptr[Void]?) -> Void = "osmium_h_phys3d_destroy"
 extern "C" def osmium_h_phys3d_reset(w: Ptr[Void]?) -> Void = "osmium_h_phys3d_reset"
 extern "C" def osmium_h_phys3d_create_or_update_rigidbody(w: Ptr[Void], e: U64, tx: Ptr[OsmiumTransform3D], rb: Ptr[OsmiumRigidBody3D], verts: Ptr[Void]?, vc: U32, idxs: Ptr[U32]?, ic: U32) -> I32 = "osmium_h_phys3d_create_or_update_rigidbody"
@@ -5207,6 +5210,9 @@ def eng_render_world_3d(e: Ptr[OsmiumEngine], force_headless_offscreen: U8) -> V
                 me.bone_offset_plus_1 = boff + 1
               end
             end
+            eid_tag = (r.pod.id & 0xFFFFFFFF).to_u32 ^ ((r.pod.id >> 32).to_u32 * 0x9E3779B1)
+            if r.pod.id != 0 and eid_tag == 0 eid_tag = 1 end
+            me.pad = eid_tag
             me_buf[me_cnt.to_usize] = me
             me_cnt = me_cnt + 1
           end
@@ -9703,25 +9709,8 @@ def eng_api_capture_viewport_png(ep: Ptr[Void]?, path_opt: Ptr[U8]?) -> I32
   end
 
   if rgba_opt == nil
-    w = 320
-    h = 180
-    nbytes = w.to_usize * h.to_usize * 4
-    rgba_opt = eng_malloc(nbytes)
-    if rgba_opt == nil return 0 end
-    px: Ptr[U8] = rgba_opt
-    y: U32 = 0
-    while y < h
-      x: U32 = 0
-      while x < w
-        i = (y.to_usize * w.to_usize + x.to_usize) * 4
-        px[i + 0] = (24 + (x * 40) / w).to_u8
-        px[i + 1] = (32 + (y * 60) / h).to_u8
-        px[i + 2] = 56
-        px[i + 3] = 255
-        x = x + 1
-      end
-      y = y + 1
-    end
+    eng_emit_log(e, 2, "capture_viewport_png failed: no active GPU or window readback available".cstr)
+    return 0
   end
 
   px_ptr = bitcast[Ptr[U8]](rgba_opt)
@@ -12496,8 +12485,19 @@ def osmium_engine_create(desc_opt: Ptr[OsmiumViewportDesc]?) -> Ptr[Void]?
   e.pixel_art2d.snap_camera_to_pixel = 1
   e.pixel_art2d.enabled = 0
 
+  validation: U8 = 0
+  req_backend: U8 = eng_gfx_auto
+  req_phys: U32 = 0
+  if desc_opt != nil
+    d: Ptr[OsmiumViewportDesc] = desc_opt
+    if d.headless != 0 e.headless = 1 end
+    if d.enable_validation != 0 validation = 1 end
+    req_backend = d.graphics_backend
+    req_phys = d.reserved[1].to_u32
+  end
+
   e.h_ecs = osmium_h_ecs_create()
-  e.h_phys3d = osmium_h_phys3d_create()
+  e.h_phys3d = osmium_h_phys3d_create_with_backend(req_phys)
   e.h_vehicles3d = osmium_h_veh_sys_create()
   e.h_ragdolls3d = osmium_h_rag_sys_create()
   e.h_streamer = osmium_h_streamer_create()
@@ -12511,15 +12511,6 @@ def osmium_engine_create(desc_opt: Ptr[OsmiumViewportDesc]?) -> Ptr[Void]?
   e.h_nav3d = osmium_h_nav_create()
   e.net_session = osmium_net_create()
   e.save_store = osmium_save_create()
-
-  validation: U8 = 0
-  req_backend: U8 = eng_gfx_auto
-  if desc_opt != nil
-    d: Ptr[OsmiumViewportDesc] = desc_opt
-    if d.headless != 0 e.headless = 1 end
-    if d.enable_validation != 0 validation = 1 end
-    req_backend = d.graphics_backend
-  end
   if e.h_ecs != nil
     osmium_h_ecs_set_editor_mode(bitcast[Ptr[Void]](e.h_ecs), 0)
   end
@@ -13780,6 +13771,7 @@ def osmium_engine_step(ep: Ptr[Void]?, dt_sec: F32) -> I32
         end
 
         has_any_ragdoll = false
+        veh_count: U32 = 0
         if e.records != nil and e.h_phys3d != nil
           recs = bitcast[Ptr[EngEntityRecord]](e.records)
           p3 = bitcast[Ptr[Void]](e.h_phys3d)
@@ -13799,38 +13791,105 @@ def osmium_engine_step(ep: Ptr[Void]?, dt_sec: F32) -> I32
                   end
                 end
                 if rec.pod.has_vehicle3d != 0 and e.h_vehicles3d != nil
-                  wtx = StaticArray[OsmiumTransform3D, 4].zero()
-                  if osmium_h_veh_sys_get_wheel_transforms(bitcast[Ptr[Void]](e.h_vehicles3d), p3, rec.pod.id, &wtx[0]) != 0
-                    ci: U32 = 0
-                    while ci < e.record_count
-                      ch = &recs[ci.to_usize]
-                      if ch.pod.active != 0 and ch.pod.parent_id == rec.pod.id
-                        widx = eng_wheel_index_from_name(&ch.name)
-                        if widx >= 0
-                          inv_p = eng_quat_conjugate(eng_quat_normalize(rec.pod.transform3d.rotation))
-                          rel = eng_vec3d_diff_f32(wtx[widx.to_usize].world_position, rec.pod.transform3d.world_position)
-                          lp = eng_quat_rotate_vec3(inv_p, rel)
-                          ch.pod.local_position3d = OsmiumVec3d { x: lp.x.to_f64, y: lp.y.to_f64, z: lp.z.to_f64 }
-                          ch.pod.local_rotation3d = eng_quat_mul(inv_p, eng_quat_normalize(wtx[widx.to_usize].rotation))
-                          ch.pod.transform3d.world_position = wtx[widx.to_usize].world_position
-                          ch.pod.transform3d.rotation = wtx[widx.to_usize].rotation
-                        end
-                      end
-                      ci = ci + 1
-                    end
-                  end
+                  veh_count = veh_count + 1
                 end
               end
             end
             ri = ri + 1
+          end
+
+          veh_sys_opt = e.h_vehicles3d
+          if veh_count > 0 and veh_sys_opt != nil
+            veh_sys: Ptr[Void] = veh_sys_opt
+            veh_arena_off = e.frame_arena.offset
+            slot_arr_opt: Ptr[U32]? = nil
+            wtx_arr_opt: Ptr[OsmiumTransform3D]? = nil
+            if e.record_count <= 262144 and veh_count <= 4096
+              sa_raw = osmium_arena_alloc(&e.frame_arena, e.record_count.to_usize * 4, 4)
+              wa_raw = osmium_arena_alloc(&e.frame_arena, veh_count.to_usize * 4 * sizeof[OsmiumTransform3D](), 8)
+              if sa_raw != nil and wa_raw != nil
+                slot_arr_opt = bitcast[Ptr[U32]?](sa_raw)
+                wtx_arr_opt = bitcast[Ptr[OsmiumTransform3D]?](wa_raw)
+              else
+                e.frame_arena.offset = veh_arena_off
+              end
+            end
+            next_veh_slot: U32 = 0
+            ci: U32 = 0
+            while ci < e.record_count
+              ch = &recs[ci.to_usize]
+              if ch.pod.active != 0 and ch.pod.parent_id != eng_invalid_entity
+                widx = eng_wheel_index_from_name(&ch.name)
+                if widx >= 0
+                  pidx = osmium_h_ecs_find_index(h, ch.pod.parent_id)
+                  if pidx >= 0 and pidx.to_u32 < e.record_count
+                    prec = &recs[pidx.to_usize]
+                    if prec.pod.active != 0 and prec.pod.has_ragdoll3d == 0 and prec.pod.has_vehicle3d != 0
+                      has_wt = false
+                      wt = OsmiumTransform3D.zero()
+                      if slot_arr_opt != nil and wtx_arr_opt != nil
+                        slot_arr: Ptr[U32] = slot_arr_opt
+                        wtx_arr: Ptr[OsmiumTransform3D] = wtx_arr_opt
+                        st = slot_arr[pidx.to_usize]
+                        if st == 0
+                          if next_veh_slot < veh_count and osmium_h_veh_sys_get_wheel_transforms(veh_sys, p3, prec.pod.id, &wtx_arr[(next_veh_slot * 4).to_usize]) != 0
+                            st = next_veh_slot + 1
+                            next_veh_slot = next_veh_slot + 1
+                          else
+                            st = 0xFFFFFFFF
+                          end
+                          slot_arr[pidx.to_usize] = st
+                        end
+                        if st != 0 and st != 0xFFFFFFFF
+                          wt = wtx_arr[((st - 1) * 4).to_usize + widx.to_usize]
+                          has_wt = true
+                        end
+                      else
+                        wtx_tmp = StaticArray[OsmiumTransform3D, 4].zero()
+                        if osmium_h_veh_sys_get_wheel_transforms(veh_sys, p3, prec.pod.id, &wtx_tmp[0]) != 0
+                          wt = wtx_tmp[widx.to_usize]
+                          has_wt = true
+                        end
+                      end
+                      if has_wt
+                        inv_p = eng_quat_conjugate(eng_quat_normalize(prec.pod.transform3d.rotation))
+                        rel = eng_vec3d_diff_f32(wt.world_position, prec.pod.transform3d.world_position)
+                        lp = eng_quat_rotate_vec3(inv_p, rel)
+                        ch.pod.local_position3d = OsmiumVec3d { x: lp.x.to_f64, y: lp.y.to_f64, z: lp.z.to_f64 }
+                        ch.pod.local_rotation3d = eng_quat_mul(inv_p, eng_quat_normalize(wt.rotation))
+                        ch.pod.transform3d.world_position = wt.world_position
+                        ch.pod.transform3d.rotation = wt.rotation
+                      end
+                    end
+                  end
+                end
+              end
+              ci = ci + 1
+            end
+            e.frame_arena.offset = veh_arena_off
           end
         end
 
         if has_any_ragdoll and e.h_ragdolls3d != nil and e.h_phys3d != nil
           rcap = osmium_h_rag_sys_active_count(bitcast[Ptr[Void]](e.h_ragdolls3d))
           if rcap > 0
-            re_raw = eng_malloc(rcap.to_usize * 8)
-            rt_raw = eng_malloc(rcap.to_usize * sizeof[OsmiumTransform3D]())
+            rag_arena_off = e.frame_arena.offset
+            re_bytes = rcap.to_usize * 8
+            rt_bytes = rcap.to_usize * sizeof[OsmiumTransform3D]()
+            re_from_arena = false
+            rt_from_arena = false
+            re_raw = osmium_arena_alloc(&e.frame_arena, re_bytes, 8)
+            if re_raw != nil
+              re_from_arena = true
+            else
+              re_raw = eng_malloc(re_bytes)
+            end
+            rt_raw = osmium_arena_alloc(&e.frame_arena, rt_bytes, 8)
+            if rt_raw != nil
+              rt_from_arena = true
+            else
+              rt_raw = eng_malloc(rt_bytes)
+            end
             if re_raw != nil and rt_raw != nil
               re_arr = bitcast[Ptr[U64]](re_raw)
               rt_arr = bitcast[Ptr[OsmiumTransform3D]](rt_raw)
@@ -13848,8 +13907,11 @@ def osmium_engine_step(ep: Ptr[Void]?, dt_sec: F32) -> I32
                 gi = gi + 1
               end
             end
-            eng_free(re_raw)
-            eng_free(rt_raw)
+            if !re_from_arena eng_free(re_raw) end
+            if !rt_from_arena eng_free(rt_raw) end
+            if re_from_arena or rt_from_arena
+              e.frame_arena.offset = rag_arena_off
+            end
           end
         end
 
@@ -14264,6 +14326,14 @@ def osmium_engine_set_log_callback(ep: Ptr[Void]?, cb: Ptr[Void]?, user: Ptr[Voi
   e = bitcast[Ptr[OsmiumEngine]](ep)
   e.log_cb = cb
   e.log_user = user
+end
+
+@[export("osmium_engine_physics_backend_name")]
+@[nogc]
+def osmium_engine_physics_backend_name(ep: Ptr[Void]?) -> Ptr[U8]
+  if ep == nil return "builtin".cstr end
+  e = bitcast[Ptr[OsmiumEngine]](ep)
+  osmium_h_phys3d_backend_name(e.h_phys3d)
 end
 
 @[export("osmium_engine_set_collision_callback")]

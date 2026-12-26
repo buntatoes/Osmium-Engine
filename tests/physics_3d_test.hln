@@ -863,3 +863,126 @@ def test_physics_nan_and_inf_dt_guards() -> Void
   t.assert(out_v.y == 0.0.to_f32, "NaN/Inf dt leaves dynamic body velocity untouched")
   osmium_h_phys3d_destroy(w)
 end
+
+def test_jolt_selectable_backend_parity() -> Void
+  # Default backend (unset OSMIUM_PHYSICS) is pure-H builtin
+  wb = osmium_h_phys3d_create_with_backend(1)
+  t.assert(wb != nil, "builtin physics world creates")
+  t.assert_eq_str(String.from_cstr(osmium_h_phys3d_backend_name(wb)), "builtin", "backend=1 selects builtin")
+  osmium_h_phys3d_destroy(wb)
+
+  wj_opt = osmium_h_phys3d_create_with_backend(3)
+  t.assert(wj_opt != nil, "auto physics world creates")
+  if wj_opt == nil return end
+  name = String.from_cstr(osmium_h_phys3d_backend_name(wj_opt))
+  if name != "jolt"
+    t.assert_eq_str(name, "builtin", "auto falls back cleanly to builtin when libosmium_jolt is absent")
+    osmium_h_phys3d_destroy(wj_opt)
+    return
+  end
+
+  wj: Ptr[Void] = wj_opt
+  t.assert_eq_str(name, "jolt", "auto selects jolt when libosmium_jolt is present")
+
+  # Floor + falling box stack + resting settle
+  floor_tx = p3d_make_tx(0.0, -0.5, 0.0)
+  floor_rb = p3d_make_box_rb(20.0.to_f32, 0.5.to_f32, 20.0.to_f32, p3d_t_motion_static, 0.0.to_f32)
+  t.assert_eq_i64(osmium_h_phys3d_create_or_update_rigidbody(wj, 1, &floor_tx, &floor_rb, nil, 0, nil, 0).to_i64, 1, "jolt floor created")
+
+  box_tx = p3d_make_tx(0.0, 4.0, 0.0)
+  box_rb = p3d_make_box_rb(0.5.to_f32, 0.5.to_f32, 0.5.to_f32, p3d_t_motion_dynamic, 10.0.to_f32)
+  t.assert_eq_i64(osmium_h_phys3d_create_or_update_rigidbody(wj, 2, &box_tx, &box_rb, nil, 0, nil, 0).to_i64, 1, "jolt box created")
+
+  s = 0
+  while s < 120
+    osmium_h_phys3d_step(wj, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+    s += 1
+  end
+  out_box = OsmiumTransform3D.zero()
+  t.assert_eq_i64(osmium_h_phys3d_get_body_transform(wj, 2, &out_box).to_i64, 1, "jolt get box transform")
+  t.assert(out_box.world_position.y > 0.42 and out_box.world_position.y < 0.60, "jolt box lands on y=0 floor")
+
+  # Raycast + overlap sphere
+  ray_orig = OsmiumVec3d { x: 0.0, y: 5.0, z: 0.0 }
+  ray_dir = OsmiumVec3 { x: 0.0.to_f32, y: -1.0.to_f32, z: 0.0.to_f32 }
+  rh = OsmP3dRaycastHit3D.zero()
+  t.assert_eq_i64(osmium_h_phys3d_raycast(wj, &ray_orig, &ray_dir, 10.0.to_f32, 0xFFFFFFFF, &rh).to_i64, 1, "jolt raycast hits box")
+  t.assert_eq_u64(rh.entity, 2, "jolt raycast hits entity 2")
+
+  ov = StaticArray[U64, 8].zero()
+  ov_ctr = OsmiumVec3d { x: 0.0, y: 0.5, z: 0.0 }
+  ov_n = osmium_h_phys3d_overlap_sphere(wj, &ov_ctr, 1.2.to_f32, 0xFFFFFFFF, &ov[0], 8)
+  t.assert(ov_n >= 1, "jolt overlap_sphere finds bodies")
+
+  # Character controller update on Jolt floor
+  ch_tx = p3d_make_tx(4.0, 2.0, 0.0)
+  ch = OsmP3dCharacter3D.zero()
+  ch.radius = 0.35.to_f32
+  ch.height = 1.8.to_f32
+  ch.max_slope_deg = 45.0.to_f32
+  ch.step_up = 0.4.to_f32
+  ch.gravity_scale = 1.0.to_f32
+  t.assert_eq_i64(osmium_h_phys3d_create_or_update_character(wj, 10, &ch_tx, &ch).to_i64, 1, "jolt character created")
+  move_v = OsmiumVec3 { x: 2.0.to_f32, y: 0.0.to_f32, z: 0.0.to_f32 }
+  cs = 0
+  while cs < 60
+    osmium_h_phys3d_update_character(wj, 10, 1.0.to_f32 / 60.0.to_f32, &move_v, &ch_tx, &ch)
+    cs += 1
+  end
+  t.assert(ch_tx.world_position.x > 5.0 and ch_tx.world_position.y < 1.2 and ch.is_grounded != 0, "jolt character walks and lands on floor")
+
+  # Breakable constraint
+  b_tx = p3d_make_tx(-3.0, 2.0, 0.0)
+  t.assert_eq_i64(osmium_h_phys3d_create_or_update_rigidbody(wj, 20, &b_tx, &box_rb, nil, 0, nil, 0).to_i64, 1, "jolt constraint body created")
+  cdesc = OsmP3dConstraint3DDesc.zero()
+  cdesc.entity_a = 1
+  cdesc.entity_b = 20
+  cdesc.local_anchor_a = OsmiumVec3 { x: -3.0.to_f32, y: 2.5.to_f32, z: 0.0.to_f32 }
+  cdesc.local_anchor_b = OsmiumVec3.zero()
+  cdesc.kind = 0
+  cdesc.break_force = 5000.0.to_f32
+  cid = osmium_h_phys3d_create_constraint(wj, &cdesc)
+  t.assert(cid != 0, "jolt constraint created")
+  t.assert_eq_i64(osmium_h_phys3d_break_constraint(wj, cid).to_i64, 1, "jolt break_constraint succeeds")
+  t.assert_eq_u64(osmium_h_phys3d_broken_constraint_count(wj).to_u64, 1, "jolt broken_constraint_count == 1")
+
+  # Centered heightfield terrain alignment
+  osmium_h_phys3d_reset(wj)
+  t.assert_eq_str(String.from_cstr(osmium_h_phys3d_backend_name(wj)), "jolt", "jolt backend preserved after reset")
+  t.assert_eq_u64(osmium_h_phys3d_body_count(wj).to_u64, 0, "jolt reset clears body_count")
+
+  heights = StaticArray[F32, 64].zero()
+  hi: Usize = 0
+  while hi < 64
+    heights[hi] = 0.5.to_f32
+    hi += 1
+  end
+  tdesc = OsmiumTerrainChunk3D.zero()
+  tdesc.grid_size = 8
+  tdesc.cell_meters = 2.0.to_f32
+  tdesc.height_scale = 4.0.to_f32
+  ttx = p3d_make_tx(0.0, 0.0, 0.0)
+  t.assert_eq_i64(osmium_h_phys3d_create_or_update_terrain_body(wj, 99, &ttx, &tdesc, &heights[0], 64).to_i64, 1, "jolt terrain body created")
+  osmium_h_phys3d_step(wj, 1.0.to_f32 / 60.0.to_f32, nil, nil)
+  tr_orig = OsmiumVec3d { x: 0.0, y: 10.0, z: 0.0 }
+  tr_hit = OsmP3dRaycastHit3D.zero()
+  t.assert_eq_i64(osmium_h_phys3d_raycast(wj, &tr_orig, &ray_dir, 20.0.to_f32, 0xFFFFFFFF, &tr_hit).to_i64, 1, "jolt raycast hits centered heightfield at origin")
+  t.assert_eq_u64(tr_hit.entity, 99, "jolt terrain raycast returns entity 99")
+  t.assert(tr_hit.point.y > 1.9 and tr_hit.point.y < 2.1, "jolt heightfield surface matches h*height_scale == 2.0")
+
+  # Radial explosion moves dynamic body & records impulse
+  ex_box_tx = p3d_make_tx(2.0, 3.0, 0.0)
+  t.assert_eq_i64(osmium_h_phys3d_create_or_update_rigidbody(wj, 30, &ex_box_tx, &box_rb, nil, 0, nil, 0).to_i64, 1, "jolt explosion target created")
+  ex = OsmP3dExplosionDesc3D.zero()
+  ex.center = OsmiumVec3d { x: 0.0, y: 3.0, z: 0.0 }
+  ex.radius = 6.0.to_f32
+  ex.peak_impulse = 120.0.to_f32
+  ex.upward_lift = 10.0.to_f32
+  ex.layer_mask = 0xFFFFFFFF
+  t.assert(osmium_h_phys3d_apply_radial_explosion(wj, &ex) >= 1, "jolt explosion affects body")
+  ex_v = OsmiumVec3.zero()
+  osmium_h_phys3d_get_body_linear_velocity(wj, 30, &ex_v)
+  t.assert(ex_v.x > 1.0.to_f32, "jolt explosion pushes body along +X")
+
+  osmium_h_phys3d_destroy(wj)
+end

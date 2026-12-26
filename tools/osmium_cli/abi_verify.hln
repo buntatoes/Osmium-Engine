@@ -157,7 +157,7 @@ def parse_h_abi_structs(h_src: String) -> Result[Array[AbiStructDef], String]
       if cur_opt == nil
         if str.starts_with(clean, "struct ")
           sname = first_ident_after(clean, "struct ")
-          if str.starts_with(sname, "Osmium")
+          if str.starts_with(sname, "Osmium") or str.starts_with(sname, "Eng")
             st = AbiStructDef.new(sname)
             out.push(st)
             cur_opt = st
@@ -279,11 +279,182 @@ def compute_h_struct_layout(st: AbiStructDef, all_h: Array[AbiStructDef]) -> Res
   Result[Bool, String].ok(true)
 end
 
+class AbiConstPair
+  name: String
+  val: U64
+
+  def initialize(@name: String, @val: U64)
+  end
+end
+
+def find_const_pair(list: Array[AbiConstPair], name: String) -> AbiConstPair?
+  i: Usize = 0
+  while i < list.len
+    if list[i].name == name return list[i] end
+    i += 1
+  end
+  nil
+end
+
+def parse_leading_u64(s: String) -> U64?
+  t = str.trim(s)
+  if str.starts_with(t, "0x") or str.starts_with(t, "0X")
+    val: U64 = 0
+    idx: Usize = 2
+    digits: Usize = 0
+    while idx < t.len
+      ch = t[idx]
+      if ch >= '0'.to_u8 and ch <= '9'.to_u8
+        val = (val << 4) | (ch - '0'.to_u8).to_u64
+        digits += 1
+      elsif ch >= 'a'.to_u8 and ch <= 'f'.to_u8
+        val = (val << 4) | (ch - 'a'.to_u8 + 10.to_u8).to_u64
+        digits += 1
+      elsif ch >= 'A'.to_u8 and ch <= 'F'.to_u8
+        val = (val << 4) | (ch - 'A'.to_u8 + 10.to_u8).to_u64
+        digits += 1
+      else
+        break
+      end
+      idx += 1
+    end
+    if digits == 0 return nil end
+    return val
+  end
+  num_end: Usize = 0
+  while num_end < t.len and t[num_end] >= '0'.to_u8 and t[num_end] <= '9'.to_u8
+    num_end += 1
+  end
+  if num_end == 0 return nil end
+  str.parse_u64(t.slice(0, num_end).to_string)
+end
+
+def parse_h_const_u64(src: String, target_name: String) -> U64?
+  pfx = "const " + target_name
+  lines = str.split(src, '\n'.to_u8)
+  i: Usize = 0
+  while i < lines.len
+    clean = str.trim(strip_line_comment(lines[i], "#"))
+    if str.starts_with(clean, pfx)
+      after = clean.slice(pfx.len, clean.len).to_string
+      if after.len > 0 and (after[0] == ':'.to_u8 or after[0] == ' '.to_u8 or after[0] == '='.to_u8)
+        eq_opt = str.index_of(after, "=")
+        if eq_opt != nil
+          eq_i: Usize = eq_opt
+          return parse_leading_u64(after.slice(eq_i + 1, after.len).to_string)
+        end
+      end
+    end
+    i += 1
+  end
+  nil
+end
+
+def parse_h_const_prefix_u64(src: String, prefix: String) -> Array[AbiConstPair]
+  out = Array[AbiConstPair].new()
+  match_pfx = "const " + prefix
+  lines = str.split(src, '\n'.to_u8)
+  i: Usize = 0
+  while i < lines.len
+    clean = str.trim(strip_line_comment(lines[i], "#"))
+    if str.starts_with(clean, match_pfx)
+      rest = clean.slice(match_pfx.len, clean.len).to_string
+      end_i: Usize = 0
+      while end_i < rest.len and is_ident_byte(rest[end_i])
+        end_i += 1
+      end
+      if end_i > 0
+        suffix = rest.slice(0, end_i).to_string
+        eq_opt = str.index_of(rest.slice(end_i, rest.len).to_string, "=")
+        if eq_opt != nil
+          eq_i: Usize = eq_opt
+          val_opt = parse_leading_u64(rest.slice(end_i + eq_i + 1, rest.len).to_string)
+          if val_opt != nil
+            v: U64 = val_opt
+            out.push(AbiConstPair.new(suffix, v))
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+def parse_h_getter_prefix_u64(src: String, fn_prefix: String) -> Array[AbiConstPair]
+  out = Array[AbiConstPair].new()
+  lines = str.split(src, '\n'.to_u8)
+  i: Usize = 0
+  while i < lines.len
+    clean = str.trim(strip_line_comment(lines[i], "#"))
+    if str.starts_with(clean, "@[nogc]")
+      clean = str.trim(clean.slice(7, clean.len).to_string)
+    end
+    def_pfx = "def " + fn_prefix
+    if str.starts_with(clean, def_pfx)
+      rest = clean.slice(def_pfx.len, clean.len).to_string
+      lp_opt = str.index_of(rest, "()")
+      if lp_opt != nil
+        lp: Usize = lp_opt
+        suffix = str.trim(rest.slice(0, lp).to_string)
+        after_lp = str.trim(rest.slice(lp + 2, rest.len).to_string)
+        if str.starts_with(after_lp, "-> U32")
+          val_opt = parse_leading_u64(after_lp.slice(6, after_lp.len).to_string)
+          if val_opt != nil
+            v: U64 = val_opt
+            out.push(AbiConstPair.new(suffix, v))
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+def parse_engine_cam_modes(eng_src: String) -> Array[AbiConstPair]
+  out = Array[AbiConstPair].new()
+  key_pfx = "eng_strcmp(mode_s, \""
+  key_mid = "\".cstr) == 0 cam.mode ="
+  lines = str.split(eng_src, '\n'.to_u8)
+  i: Usize = 0
+  while i < lines.len
+    clean = str.trim(strip_line_comment(lines[i], "#"))
+    kp_opt = str.index_of(clean, key_pfx)
+    if kp_opt != nil
+      kp: Usize = kp_opt
+      after_k = clean.slice(kp + key_pfx.len, clean.len).to_string
+      km_opt = str.index_of(after_k, key_mid)
+      if km_opt != nil
+        km: Usize = km_opt
+        mode_nm = after_k.slice(0, km).to_string
+        val_opt = parse_leading_u64(after_k.slice(km + key_mid.len, after_k.len).to_string)
+        if mode_nm != "" and val_opt != nil
+          v: U64 = val_opt
+          out.push(AbiConstPair.new(mode_nm, v))
+        end
+      end
+    end
+    i += 1
+  end
+  out
+end
+
+def norm_cam_mode_name(name: String) -> String
+  low = str.to_lower(str.trim(name))
+  if low == "third_person_spring" return "third_person" end
+  low
+end
+
 def verify_abi_sources(
   eng_src: String,
   sdk_src: String,
   eng_label: String = "native/h_engine/engine.hln",
-  sdk_label: String = "native/h_sdk/osmium_sdk.hln"
+  sdk_label: String = "native/h_sdk/osmium_sdk.hln",
+  audio_src: String = "",
+  audio_label: String = "native/h_engine/hal_audio.hln",
+  vp_src: String = "",
+  vp_label: String = "native/h_engine/hal_viewport.hln"
 ) -> Result[JsonValue, String]
   eng_structs = parse_h_abi_structs(eng_src)?
   sdk_structs = parse_h_abi_structs(sdk_src)?
@@ -410,27 +581,203 @@ def verify_abi_sources(
     hi += 1
   end
 
+  # 3. Shared ABI Version & Helper Constant Parity
+  abi_ver: U64 = 13
+  eng_ver_opt = parse_h_const_u64(eng_src, "eng_abi_version")
+  sdk_ver_list = parse_h_getter_prefix_u64(sdk_src, "sdk_abi_version")
+  if eng_ver_opt != nil or sdk_ver_list.len > 0
+    if eng_ver_opt == nil
+      return Result[JsonValue, String].err("ABI version constant missing: '#{eng_label}' is missing 'const eng_abi_version'")
+    end
+    if sdk_ver_list.len == 0
+      return Result[JsonValue, String].err("ABI version getter missing: '#{sdk_label}' is missing 'def sdk_abi_version() -> U32'")
+    end
+    ev: U64 = eng_ver_opt
+    sv = sdk_ver_list[0].val
+    if ev != sv
+      return Result[JsonValue, String].err("ABI version mismatch: #{eng_label} eng_abi_version=#{ev} != #{sdk_label} sdk_abi_version()=#{sv}")
+    end
+    abi_ver = ev
+  end
+
+  eng_cams = parse_engine_cam_modes(eng_src)
+  sdk_cams = parse_h_getter_prefix_u64(sdk_src, "cam3d_")
+  cam_checked: Usize = 0
+  if eng_cams.len > 0 or sdk_cams.len > 0
+    sci: Usize = 0
+    while sci < sdk_cams.len
+      sc = sdk_cams[sci]
+      sn = norm_cam_mode_name(sc.name)
+      matched = false
+      eci: Usize = 0
+      while eci < eng_cams.len
+        ec = eng_cams[eci]
+        if norm_cam_mode_name(ec.name) == sn
+          matched = true
+          if ec.val != sc.val
+            return Result[JsonValue, String].err(
+              "ABI cam3d mode mismatch for '#{sc.name}': #{eng_label} '#{ec.name}'=#{ec.val} != #{sdk_label} cam3d_#{sc.name}()=#{sc.val}"
+            )
+          end
+          break
+        end
+        eci += 1
+      end
+      if !matched
+        return Result[JsonValue, String].err(
+          "ABI cam3d mode missing in engine: #{sdk_label} defines cam3d_#{sc.name}()=#{sc.val}, but #{eng_label} has no matching cam.mode mapping"
+        )
+      end
+      cam_checked += 1
+      sci += 1
+    end
+    eci: Usize = 0
+    while eci < eng_cams.len
+      ec = eng_cams[eci]
+      en = norm_cam_mode_name(ec.name)
+      matched = false
+      sci = 0
+      while sci < sdk_cams.len
+        if norm_cam_mode_name(sdk_cams[sci].name) == en
+          matched = true
+          break
+        end
+        sci += 1
+      end
+      if !matched
+        return Result[JsonValue, String].err(
+          "ABI cam3d mode missing in SDK: #{eng_label} defines cam.mode '#{ec.name}'=#{ec.val}, but #{sdk_label} has no matching cam3d_*() getter"
+        )
+      end
+      eci += 1
+    end
+  end
+
+  sdk_buses = parse_h_getter_prefix_u64(sdk_src, "audio_bus_")
+  eng_buses_raw = Array[AbiConstPair].new()
+  if audio_src != ""
+    eng_buses_raw = parse_h_const_prefix_u64(audio_src, "osm_audio_bus_")
+  end
+  eng_buses = Array[AbiConstPair].new()
+  ebi: Usize = 0
+  while ebi < eng_buses_raw.len
+    if eng_buses_raw[ebi].name != "count"
+      eng_buses.push(eng_buses_raw[ebi])
+    end
+    ebi += 1
+  end
+  bus_checked: Usize = 0
+  if sdk_buses.len > 0 or eng_buses.len > 0
+    canon_names = ["master", "music", "sfx", "ui"]
+    canon_vals: Array[U64] = [0, 1, 2, 3]
+    ci: Usize = 0
+    while ci < canon_names.len
+      cname = canon_names[ci]
+      cval = canon_vals[ci]
+      s_opt = find_const_pair(sdk_buses, cname)
+      if s_opt == nil
+        return Result[JsonValue, String].err("ABI audio bus missing in SDK: #{sdk_label} must define audio_bus_#{cname}() = #{cval}")
+      end
+      sb: AbiConstPair = s_opt
+      if sb.val != cval
+        return Result[JsonValue, String].err("ABI audio bus mismatch: #{sdk_label} audio_bus_#{cname}()=#{sb.val} (expected #{cval})")
+      end
+      if eng_buses.len > 0
+        e_opt = find_const_pair(eng_buses, cname)
+        if e_opt == nil
+          return Result[JsonValue, String].err("ABI audio bus missing in engine: #{audio_label} must define osm_audio_bus_#{cname} = #{cval}")
+        end
+        eb: AbiConstPair = e_opt
+        if eb.val != sb.val
+          return Result[JsonValue, String].err(
+            "ABI audio bus mismatch for '#{cname}': #{audio_label} osm_audio_bus_#{cname}=#{eb.val} != #{sdk_label} audio_bus_#{cname}()=#{sb.val}"
+          )
+        end
+      end
+      bus_checked += 1
+      ci += 1
+    end
+    sbi: Usize = 0
+    while sbi < sdk_buses.len
+      if eng_buses.len > 0
+        e_opt = find_const_pair(eng_buses, sdk_buses[sbi].name)
+        if e_opt == nil
+          return Result[JsonValue, String].err(
+            "ABI audio bus missing in engine: #{sdk_label} defines audio_bus_#{sdk_buses[sbi].name}()=#{sdk_buses[sbi].val}, missing in #{audio_label}"
+          )
+        end
+        eb: AbiConstPair = e_opt
+        if eb.val != sdk_buses[sbi].val
+          return Result[JsonValue, String].err(
+            "ABI audio bus mismatch for '#{sdk_buses[sbi].name}': #{audio_label}=#{eb.val} != #{sdk_label}=#{sdk_buses[sbi].val}"
+          )
+        end
+      end
+      sbi += 1
+    end
+  end
+
+  sdk_pads = parse_h_getter_prefix_u64(sdk_src, "pad_")
+  eng_pads = Array[AbiConstPair].new()
+  if vp_src != ""
+    eng_pads = parse_h_const_prefix_u64(vp_src, "osm_gamepad_")
+  end
+  pad_checked: Usize = 0
+  if sdk_pads.len > 0 and eng_pads.len > 0
+    pi: Usize = 0
+    while pi < sdk_pads.len
+      sp = sdk_pads[pi]
+      ep_opt = find_const_pair(eng_pads, sp.name)
+      if ep_opt == nil
+        return Result[JsonValue, String].err(
+          "ABI gamepad bitmask missing in engine: #{sdk_label} defines pad_#{sp.name}()=#{sp.val}, but #{vp_label} has no osm_gamepad_#{sp.name}"
+        )
+      end
+      ep: AbiConstPair = ep_opt
+      if ep.val != sp.val
+        return Result[JsonValue, String].err(
+          "ABI gamepad bitmask mismatch for '#{sp.name}': #{vp_label} osm_gamepad_#{sp.name}=#{ep.val} != #{sdk_label} pad_#{sp.name}()=#{sp.val}"
+        )
+      end
+      pad_checked += 1
+      pi += 1
+    end
+  end
+
   fn_slots: Usize = 0
   if h_api.fields.len >= 2 fn_slots = h_api.fields.len - 2 end
   words_64 = h_api.byte_size / 8
 
   rf = Array[json.JsonField].new()
   rf.push(bytes_io.jf("ok", json.j_bool(true)))
-  rf.push(bytes_io.jf("abi_version", json.j_int(13)))
+  rf.push(bytes_io.jf("abi_version", json.j_int(abi_ver.to_i64)))
   rf.push(bytes_io.jf("vtable_bytes", json.j_int(h_api.byte_size.to_i64)))
   rf.push(bytes_io.jf("vtable_words_64", json.j_int(words_64.to_i64)))
   rf.push(bytes_io.jf("vtable_fields", json.j_int(h_api.fields.len.to_i64)))
   rf.push(bytes_io.jf("vtable_fn_slots", json.j_int(fn_slots.to_i64)))
   rf.push(bytes_io.jf("shared_structs", json.j_int(matched_structs.to_i64)))
+  rf.push(bytes_io.jf("cam3d_modes_checked", json.j_int(cam_checked.to_i64)))
+  rf.push(bytes_io.jf("audio_buses_checked", json.j_int(bus_checked.to_i64)))
+  rf.push(bytes_io.jf("pad_buttons_checked", json.j_int(pad_checked.to_i64)))
   Result[JsonValue, String].ok(json.j_obj(rf))
 end
 
 def verify_abi_json(repo_root: String) -> Result[JsonValue, String]
   eng_path = path.join(repo_root, "native/h_engine/engine.hln")
   sdk_path = path.join(repo_root, "native/h_sdk/osmium_sdk.hln")
+  aud_path = path.join(repo_root, "native/h_engine/hal_audio.hln")
+  vp_path = path.join(repo_root, "native/h_engine/hal_viewport.hln")
   eng_src = bytes_io.read_text_checked(eng_path, "run 'osmium verify-abi' from an Osmium repository checkout")?
   sdk_src = bytes_io.read_text_checked(sdk_path, "ensure native/h_sdk/osmium_sdk.hln is present")?
-  verify_abi_sources(eng_src, sdk_src, eng_path, sdk_path)
+  aud_src = ""
+  if fs.is_file(aud_path)
+    aud_src = bytes_io.read_text_checked(aud_path)?
+  end
+  vp_src = ""
+  if fs.is_file(vp_path)
+    vp_src = bytes_io.read_text_checked(vp_path)?
+  end
+  verify_abi_sources(eng_src, sdk_src, eng_path, sdk_path, aud_src, aud_path, vp_src, vp_path)
 end
 
 def verify_abi_cmd(repo_root: String, emit_json: Bool) -> Result[Bool, String]

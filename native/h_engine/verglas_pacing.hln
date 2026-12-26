@@ -12,6 +12,8 @@ priv const vpc_min_queue_cap: U32 = 1
 priv const vpc_max_queue_cap: U32 = 8
 priv const vpc_exp_clamp_lo: F32 = 0.0625
 priv const vpc_exp_clamp_hi: F32 = 16.0
+priv const vpc_u64_max: U64 = 0xFFFFFFFFFFFFFFFF.to_u64
+priv const vpc_u32_max: U32 = 0xFFFFFFFF.to_u32
 
 # ---------------------------------------------------------------------------
 # ABI-verified structs
@@ -110,13 +112,28 @@ def vpc_max_f32(a: F32, b: F32) -> F32
 end
 
 priv @[nogc]
+def vpc_sat_add_u64(a: U64, b: U64) -> U64
+  if a > vpc_u64_max - b
+    return vpc_u64_max
+  end
+  a + b
+end
+
+priv @[nogc]
 def vpc_log2_pos_f32(x: F32) -> F32
   # IEEE-754 exact exponent extraction + rational series for log2(m), m in [1, 2).
   if !vpc_isfinite_f32(x) or x <= 0.0
     return 0.0
   end
-  bits: U32 = bitcast[U32](x)
-  exp_i: I32 = ((bits >> 23) & 0xFF.to_u32).to_i32 - 127
+  val: F32 = x
+  exp_bias: I32 = 0
+  bits: U32 = bitcast[U32](val)
+  if ((bits >> 23) & 0xFF.to_u32) == 0
+    val = val * 16777216.0
+    exp_bias = -24
+    bits = bitcast[U32](val)
+  end
+  exp_i: I32 = ((bits >> 23) & 0xFF.to_u32).to_i32 - 127 + exp_bias
   mant_bits: U32 = (bits & 0x007FFFFF.to_u32) | 0x3F800000.to_u32
   m: F32 = bitcast[F32](mant_bits)
   # Normalize m into [sqrt(0.5), sqrt(2)] for faster convergence around 1.0.
@@ -255,6 +272,10 @@ def vpc_step_frame(
   if max_catchup == 0
     max_catchup = interval * 2
   end
+  jitter_tol: U64 = cfg.jitter_tolerance_ns
+  if jitter_tol > max_catchup
+    jitter_tol = max_catchup
+  end
 
   # Input-lag guard: reject submissions when the GPU queue reaches max_in_flight.
   if cfg.enable_queue_cap != 0 and real_in_flight >= cap
@@ -281,10 +302,14 @@ def vpc_step_frame(
     end
     state[0].has_prev_ts = 1
     state[0].last_real_ns = now_ns
-    state[0].next_present_ns = now_ns + interval
+    state[0].next_present_ns = vpc_sat_add_u64(now_ns, interval)
     state[0].ema_interval_ns = interval.to_f64
     state[0].ema_jitter_ns = 0.0
-    state[0].in_flight = real_in_flight + 1
+    if real_in_flight < vpc_u32_max
+      state[0].in_flight = real_in_flight + 1
+    else
+      state[0].in_flight = vpc_u32_max
+    end
     return VerglasPacerDecision {
       present_ns: now_ns,
       sleep_ns: 0,
@@ -312,11 +337,8 @@ def vpc_step_frame(
 
   if now_ns <= ideal_ns
     lead_ns: U64 = ideal_ns - now_ns
-    if lead_ns <= cfg.jitter_tolerance_ns
-      present_ns = ideal_ns
-      sleep_ns = lead_ns
-    elsif lead_ns > interval * 2
-      present_ns = now_ns + interval
+    if lead_ns > interval * 2 and lead_ns > cfg.jitter_tolerance_ns
+      present_ns = vpc_sat_add_u64(now_ns, interval)
       sleep_ns = interval
     else
       present_ns = ideal_ns
@@ -324,7 +346,7 @@ def vpc_step_frame(
     end
   else
     late_ns: U64 = now_ns - ideal_ns
-    if late_ns <= cfg.jitter_tolerance_ns
+    if late_ns <= jitter_tol
       # Minor jitter within tolerance keeps ideal cadence without drifting.
       present_ns = ideal_ns
       sleep_ns = 0
@@ -333,13 +355,20 @@ def vpc_step_frame(
       present_ns = now_ns
       sleep_ns = 0
     else
-      present_ns = now_ns
+      # Moderate hitch within max_catchup: stay phase-locked to the cadence grid
+      # while dropping missed slots so subsequent frames do not burst back-to-back.
+      missed_intervals: U64 = late_ns / interval
+      present_ns = ideal_ns + missed_intervals * interval
       sleep_ns = 0
     end
   end
 
-  state[0].next_present_ns = present_ns + interval
-  state[0].in_flight = real_in_flight + 1
+  state[0].next_present_ns = vpc_sat_add_u64(present_ns, interval)
+  if real_in_flight < vpc_u32_max
+    state[0].in_flight = real_in_flight + 1
+  else
+    state[0].in_flight = vpc_u32_max
+  end
 
   VerglasPacerDecision {
     present_ns: present_ns,
@@ -374,10 +403,26 @@ def vpc_check_exposure_reset(
   p_eff: F32 = vpc_max_f32(prev_exposure, safe_floor)
   c_eff: F32 = vpc_max_f32(curr_exposure, safe_floor)
   raw_ratio: F32 = c_eff / p_eff
-  log2_ev: F32 = vpc_log2_pos_f32(raw_ratio)
+  log2_ev: F32 = vpc_log2_pos_f32(c_eff) - vpc_log2_pos_f32(p_eff)
 
   clamped: U32 = 0
   ratio_out: F32 = raw_ratio
+  sym_ratio: F32 = raw_ratio
+  if !vpc_isfinite_f32(raw_ratio) or raw_ratio <= 0.0
+    if c_eff >= p_eff
+      ratio_out = vpc_exp_clamp_hi
+    else
+      ratio_out = vpc_exp_clamp_lo
+    end
+    clamped = 1
+    return VerglasExposureCheck {
+      ratio: ratio_out,
+      log2_delta_ev: log2_ev,
+      needs_reset: 1,
+      clamped: clamped
+    }
+  end
+
   if ratio_out < vpc_exp_clamp_lo
     ratio_out = vpc_exp_clamp_lo
     clamped = 1
@@ -386,7 +431,6 @@ def vpc_check_exposure_reset(
     clamped = 1
   end
 
-  sym_ratio: F32 = raw_ratio
   if raw_ratio < 1.0
     sym_ratio = 1.0 / raw_ratio
   end

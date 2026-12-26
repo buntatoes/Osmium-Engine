@@ -20,7 +20,7 @@ Osmium Engine is an open-source 2D and 3D game engine written completely in **H*
 
 | Component | Directory | Responsibility |
 | :--- | :--- | :--- |
-| **Native Core (H)** | `native/h_engine/` | `@[nogc]` engine runtime (`libosmium_core`), standalone game player (`osmium_player`), headless preview and automation runner (`osmium_agent_runner`), and Windows setup stub (`osmium_installer_stub`). Implements the ECS, 2D and 3D Vulkan renderers, Windows Direct3D 11 2D backend, built-in 2D and 3D physics, vehicles, ragdolls, dedicated 3D particle engine, skeletal animation, Nav3D pathfinding, voxel and tilemap kernels, world streaming, decals, instancing, job system, multi-codec audio mixer and streaming (HLAV, WAV, FLAC, QOA, AIFF built-in, plus optional runtime OGG Vorbis and MP3), UDP multiplayer and entity replication, `.osave` binary save/load, and hot-reloadable native H script loading. |
+| **Native Core (H)** | `native/h_engine/` | `@[nogc]` engine runtime (`libosmium_core`), optional Jolt Physics 3D bridge (`libosmium_jolt` / `osmium_jolt.dll`, selectable via `--physics builtin|jolt|auto` or `OSMIUM_PHYSICS`), standalone game player (`osmium_player`), headless preview and automation runner (`osmium_agent_runner`), and Windows setup stub (`osmium_installer_stub`). Implements the ECS, 2D and 3D Vulkan renderers, Windows Direct3D 11 2D backend, built-in 2D and 3D physics, vehicles, ragdolls, dedicated 3D particle engine, skeletal animation, Nav3D pathfinding, voxel and tilemap kernels, world streaming, decals, instancing, job system, multi-codec audio mixer and streaming (HLAV, WAV, FLAC, QOA, AIFF built-in, plus optional runtime OGG Vorbis and MP3), UDP multiplayer and entity replication, `.osave` binary save/load, and hot-reloadable native H script loading. |
 | **Gameplay SDK (H)** | `native/h_sdk/` | Pure-H scripting SDK (`osmium_sdk.hln`) with `@[nogc]` bindings for input, 2D/3D transforms, physics, audio, UI, particles, vehicles, ragdolls, and scene management. |
 | **Shaders** | `native/shaders/` | GLSL Vulkan shaders for 2D sprites, 3D PBR lighting, cascaded shadows, 3D instanced particles, terrain, water, projected decals, skybox, debug overlays, bloom, Verglas temporal/spatial upscaling, and tonemapping, plus HLSL 2D sprite shaders for Direct3D 11. |
 | **CLI Toolchain (H)** | `tools/osmium_cli/` | Single-binary `osmium` CLI for project builds, ABI layout verification (`verify-abi`), release artifact scanning (`verify-release`), `.osmium.json` scene baking to `.oscene`, `.oatlas` packing and slicing, `.glb` to `.omesh` import, pure-H script compilation (`build-script`), starter asset generation (`gen-starter-assets`), headless GPU previews, and standalone packaging. |
@@ -31,7 +31,7 @@ Osmium Engine is an open-source 2D and 3D game engine written completely in **H*
 
 ## Install
 
-### Quick Install (Linux, FreeBSD, macOS)
+### Linux, FreeBSD, macOS (`curl`)
 
 Install `osmium`, `osmium_player`, `osmium_agent_runner`, `osmium_editor`, shaders, and sample projects into `~/.local`:
 
@@ -46,6 +46,31 @@ The installer downloads the **H** compiler (`hlc`) from `https://h-lang.dev/inst
 ```
 
 Pass `--offline` to skip network downloads when `hlc` and cached dependencies are already present.
+
+### Windows (`PowerShell`)
+
+Install into `%LOCALAPPDATA%\Programs\OsmiumEngine` and add `bin` to your user `PATH` (run from a Visual Studio Developer PowerShell if using MSVC):
+
+```powershell
+irm https://raw.githubusercontent.com/buntatoes/Osmium-Engine/main/scripts/install.ps1 | iex
+```
+
+From a local checkout or custom prefix:
+
+```powershell
+.\scripts\install.ps1 -Local -Prefix "$env:LOCALAPPDATA\Programs\OsmiumEngine"
+```
+
+Pass `-Offline` to skip network downloads or `-NoPath` to leave your user `PATH` unchanged.
+
+### Homebrew (Linux and macOS)
+
+```sh
+brew tap hlangdev/hlang
+brew install hlangdev/hlang/osmium-engine
+```
+
+Prebuilt release archives and checksums are published on [GitHub Releases](https://github.com/buntatoes/Osmium-Engine/releases). See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 

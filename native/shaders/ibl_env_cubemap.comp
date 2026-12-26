@@ -1,0 +1,181 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Synthesizes a true linear HDR R16G16B16A16_SFLOAT environment cubemap (256x256x6)
+// from the loaded equirectangular skybox + live Time-of-Day Rayleigh/Mie scattering,
+// true HDR solar/lunar radiance (>16 linear), cloud breaks, and urban ground bounce.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_skybox_tex;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray u_env_cube_out;
+
+layout(set = 0, binding = 2, std140) uniform IblGenUBO {
+    vec4 sun_dir_int;       // xyz = sun dir, w = sun intensity
+    vec4 sun_col_amb;       // rgb = linear sun col, w = ambient intensity
+    vec4 amb_col_fog_start; // rgb = linear ambient col, w = fog start
+    vec4 fog_col_density;   // rgb = linear fog col, w = fog density
+    vec4 sky_zenith_exp;    // rgb = linear zenith, w = cam exposure
+    vec4 sky_horizon_cnt;   // rgb = linear horizon, w = light count
+    vec4 weather_params;    // x = rain_wetness, y = snow_coverage, z = shadow_bias, w = wind_speed
+    vec4 skybox_params;     // x = custom_enabled, y = skybox_exposure, z = rotation_rad, w = flags_cloud_cov
+} ubo;
+
+const float PI = 3.14159265359;
+
+vec3 safe_norm3(vec3 v, vec3 fallback) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-10) ? (v * inversesqrt(l2)) : fallback;
+}
+
+float fast_pow3(float x) { return x * x * x; }
+float fast_pow4(float x) { float x2 = x * x; return x2 * x2; }
+float fast_pow7(float x) { float x2 = x * x; float x4 = x2 * x2; return x4 * x2 * x; }
+float fast_pow16(float x) { float x2 = x * x; float x4 = x2 * x2; float x8 = x4 * x4; return x8 * x8; }
+float fast_pow32(float x) { float x16 = fast_pow16(x); return x16 * x16; }
+
+float hg_sky_phase(float cos_t, float g) {
+    float g2 = g * g;
+    float d = max(1.0 + g2 - 2.0 * g * cos_t, 1e-4);
+    return (1.0 - g2) / (4.0 * PI * d * sqrt(d));
+}
+
+vec3 fast_srgb_to_lin(vec3 c) {
+    vec3 x = max(c, vec3(0.0));
+    return x * (x * (x * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+vec3 cube_face_dir(uint face, vec2 uv) {
+    vec2 p = uv * 2.0 - 1.0;
+    if (face == 0u) return normalize(vec3( 1.0, -p.y, -p.x)); // +X
+    if (face == 1u) return normalize(vec3(-1.0, -p.y,  p.x)); // -X
+    if (face == 2u) return normalize(vec3( p.x,  1.0,  p.y)); // +Y
+    if (face == 3u) return normalize(vec3( p.x, -1.0, -p.y)); // -Y
+    if (face == 4u) return normalize(vec3( p.x, -p.y,  1.0)); // +Z
+    return normalize(vec3(-p.x, -p.y, -1.0));                 // -Z
+}
+
+void main() {
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 sz = imageSize(u_env_cube_out);
+    if (coord.x >= sz.x || coord.y >= sz.y || coord.z >= 6) return;
+
+    vec2 uv = (vec2(coord.xy) + 0.5) / vec2(sz.xy);
+    vec3 dir = cube_face_dir(uint(coord.z), uv);
+    vec3 sun_d = safe_norm3(ubo.sun_dir_int.xyz, vec3(0.0, 1.0, 0.0));
+    float rain_w = clamp(ubo.weather_params.x, 0.0, 1.0);
+    float cos_t = max(dot(dir, sun_d), 0.0);
+
+    float hor_l = dot(ubo.sky_horizon_cnt.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float zen_l = dot(ubo.sky_zenith_exp.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float sun_warmth = clamp((ubo.sun_col_amb.r - ubo.sun_col_amb.b) * 1.45, 0.0, 1.0);
+    float dusk_fac = smoothstep(0.08, 0.58, sun_warmth) * (1.0 - smoothstep(1.10, 1.85, ubo.sun_dir_int.w));
+    float day_fac = clamp(smoothstep(0.20, 0.82, hor_l + zen_l * 1.25), 0.0, 1.0) * (1.0 - dusk_fac * 0.62);
+    float night_fac = clamp(1.0 - smoothstep(0.025, 0.16, hor_l * 0.82 + zen_l * 1.40), 0.0, 1.0);
+
+    vec3 out_col = vec3(0.0);
+    if (ubo.skybox_params.x > 0.5) {
+        float rot = ubo.skybox_params.z;
+        float rc = cos(rot);
+        float rs = sin(rot);
+        vec3 sdir = vec3(dir.x * rc - dir.z * rs, dir.y, dir.x * rs + dir.z * rc);
+        vec2 eq_uv = vec2(atan(sdir.z, sdir.x) * (0.5 / PI) + 0.5, clamp(acos(clamp(sdir.y, -1.0, 1.0)) / PI, 0.001, 0.999));
+        vec3 env_lin = fast_srgb_to_lin(textureLod(u_skybox_tex, eq_uv, 0.5).rgb);
+        float raw_luma = dot(env_lin, vec3(0.2126, 0.7152, 0.0722));
+        float cloud_open = smoothstep(0.025, 0.50, raw_luma);
+        float cloud_thick = 1.0 - cloud_open;
+        float exp_scale = clamp(ubo.skybox_params.y, 0.1, 2.5);
+
+        float up = clamp(dir.y, 0.0, 1.0);
+        vec3 deep_zen = mix(ubo.sky_zenith_exp.rgb, ubo.sky_zenith_exp.rgb * vec3(0.76, 0.84, 1.12), dusk_fac * 0.55 + night_fac * 0.45);
+        vec3 sky_grad = mix(ubo.sky_horizon_cnt.rgb, deep_zen, pow(max(up, 1e-5), mix(0.58, 0.40, dusk_fac)));
+        vec3 belly_base = mix(deep_zen, ubo.amb_col_fog_start.rgb, 0.28);
+        vec3 cloud_dark = mix(belly_base * mix(0.24, 0.42, day_fac), vec3(0.007, 0.011, 0.022), night_fac * 0.72);
+        vec3 day_break = mix(sky_grad, vec3(0.90, 0.94, 0.99), 0.26);
+        vec3 overcast_break = mix(sky_grad, day_break, day_fac * (1.0 - dusk_fac) * 0.58);
+        vec3 cloud_lit = overcast_break * mix(1.06, 1.78, cloud_open);
+
+        float cloud_edge_rim = smoothstep(0.06, 0.48, raw_luma) * (1.0 - smoothstep(0.56, 0.88, raw_luma));
+        float cloud_contrast = smoothstep(0.04, 0.90, pow(max(cloud_open, 1e-4), mix(1.08, 0.92, day_fac)));
+        vec3 sb = mix(cloud_dark, cloud_lit, cloud_contrast);
+
+        vec3 gold_rim = mix(ubo.sun_col_amb.rgb, vec3(1.0, 0.56, 0.20), 0.62);
+        vec3 rose_rim = vec3(0.86, 0.35, 0.34);
+        vec3 warm_rim = gold_rim;
+        float az_dot = 0.0;
+        float sun_hlen = length(sun_d.xz);
+        float dir_hlen = length(dir.xz);
+
+        if (dusk_fac > 0.001) {
+            float raw_az = (dir_hlen > 1e-4 && sun_hlen > 1e-4) ? dot(dir.xz / dir_hlen, sun_d.xz / sun_hlen) : 0.0;
+            az_dot = max(raw_az, 0.0);
+            float anti_az = clamp(-raw_az, 0.0, 1.0);
+            float az_safe = max(az_dot, 1e-5);
+            float cos_safe = max(cos_t, 1e-5);
+            float horizon_band = exp(-pow(max(dir.y, 1e-5) / mix(0.16, 0.21, dusk_fac), 1.62));
+            float mie_twilight = hg_sky_phase(cos_t, 0.72) * 0.58 + hg_sky_phase(cos_t, 0.30) * 0.42;
+            float az3 = fast_pow3(az_dot);
+            float sunset_glow = dusk_fac * (pow(az_safe, 2.8) * 0.55 + (az3 * az3 * az3) * 1.15 + clamp(mie_twilight * 0.42, 0.0, 0.95)) * horizon_band;
+            float cloud_underside = smoothstep(0.08, 0.52, cloud_thick) * (1.0 - smoothstep(0.58, 0.94, cloud_thick)) * exp(-up * 2.5);
+            warm_rim = mix(gold_rim, rose_rim, clamp(anti_az * 0.55 + clamp(up * 1.40, 0.0, 0.45), 0.0, 0.68));
+            float venus_d = (up - 0.12) / 0.085;
+            float venus_band = exp(-venus_d * venus_d) * pow(max(anti_az, 1e-5), 1.45) * dusk_fac;
+            sb += vec3(0.18, 0.085, 0.145) * venus_band * (0.42 + 0.58 * cloud_open) * (1.0 - rain_w * 0.55);
+            sb += ubo.sky_horizon_cnt.rgb * (dusk_fac * horizon_band * (0.14 + 0.34 * cloud_open));
+            sb += warm_rim * (sunset_glow * (0.36 + 0.78 * cloud_open) + dusk_fac * (pow(cos_safe, 4.5) * 0.72 + 0.26 * pow(az_safe, 2.2) * horizon_band) * (cloud_edge_rim * 1.05 + cloud_underside * 0.62)) * (1.0 - rain_w * 0.34);
+            // True HDR solar break energy for crisp golden specular IBL highlights on glass/metals
+            float hdr_dusk_sun = pow(cos_safe, 96.0) * 4.5 * (0.35 + 0.65 * cloud_open) * (1.0 - rain_w * 0.55);
+            sb += gold_rim * (dusk_fac * hdr_dusk_sun * max(ubo.sun_dir_int.w, 0.25));
+        }
+        if (day_fac > 0.001) {
+            vec3 day_key = mix(ubo.sun_col_amb.rgb, vec3(1.0, 0.96, 0.89), 0.35);
+            float mie_day = fast_pow7(cos_t) * 0.16 + fast_pow32(cos_t) * 0.52 * cloud_open
+                          + pow(max(cos_t, 1e-5), 160.0) * 3.8 * (0.28 + 0.72 * cloud_open);
+            sb += day_key * mie_day * day_fac * (1.0 - rain_w * 0.45) * max(ubo.sun_dir_int.w, 0.35);
+            sb += day_key * (cloud_edge_rim * fast_pow3(cos_t) * day_fac * (1.0 - rain_w * 0.45) * 0.28);
+        }
+        if (night_fac > 0.001) {
+            vec3 moon_tint = mix(ubo.sun_col_amb.rgb, vec3(0.76, 0.86, 1.0), 0.62);
+            float moon_d = (cos_t - 0.927) / 0.032;
+            float moon_ring = exp(-moon_d * moon_d) * 0.11 * mix(0.40, 1.0, cloud_thick);
+            float moon_disc = smoothstep(0.9985, 0.9996, cos_t) * 3.2 * (0.25 + 0.75 * cloud_open);
+            float moon_corona = fast_pow16(cos_t) * 0.20 + pow(max(cos_t, 1e-5), 72.0) * 0.42 + moon_ring + moon_disc;
+            sb += moon_tint * (night_fac * moon_corona * (1.0 - rain_w * 0.52));
+            vec3 urban_glow = mix(vec3(0.020, 0.028, 0.046), vec3(0.062, 0.044, 0.028), 0.42) * exp(-up * 12.0) * night_fac;
+            sb += urban_glow * (1.0 - rain_w * 0.30);
+        }
+        if (dusk_fac > 0.001) {
+            sb = mix(sb, env_lin * 1.18, dusk_fac * smoothstep(0.03, 0.45, raw_luma) * 0.24);
+        }
+        // Subtle HDR expansion of bright sky cloud breaks so HDRI IBL carries realistic >1.0 dynamic range
+        float sb_luma = dot(sb, vec3(0.2126, 0.7152, 0.0722));
+        float hdr_lift = 1.0 + smoothstep(0.55, 1.65, sb_luma) * mix(0.55, 0.85, day_fac + dusk_fac * 0.5) * (1.0 - rain_w * 0.35);
+        sb *= hdr_lift * mix(1.0, exp_scale, 0.72) * mix(0.96, 0.88, day_fac);
+
+        vec3 cool_fog = mix(ubo.fog_col_density.rgb, ubo.sky_horizon_cnt.rgb, 0.34) * mix(vec3(0.94, 0.98, 1.06), vec3(1.0), night_fac * 0.45);
+        vec3 matched_fog = (dusk_fac > 0.001)
+            ? (cool_fog + warm_rim * (dusk_fac * pow(max(az_dot, 1e-5), 4.5) * 0.18 * (1.0 - rain_w * 0.40)))
+            : cool_fog;
+        float fog_scale = clamp(ubo.fog_col_density.w * 215.0, 0.26, 0.95);
+        float bm_d = (dir.y - 0.002) / 0.056;
+        float band_mist = exp(-bm_d * bm_d) * mix(0.22, 0.40, rain_w) * fog_scale;
+        sb = mix(sb, matched_fog, band_mist);
+
+        // Realistic dark damp industrial canal ground hemisphere bounce (avoids overly bright underside reflections)
+        float lower_w = smoothstep(0.01, -0.42, dir.y);
+        vec3 ground_bounce = mix(ubo.fog_col_density.rgb * vec3(0.46, 0.44, 0.42), vec3(0.018, 0.022, 0.030), night_fac * 0.65);
+        ground_bounce += vec3(0.045, 0.028, 0.014) * clamp(dusk_fac * 0.45 + night_fac * 0.65, 0.0, 1.0) * (1.0 - smoothstep(-0.12, -0.65, dir.y));
+        sb = mix(sb, ground_bounce, lower_w * 0.82);
+        sb = mix(sb, ubo.fog_col_density.rgb * mix(0.74, 0.52, night_fac), rain_w * 0.18);
+        out_col = max(sb, vec3(0.0));
+    } else {
+        float up = clamp(dir.y, -1.0, 1.0);
+        vec3 ground_col = ubo.sky_horizon_cnt.rgb * vec3(0.28, 0.27, 0.28);
+        vec3 env = (up >= 0.0)
+            ? mix(ubo.sky_horizon_cnt.rgb, ubo.sky_zenith_exp.rgb, pow(max(up, 1e-5), 0.58))
+            : mix(ubo.sky_horizon_cnt.rgb * 0.55, ground_col, pow(max(-up, 1e-5), 0.45));
+        float sun_lobe = pow(max(cos_t, 1e-5), 140.0) * 6.0 + pow(max(cos_t, 1e-5), 18.0) * 0.45;
+        out_col = max(env + ubo.sun_col_amb.rgb * sun_lobe * max(ubo.sun_dir_int.w, 0.25), vec3(0.0));
+    }
+
+    imageStore(u_env_cube_out, coord, vec4(clamp(out_col, vec3(0.0), vec3(48.0)), 1.0));
+}

@@ -1,0 +1,436 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Freestanding @[nogc] timestamp-based frame pacer, bounded in-flight queue cap
+# (input-lag guard), and exposure-invariant history reset ratio detector.
+# Zero heap allocations and zero libm dependencies.
+
+priv const vpc_ns_per_sec: U64 = 1000000000
+priv const vpc_min_interval_ns: U64 = 1000000
+priv const vpc_max_interval_ns: U64 = 100000000
+priv const vpc_min_queue_cap: U32 = 1
+priv const vpc_max_queue_cap: U32 = 8
+priv const vpc_exp_clamp_lo: F32 = 0.0625
+priv const vpc_exp_clamp_hi: F32 = 16.0
+
+# ---------------------------------------------------------------------------
+# ABI-verified structs
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct VerglasPacerConfig
+  target_interval_ns: U64
+  jitter_tolerance_ns: U64
+  max_catchup_ns: U64
+  max_in_flight: U32
+  enable_queue_cap: U32
+  exposure_reset_ratio: F32
+  min_exposure_floor: F32
+  smoothing_alpha: F32
+  pad0: U32
+end
+
+@[repr(C)]
+struct VerglasPacerState
+  last_real_ns: U64
+  next_present_ns: U64
+  ema_interval_ns: F64
+  ema_jitter_ns: F64
+  in_flight: U32
+  dropped_frames: U32
+  throttle_count: U32
+  reset_count: U32
+  has_prev_ts: U32
+  pad0: U32
+  prev_pre_exposure: F32
+  pad1: F32
+end
+
+@[repr(C)]
+struct VerglasPacerDecision
+  present_ns: U64
+  sleep_ns: U64
+  jitter_ns: U64
+  in_flight_after: U32
+  allow_submit: U32
+  drop_frame: U32
+  reset_history: U32
+end
+
+@[repr(C)]
+struct VerglasExposureCheck
+  ratio: F32
+  log2_delta_ev: F32
+  needs_reset: U32
+  clamped: U32
+end
+
+static_assert(sizeof[VerglasPacerConfig]() == 48, "VerglasPacerConfig must be 48 bytes")
+static_assert(sizeof[VerglasPacerState]() == 64, "VerglasPacerState must be 64 bytes")
+static_assert(sizeof[VerglasPacerDecision]() == 40, "VerglasPacerDecision must be 40 bytes")
+static_assert(sizeof[VerglasExposureCheck]() == 16, "VerglasExposureCheck must be 16 bytes")
+
+# ---------------------------------------------------------------------------
+# Pure IEEE-754 helpers (no libm dependency)
+# ---------------------------------------------------------------------------
+
+priv @[nogc]
+def vpc_isfinite_f32(x: F32) -> Bool
+  (bitcast[U32](x) & 0x7F800000.to_u32) != 0x7F800000.to_u32
+end
+
+priv @[nogc]
+def vpc_clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  if !vpc_isfinite_f32(x)
+    return lo
+  end
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+priv @[nogc]
+def vpc_abs_f64(x: F64) -> F64
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+priv @[nogc]
+def vpc_max_f32(a: F32, b: F32) -> F32
+  if a > b
+    return a
+  end
+  b
+end
+
+priv @[nogc]
+def vpc_log2_pos_f32(x: F32) -> F32
+  # IEEE-754 exact exponent extraction + rational series for log2(m), m in [1, 2).
+  if !vpc_isfinite_f32(x) or x <= 0.0
+    return 0.0
+  end
+  bits: U32 = bitcast[U32](x)
+  exp_i: I32 = ((bits >> 23) & 0xFF.to_u32).to_i32 - 127
+  mant_bits: U32 = (bits & 0x007FFFFF.to_u32) | 0x3F800000.to_u32
+  m: F32 = bitcast[F32](mant_bits)
+  # Normalize m into [sqrt(0.5), sqrt(2)] for faster convergence around 1.0.
+  if m > 1.41421356
+    m = m * 0.5
+    exp_i = exp_i + 1
+  end
+  u: F32 = (m - 1.0) / (m + 1.0)
+  u2: F32 = u * u
+  # ln(m) = 2 * (u + u^3/3 + u^5/5 + u^7/7)
+  ln_m: F32 = 2.0 * u * (1.0 + u2 * (0.33333334 + u2 * (0.2 + u2 * 0.14285715)))
+  log2_m: F32 = ln_m * 1.44269504
+  exp_i.to_f32 + log2_m
+end
+
+priv @[nogc]
+def vpc_clamp_queue_cap(cap: U32) -> U32
+  if cap < vpc_min_queue_cap
+    return vpc_min_queue_cap
+  end
+  if cap > vpc_max_queue_cap
+    return vpc_max_queue_cap
+  end
+  cap
+end
+
+priv @[nogc]
+def vpc_clamp_interval_ns(interval_ns: U64) -> U64
+  if interval_ns < vpc_min_interval_ns
+    return vpc_min_interval_ns
+  end
+  if interval_ns > vpc_max_interval_ns
+    return vpc_max_interval_ns
+  end
+  interval_ns
+end
+
+# ---------------------------------------------------------------------------
+# Public pacing and exposure-reset API
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def vpc_default_config(target_fps: U32, max_in_flight: U32) -> VerglasPacerConfig
+  fps: U64 = target_fps.to_u64
+  if fps == 0
+    fps = 60
+  end
+  interval: U64 = vpc_clamp_interval_ns(vpc_ns_per_sec / fps)
+  cap: U32 = vpc_clamp_queue_cap(max_in_flight)
+  VerglasPacerConfig {
+    target_interval_ns: interval,
+    jitter_tolerance_ns: 750000,
+    max_catchup_ns: interval * 2,
+    max_in_flight: cap,
+    enable_queue_cap: 1,
+    exposure_reset_ratio: 2.5,
+    min_exposure_floor: 0.0001,
+    smoothing_alpha: 0.15,
+    pad0: 0
+  }
+end
+
+@[nogc]
+def vpc_init_state() -> VerglasPacerState
+  VerglasPacerState {
+    last_real_ns: 0,
+    next_present_ns: 0,
+    ema_interval_ns: 0.0,
+    ema_jitter_ns: 0.0,
+    in_flight: 0,
+    dropped_frames: 0,
+    throttle_count: 0,
+    reset_count: 0,
+    has_prev_ts: 0,
+    pad0: 0,
+    prev_pre_exposure: 1.0,
+    pad1: 0.0
+  }
+end
+
+@[nogc]
+def vpc_reset_state(state: Ptr[VerglasPacerState]?) -> Void
+  if state == nil
+    return
+  end
+  state[0].last_real_ns = 0
+  state[0].next_present_ns = 0
+  state[0].ema_interval_ns = 0.0
+  state[0].ema_jitter_ns = 0.0
+  state[0].in_flight = 0
+  state[0].dropped_frames = 0
+  state[0].throttle_count = 0
+  state[0].reset_count = 0
+  state[0].has_prev_ts = 0
+  state[0].pad0 = 0
+  state[0].prev_pre_exposure = 1.0
+  state[0].pad1 = 0.0
+end
+
+@[nogc]
+def vpc_record_complete(state: Ptr[VerglasPacerState]?, completed: U32) -> U32
+  if state == nil
+    return 0
+  end
+  if completed >= state[0].in_flight
+    state[0].in_flight = 0
+  else
+    state[0].in_flight = state[0].in_flight - completed
+  end
+  state[0].in_flight
+end
+
+@[nogc]
+def vpc_step_frame(
+  state: Ptr[VerglasPacerState]?,
+  cfg: VerglasPacerConfig,
+  now_ns: U64,
+  real_in_flight: U32
+) -> VerglasPacerDecision
+  if state == nil
+    return VerglasPacerDecision {
+      present_ns: now_ns,
+      sleep_ns: 0,
+      jitter_ns: 0,
+      in_flight_after: real_in_flight,
+      allow_submit: 0,
+      drop_frame: 1,
+      reset_history: 1
+    }
+  end
+
+  interval: U64 = vpc_clamp_interval_ns(cfg.target_interval_ns)
+  cap: U32 = vpc_clamp_queue_cap(cfg.max_in_flight)
+  alpha: F64 = vpc_clamp_f32(cfg.smoothing_alpha, 0.01, 1.0).to_f64
+  max_catchup: U64 = cfg.max_catchup_ns
+  if max_catchup == 0
+    max_catchup = interval * 2
+  end
+
+  # Input-lag guard: reject submissions when the GPU queue reaches max_in_flight.
+  if cfg.enable_queue_cap != 0 and real_in_flight >= cap
+    state[0].in_flight = real_in_flight
+    state[0].throttle_count = state[0].throttle_count + 1
+    state[0].dropped_frames = state[0].dropped_frames + 1
+    return VerglasPacerDecision {
+      present_ns: state[0].next_present_ns,
+      sleep_ns: interval,
+      jitter_ns: state[0].ema_jitter_ns.to_u64,
+      in_flight_after: real_in_flight,
+      allow_submit: 0,
+      drop_frame: 1,
+      reset_history: 0
+    }
+  end
+
+  # First frame or backward/non-monotonic timestamp: re-anchor cleanly.
+  if state[0].has_prev_ts == 0 or now_ns < state[0].last_real_ns
+    is_backward: U32 = 0
+    if state[0].has_prev_ts != 0
+      is_backward = 1
+      state[0].reset_count = state[0].reset_count + 1
+    end
+    state[0].has_prev_ts = 1
+    state[0].last_real_ns = now_ns
+    state[0].next_present_ns = now_ns + interval
+    state[0].ema_interval_ns = interval.to_f64
+    state[0].ema_jitter_ns = 0.0
+    state[0].in_flight = real_in_flight + 1
+    return VerglasPacerDecision {
+      present_ns: now_ns,
+      sleep_ns: 0,
+      jitter_ns: 0,
+      in_flight_after: state[0].in_flight,
+      allow_submit: 1,
+      drop_frame: 0,
+      reset_history: is_backward
+    }
+  end
+
+  dt_ns: U64 = now_ns - state[0].last_real_ns
+  state[0].last_real_ns = now_ns
+
+  dt_f: F64 = dt_ns.to_f64
+  jitter_f: F64 = vpc_abs_f64(dt_f - state[0].ema_interval_ns)
+  state[0].ema_interval_ns = state[0].ema_interval_ns * (1.0 - alpha) + dt_f * alpha
+  state[0].ema_jitter_ns = state[0].ema_jitter_ns * (1.0 - alpha) + jitter_f * alpha
+  jitter_ns: U64 = jitter_f.to_u64
+
+  # Compute target present time with bounded catchup after hitches.
+  ideal_ns: U64 = state[0].next_present_ns
+  present_ns: U64 = ideal_ns
+  sleep_ns: U64 = 0
+
+  if now_ns <= ideal_ns
+    lead_ns: U64 = ideal_ns - now_ns
+    if lead_ns <= cfg.jitter_tolerance_ns
+      present_ns = ideal_ns
+      sleep_ns = lead_ns
+    elsif lead_ns > interval * 2
+      present_ns = now_ns + interval
+      sleep_ns = interval
+    else
+      present_ns = ideal_ns
+      sleep_ns = lead_ns
+    end
+  else
+    late_ns: U64 = now_ns - ideal_ns
+    if late_ns <= cfg.jitter_tolerance_ns
+      # Minor jitter within tolerance keeps ideal cadence without drifting.
+      present_ns = ideal_ns
+      sleep_ns = 0
+    elsif late_ns > max_catchup
+      # Major hitch: re-anchor to now so we never burst catchup frames.
+      present_ns = now_ns
+      sleep_ns = 0
+    else
+      present_ns = now_ns
+      sleep_ns = 0
+    end
+  end
+
+  state[0].next_present_ns = present_ns + interval
+  state[0].in_flight = real_in_flight + 1
+
+  VerglasPacerDecision {
+    present_ns: present_ns,
+    sleep_ns: sleep_ns,
+    jitter_ns: jitter_ns,
+    in_flight_after: state[0].in_flight,
+    allow_submit: 1,
+    drop_frame: 0,
+    reset_history: 0
+  }
+end
+
+@[nogc]
+def vpc_check_exposure_reset(
+  prev_exposure: F32,
+  curr_exposure: F32,
+  reset_ratio_thresh: F32,
+  min_floor: F32
+) -> VerglasExposureCheck
+  safe_floor: F32 = vpc_clamp_f32(min_floor, 0.000001, 1.0)
+  safe_thresh: F32 = vpc_clamp_f32(reset_ratio_thresh, 1.05, 64.0)
+
+  if !vpc_isfinite_f32(prev_exposure) or !vpc_isfinite_f32(curr_exposure) or prev_exposure <= 0.0 or curr_exposure <= 0.0
+    return VerglasExposureCheck {
+      ratio: 1.0,
+      log2_delta_ev: 0.0,
+      needs_reset: 1,
+      clamped: 1
+    }
+  end
+
+  p_eff: F32 = vpc_max_f32(prev_exposure, safe_floor)
+  c_eff: F32 = vpc_max_f32(curr_exposure, safe_floor)
+  raw_ratio: F32 = c_eff / p_eff
+  log2_ev: F32 = vpc_log2_pos_f32(raw_ratio)
+
+  clamped: U32 = 0
+  ratio_out: F32 = raw_ratio
+  if ratio_out < vpc_exp_clamp_lo
+    ratio_out = vpc_exp_clamp_lo
+    clamped = 1
+  elsif ratio_out > vpc_exp_clamp_hi
+    ratio_out = vpc_exp_clamp_hi
+    clamped = 1
+  end
+
+  sym_ratio: F32 = raw_ratio
+  if raw_ratio < 1.0
+    sym_ratio = 1.0 / raw_ratio
+  end
+
+  needs_reset: U32 = 0
+  if sym_ratio >= safe_thresh
+    needs_reset = 1
+  end
+
+  VerglasExposureCheck {
+    ratio: ratio_out,
+    log2_delta_ev: log2_ev,
+    needs_reset: needs_reset,
+    clamped: clamped
+  }
+end
+
+@[nogc]
+def vpc_step_exposure(
+  state: Ptr[VerglasPacerState]?,
+  cfg: VerglasPacerConfig,
+  curr_exposure: F32
+) -> VerglasExposureCheck
+  if state == nil
+    return VerglasExposureCheck {
+      ratio: 1.0,
+      log2_delta_ev: 0.0,
+      needs_reset: 1,
+      clamped: 1
+    }
+  end
+  chk: VerglasExposureCheck = vpc_check_exposure_reset(
+    state[0].prev_pre_exposure,
+    curr_exposure,
+    cfg.exposure_reset_ratio,
+    cfg.min_exposure_floor
+  )
+  if vpc_isfinite_f32(curr_exposure) and curr_exposure > 0.0
+    state[0].prev_pre_exposure = vpc_max_f32(curr_exposure, vpc_clamp_f32(cfg.min_exposure_floor, 0.000001, 1.0))
+  else
+    state[0].prev_pre_exposure = 1.0
+  end
+  if chk.needs_reset != 0
+    state[0].reset_count = state[0].reset_count + 1
+  end
+  chk
+end

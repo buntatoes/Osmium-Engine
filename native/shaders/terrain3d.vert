@@ -26,6 +26,9 @@ layout(set = 0, binding = 0, std140) uniform FrameUBO3D {
     vec4 fsr_vp;
     mat4 spot_vp[4];
     vec4 skybox_params;
+    mat4 unjit_view_proj;
+    mat4 prev_unjit_view_proj;
+    vec4 cam_delta_ibl;
 } ubo;
 
 layout(set = 0, binding = 1, std430) readonly buffer ObjectsSSBO {
@@ -42,11 +45,16 @@ layout(location = 1) out vec3 out_normal;
 layout(location = 2) out vec2 out_uv;
 layout(location = 3) out vec2 out_detail_uv;
 layout(location = 4) flat out uint out_inst_id;
+layout(location = 5) out vec4 out_curr_clip;
+layout(location = 6) out vec4 out_prev_clip;
 
 void main() {
     GpuObject3D obj = objects[gl_InstanceIndex];
     vec4 rel_pos = obj.model * vec4(in_pos, 1.0);
     gl_Position = ubo.view_proj * rel_pos;
+
+    out_curr_clip = ubo.unjit_view_proj * rel_pos;
+    out_prev_clip = ubo.prev_unjit_view_proj * vec4(rel_pos.xyz + ubo.cam_delta_ibl.xyz, 1.0);
 
     mat3 norm_mat = mat3(transpose(inverse(obj.model)));
     out_rel_pos = rel_pos.xyz;

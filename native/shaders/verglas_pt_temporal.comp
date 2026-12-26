@@ -1,0 +1,310 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
+//
+// Verglas Fast-RT - Patent-Free Spatiotemporal EMA Reprojection & Checkerboard Reconstructor
+//
+// Classic reverse reprojection (Nehab et al. 2007) with exponential moving average
+// accumulation, depth + surface normal + roughness geometric rejection, checkerboard
+// cross-neighbor reconstruction on disocclusion, and simple neighborhood outlier clamping
+// without SVGF moment-variance feedback loops.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_raw_diff;
+layout(set = 0, binding = 1) uniform sampler2D u_raw_spec;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_mat;
+layout(set = 0, binding = 3) uniform sampler2D u_depth_tex;
+layout(set = 0, binding = 4) uniform sampler2D u_velocity;
+layout(set = 0, binding = 5) uniform sampler2D u_hist_diff;
+layout(set = 0, binding = 6) uniform sampler2D u_hist_spec;
+layout(set = 0, binding = 7) uniform sampler2D u_hist_meta;
+layout(set = 0, binding = 8) uniform sampler2D u_prev_gbuf;
+
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D u_out_diff;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D u_out_spec;
+layout(set = 0, binding = 11, rg16f) uniform writeonly image2D u_out_meta;
+layout(set = 0, binding = 12, rgba16f) uniform writeonly image2D u_out_gbuf;
+
+// Matches VerglasPtTemporalPush byte-for-byte (48 bytes).
+layout(push_constant) uniform PtTemporalPush {
+    uvec2 pt_size;
+    uvec2 ren_size;
+    float near_z;
+    float far_z;
+    float max_hist_frames;
+    uint reset_history;
+    uint frame_index;
+    uint pt_mode;
+    uint rt_flags;
+    uint checkerboard;
+} pc;
+
+vec3 safe_norm3(vec3 v, vec3 fb) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-10) ? (v * inversesqrt(l2)) : fb;
+}
+
+vec4 sanitize4(vec4 v) {
+    return vec4(
+        (isnan(v.x) || isinf(v.x)) ? 0.0 : clamp(v.x, 0.0, 64.0),
+        (isnan(v.y) || isinf(v.y)) ? 0.0 : clamp(v.y, 0.0, 64.0),
+        (isnan(v.z) || isinf(v.z)) ? 0.0 : clamp(v.z, 0.0, 64.0),
+        (isnan(v.w) || isinf(v.w)) ? 0.0 : clamp(v.w, 0.0, 512.0)
+    );
+}
+
+vec3 oct_decode(vec2 e) {
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * s;
+    }
+    return safe_norm3(v, vec3(0.0, 1.0, 0.0));
+}
+
+float lin_z(float d) {
+    float n = max(pc.near_z, 0.05);
+    float f = max(pc.far_z, 100.0);
+    return (n * f) / max(f - clamp(d, 0.0, 1.0) * (f - n), 1e-4);
+}
+
+// Reconstruct an un-traced checkerboard pixel from its 4 freshly-traced orthogonal neighbors
+void reconstruct_checkerboard_cross(
+    ivec2 coord, ivec2 pt_sz, ivec2 ren_sz, vec3 n0, float z0, float rough0,
+    out vec4 out_d, out vec4 out_s
+) {
+    ivec2 pt_max = pt_sz - ivec2(1);
+    ivec2 ren_max = ren_sz - ivec2(1);
+    vec2 inv_pt = 1.0 / vec2(pt_sz);
+    float z_sig = max(z0 * 0.06, 0.14);
+
+    const ivec2 offs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+    vec4 d_sum = vec4(0.0);
+    vec4 s_sum = vec4(0.0);
+    float dw = 0.0;
+    float sw = 0.0;
+    vec4 fb_d = vec4(0.0, 0.0, 0.0, 1.0);
+    vec4 fb_s = vec4(0.0);
+    float fb_w = 0.0;
+
+    for (int i = 0; i < 4; ++i) {
+        ivec2 q = coord + offs[i];
+        if (q.x < 0 || q.y < 0 || q.x > pt_max.x || q.y > pt_max.y) continue;
+        ivec2 rcq = clamp(ivec2(floor(((vec2(q) + 0.5) * inv_pt) * vec2(ren_sz))), ivec2(0), ren_max);
+        float dq = texelFetch(u_depth_tex, rcq, 0).r;
+        vec4 gmq = texelFetch(u_gbuf_mat, rcq, 0);
+        if (dq >= 0.999995 || gmq.a < 0.005) continue;
+
+        vec4 rd = sanitize4(texelFetch(u_raw_diff, q, 0));
+        vec4 rs = sanitize4(texelFetch(u_raw_spec, q, 0));
+        fb_d += rd;
+        fb_s += rs;
+        fb_w += 1.0;
+
+        float zq = lin_z(dq);
+        float wz = exp(-abs(zq - z0) / z_sig);
+        vec3 nq = oct_decode(gmq.rg);
+        float wn = pow(max(dot(n0, nq), 0.0), 8.0);
+        float wd = wz * wn;
+        if (wd > 1e-4) {
+            d_sum += rd * wd;
+            dw += wd;
+            float wr = exp(-abs(clamp(gmq.b, 0.04, 1.0) - rough0) / 0.18);
+            float ws = wd * wr;
+            s_sum += rs * ws;
+            sw += ws;
+        }
+    }
+    if (dw > 1e-4) {
+        out_d = d_sum / dw;
+        out_s = (sw > 1e-4) ? (s_sum / sw) : (fb_s / max(fb_w, 1.0));
+    } else if (fb_w > 0.5) {
+        out_d = fb_d / fb_w;
+        out_s = fb_s / fb_w;
+    } else {
+        out_d = vec4(0.0, 0.0, 0.0, 1.0);
+        out_s = vec4(0.0);
+    }
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 pt_sz = max(ivec2(pc.pt_size), ivec2(1));
+    if (coord.x >= pt_sz.x || coord.y >= pt_sz.y) return;
+
+    ivec2 ren_sz = max(ivec2(pc.ren_size), ivec2(1));
+    vec2 uv = (vec2(coord) + 0.5) / vec2(pt_sz);
+    ivec2 ren_coord = clamp(ivec2(floor(uv * vec2(ren_sz))), ivec2(0), ren_sz - ivec2(1));
+
+    float d0 = texelFetch(u_depth_tex, ren_coord, 0).r;
+    vec4 gmat = texelFetch(u_gbuf_mat, ren_coord, 0);
+    float z0 = lin_z(d0);
+
+    // Always store current geometric signature (oct_normal.xy, roughness, linear_z) for next frame
+    imageStore(u_out_gbuf, coord, vec4(gmat.rg, gmat.b, z0));
+
+    if (d0 >= 0.999995 || gmat.a < 0.005) {
+        imageStore(u_out_diff, coord, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(u_out_spec, coord, vec4(0.0));
+        imageStore(u_out_meta, coord, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 n0 = oct_decode(gmat.rg);
+    float rough0 = clamp(gmat.b, 0.04, 1.0);
+    bool is_cb = (pc.checkerboard != 0u);
+    bool traced_this_frame = (!is_cb) || (((coord.x + coord.y + int(pc.frame_index)) & 1) == 0);
+
+    vec4 raw_d;
+    vec4 raw_s;
+    if (traced_this_frame) {
+        raw_d = sanitize4(texelFetch(u_raw_diff, coord, 0));
+        raw_s = sanitize4(texelFetch(u_raw_spec, coord, 0));
+    } else {
+        reconstruct_checkerboard_cross(coord, pt_sz, ren_sz, n0, z0, rough0, raw_d, raw_s);
+    }
+
+    if (pc.reset_history != 0u) {
+        imageStore(u_out_diff, coord, raw_d);
+        imageStore(u_out_spec, coord, raw_s);
+        imageStore(u_out_meta, coord, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    vec2 vel = texelFetch(u_velocity, ren_coord, 0).xy;
+    if (isnan(vel.x) || isinf(vel.x) || isnan(vel.y) || isinf(vel.y)) vel = vec2(0.0);
+    vec2 prev_uv = uv + vel;
+
+    if (prev_uv.x <= 0.001 || prev_uv.x >= 0.999 || prev_uv.y <= 0.001 || prev_uv.y >= 0.999) {
+        imageStore(u_out_diff, coord, raw_d);
+        imageStore(u_out_spec, coord, raw_s);
+        imageStore(u_out_meta, coord, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    vec2 ppos = prev_uv * vec2(pt_sz) - vec2(0.5);
+    ivec2 p0 = ivec2(floor(ppos));
+    vec2 pf = clamp(ppos - vec2(p0), vec2(0.0), vec2(1.0));
+    ivec2 pt_max = pt_sz - ivec2(1);
+
+    vec4 hd_sum = vec4(0.0);
+    vec4 hs_sum = vec4(0.0);
+    float hcnt_sum = 0.0;
+    float w_diff_sum = 0.0;
+    float w_spec_sum = 0.0;
+    float z_tol = max(z0 * 0.06, 0.14);
+
+    for (int dy = 0; dy <= 1; ++dy) {
+        for (int dx = 0; dx <= 1; ++dx) {
+            ivec2 tc = clamp(p0 + ivec2(dx, dy), ivec2(0), pt_max);
+            float bw = ((dx == 0) ? (1.0 - pf.x) : pf.x) * ((dy == 0) ? (1.0 - pf.y) : pf.y);
+            vec4 pg = texelFetch(u_prev_gbuf, tc, 0);
+            float zp = pg.w;
+            if (zp <= 0.01 || abs(zp - z0) > z_tol) continue;
+            vec3 np = oct_decode(pg.rg);
+            float ndn = dot(n0, np);
+            if (ndn < 0.85) continue;
+
+            float wd = bw * pow(ndn, 6.0);
+            vec4 hd = sanitize4(texelFetch(u_hist_diff, tc, 0));
+            vec4 hs = sanitize4(texelFetch(u_hist_spec, tc, 0));
+            float hc = max(texelFetch(u_hist_meta, tc, 0).r, 0.0);
+
+            hd_sum += hd * wd;
+            hcnt_sum += hc * wd;
+            w_diff_sum += wd;
+
+            float dr = abs(pg.b - rough0);
+            if (dr < 0.18) {
+                float ws = wd * exp(-dr * 10.0);
+                hs_sum += hs * ws;
+                w_spec_sum += ws;
+            }
+        }
+    }
+
+    if (w_diff_sum < 1e-4) {
+        imageStore(u_out_diff, coord, raw_d);
+        imageStore(u_out_spec, coord, raw_s);
+        imageStore(u_out_meta, coord, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    uint rt_mask = pc.rt_flags & 7u;
+    if (rt_mask == 0u) rt_mask = 7u;
+    bool has_diff_ch = (rt_mask & 5u) != 0u;
+    bool has_gi_ch   = (rt_mask & 4u) != 0u;
+    bool has_spec_ch = (rt_mask & 2u) != 0u;
+
+    vec4 prev_diff = hd_sum / w_diff_sum;
+    float prev_cnt = hcnt_sum / w_diff_sum;
+
+    float max_h = clamp(pc.max_hist_frames, 4.0, 64.0);
+    float motion_px = length(vel * vec2(pt_sz));
+    float mot_f = clamp(motion_px * 0.18, 0.0, 1.0);
+    float mot_cap = mix(max_h, max(6.0, max_h * 0.35), mot_f);
+    float next_cnt = traced_this_frame ? min(prev_cnt + 1.0, mot_cap) : min(prev_cnt + 0.5, mot_cap);
+    float alpha_d = traced_this_frame
+        ? max(1.0 / next_cnt, 1.0 / max_h)
+        : mix(0.05, 0.22, mot_f);
+
+    vec4 out_diff = raw_d;
+    if (has_diff_ch) {
+        vec3 safe_raw_d = raw_d.rgb;
+        if (has_gi_ch && traced_this_frame) {
+            vec3 d_min = raw_d.rgb;
+            vec3 d_avg = raw_d.rgb;
+            float d_w = 1.0;
+            if (is_cb) {
+                // Only inspect freshly-traced same-parity diagonal neighbors in checkerboard mode
+                const ivec2 diag[4] = ivec2[4](ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
+                for (int k = 0; k < 4; ++k) {
+                    ivec2 nc = clamp(coord + diag[k], ivec2(0), pt_max);
+                    vec3 c = sanitize4(texelFetch(u_raw_diff, nc, 0)).rgb;
+                    d_min = min(d_min, c);
+                    d_avg += c;
+                    d_w += 1.0;
+                }
+            } else {
+                for (int oy = -1; oy <= 1; ++oy) {
+                    for (int ox = -1; ox <= 1; ++ox) {
+                        if (ox == 0 && oy == 0) continue;
+                        ivec2 nc = clamp(coord + ivec2(ox, oy), ivec2(0), pt_max);
+                        vec3 c = sanitize4(texelFetch(u_raw_diff, nc, 0)).rgb;
+                        d_min = min(d_min, c);
+                        d_avg += c;
+                        d_w += 1.0;
+                    }
+                }
+            }
+            d_avg /= max(d_w, 1.0);
+            safe_raw_d = min(raw_d.rgb, max(d_avg * 3.5, d_min + vec3(0.25)));
+        }
+        out_diff = vec4(
+            has_gi_ch ? mix(prev_diff.rgb, safe_raw_d, alpha_d) : vec3(0.0),
+            mix(prev_diff.a, raw_d.a, traced_this_frame ? max(alpha_d, 0.06) : mix(0.05, 0.22, mot_f))
+        );
+    }
+
+    vec4 out_spec = raw_s;
+    if (has_spec_ch && w_spec_sum > 1e-4) {
+        vec4 prev_spec = hs_sum / w_spec_sum;
+        float spec_cap = mix(min(mot_cap, 12.0), mot_cap, smoothstep(0.08, 0.55, rough0));
+        float alpha_s = traced_this_frame
+            ? max(1.0 / min(prev_cnt + 1.0, spec_cap), mix(0.12, 1.0 / max_h, smoothstep(0.08, 0.55, rough0)))
+            : mix(0.06, 0.28, mot_f);
+        if (traced_this_frame && motion_px > 0.75) {
+            vec3 s_hi = max(raw_s.rgb * 2.5, vec3(0.35));
+            prev_spec.rgb = min(prev_spec.rgb, s_hi);
+        }
+        out_spec = vec4(
+            mix(prev_spec.rgb, raw_s.rgb, alpha_s),
+            mix(prev_spec.a, raw_s.a, alpha_s)
+        );
+    }
+
+    imageStore(u_out_diff, coord, out_diff);
+    imageStore(u_out_spec, coord, out_spec);
+    imageStore(u_out_meta, coord, vec4(next_cnt, 0.0, 0.0, 0.0));
+}

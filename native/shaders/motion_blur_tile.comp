@@ -1,0 +1,74 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Velocity-Based Motion Blur TileMax (16x16) and NeighborMax (3x3) compute pass
+// (McGuire et al. 2012 / Guertin 2014).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src_vel;
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D u_dst_vel;
+
+layout(push_constant) uniform MbTilePush {
+    uvec2 src_size;
+    uvec2 dst_size;
+    float max_blur_px;
+    float shutter_scale;
+    uint mode; // 0 = 16x16 TileMax (UV vel -> scaled px vel), 1 = 3x3 NeighborMax
+    uint pad0;
+} pc;
+
+vec2 clamp_vel_px(vec2 v_px, float max_px) {
+    float l2 = dot(v_px, v_px);
+    if (l2 > max_px * max_px && l2 > 1e-6) {
+        return v_px * (max_px * inversesqrt(l2));
+    }
+    return v_px;
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dsz = max(ivec2(pc.dst_size), ivec2(1));
+    if (coord.x >= dsz.x || coord.y >= dsz.y) return;
+
+    ivec2 ssz = max(ivec2(pc.src_size), ivec2(1));
+    ivec2 smax = ssz - ivec2(1);
+
+    if (pc.mode == 0u) {
+        // Mode 0: 16x16 tile max (step 2 = 64 samples per tile -> ultra fast, catches thin movers)
+        ivec2 base = coord * 16;
+        vec2 best_v = vec2(0.0);
+        float best_l2 = 0.0;
+        vec2 to_px = vec2(ssz) * pc.shutter_scale;
+        for (int y = 0; y < 16; y += 2) {
+            for (int x = 0; x < 16; x += 2) {
+                ivec2 sc = clamp(base + ivec2(x, y), ivec2(0), smax);
+                vec2 v = texelFetch(u_src_vel, sc, 0).xy;
+                if (any(isnan(v)) || any(isinf(v))) continue;
+                vec2 v_px = clamp_vel_px(v * to_px, pc.max_blur_px);
+                float l2 = dot(v_px, v_px);
+                if (l2 > best_l2) {
+                    best_l2 = l2;
+                    best_v = v_px;
+                }
+            }
+        }
+        imageStore(u_dst_vel, coord, vec4(best_v, 0.0, 0.0));
+        return;
+    }
+
+    // Mode 1: 3x3 NeighborMax dilation across tiles
+    vec2 best_v = vec2(0.0);
+    float best_l2 = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 tc = clamp(coord + ivec2(dx, dy), ivec2(0), smax);
+            vec2 v = texelFetch(u_src_vel, tc, 0).xy;
+            float l2 = dot(v, v);
+            if (l2 > best_l2) {
+                best_l2 = l2;
+                best_v = v;
+            }
+        }
+    }
+    imageStore(u_dst_vel, coord, vec4(best_v, 0.0, 0.0));
+}

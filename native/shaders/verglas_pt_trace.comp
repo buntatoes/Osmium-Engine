@@ -1,0 +1,725 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
+//
+// Verglas Fast-RT - Pure Compute 2-Level SAH BVH Path Tracer (Automatic Software Fallback)
+//
+// Shares the exact same Fast-RT algorithms as verglas_pt_trace_rq.comp (1-bounce GI +
+// Cascaded L1 SH Probe Volume infinite-bounce closure, Hi-Z first-hit hybrid reflections,
+// checkerboard half-width dispatch, and R2 Weyl sampling) over our freestanding software BVH.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct BvhNode {
+    vec3 bmin;
+    uint left_first;
+    vec3 bmax;
+    uint prim_count;
+};
+
+struct PtTri {
+    vec4 v0;
+    vec4 e1;
+    vec4 e2;
+    vec4 nrm_area;
+};
+
+struct PtInstance {
+    vec4 inv_r0;
+    vec4 inv_r1;
+    vec4 inv_r2;
+    vec4 nrm_r0;
+    vec4 nrm_r1;
+    vec4 nrm_r2;
+    vec4 albedo_rough;
+    vec4 emissive_metal;
+    vec4 aabb_min_id;
+    vec4 aabb_max_pad;
+};
+
+struct GpuPointLight3D {
+    vec4 pos_rad;
+    vec4 col_int;
+    vec4 dir_spot;
+    vec4 params;
+};
+
+struct PtProbe {
+    vec4 sh_r;
+    vec4 sh_g;
+    vec4 sh_b;
+    vec4 meta;
+};
+
+layout(set = 0, binding = 0) uniform sampler2D u_hdr_scene;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_mat;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_albedo;
+layout(set = 0, binding = 3) uniform sampler2D u_depth_tex;
+layout(set = 0, binding = 4) uniform samplerCube u_ibl_env;
+layout(set = 0, binding = 5) uniform sampler2D u_hiz_depth;
+
+layout(set = 0, binding = 6, std140) uniform PtSceneUbo {
+    mat4 inv_view_proj;
+    mat4 view_proj;
+    vec4 cam_world_time;
+    vec4 sun_dir_int;
+    vec4 sun_col_ang;
+    vec4 amb_col_fog;
+    vec4 fog_col_wet;
+    vec4 sky_zen_ambw;
+    vec4 sky_hor_fogs;
+    uvec4 dims;
+    uvec4 counts;
+    vec4 pt_cfg;
+    uvec4 pt_flags;
+} ubo;
+
+layout(set = 0, binding = 7, std140) uniform PtProbeUbo {
+    ivec4 c0_origin;
+    ivec4 c1_origin;
+    ivec4 c0_prev_origin;
+    ivec4 c1_prev_origin;
+    uvec4 grid_dims;
+    vec4 spacings;
+    uvec4 slice_cfg;
+    vec4 hyst_cfg;
+} pubo;
+
+layout(set = 0, binding = 8, std430) readonly buffer TlasNodesSSBO { BvhNode tlas_nodes[]; };
+layout(set = 0, binding = 9, std430) readonly buffer TlasInstsSSBO { PtInstance tlas_insts[]; };
+layout(set = 0, binding = 10, std430) readonly buffer BlasNodesSSBO { BvhNode blas_nodes[]; };
+layout(set = 0, binding = 11, std430) readonly buffer BlasTrisSSBO  { PtTri blas_tris[]; };
+layout(set = 0, binding = 12, std430) readonly buffer PointLightsSSBO { GpuPointLight3D lights[]; };
+layout(set = 0, binding = 13, std430) readonly buffer ProbesSSBO { PtProbe probes[]; };
+
+layout(set = 0, binding = 14, rgba16f) uniform writeonly image2D u_out_diff;
+layout(set = 0, binding = 15, rgba16f) uniform writeonly image2D u_out_spec;
+
+const float PI = 3.14159265359;
+const float INV_PI = 0.31830988618;
+const float BIG_T = 1.0e20;
+const uint INST_FLAG_CAST_SHADOW = 2u;
+
+vec3 safe_norm3(vec3 v, vec3 fb) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-10) ? (v * inversesqrt(l2)) : fb;
+}
+
+vec3 sanitize_hdr(vec3 c) {
+    vec3 s = vec3(
+        (isnan(c.x) || isinf(c.x)) ? 0.0 : c.x,
+        (isnan(c.y) || isinf(c.y)) ? 0.0 : c.y,
+        (isnan(c.z) || isinf(c.z)) ? 0.0 : c.z
+    );
+    return clamp(s, vec3(0.0), vec3(64.0));
+}
+
+vec3 clamp_indirect_firefly(vec3 c, float max_luma) {
+    c = sanitize_hdr(c);
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    if (l > max_luma) c *= (max_luma / l);
+    return c;
+}
+
+vec3 oct_decode(vec2 e) {
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * s;
+    }
+    return safe_norm3(v, vec3(0.0, 1.0, 0.0));
+}
+
+float lin_z(float d) {
+    float n = max(ubo.pt_cfg.z, 0.05);
+    float f = max(ubo.pt_cfg.w, 100.0);
+    return (n * f) / max(f - clamp(d, 0.0, 1.0) * (f - n), 1e-4);
+}
+
+uint pcg_next(inout uint state) {
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(inout uint state) {
+    return float(pcg_next(state) & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+vec2 r2_sample(uint idx, vec2 pixel_offset) {
+    vec2 a = vec2(0.7548776662466927, 0.5698402909980532);
+    return fract(pixel_offset + a * float(idx + 1u));
+}
+
+void build_onb(vec3 n, out vec3 t, out vec3 b) {
+    vec3 up = (abs(n.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    t = safe_norm3(cross(up, n), vec3(1.0, 0.0, 0.0));
+    b = cross(n, t);
+}
+
+vec3 sample_cosine_hemisphere(vec2 u, vec3 n) {
+    float phi = 2.0 * PI * u.x;
+    float r = sqrt(clamp(u.y, 0.0, 1.0));
+    float z = sqrt(max(1.0 - u.y, 0.0));
+    vec3 t, b;
+    build_onb(n, t, b);
+    return safe_norm3(t * (r * cos(phi)) + b * (r * sin(phi)) + n * z, n);
+}
+
+vec3 sample_ggx_vndf(vec3 V_world, vec3 N_world, float roughness, vec2 u) {
+    float alpha = clamp(roughness * roughness, 0.0025, 1.0);
+    vec3 T, B;
+    build_onb(N_world, T, B);
+    vec3 Ve = vec3(dot(V_world, T), dot(V_world, B), max(dot(V_world, N_world), 0.002));
+    vec3 Vh = safe_norm3(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z), vec3(0.0, 0.0, 1.0));
+    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    vec3 T1 = (lensq > 1e-7) ? (vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq)) : vec3(1.0, 0.0, 0.0);
+    vec3 T2 = cross(Vh, T1);
+    float r = sqrt(clamp(u.x, 0.0, 1.0));
+    float phi = 2.0 * PI * u.y;
+    float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    float s = 0.5 * (1.0 + Vh.z);
+    t2 = (1.0 - s) * sqrt(max(1.0 - t1 * t1, 0.0)) + s * t2;
+    vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+    vec3 Ne = safe_norm3(vec3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)), vec3(0.0, 0.0, 1.0));
+    return safe_norm3(T * Ne.x + B * Ne.y + N_world * Ne.z, N_world);
+}
+
+vec3 safe_inv_dir(vec3 d) {
+    return vec3(
+        abs(d.x) > 1e-7 ? (1.0 / d.x) : (d.x < 0.0 ? -1e7 : 1e7),
+        abs(d.y) > 1e-7 ? (1.0 / d.y) : (d.y < 0.0 ? -1e7 : 1e7),
+        abs(d.z) > 1e-7 ? (1.0 / d.z) : (d.z < 0.0 ? -1e7 : 1e7)
+    );
+}
+
+float ray_aabb(vec3 ro, vec3 inv_d, vec3 bmin, vec3 bmax, float tmin, float tmax) {
+    vec3 t0 = (bmin - ro) * inv_d;
+    vec3 t1 = (bmax - ro) * inv_d;
+    vec3 tsmall = min(t0, t1);
+    vec3 tbig = max(t0, t1);
+    float tn = max(tmin, max(tsmall.x, max(tsmall.y, tsmall.z)));
+    float tf = min(tmax, min(tbig.x, min(tbig.y, tbig.z)));
+    return (tf >= tn) ? tn : BIG_T;
+}
+
+struct TraceHit {
+    bool hit;
+    float t;
+    uint inst_idx;
+    uint tri_idx;
+    vec3 normal;
+};
+
+shared uint s_tstack[16][64];
+shared uint s_bstack[20][64];
+
+TraceHit trace_closest_hit(vec3 ro, vec3 rd, float tmin, float tmax) {
+    TraceHit best;
+    best.hit = false; best.t = tmax; best.inst_idx = 0u; best.tri_idx = 0u; best.normal = vec3(0.0, 1.0, 0.0);
+    if (ubo.counts.x == 0u || ubo.counts.y == 0u) return best;
+    vec3 inv_d = safe_inv_dir(rd);
+    if (ray_aabb(ro, inv_d, tlas_nodes[0].bmin, tlas_nodes[0].bmax, tmin, best.t) >= BIG_T * 0.5) return best;
+
+    uint lid = gl_LocalInvocationIndex;
+    int tsp = 1; s_tstack[0][lid] = 0u;
+    while (tsp > 0) {
+        uint ni = s_tstack[--tsp][lid];
+        uint pc_cnt = tlas_nodes[ni].prim_count; uint lf = tlas_nodes[ni].left_first;
+        if (pc_cnt > 0u) {
+            for (uint ii = 0u; ii < pc_cnt; ++ii) {
+                uint inst_id = lf + ii;
+                if (ray_aabb(ro, inv_d, tlas_insts[inst_id].aabb_min_id.xyz, tlas_insts[inst_id].aabb_max_pad.xyz, tmin, best.t) >= BIG_T * 0.5) continue;
+                uint broot = floatBitsToUint(tlas_insts[inst_id].nrm_r0.w);
+                uint btri_base = floatBitsToUint(tlas_insts[inst_id].nrm_r1.w);
+                vec4 ir0 = tlas_insts[inst_id].inv_r0; vec4 ir1 = tlas_insts[inst_id].inv_r1; vec4 ir2 = tlas_insts[inst_id].inv_r2;
+                vec3 lro = vec3(dot(ir0.xyz, ro) + ir0.w, dot(ir1.xyz, ro) + ir1.w, dot(ir2.xyz, ro) + ir2.w);
+                vec3 lrd = vec3(dot(ir0.xyz, rd), dot(ir1.xyz, rd), dot(ir2.xyz, rd));
+                vec3 linv = safe_inv_dir(lrd);
+                if (ray_aabb(lro, linv, blas_nodes[broot].bmin, blas_nodes[broot].bmax, tmin, best.t) >= BIG_T * 0.5) continue;
+                int bsp = 1; s_bstack[0][lid] = broot;
+                while (bsp > 0) {
+                    uint bni = s_bstack[--bsp][lid];
+                    uint bcnt = blas_nodes[bni].prim_count; uint blf = blas_nodes[bni].left_first;
+                    if (bcnt > 0u) {
+                        for (uint ti = 0u; ti < bcnt; ++ti) {
+                            uint tid = btri_base + blf + ti;
+                            vec3 v0 = blas_tris[tid].v0.xyz; vec3 e1 = blas_tris[tid].e1.xyz; vec3 e2 = blas_tris[tid].e2.xyz;
+                            vec3 pvec = cross(lrd, e2); float det = dot(e1, pvec);
+                            if (abs(det) <= 1e-7) continue;
+                            float inv_det = 1.0 / det; vec3 tvec = lro - v0;
+                            float u = dot(tvec, pvec) * inv_det; if (u < 0.0 || u > 1.0) continue;
+                            vec3 qvec = cross(tvec, e1); float v = dot(lrd, qvec) * inv_det;
+                            if (v < 0.0 || u + v > 1.0) continue;
+                            float th = dot(e2, qvec) * inv_det;
+                            if (th > tmin && th < best.t) { best.hit = true; best.t = th; best.inst_idx = inst_id; best.tri_idx = tid; }
+                        }
+                    } else {
+                        uint lc = broot + blf; uint rc = lc + 1u;
+                        float tl = ray_aabb(lro, linv, blas_nodes[lc].bmin, blas_nodes[lc].bmax, tmin, best.t);
+                        float trt = ray_aabb(lro, linv, blas_nodes[rc].bmin, blas_nodes[rc].bmax, tmin, best.t);
+                        bool hl = tl < BIG_T * 0.5; bool hr = trt < BIG_T * 0.5;
+                        if (hl && hr) {
+                            if (tl < trt) { if (bsp < 20) s_bstack[bsp++][lid] = rc; if (bsp < 20) s_bstack[bsp++][lid] = lc; }
+                            else { if (bsp < 20) s_bstack[bsp++][lid] = lc; if (bsp < 20) s_bstack[bsp++][lid] = rc; }
+                        } else if (hl) { if (bsp < 20) s_bstack[bsp++][lid] = lc; }
+                        else if (hr) { if (bsp < 20) s_bstack[bsp++][lid] = rc; }
+                    }
+                }
+            }
+        } else {
+            uint lc = lf; uint rc = lc + 1u;
+            float tl = ray_aabb(ro, inv_d, tlas_nodes[lc].bmin, tlas_nodes[lc].bmax, tmin, best.t);
+            float trt = ray_aabb(ro, inv_d, tlas_nodes[rc].bmin, tlas_nodes[rc].bmax, tmin, best.t);
+            bool hl = tl < BIG_T * 0.5; bool hr = trt < BIG_T * 0.5;
+            if (hl && hr) {
+                if (tl < trt) { if (tsp < 16) s_tstack[tsp++][lid] = rc; if (tsp < 16) s_tstack[tsp++][lid] = lc; }
+                else { if (tsp < 16) s_tstack[tsp++][lid] = lc; if (tsp < 16) s_tstack[tsp++][lid] = rc; }
+            } else if (hl) { if (tsp < 16) s_tstack[tsp++][lid] = lc; }
+            else if (hr) { if (tsp < 16) s_tstack[tsp++][lid] = rc; }
+        }
+    }
+    if (best.hit) {
+        vec3 ln = blas_tris[best.tri_idx].nrm_area.xyz;
+        vec3 wn = safe_norm3(vec3(
+            dot(tlas_insts[best.inst_idx].nrm_r0.xyz, ln),
+            dot(tlas_insts[best.inst_idx].nrm_r1.xyz, ln),
+            dot(tlas_insts[best.inst_idx].nrm_r2.xyz, ln)
+        ), vec3(0.0, 1.0, 0.0));
+        if (dot(wn, rd) > 0.0) wn = -wn;
+        best.normal = wn;
+    }
+    return best;
+}
+
+bool trace_any_hit(vec3 ro, vec3 rd, float tmin, float tmax) {
+    if (ubo.counts.x == 0u || ubo.counts.y == 0u) return false;
+    vec3 inv_d = safe_inv_dir(rd);
+    if (ray_aabb(ro, inv_d, tlas_nodes[0].bmin, tlas_nodes[0].bmax, tmin, tmax) >= BIG_T * 0.5) return false;
+    uint lid = gl_LocalInvocationIndex;
+    int tsp = 1; s_tstack[0][lid] = 0u;
+    while (tsp > 0) {
+        uint ni = s_tstack[--tsp][lid];
+        uint pc_cnt = tlas_nodes[ni].prim_count; uint lf = tlas_nodes[ni].left_first;
+        if (pc_cnt > 0u) {
+            for (uint ii = 0u; ii < pc_cnt; ++ii) {
+                uint inst_id = lf + ii;
+                if ((floatBitsToUint(tlas_insts[inst_id].nrm_r2.w) & INST_FLAG_CAST_SHADOW) == 0u) continue;
+                if (ray_aabb(ro, inv_d, tlas_insts[inst_id].aabb_min_id.xyz, tlas_insts[inst_id].aabb_max_pad.xyz, tmin, tmax) >= BIG_T * 0.5) continue;
+                uint broot = floatBitsToUint(tlas_insts[inst_id].nrm_r0.w);
+                uint btri_base = floatBitsToUint(tlas_insts[inst_id].nrm_r1.w);
+                vec4 ir0 = tlas_insts[inst_id].inv_r0; vec4 ir1 = tlas_insts[inst_id].inv_r1; vec4 ir2 = tlas_insts[inst_id].inv_r2;
+                vec3 lro = vec3(dot(ir0.xyz, ro) + ir0.w, dot(ir1.xyz, ro) + ir1.w, dot(ir2.xyz, ro) + ir2.w);
+                vec3 lrd = vec3(dot(ir0.xyz, rd), dot(ir1.xyz, rd), dot(ir2.xyz, rd));
+                vec3 linv = safe_inv_dir(lrd);
+                if (ray_aabb(lro, linv, blas_nodes[broot].bmin, blas_nodes[broot].bmax, tmin, tmax) >= BIG_T * 0.5) continue;
+                int bsp = 1; s_bstack[0][lid] = broot;
+                while (bsp > 0) {
+                    uint bni = s_bstack[--bsp][lid];
+                    uint bcnt = blas_nodes[bni].prim_count; uint blf = blas_nodes[bni].left_first;
+                    if (bcnt > 0u) {
+                        for (uint ti = 0u; ti < bcnt; ++ti) {
+                            uint tid = btri_base + blf + ti;
+                            vec3 v0 = blas_tris[tid].v0.xyz; vec3 e1 = blas_tris[tid].e1.xyz; vec3 e2 = blas_tris[tid].e2.xyz;
+                            vec3 pvec = cross(lrd, e2); float det = dot(e1, pvec);
+                            if (abs(det) <= 1e-7) continue;
+                            float inv_det = 1.0 / det; vec3 tvec = lro - v0;
+                            float u = dot(tvec, pvec) * inv_det; if (u < 0.0 || u > 1.0) continue;
+                            vec3 qvec = cross(tvec, e1); float v = dot(lrd, qvec) * inv_det;
+                            if (v < 0.0 || u + v > 1.0) continue;
+                            float th = dot(e2, qvec) * inv_det;
+                            if (th > tmin && th < tmax) return true;
+                        }
+                    } else {
+                        uint lc = broot + blf; uint rc = lc + 1u;
+                        if (ray_aabb(lro, linv, blas_nodes[lc].bmin, blas_nodes[lc].bmax, tmin, tmax) < BIG_T * 0.5 && bsp < 20) s_bstack[bsp++][lid] = lc;
+                        if (ray_aabb(lro, linv, blas_nodes[rc].bmin, blas_nodes[rc].bmax, tmin, tmax) < BIG_T * 0.5 && bsp < 20) s_bstack[bsp++][lid] = rc;
+                    }
+                }
+            }
+        } else {
+            uint lc = lf; uint rc = lc + 1u;
+            if (ray_aabb(ro, inv_d, tlas_nodes[lc].bmin, tlas_nodes[lc].bmax, tmin, tmax) < BIG_T * 0.5 && tsp < 16) s_tstack[tsp++][lid] = lc;
+            if (ray_aabb(ro, inv_d, tlas_nodes[rc].bmin, tlas_nodes[rc].bmax, tmin, tmax) < BIG_T * 0.5 && tsp < 16) s_tstack[tsp++][lid] = rc;
+        }
+    }
+    return false;
+}
+
+vec3 sample_sky_hdr(vec3 d, float mip) {
+    if (ubo.pt_flags.y != 0u) return sanitize_hdr(textureLod(u_ibl_env, d, mip).rgb);
+    float t = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+    return mix(ubo.sky_hor_fogs.rgb * 0.45, ubo.sky_zen_ambw.rgb, t);
+}
+
+vec3 sample_sky_diffuse(vec3 d, float mip, float amb_env_w) {
+    vec3 sky_env = sample_sky_hdr(d, mip);
+    float up_w = smoothstep(-0.25, 0.55, d.y);
+    return (sky_env * 0.96 + ubo.amb_col_fog.rgb * (0.64 + 0.36 * up_w)) * amb_env_w;
+}
+
+uint toroidal_probe_idx(uint cascade, ivec3 g) {
+    uint tx = uint(g.x) & 31u;
+    int ym = g.y % 10;
+    uint ty = uint((ym < 0) ? (ym + 10) : ym);
+    uint tz = uint(g.z) & 31u;
+    return cascade * 10240u + (ty * 32u + tz) * 32u + tx;
+}
+
+vec3 eval_sh_irradiance(PtProbe pr, vec3 n) {
+    vec4 b = vec4(0.28209479, 0.32573501 * n.y, 0.32573501 * n.z, 0.32573501 * n.x);
+    return max(vec3(dot(pr.sh_r, b), dot(pr.sh_g, b), dot(pr.sh_b, b)), vec3(0.0));
+}
+
+bool sample_probe_cascade(uint cascade, vec3 wp, vec3 n, out vec3 out_irr, out float out_edge) {
+    float sp = (cascade == 0u) ? pubo.spacings.x : pubo.spacings.y;
+    ivec3 orig = (cascade == 0u) ? pubo.c0_origin.xyz : pubo.c1_origin.xyz;
+    vec3 gc = (wp / sp) - vec3(0.5) - vec3(orig);
+    if (gc.x < 0.0 || gc.y < 0.0 || gc.z < 0.0 || gc.x > 31.0 || gc.y > 9.0 || gc.z > 31.0) {
+        out_irr = vec3(0.0); out_edge = 0.0; return false;
+    }
+    vec3 dmin = min(gc, vec3(31.0, 9.0, 31.0) - gc);
+    out_edge = clamp(min(dmin.x, min(dmin.y, dmin.z)) * 0.5, 0.0, 1.0);
+    ivec3 b0 = clamp(ivec3(floor(gc)), ivec3(0), ivec3(30, 8, 30));
+    vec3 f = clamp(gc - vec3(b0), vec3(0.0), vec3(1.0));
+    vec3 irr_sum = vec3(0.0); float w_sum = 0.0;
+    for (int dz = 0; dz <= 1; ++dz) {
+        float wz = (dz == 0) ? (1.0 - f.z) : f.z;
+        for (int dy = 0; dy <= 1; ++dy) {
+            float wy = (dy == 0) ? (1.0 - f.y) : f.y;
+            for (int dx = 0; dx <= 1; ++dx) {
+                float wx = (dx == 0) ? (1.0 - f.x) : f.x;
+                ivec3 g = orig + b0 + ivec3(dx, dy, dz);
+                PtProbe pr = probes[toroidal_probe_idx(cascade, g)];
+                if (pr.meta.z <= 0.01) continue;
+                vec3 p_wp = (vec3(g) + vec3(0.5)) * sp;
+                float front_w = smoothstep(-0.15, 0.35, dot(safe_norm3(p_wp - wp, n), n));
+                float w = wx * wy * wz * (0.05 + 0.95 * front_w) * max(pr.meta.x, 0.02);
+                irr_sum += eval_sh_irradiance(pr, n) * w; w_sum += w;
+            }
+        }
+    }
+    if (w_sum <= 1e-4) { out_irr = vec3(0.0); out_edge = 0.0; return false; }
+    out_irr = irr_sum / w_sum; return true;
+}
+
+vec3 eval_probe_volume(vec3 hit_rel, vec3 hit_n, float amb_env_w, bool has_probes) {
+    vec3 sky_fb = sample_sky_diffuse(hit_n, 4.0, amb_env_w) * 0.48;
+    if (!has_probes) return sky_fb;
+    vec3 wp = ubo.cam_world_time.xyz + hit_rel + hit_n * pubo.hyst_cfg.y;
+    vec3 i0, i1; float e0 = 0.0, e1 = 0.0;
+    bool ok0 = sample_probe_cascade(0u, wp, hit_n, i0, e0);
+    if (ok0 && e0 >= 0.99) return i0;
+    bool ok1 = sample_probe_cascade(1u, wp, hit_n, i1, e1);
+    if (ok0 && ok1) return mix(i1, i0, e0);
+    if (ok0) return mix(sky_fb, i0, e0);
+    if (ok1) return mix(sky_fb, i1, e1);
+    return sky_fb;
+}
+
+vec3 shade_bounce_direct(vec3 hit_p, vec3 hit_n, vec3 hit_alb, float hit_met, bool eval_local_lights) {
+    vec3 diff_brdf = hit_alb * (1.0 - hit_met) * INV_PI;
+    vec3 direct = vec3(0.0);
+    vec3 sun_L = safe_norm3(ubo.sun_dir_int.xyz, vec3(0.0, 1.0, 0.0));
+    float sun_int = ubo.sun_dir_int.w;
+    float ndl_sun = dot(hit_n, sun_L);
+    if (ndl_sun > 0.005 && sun_int > 0.005) {
+        if (!trace_any_hit(hit_p + hit_n * 0.04, sun_L, 0.02, 320.0)) {
+            direct += diff_brdf * (ubo.sun_col_ang.rgb * sun_int) * ndl_sun;
+        }
+    }
+    uint lcnt = eval_local_lights ? min(ubo.counts.z, 64u) : 0u;
+    if (lcnt > 0u) {
+        vec3 unshadowed_sum = vec3(0.0);
+        for (uint li = 0u; li < lcnt; ++li) {
+            vec4 pr = lights[li].pos_rad;
+            vec3 to_l = pr.xyz - hit_p;
+            float rad = max(pr.w, 0.1);
+            float d2 = dot(to_l, to_l);
+            if (d2 >= rad * rad) continue;
+            GpuPointLight3D lgt = lights[li];
+            if (lgt.params.y < 0.5 || lgt.col_int.w <= 0.001) continue;
+            float inv_d = inversesqrt(max(d2, 1e-6));
+            float dist = d2 * inv_d; vec3 L = to_l * inv_d;
+            float ndl = dot(hit_n, L); if (ndl <= 0.005) continue;
+            float dr = dist / rad; float dr2 = dr * dr;
+            float win = clamp(1.0 - dr2 * dr2, 0.0, 1.0);
+            float att = (win * win) / (1.0 + 0.18 * dist + 0.11 * d2);
+            if (lgt.dir_spot.w < 1.2) {
+                float cd = dot(-L, safe_norm3(lgt.dir_spot.xyz, vec3(0.0, -1.0, 0.0)));
+                if (cd <= lgt.dir_spot.w) continue;
+                float inner_eff = min(max(lgt.params.x, lgt.dir_spot.w + 0.075), 0.999);
+                float st = clamp((cd - lgt.dir_spot.w) / max(inner_eff - lgt.dir_spot.w, 0.01), 0.0, 1.0);
+                att *= st * st * (3.0 - 2.0 * st);
+            }
+            unshadowed_sum += diff_brdf * (lgt.col_int.rgb * lgt.col_int.w * att) * ndl;
+        }
+        direct += unshadowed_sum * 0.78;
+    }
+    return direct;
+}
+
+vec3 enrich_hit_albedo(vec3 hit_p, vec3 hit_n, vec3 inst_alb) {
+    vec4 clip = ubo.view_proj * vec4(hit_p, 1.0);
+    if (clip.w <= 0.1) return inst_alb;
+    vec3 ndc = clip.xyz / clip.w;
+    if (ndc.z <= 0.0 || ndc.z >= 0.9995) return inst_alb;
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    if (uv.x < 0.02 || uv.x > 0.98 || uv.y < 0.02 || uv.y > 0.98) return inst_alb;
+    ivec2 ren_sz = max(ivec2(ubo.dims.zw), ivec2(1));
+    ivec2 sc = clamp(ivec2(uv * vec2(ren_sz)), ivec2(0), ren_sz - ivec2(1));
+    float sd = texelFetch(u_depth_tex, sc, 0).r;
+    if (sd >= 0.9995) return inst_alb;
+    float z_hit = lin_z(ndc.z); float z_buf = lin_z(sd);
+    if (abs(z_hit - z_buf) > max(z_hit * 0.07, 0.18)) return inst_alb;
+    vec4 gb = texelFetch(u_gbuf_mat, sc, 0);
+    if (gb.a < 0.01 || dot(oct_decode(gb.rg), hit_n) < 0.35) return inst_alb;
+    vec3 tex_alb = texelFetch(u_gbuf_albedo, sc, 0).rgb;
+    return mix(inst_alb, tex_alb * tex_alb, 0.85);
+}
+
+bool hiz_first_hit_refl(
+    vec3 orig, vec3 R, float jitter01, ivec2 ren_sz,
+    bool do_rt_shadows, bool do_rt_gi, float amb_env_w, bool has_probes,
+    out vec3 out_rad, out float out_t
+) {
+    out_rad = vec3(0.0); out_t = 0.0;
+    vec3 P0 = orig + R * 0.06;
+    vec4 c0 = ubo.view_proj * vec4(P0, 1.0);
+    vec4 cd = ubo.view_proj * vec4(R, 0.0);
+    if (c0.w <= 0.08) return false;
+
+    float t_max = 42.0;
+    if (cd.w < -1e-6) t_max = min(t_max, max((0.12 - c0.w) / cd.w, 0.0));
+    if (c0.x + c0.w >= 0.0 && cd.x + cd.w < -1e-6) t_max = min(t_max, -(c0.x + c0.w) / (cd.x + cd.w));
+    if (c0.w - c0.x >= 0.0 && cd.w - cd.x < -1e-6) t_max = min(t_max, -(c0.w - c0.x) / (cd.w - cd.x));
+    if (c0.y + c0.w >= 0.0 && cd.y + cd.w < -1e-6) t_max = min(t_max, -(c0.y + c0.w) / (cd.y + cd.w));
+    if (c0.w - c0.y >= 0.0 && cd.w - cd.y < -1e-6) t_max = min(t_max, -(c0.w - c0.y) / (cd.w - cd.y));
+    if (c0.z >= 0.0 && cd.z < -1e-6) t_max = min(t_max, -c0.z / cd.z);
+    if (c0.w - c0.z >= 0.0 && cd.w - cd.z < -1e-6) t_max = min(t_max, -(c0.w - c0.z) / (cd.w - cd.z));
+    if (t_max <= 0.25) return false;
+
+    vec4 c1 = c0 + cd * t_max;
+    vec3 ndc0 = c0.xyz / c0.w; vec3 ndc1 = c1.xyz / c1.w;
+    vec2 uv0 = ndc0.xy * 0.5 + 0.5; vec2 uv1 = ndc1.xy * 0.5 + 0.5;
+    float inv_w0 = 1.0 / c0.w; float inv_w1 = 1.0 / c1.w;
+
+    ivec2 ren_max = ren_sz - ivec2(1);
+    int mip = 0; int miss_streak = 0;
+    const float base_step = 1.0 / 16.0;
+    float a = (0.35 + 0.65 * jitter01) * base_step * 0.65;
+    float prev_a = 0.0;
+
+    for (int i = 0; i < 16; ++i) {
+        if (a > 1.0) break;
+        vec2 cur_uv = mix(uv0, uv1, a);
+        if (cur_uv.x <= 0.015 || cur_uv.x >= 0.985 || cur_uv.y <= 0.015 || cur_uv.y >= 0.985) return false;
+        float ray_d = mix(ndc0.z, ndc1.z, a);
+        float ray_z = 1.0 / max(mix(inv_w0, inv_w1, a), 1e-5);
+        ivec2 sc = clamp(ivec2(floor(cur_uv * vec2(ren_sz))), ivec2(0), ren_max);
+        float cell_d = (mip == 0) ? texelFetch(u_depth_tex, sc, 0).r : textureLod(u_hiz_depth, cur_uv, float(mip)).r;
+        if (ray_d > cell_d && cell_d < 0.9995) {
+            if (mip > 0) {
+                mip -= 1; miss_streak = 0;
+                a = prev_a + base_step * mix(0.60, 1.40, prev_a) * exp2(float(mip) * 0.65) * 0.5;
+                continue;
+            }
+            float scene_z = lin_z(cell_d);
+            float err = ray_z - scene_z;
+            if (err >= 0.0 && err < max(0.18, scene_z * 0.042)) {
+                vec4 h_gm = texelFetch(u_gbuf_mat, sc, 0);
+                if (h_gm.a < 0.01) return false;
+                vec3 hn = oct_decode(h_gm.rg);
+                if (dot(hn, R) > 0.25) return false;
+                vec4 h_wp = ubo.inv_view_proj * vec4(cur_uv * 2.0 - 1.0, cell_d, 1.0);
+                vec3 hp = h_wp.xyz / max(abs(h_wp.w), 1e-5);
+                vec4 h_ga = texelFetch(u_gbuf_albedo, sc, 0);
+                vec3 halb = h_ga.rgb * h_ga.rgb;
+                float hmet = clamp(h_ga.a, 0.0, 1.0);
+                vec3 rad = sanitize_hdr(texelFetch(u_hdr_scene, sc, 0).rgb);
+                if (do_rt_shadows) {
+                    vec3 sun_L = safe_norm3(ubo.sun_dir_int.xyz, vec3(0.0, 1.0, 0.0));
+                    float sun_int = ubo.sun_dir_int.w;
+                    float ndl = dot(hn, sun_L);
+                    if (ndl > 0.005 && sun_int > 0.005) {
+                        if (!trace_any_hit(hp + hn * 0.045, sun_L, 0.02, 300.0)) {
+                            rad += (halb * (1.0 - hmet) * INV_PI) * (ubo.sun_col_ang.rgb * sun_int) * ndl;
+                        }
+                    }
+                }
+                if (do_rt_gi) {
+                    rad += halb * (1.0 - hmet * 0.65) * eval_probe_volume(hp, hn, amb_env_w, has_probes);
+                }
+                float hit_d = length(hp - orig);
+                float rfog_d = max(hit_d - ubo.sky_hor_fogs.w, 0.0);
+                if (rfog_d > 0.0 && ubo.amb_col_fog.w > 1e-6) {
+                    rad = mix(rad, ubo.fog_col_wet.rgb, clamp(1.0 - exp(-rfog_d * ubo.amb_col_fog.w * 0.55), 0.0, 0.80));
+                }
+                out_rad = rad; out_t = hit_d; return true;
+            }
+            return false;
+        }
+        prev_a = a; miss_streak += 1;
+        if (miss_streak >= 2 && mip < 4) { mip += 1; miss_streak = 0; }
+        a += base_step * mix(0.60, 1.45, a) * exp2(float(mip) * 0.65);
+    }
+    return false;
+}
+
+void main() {
+    uint frame_idx = ubo.counts.w;
+    uint pt_mode = ubo.pt_flags.x;
+    bool checkerboard = ((ubo.pt_flags.z >> 13u) & 1u) != 0u;
+    bool has_hiz = ((ubo.pt_flags.z >> 14u) & 1u) != 0u;
+    bool has_probes = ((ubo.pt_flags.z >> 15u) & 1u) != 0u;
+
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 pt_sz = max(ivec2(ubo.dims.xy), ivec2(1));
+    int px = checkerboard ? (gid.x * 2 + ((gid.y + int(frame_idx)) & 1)) : gid.x;
+    ivec2 pt_coord = ivec2(px, gid.y);
+    if (pt_coord.x >= pt_sz.x || pt_coord.y >= pt_sz.y) return;
+
+    ivec2 ren_sz = max(ivec2(ubo.dims.zw), ivec2(1));
+    vec2 uv = (vec2(pt_coord) + 0.5) / vec2(pt_sz);
+    ivec2 ren_coord = clamp(ivec2(floor(uv * vec2(ren_sz))), ivec2(0), ren_sz - ivec2(1));
+
+    float depth = texelFetch(u_depth_tex, ren_coord, 0).r;
+    vec4 gmat = texelFetch(u_gbuf_mat, ren_coord, 0);
+    if (depth >= 0.999995 || gmat.a < 0.005) {
+        imageStore(u_out_diff, pt_coord, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(u_out_spec, pt_coord, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 wp = ubo.inv_view_proj * vec4(ndc, depth, 1.0);
+    vec3 rel_pos = wp.xyz / max(abs(wp.w), 1e-5);
+    float cam_dist = length(rel_pos);
+    vec3 V = safe_norm3(-rel_pos, vec3(0.0, 0.0, 1.0));
+    vec3 N = oct_decode(gmat.rg);
+    if (dot(N, V) < 0.0) N = -N;
+    float roughness = clamp(gmat.b, 0.04, 1.0);
+    vec4 galb = texelFetch(u_gbuf_albedo, ren_coord, 0);
+    float metallic = clamp(galb.a, 0.0, 1.0);
+
+    float ray_eps = max(0.032, cam_dist * 0.0022);
+    vec3 orig = rel_pos + N * ray_eps + V * (ray_eps * 0.40);
+
+    uint rt_flags = (ubo.pt_flags.z >> 8u) & 7u;
+    if (rt_flags == 0u) rt_flags = 7u;
+    bool do_rt_shadows = (rt_flags & 1u) != 0u;
+    bool do_rt_refl    = (rt_flags & 2u) != 0u;
+    bool do_rt_gi      = (rt_flags & 4u) != 0u;
+    float amb_env_w = max(ubo.sky_zen_ambw.w, 0.22);
+    float rain_w = clamp(ubo.fog_col_wet.w, 0.0, 1.0);
+
+    uint rng = uint(pt_coord.x) * 1973u + uint(pt_coord.y) * 9277u + frame_idx * 26699u + 911u;
+    vec2 cp_shift = vec2(rand01(rng), rand01(rng));
+
+    vec3 sun_L = safe_norm3(ubo.sun_dir_int.xyz, vec3(0.0, 1.0, 0.0));
+    float sun_int = ubo.sun_dir_int.w;
+    float sun_ang = clamp(ubo.sun_col_ang.w * (1.0 + rain_w * 0.65), 0.008, 0.09);
+    vec3 sun_T, sun_B;
+    build_onb(sun_L, sun_T, sun_B);
+
+    float out_sun_vis = 1.0;
+    if (do_rt_shadows) {
+        if (sun_int > 0.005 && dot(N, sun_L) > 0.002) {
+            vec2 us = r2_sample(frame_idx * 3u + 0u, cp_shift);
+            float rad = sqrt(us.x) * sun_ang;
+            float ang = 2.0 * PI * us.y;
+            vec3 sun_dir_s = safe_norm3(sun_L + (sun_T * cos(ang) + sun_B * sin(ang)) * rad, sun_L);
+            out_sun_vis = (dot(N, sun_dir_s) > 0.001 && !trace_any_hit(orig, sun_dir_s, 0.015, 360.0)) ? 1.0 : 0.0;
+        } else {
+            out_sun_vis = 0.0;
+        }
+    }
+
+    vec3 out_diff_rgb = vec3(0.0);
+    if (do_rt_gi) {
+        vec2 ud0 = r2_sample(frame_idx * 3u + 1u, cp_shift);
+        vec3 ray_d = sample_cosine_hemisphere(ud0, N);
+        TraceHit h = trace_closest_hit(orig, ray_d, 0.02, 260.0);
+        vec3 path_rad = vec3(0.0);
+        if (!h.hit) {
+            path_rad = sample_sky_diffuse(ray_d, 1.5, amb_env_w);
+        } else {
+            vec4 ar_h = tlas_insts[h.inst_idx].albedo_rough;
+            vec4 em_h = tlas_insts[h.inst_idx].emissive_metal;
+            vec3 hp = orig + ray_d * h.t;
+            vec3 hn = h.normal;
+            vec3 halb = clamp(ar_h.rgb, vec3(0.04), vec3(0.94));
+            if (h.t < 42.0) halb = enrich_hit_albedo(hp, hn, halb);
+            float hmet = clamp(em_h.a, 0.0, 1.0);
+            vec3 b_dir = shade_bounce_direct(hp, hn, halb, hmet, true);
+            vec3 b_multi = eval_probe_volume(hp, hn, amb_env_w, has_probes);
+            path_rad = max(em_h.rgb, vec3(0.0)) + b_dir + halb * (1.0 - hmet * 0.65) * b_multi;
+        }
+        out_diff_rgb = clamp_indirect_firefly(path_rad, 16.0);
+    }
+
+    vec3 out_spec_rgb = vec3(0.0);
+    float out_hit_t = 320.0;
+    if (do_rt_refl) {
+        bool do_spec = (roughness < 0.65 || metallic > 0.10);
+        if (do_spec) {
+            vec2 uspec = r2_sample(frame_idx * 3u + 2u, cp_shift);
+            vec3 H = sample_ggx_vndf(V, N, roughness, uspec);
+            vec3 R = reflect(-V, H);
+            if (dot(R, N) <= 0.002) R = reflect(-V, N);
+
+            vec3 s_rad = vec3(0.0);
+            float s_t = 320.0;
+            bool hiz_ok = false;
+            if (has_hiz && roughness < 0.48 && cam_dist < 65.0) {
+                hiz_ok = hiz_first_hit_refl(orig, R, uspec.x, ren_sz, do_rt_shadows, do_rt_gi, amb_env_w, has_probes, s_rad, s_t);
+            }
+            if (!hiz_ok) {
+                TraceHit sh = trace_closest_hit(orig, R, 0.02, 420.0);
+                if (!sh.hit) {
+                    s_rad = sample_sky_hdr(R, clamp(roughness * 4.5, 0.0, 5.0)) * (0.62 + 0.42 * clamp(ubo.sky_zen_ambw.w, 0.0, 1.2));
+                    s_t = 420.0;
+                } else {
+                    vec4 sar_h = tlas_insts[sh.inst_idx].albedo_rough;
+                    vec4 sem_h = tlas_insts[sh.inst_idx].emissive_metal;
+                    vec3 shp = orig + R * sh.t;
+                    vec3 shn = sh.normal;
+                    vec3 shalb = clamp(sar_h.rgb, vec3(0.04), vec3(0.95));
+                    if (sh.t < 75.0) shalb = enrich_hit_albedo(shp, shn, shalb);
+                    float shmet = clamp(sem_h.a, 0.0, 1.0);
+                    float shrough = clamp(sar_h.a, 0.05, 1.0);
+                    s_rad = max(sem_h.rgb, vec3(0.0)) + shade_bounce_direct(shp, shn, shalb, shmet, true);
+
+                    if (pt_mode >= 4u && roughness < 0.10 && metallic > 0.60 && shmet > 0.45 && shrough < 0.30) {
+                        vec3 r2 = reflect(R, shn);
+                        TraceHit sh2 = trace_closest_hit(shp + shn * max(0.035, sh.t * 0.0022), r2, 0.02, 160.0);
+                        if (!sh2.hit) {
+                            s_rad += shalb * sample_sky_hdr(r2, shrough * 4.0) * (0.62 + 0.42 * clamp(ubo.sky_zen_ambw.w, 0.0, 1.2));
+                        } else {
+                            vec4 s2_ar = tlas_insts[sh2.inst_idx].albedo_rough;
+                            vec4 s2_em = tlas_insts[sh2.inst_idx].emissive_metal;
+                            vec3 p2 = shp + shn * 0.035 + r2 * sh2.t;
+                            vec3 alb2 = clamp(s2_ar.rgb, vec3(0.04), vec3(0.94));
+                            s_rad += shalb * (max(s2_em.rgb, vec3(0.0)) + shade_bounce_direct(p2, sh2.normal, alb2, clamp(s2_em.a, 0.0, 1.0), false) + alb2 * eval_probe_volume(p2, sh2.normal, amb_env_w, has_probes));
+                        }
+                    } else {
+                        s_rad += shalb * (1.0 - shmet * 0.65) * eval_probe_volume(shp, shn, amb_env_w, has_probes);
+                    }
+                    float rfog_d = max(sh.t - ubo.sky_hor_fogs.w, 0.0);
+                    if (rfog_d > 0.0 && ubo.amb_col_fog.w > 1e-6) {
+                        s_rad = mix(s_rad, ubo.fog_col_wet.rgb, clamp(1.0 - exp(-rfog_d * ubo.amb_col_fog.w * 0.55), 0.0, 0.80));
+                    }
+                    s_t = sh.t;
+                }
+            }
+            out_spec_rgb = clamp_indirect_firefly(s_rad, 24.0);
+            out_hit_t = s_t;
+        } else {
+            out_spec_rgb = sample_sky_hdr(reflect(-V, N), clamp(roughness * 5.0, 0.0, 5.0)) * (0.58 + 0.42 * clamp(ubo.sky_zen_ambw.w, 0.0, 1.2));
+        }
+    }
+
+    imageStore(u_out_diff, pt_coord, vec4(out_diff_rgb, out_sun_vis));
+    imageStore(u_out_spec, pt_coord, vec4(out_spec_rgb, out_hit_t));
+}

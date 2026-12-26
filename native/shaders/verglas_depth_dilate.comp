@@ -1,0 +1,139 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
+
+// Closest-depth velocity dilation and thin-geometry depth-edge stability mask
+// following standard 3x3 neighborhood depth dilation (Karis 2014).
+// Supports both standard-Z (0 = near, 1 = far) and reversed-Z (1 = near, 0 = far).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_depth;
+layout(set = 0, binding = 1) uniform sampler2D u_motion_vec;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D u_out_dilated_mv;
+layout(set = 0, binding = 3, rg16f) uniform writeonly image2D u_out_stability;
+
+// Exact 48-byte match to VerglasDepthDilatePush in src/verglas_optflow.hln.
+layout(push_constant) uniform DepthDilatePush {
+    uvec2 render_size;
+    vec2 inv_render_size;
+    vec2 motion_scale;
+    float near_plane;
+    float far_plane;
+    float depth_edge_thresh;
+    float thin_boost;
+    // bit 0: reversed_z, bit 1: use_5tap_cross
+    uint flags;
+    uint pad0;
+} pc;
+
+float sanitize_scalar(float v) {
+    return (isnan(v) || isinf(v)) ? 0.0 : v;
+}
+
+vec2 sanitize_vec2(vec2 v) {
+    return vec2(sanitize_scalar(v.x), sanitize_scalar(v.y));
+}
+
+float linearize_depth(float raw_depth, bool reversed_z) {
+    float n = max(sanitize_scalar(pc.near_plane), 1e-4);
+    float f = max(sanitize_scalar(pc.far_plane), n + 1e-3);
+    float d = clamp(sanitize_scalar(raw_depth), 0.0, 1.0);
+    float z = reversed_z ? (1.0 - d) : d;
+    float denom = max(n + (1.0 - z) * (f - n), 1e-6);
+    return (n * f) / denom;
+}
+
+float fetch_depth(ivec2 sc, ivec2 ren_max, vec2 inv_ren, bool dep_exact) {
+    ivec2 cl = clamp(sc, ivec2(0), ren_max);
+    if (dep_exact) {
+        return sanitize_scalar(texelFetch(u_depth, cl, 0).r);
+    }
+    vec2 uv = (vec2(cl) + vec2(0.5)) * inv_ren;
+    return sanitize_scalar(textureLod(u_depth, uv, 0.0).r);
+}
+
+float ridge_score(float center_lin, float neg_lin, float pos_lin, float edge_thresh) {
+    float d_neg = (neg_lin - center_lin) / max(neg_lin, 0.01);
+    float d_pos = (pos_lin - center_lin) / max(pos_lin, 0.01);
+    float both_far = min(d_neg, d_pos);
+    return smoothstep(edge_thresh, max(edge_thresh * 3.0, edge_thresh + 0.01), both_far);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= int(pc.render_size.x) || coord.y >= int(pc.render_size.y)) {
+        return;
+    }
+
+    bool reversed_z = (pc.flags & 1u) != 0u;
+    bool use_cross5 = (pc.flags & 2u) != 0u;
+
+    ivec2 ren_max = max(ivec2(pc.render_size) - ivec2(1), ivec2(0));
+    vec2 inv_ren = (pc.inv_render_size.x > 0.0 && pc.inv_render_size.y > 0.0)
+        ? pc.inv_render_size
+        : (1.0 / max(vec2(pc.render_size), vec2(1.0)));
+
+    ivec2 dep_sz = max(textureSize(u_depth, 0), ivec2(1));
+    bool dep_exact = (dep_sz.x == int(pc.render_size.x) && dep_sz.y == int(pc.render_size.y));
+
+    ivec2 mv_sz = max(textureSize(u_motion_vec, 0), ivec2(1));
+    bool mv_exact = (mv_sz.x == int(pc.render_size.x) && mv_sz.y == int(pc.render_size.y));
+
+    float edge_thresh = clamp(sanitize_scalar(pc.depth_edge_thresh), 0.005, 0.95);
+    float thin_boost = clamp(sanitize_scalar(pc.thin_boost), 0.0, 4.0);
+
+    float best_depth = reversed_z ? -1.0 : 2.0;
+    ivec2 closest_coord = coord;
+    float lin_grid[9];
+    float min_lin = 1e9;
+    float max_lin = 0.0;
+
+    int k = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            bool active_tap = !use_cross5 || (dx == 0 || dy == 0);
+            float d = fetch_depth(coord + ivec2(dx, dy), ren_max, inv_ren, dep_exact);
+            float d_lin = linearize_depth(d, reversed_z);
+            lin_grid[k] = d_lin;
+
+            if (active_tap) {
+                bool closer = reversed_z ? (d > best_depth) : (d < best_depth);
+                if (closer) {
+                    best_depth = d;
+                    closest_coord = clamp(coord + ivec2(dx, dy), ivec2(0), ren_max);
+                }
+                min_lin = min(min_lin, d_lin);
+                max_lin = max(max_lin, d_lin);
+            }
+            k += 1;
+        }
+    }
+
+    // Thin-geometry depth-ridge stability mask detects sub-pixel wires, railings,
+    // and edges that are significantly closer than opposite neighbors.
+    float c_lin = lin_grid[4];
+    float r_h = ridge_score(c_lin, lin_grid[3], lin_grid[5], edge_thresh);
+    float r_v = ridge_score(c_lin, lin_grid[1], lin_grid[7], edge_thresh);
+    float r_max = max(r_h, r_v);
+    if (!use_cross5) {
+        float r_d1 = ridge_score(c_lin, lin_grid[0], lin_grid[8], edge_thresh);
+        float r_d2 = ridge_score(c_lin, lin_grid[2], lin_grid[6], edge_thresh);
+        r_max = max(r_max, max(r_d1, r_d2));
+    }
+
+    float thin_mask = clamp(r_max * thin_boost, 0.0, 1.0);
+    float edge_discont = clamp((max_lin - min_lin) / max(max_lin, 0.01), 0.0, 1.0);
+
+    vec2 mv;
+    if (mv_exact) {
+        mv = sanitize_vec2(texelFetch(u_motion_vec, closest_coord, 0).xy);
+    } else {
+        vec2 closest_uv = (vec2(closest_coord) + vec2(0.5)) * inv_ren;
+        mv = sanitize_vec2(textureLod(u_motion_vec, closest_uv, 0.0).xy);
+    }
+    mv *= sanitize_vec2(pc.motion_scale);
+
+    imageStore(u_out_dilated_mv, coord, vec4(mv, 0.0, 0.0));
+    imageStore(u_out_stability, coord, vec4(thin_mask, edge_discont, 0.0, 0.0));
+}

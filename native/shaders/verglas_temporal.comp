@@ -8,7 +8,7 @@
 // - Reversible perceptual sqrt HDR space (zero darkening bias or hue shift)
 // - Interpolating Catmull-Rom unjittered reconstruction with 2x2 anti-ringing clamp
 // - Direct separable 4x4 Catmull-Rom history resampling with 2x2 anti-ringing clamp
-// - Perceptual YCoCg variance ray-box clipping with motion-adaptive tightening
+// - Perceptual Reinhard/log-compressed HDR luminance weighting in YCoCg variance clipping
 // - Silhouette-safe disocclusion rejection with configurable min_disocc_accum floor
 // - Reactive / transparency mask and lock-mask stability with shading-change check
 
@@ -73,6 +73,18 @@ vec3 from_work(vec3 w, bool use_percep) {
 
 float luma_709(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Reinhard perceptual luminance weight (1 / (1 + L)) prevents bright HDR sparks
+// and emissives from inflating neighborhood variance or creating dark halos.
+float reinhard_luma_weight(vec3 lin) {
+    float lum = max(luma_709(max(lin, vec3(0.0))), 0.0);
+    return 1.0 / (1.0 + lum);
+}
+
+float log_luma_compressed(vec3 lin) {
+    float lum = max(luma_709(max(lin, vec3(0.0))), 0.0);
+    return log2(1.0 + lum);
 }
 
 float catmull_rom_weight(float x) {
@@ -267,10 +279,11 @@ void main() {
         : to_work(textureLod(u_curr_color, unjitter_col_uv, 0.0).rgb, use_percep);
     curr_work = clamp(curr_work, min2x2, max2x2);
 
-    // Gather 3x3 current-frame neighborhood for YCoCg variance, closest-depth MV dilation,
-    // and velocity divergence.
+    // Gather 3x3 current-frame neighborhood for perceptual Reinhard-weighted YCoCg variance,
+    // closest-depth MV dilation, and velocity divergence.
     vec3 m1 = vec3(0.0);
     vec3 m2 = vec3(0.0);
+    float w_var_sum = 0.0;
     vec3 min3x3 = vec3(1e9);
     vec3 max3x3 = vec3(-1e9);
     vec3 cross_min = vec3(1e9);
@@ -286,17 +299,20 @@ void main() {
         for (int dx = -1; dx <= 1; ++dx) {
             ivec2 sc = clamp(ren_center + ivec2(dx, dy), ivec2(0), ren_max);
             vec2 suv = (vec2(sc) + vec2(0.5)) * inv_ren;
-            vec3 c_w;
+            vec3 c_lin;
             if (col_exact) {
-                c_w = to_work(texelFetch(u_curr_color, sc, 0).rgb, use_percep);
+                c_lin = sanitize_hdr(texelFetch(u_curr_color, sc, 0).rgb);
             } else {
                 vec2 col_uv = clamp(suv * col_scale, 0.5 * col_texel, col_hi);
-                c_w = to_work(textureLod(u_curr_color, col_uv, 0.0).rgb, use_percep);
+                c_lin = sanitize_hdr(textureLod(u_curr_color, col_uv, 0.0).rgb);
             }
+            vec3 c_w = use_percep ? sqrt(c_lin) : c_lin;
 
             vec3 ycc = rgb_to_ycocg(c_w);
-            m1 += ycc;
-            m2 += ycc * ycc;
+            float rw = use_percep ? reinhard_luma_weight(c_lin) : 1.0;
+            m1 += ycc * rw;
+            m2 += (ycc * ycc) * rw;
+            w_var_sum += rw;
             min3x3 = min(min3x3, ycc);
             max3x3 = max(max3x3, ycc);
             if (dx == 0 || dy == 0) {
@@ -328,8 +344,9 @@ void main() {
         }
     }
 
-    vec3 mu = m1 / 9.0;
-    vec3 variance = max(m2 / 9.0 - mu * mu, vec3(0.0));
+    float inv_w_var = (w_var_sum > 1e-6) ? (1.0 / w_var_sum) : (1.0 / 9.0);
+    vec3 mu = m1 * inv_w_var;
+    vec3 variance = max(m2 * inv_w_var - mu * mu, vec3(0.0));
     vec3 sigma = sqrt(variance);
 
     // Closest-depth dilated motion vector prevents foreground halos on moving edges.
@@ -396,10 +413,14 @@ void main() {
     }
     bool severe_disocc = disocc_scale <= 0.001;
 
-    // Shading-change luminance check unlocks thin static lock masks on real lighting changes.
-    float hist_luma = max(luma_709(hist_work), 0.0);
-    float luma_diff = abs(curr_luma - hist_luma) / max(max(curr_luma, hist_luma), 0.1);
-    float effective_lock = max(lock_val, prev_lock * 0.85 * disocc_scale) * (1.0 - smoothstep(0.25, 0.65, luma_diff));
+    // Log-compressed shading-change check prevents bright emissive spikes from blowing out
+    // lock-mask release while remaining sensitive to true lighting shifts.
+    vec3 curr_lin_est = from_work(curr_work, use_percep);
+    vec3 hist_lin_est = from_work(hist_work, use_percep);
+    float curr_log_luma = log_luma_compressed(curr_lin_est);
+    float hist_log_luma = log_luma_compressed(hist_lin_est);
+    float luma_diff = abs(curr_log_luma - hist_log_luma) / max(max(curr_log_luma, hist_log_luma), 0.15);
+    float effective_lock = max(lock_val, prev_lock * 0.85 * disocc_scale) * (1.0 - smoothstep(0.22, 0.60, luma_diff));
 
     // Velocity-factor suppression damps sub-pixel popping during camera/object motion.
     float vel_instability = 0.0;
@@ -409,15 +430,17 @@ void main() {
         vel_instability = clamp(mot * vf * (1.0 - clamp(luma_diff, 0.0, 1.0) * 0.5), 0.0, 1.0);
     }
 
-    // Dynamic perceptual YCoCg variance clipping: preserve full 3x3 detail when static,
-    // smoothly tighten toward cross-5 bounds only under motion, divergence, or reactive spikes.
-    float motion_tighten = clamp(vel_px * 0.05 + vel_div_px * 0.07, 0.0, 0.55);
-    float gamma = max(1.50 + effective_lock * 0.25 - motion_tighten - reactive * 0.60 - vel_instability * 0.20, 0.55);
-    vec3 var_min = max(mu - sigma * gamma, min3x3);
-    vec3 var_max = min(mu + sigma * gamma, max3x3);
-    float cross_t = clamp(vel_px * 0.08 + vel_div_px * 0.10 + reactive * 0.55, 0.0, 0.60);
-    vec3 box_min = mix(var_min, max(var_min, cross_min), cross_t);
-    vec3 box_max = mix(var_max, min(var_max, cross_max), cross_t);
+    // Dynamic Reinhard-weighted YCoCg variance clipping: preserve full 3x3 detail when static,
+    // smoothly tighten toward cross-5 bounds under motion, divergence, or reactive spikes.
+    // Anchor center reconstructed sample inside bounds so isolated bright sparks do not clip dark.
+    float motion_tighten = clamp(vel_px * 0.055 + vel_div_px * 0.08, 0.0, 0.60);
+    float gamma = max(1.35 + effective_lock * 0.25 - motion_tighten - reactive * 0.65 - vel_instability * 0.22, 0.50);
+    vec3 curr_ycc = rgb_to_ycocg(curr_work);
+    vec3 var_min = min(max(mu - sigma * gamma, min3x3), curr_ycc);
+    vec3 var_max = max(min(mu + sigma * gamma, max3x3), curr_ycc);
+    float cross_t = clamp(vel_px * 0.09 + vel_div_px * 0.11 + reactive * 0.60, 0.0, 0.70);
+    vec3 box_min = mix(var_min, min(max(var_min, cross_min), curr_ycc), cross_t);
+    vec3 box_max = mix(var_max, max(min(var_max, cross_max), curr_ycc), cross_t);
     vec3 box_center = 0.5 * (box_min + box_max);
     vec3 box_ext = max(0.5 * (box_max - box_min), vec3(0.0));
 
@@ -425,9 +448,11 @@ void main() {
     vec3 clipped_ycc = clip_aabb_ray(box_center, box_ext, hist_ycc);
     vec3 clipped_work = max(ycocg_to_rgb(clipped_ycc), vec3(0.0));
 
-    // Symmetric perceptual blend preserves highlight energy, shadow contrast, and hue.
+    // Symmetric perceptual blend with HDR highlight divergence damping preserves
+    // emissive sparks, shadow contrast, and hue without dark halos or trails.
+    float highlight_damp = 1.0 - smoothstep(0.35, 1.0, luma_diff) * (use_percep ? 0.45 : 0.0);
     float base_hist_w = mix(0.62, 0.88, prev_age);
-    float hist_w = base_hist_w * disocc_scale * (1.0 - reactive * 0.92);
+    float hist_w = base_hist_w * disocc_scale * (1.0 - reactive * 0.92) * mix(1.0, highlight_damp, clamp(vel_px * 0.25 + reactive, 0.0, 1.0));
     hist_w = clamp(hist_w + effective_lock * 0.06 * disocc_scale * (1.0 - reactive), 0.0, 0.92);
     hist_w = clamp(hist_w + vel_instability * 0.03 * disocc_scale * (1.0 - reactive), 0.0, 0.92);
     if (severe_disocc) {

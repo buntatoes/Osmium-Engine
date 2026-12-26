@@ -26,6 +26,9 @@ layout(set = 0, binding = 0, std140) uniform FrameUBO3D {
     vec4 fsr_vp;
     mat4 spot_vp[4];
     vec4 skybox_params;
+    mat4 unjit_view_proj;
+    mat4 prev_unjit_view_proj;
+    vec4 cam_delta_ibl;
 } ubo;
 
 layout(set = 0, binding = 1, std430) readonly buffer ObjectsSSBO {
@@ -34,6 +37,10 @@ layout(set = 0, binding = 1, std430) readonly buffer ObjectsSSBO {
 
 layout(set = 0, binding = 3, std430) readonly buffer BonesSSBO {
     mat4 bones[];
+};
+
+layout(set = 0, binding = 11, std430) readonly buffer PrevObjectsSSBO {
+    mat4 prev_models[];
 };
 
 layout(location = 0) in vec3 in_pos;
@@ -50,6 +57,8 @@ layout(location = 3) out vec3 out_bitangent;
 layout(location = 4) out vec2 out_uv;
 layout(location = 5) flat out uint out_inst_id;
 layout(location = 6) flat out uint out_uv_mode;
+layout(location = 7) out vec4 out_curr_clip;
+layout(location = 8) out vec4 out_prev_clip;
 
 vec3 safe_norm3(vec3 v, vec3 fallback) {
     float len2 = dot(v, v);
@@ -81,6 +90,11 @@ void main() {
 
     vec4 rel_pos = obj.model * local_pos;
     gl_Position = ubo.view_proj * rel_pos;
+
+    // Exact unjittered current & previous-frame clip positions for per-object TAA + Motion Blur velocity
+    out_curr_clip = ubo.unjit_view_proj * rel_pos;
+    vec4 prev_rel = prev_models[gl_InstanceIndex] * local_pos;
+    out_prev_clip = ubo.prev_unjit_view_proj * prev_rel;
 
     mat3 m3 = mat3(obj.model);
     float det = determinant(m3);

@@ -1,0 +1,80 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Edge-preserving separable bilateral spatial denoiser for half-res GTAO + Contact Shadows (RG16F).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src_ao;
+layout(set = 0, binding = 1) uniform sampler2D u_depth_tex;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_mat;
+layout(set = 0, binding = 3, rg16f) uniform writeonly image2D u_dst_ao;
+
+layout(push_constant) uniform GtaoDenoisePush {
+    uvec2 half_size;
+    uvec2 render_size;
+    ivec2 axis; // (1,0) horizontal pass, (0,1) vertical pass
+    float near_z;
+    float far_z;
+} pc;
+
+vec3 oct_decode(vec2 e) {
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * s;
+    }
+    float l2 = dot(v, v);
+    return (l2 > 1e-10) ? (v * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
+}
+
+float lin_z(float d) {
+    float n = max(pc.near_z, 0.05);
+    float f = max(pc.far_z, 100.0);
+    return (n * f) / max(f - clamp(d, 0.0, 1.0) * (f - n), 1e-4);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 hsz = max(ivec2(pc.half_size), ivec2(1));
+    if (coord.x >= hsz.x || coord.y >= hsz.y) return;
+
+    ivec2 hmax = hsz - ivec2(1);
+    ivec2 rsz = max(ivec2(pc.render_size), ivec2(1));
+    ivec2 rmax = rsz - ivec2(1);
+
+    vec2 c_val = texelFetch(u_src_ao, coord, 0).rg;
+    ivec2 fc0 = clamp(ivec2(floor(((vec2(coord) + 0.5) / vec2(hsz)) * vec2(rsz))), ivec2(0), rmax);
+    float d0 = texelFetch(u_depth_tex, fc0, 0).r;
+    if (d0 >= 0.9996) {
+        imageStore(u_dst_ao, coord, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
+    float z0 = lin_z(d0);
+    vec3 n0 = oct_decode(texelFetch(u_gbuf_mat, fc0, 0).rg);
+    float z_sigma = max(z0 * 0.035, 0.08);
+
+    const float gw[5] = float[5](0.26, 0.21, 0.12, 0.04, 0.01);
+    vec2 sum = c_val * gw[0];
+    float wsum = gw[0];
+
+    for (int r = 1; r <= 4; ++r) {
+        for (int s = -1; s <= 1; s += 2) {
+            ivec2 tc = clamp(coord + pc.axis * (r * s), ivec2(0), hmax);
+            ivec2 fcs = clamp(ivec2(floor(((vec2(tc) + 0.5) / vec2(hsz)) * vec2(rsz))), ivec2(0), rmax);
+            float ds = texelFetch(u_depth_tex, fcs, 0).r;
+            if (ds >= 0.9996) continue;
+            float zs = lin_z(ds);
+            float dz = abs(zs - z0);
+            float wz = exp(-(dz * dz) / (2.0 * z_sigma * z_sigma));
+            if (wz < 0.01) continue;
+            vec3 ns = oct_decode(texelFetch(u_gbuf_mat, fcs, 0).rg);
+            float wn = pow(max(dot(n0, ns), 0.0), 6.0);
+            float w = gw[r] * wz * wn;
+            sum += texelFetch(u_src_ao, tc, 0).rg * w;
+            wsum += w;
+        }
+    }
+
+    vec2 out_ao = clamp(sum / max(wsum, 1e-4), vec2(0.0), vec2(1.0));
+    imageStore(u_dst_ao, coord, vec4(out_ao, 0.0, 0.0));
+}

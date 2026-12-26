@@ -1,0 +1,154 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Full-resolution Scatter-As-Gather Depth-Aware Velocity Motion Blur
+// (McGuire et al. 2012 / Guertin 2014).
+// Features: 1-tap zero-cost early-out on stationary tiles, 180-deg cinema shutter,
+// soft foreground/background depth classification, and first-person viewmodel sight protection.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_hdr_in;
+layout(set = 0, binding = 1) uniform sampler2D u_vel_full;
+layout(set = 0, binding = 2) uniform sampler2D u_vel_neigh_max;
+layout(set = 0, binding = 3) uniform sampler2D u_depth_tex;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D u_hdr_out;
+
+layout(push_constant) uniform MotionBlurPush {
+    uvec2 out_size;
+    uvec2 depth_render_size;
+    float max_blur_px;
+    float shutter_scale;
+    float near_z;
+    float far_z;
+    float strength;
+    uint frame_index;
+    uint pad0;
+    uint pad1;
+} pc;
+
+float lin_z(float d) {
+    float n = max(pc.near_z, 0.05);
+    float f = max(pc.far_z, 100.0);
+    return (n * f) / max(f - clamp(d, 0.0, 1.0) * (f - n), 1e-4);
+}
+
+float ign_temporal(vec2 p, uint frame) {
+    vec2 q = p + vec2(5.588238, 5.588238) * fract(float(frame) * 0.61803398875);
+    return fract(52.9829189 * fract(dot(q, vec2(0.06711056, 0.00583715))));
+}
+
+vec2 clamp_vel_px(vec2 v_px, float max_px) {
+    float l2 = dot(v_px, v_px);
+    if (l2 > max_px * max_px && l2 > 1e-6) {
+        return v_px * (max_px * inversesqrt(l2));
+    }
+    return v_px;
+}
+
+float soft_depth_compare(float za, float zb) {
+    float z_ext = max(min(za, zb) * 0.08, 0.12);
+    return clamp(1.0 - (za - zb) / z_ext, 0.0, 1.0);
+}
+
+float cone_w(float dist_px, float speed_px) {
+    return clamp(1.0 - dist_px / max(speed_px, 0.5), 0.0, 1.0);
+}
+
+float cylinder_w(float dist_px, float speed_px) {
+    return 1.0 - smoothstep(0.95 * speed_px, 1.05 * speed_px, dist_px);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 osz = max(ivec2(pc.out_size), ivec2(1));
+    if (coord.x >= osz.x || coord.y >= osz.y) return;
+
+    vec3 c_center = texelFetch(u_hdr_in, coord, 0).rgb;
+    if (any(isnan(c_center)) || any(isinf(c_center))) c_center = vec3(0.0);
+
+    if (pc.strength <= 0.01) {
+        imageStore(u_hdr_out, coord, vec4(max(c_center, vec3(0.0)), 1.0));
+        return;
+    }
+
+    ivec2 tile_sz = max(textureSize(u_vel_neigh_max, 0), ivec2(1));
+    ivec2 tile_c = clamp(coord / 16, ivec2(0), tile_sz - ivec2(1));
+    vec2 vn = texelFetch(u_vel_neigh_max, tile_c, 0).xy * pc.strength;
+    float vn_len = length(vn);
+
+    // Zero-cost fast path on static tiles: guarantees 100% razor sharpness on still shots
+    if (vn_len < 1.15) {
+        imageStore(u_hdr_out, coord, vec4(max(c_center, vec3(0.0)), 1.0));
+        return;
+    }
+
+    vec2 inv_out = 1.0 / vec2(osz);
+    vec2 uv = (vec2(coord) + 0.5) * inv_out;
+    ivec2 rsz = max(ivec2(pc.depth_render_size), ivec2(1));
+    ivec2 rmax = rsz - ivec2(1);
+    ivec2 dc0 = clamp(ivec2(floor(uv * vec2(rsz))), ivec2(0), rmax);
+    float d0 = texelFetch(u_depth_tex, dc0, 0).r;
+    float z0 = lin_z(d0);
+
+    vec2 to_px = vec2(osz) * (pc.shutter_scale * pc.strength);
+    vec2 vx_raw = texelFetch(u_vel_full, coord, 0).xy;
+    if (any(isnan(vx_raw)) || any(isinf(vx_raw))) vx_raw = vec2(0.0);
+    vec2 vx = clamp_vel_px(vx_raw * to_px, pc.max_blur_px);
+    float vx_len = length(vx);
+
+    // Protect first-person weapon sights (< 0.65m) from excessive camera-pan smearing while preserving swing blur
+    if (z0 < 0.65 && vx_len < 10.0) {
+        float vm_scale = smoothstep(0.15, 0.65, z0);
+        vx *= mix(0.25, 1.0, vm_scale);
+        vn *= mix(0.25, 1.0, vm_scale);
+        vx_len = length(vx);
+        vn_len = length(vn);
+        if (vn_len < 0.65) {
+            imageStore(u_hdr_out, coord, vec4(max(c_center, vec3(0.0)), 1.0));
+            return;
+        }
+    }
+
+    vec2 dir_main = vn / max(vn_len, 1e-4);
+    float jitter = ign_temporal(vec2(coord), pc.frame_index) - 0.5;
+
+    float w_center = 1.0 / max(vx_len, 0.5);
+    vec3 accum = c_center * w_center;
+    float total_w = w_center;
+
+    const int HALF_TAPS = 5; // 10 symmetric neighbor taps + center = 11 taps
+    for (int i = 1; i <= HALF_TAPS; ++i) {
+        float t_base = (float(i) + jitter * 0.75) / float(HALF_TAPS + 1);
+        float dist_px = t_base * vn_len;
+
+        for (int side = -1; side <= 1; side += 2) {
+            // Alternate sampling along neighborhood dominant vector and pixel's own velocity vector
+            vec2 step_dir = ((i & 1) == 0 && vx_len > 1.0) ? (vx / vx_len) : dir_main;
+            vec2 off_px = step_dir * (float(side) * dist_px);
+            vec2 suv = clamp(uv + off_px * inv_out, 0.5 * inv_out, vec2(1.0) - 0.5 * inv_out);
+            ivec2 sc = clamp(ivec2(floor(suv * vec2(osz))), ivec2(0), osz - ivec2(1));
+            ivec2 dcs = clamp(ivec2(floor(suv * vec2(rsz))), ivec2(0), rmax);
+
+            float ds = texelFetch(u_depth_tex, dcs, 0).r;
+            float zs = lin_z(ds);
+            vec2 vy_raw = texelFetch(u_vel_full, sc, 0).xy;
+            if (any(isnan(vy_raw)) || any(isinf(vy_raw))) vy_raw = vec2(0.0);
+            vec2 vy = clamp_vel_px(vy_raw * to_px, pc.max_blur_px);
+            float vy_len = length(vy);
+
+            float f = soft_depth_compare(z0, zs); // sample in front of center
+            float b = soft_depth_compare(zs, z0); // center in front of sample
+            float w = f * cone_w(dist_px, vy_len)
+                    + b * cone_w(dist_px, vx_len)
+                    + cylinder_w(dist_px, vy_len) * cylinder_w(dist_px, vx_len) * 2.0;
+
+            vec3 cs = texelFetch(u_hdr_in, sc, 0).rgb;
+            if (any(isnan(cs)) || any(isinf(cs))) cs = c_center;
+            accum += max(cs, vec3(0.0)) * w;
+            total_w += w;
+        }
+    }
+
+    vec3 out_col = accum / max(total_w, 1e-4);
+    imageStore(u_hdr_out, coord, vec4(clamp(out_col, vec3(0.0), vec3(65000.0)), 1.0));
+}

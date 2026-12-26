@@ -1,0 +1,161 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Full render-resolution Pre-AA HDR Composite:
+// Edge-aware bilateral upsample of half-res GTAO, Contact Shadows, and Hi-Z SSR,
+// applying multi-bounce AO, crisp contact grounding, and energy-conserving SSR replacement
+// directly in linear HDR BEFORE Verglas Temporal Anti-Aliasing.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_hdr_scene;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_mat;
+layout(set = 0, binding = 2) uniform sampler2D u_depth_tex;
+layout(set = 0, binding = 3) uniform sampler2D u_gtao_contact;
+layout(set = 0, binding = 4) uniform sampler2D u_ssr_refl;
+layout(set = 0, binding = 5) uniform samplerCube u_ibl_prefilter;
+layout(set = 0, binding = 6) uniform sampler2D u_ibl_brdf_lut;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D u_hdr_out;
+
+layout(set = 0, binding = 8, std140) uniform CompositeParamsUBO {
+    mat4 inv_view_proj;
+    vec4 dims;       // xy = render_size, zw = half_size
+    vec4 proj_flags; // x = near_z, y = far_z, z = ao_enabled, w = ssr_enabled
+    vec4 env_params; // x = ibl_gain, y = contact_enabled, z = rain_wetness, w = reserved
+} ubo;
+
+vec3 safe_norm3(vec3 v, vec3 fallback) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-10) ? (v * inversesqrt(l2)) : fallback;
+}
+
+vec3 sanitize_hdr(vec3 c) {
+    vec3 s = vec3(
+        (isnan(c.x) || isinf(c.x)) ? 0.0 : c.x,
+        (isnan(c.y) || isinf(c.y)) ? 0.0 : c.y,
+        (isnan(c.z) || isinf(c.z)) ? 0.0 : c.z
+    );
+    return clamp(s, vec3(0.0), vec3(65000.0));
+}
+
+vec3 oct_decode(vec2 e) {
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * s;
+    }
+    return safe_norm3(v, vec3(0.0, 1.0, 0.0));
+}
+
+float lin_z(float d) {
+    float n = max(ubo.proj_flags.x, 0.05);
+    float f = max(ubo.proj_flags.y, 100.0);
+    return (n * f) / max(f - clamp(d, 0.0, 1.0) * (f - n), 1e-4);
+}
+
+vec3 multi_bounce_ao(float ao, vec3 approx_albedo) {
+    vec3 a =  2.0404 * approx_albedo - 0.3324;
+    vec3 b = -4.7951 * approx_albedo + 0.6417;
+    vec3 c =  2.7552 * approx_albedo + 0.6903;
+    return clamp(max(vec3(ao), ((ao * a + b) * ao + c) * ao), vec3(0.0), vec3(1.0));
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 ren_sz = max(ivec2(ubo.dims.xy), ivec2(1));
+    if (coord.x >= ren_sz.x || coord.y >= ren_sz.y) return;
+
+    vec3 scene_hdr = sanitize_hdr(texelFetch(u_hdr_scene, coord, 0).rgb);
+    float d0 = texelFetch(u_depth_tex, coord, 0).r;
+    vec4 gb = texelFetch(u_gbuf_mat, coord, 0);
+
+    // Sky pixels or invalid geometry pass through untouched
+    if (d0 >= 0.9996 || gb.a < 0.005) {
+        imageStore(u_hdr_out, coord, vec4(scene_hdr, 1.0));
+        return;
+    }
+
+    ivec2 half_sz = max(ivec2(ubo.dims.zw), ivec2(1));
+    ivec2 half_max = half_sz - ivec2(1);
+    ivec2 ren_max = ren_sz - ivec2(1);
+    vec2 uv = (vec2(coord) + 0.5) / vec2(ren_sz);
+    float z0 = lin_z(d0);
+    vec3 n0 = oct_decode(gb.rg);
+
+    // Joint bilateral 2x2 upsample from half-res GTAO/Contact and SSR buffers
+    vec2 hp = uv * vec2(half_sz) - vec2(0.5);
+    ivec2 h0 = ivec2(floor(hp));
+    vec2 hf = clamp(hp - vec2(h0), vec2(0.0), vec2(1.0));
+    float z_sig = max(z0 * 0.045, 0.09);
+
+    vec2 ao_sum = vec2(0.0);
+    vec4 ssr_sum = vec4(0.0);
+    float w_sum = 0.0;
+
+    for (int dy = 0; dy <= 1; ++dy) {
+        for (int dx = 0; dx <= 1; ++dx) {
+            ivec2 hc = clamp(h0 + ivec2(dx, dy), ivec2(0), half_max);
+            float bw = ((dx == 0) ? (1.0 - hf.x) : hf.x) * ((dy == 0) ? (1.0 - hf.y) : hf.y);
+            ivec2 fc = clamp(ivec2(floor(((vec2(hc) + 0.5) / vec2(half_sz)) * vec2(ren_sz))), ivec2(0), ren_max);
+            float ds = texelFetch(u_depth_tex, fc, 0).r;
+            float zs = lin_z(ds);
+            float dz = abs(zs - z0);
+            float wz = exp(-(dz * dz) / (2.0 * z_sig * z_sig));
+            vec3 ns = oct_decode(texelFetch(u_gbuf_mat, fc, 0).rg);
+            float wn = pow(max(dot(n0, ns), 0.0), 4.0);
+            float w = bw * wz * wn;
+            ao_sum += texelFetch(u_gtao_contact, hc, 0).rg * w;
+            ssr_sum += texelFetch(u_ssr_refl, hc, 0) * w;
+            w_sum += w;
+        }
+    }
+
+    ivec2 hc_near = clamp(ivec2(floor(uv * vec2(half_sz))), ivec2(0), half_max);
+    vec2 ao_cs = (w_sum > 1e-4) ? (ao_sum / w_sum) : texelFetch(u_gtao_contact, hc_near, 0).rg;
+    vec4 ssr = (w_sum > 1e-4) ? (ssr_sum / w_sum) : texelFetch(u_ssr_refl, hc_near, 0);
+
+    float scene_luma = dot(scene_hdr, vec3(0.2126, 0.7152, 0.0722));
+    // Release occlusion smoothly off bright emissives/lights so bulbs, neon, and sparks stay glowing
+    float emissive_guard = 1.0 - smoothstep(1.65, 4.50, scene_luma) * 0.88;
+
+    vec3 color = scene_hdr;
+
+    // 1. Multi-bounce GTAO + Crisp Sun Contact Shadows
+    if (ubo.proj_flags.z > 0.5) {
+        float ao_val = clamp(ao_cs.r, 0.15, 1.0);
+        vec3 approx_alb = clamp(scene_hdr / max(scene_luma + 0.15, 0.25) * 0.45, vec3(0.06), vec3(0.75));
+        vec3 ao_mb = multi_bounce_ao(ao_val, approx_alb);
+        color *= mix(vec3(1.0), ao_mb, emissive_guard);
+    }
+    if (ubo.env_params.y > 0.5) {
+        float cs_val = clamp(ao_cs.g, 0.25, 1.0);
+        color *= mix(1.0, cs_val, emissive_guard);
+    }
+
+    // 2. Energy-conserving physically accurate SSR replacement over HDRI IBL specular
+    if (ubo.proj_flags.w > 0.5 && ssr.a > 0.005) {
+        float roughness = clamp(gb.b, 0.04, 1.0);
+        float f0_val = clamp((gb.a - 0.02) / 0.98, 0.04, 1.0);
+
+        vec2 ndc = uv * 2.0 - 1.0;
+        vec4 wp = ubo.inv_view_proj * vec4(ndc, d0, 1.0);
+        vec3 rel_pos = wp.xyz / max(abs(wp.w), 1e-5);
+        vec3 V = safe_norm3(-rel_pos, vec3(0.0, 0.0, 1.0));
+        float ndv = max(dot(n0, V), 0.001);
+        vec3 R = reflect(-V, n0);
+
+        vec2 brdf = textureLod(u_ibl_brdf_lut, vec2(ndv, roughness), 0.0).rg;
+        float fresnel_env = clamp(f0_val * brdf.x + brdf.y, 0.0, 1.0);
+        float spec_ao = clamp(pow(max(ndv + ao_cs.r, 1e-4), exp2(-16.0 * roughness - 1.0)) - 1.0 + ao_cs.r, 0.15, 1.0);
+
+        // Estimate existing HDRI IBL contribution being replaced by the local screen-space reflection
+        vec3 ibl_est = textureLod(u_ibl_prefilter, R, roughness * 5.0).rgb * ubo.env_params.x;
+        float rough_w = smoothstep(0.54, 0.16, roughness);
+        // Replace IBL lobe cleanly with energy conservation (supports bright reflections and dark occlusion)
+        vec3 ssr_delta = (ssr.rgb - ibl_est) * (fresnel_env * ssr.a * spec_ao * rough_w);
+        // Clamp negative subtraction gently so shadowed creases never crush to zero
+        vec3 min_floor = color * 0.45;
+        color = max(color + ssr_delta, min_floor);
+    }
+
+    imageStore(u_hdr_out, coord, vec4(sanitize_hdr(color), 1.0));
+}

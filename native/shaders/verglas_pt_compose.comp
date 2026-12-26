@@ -1,0 +1,325 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
+//
+// Verglas Path Tracing - Full-Resolution Physically-Based HDR Composite
+//
+// Re-modulates denoised indirect diffuse GI by full-resolution textured albedo,
+// evaluates full-resolution Smith-GGX direct sunlight multiplied by ray-traced
+// soft area sun shadows, combines path-traced glossy/mirror specular reflections
+// with split-sum Fresnel energy conservation, preserves direct local lights and
+// emissives, and applies unified analytical aerial perspective.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_hdr_local;   // local point/spot lights + emissive + sky/alpha
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_mat;    // oct_normal.xy, roughness, refl_pack
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_albedo; // sqrt(albedo.rgb), metallic
+layout(set = 0, binding = 3) uniform sampler2D u_depth_tex;
+layout(set = 0, binding = 4) uniform sampler2D u_pt_diff;     // rgb = demodulated diffuse GI, a = ray-traced sun vis
+layout(set = 0, binding = 5) uniform sampler2D u_pt_spec;     // rgb = path-traced specular reflection, a = hit dist
+layout(set = 0, binding = 6) uniform sampler2D u_ibl_brdf_lut;
+layout(set = 0, binding = 7) uniform samplerCube u_ibl_prefilter;
+
+layout(set = 0, binding = 8, std140) uniform PtSceneUbo {
+    mat4 inv_view_proj;
+    mat4 view_proj;
+    vec4 cam_world_time;
+    vec4 sun_dir_int;
+    vec4 sun_col_ang;
+    vec4 amb_col_fog;
+    vec4 fog_col_wet;
+    vec4 sky_zen_ambw;
+    vec4 sky_hor_fogs;
+    uvec4 dims;
+    uvec4 counts;
+    vec4 pt_cfg;
+    uvec4 pt_flags;
+} ubo;
+
+layout(set = 0, binding = 9, rgba16f) uniform image2D u_hdr_out;
+
+// Matches VerglasPtComposePush byte-for-byte (48 bytes).
+layout(push_constant) uniform PtComposePush {
+    uvec2 ren_size;
+    uvec2 pt_size;
+    float near_z;
+    float far_z;
+    float ibl_gain;
+    uint pt_mode;
+    float rain_wetness;
+    float dusk_fac;
+    float night_fac;
+    uint has_ibl;
+} pc;
+
+const float PI = 3.14159265359;
+
+vec3 safe_norm3(vec3 v, vec3 fb) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-10) ? (v * inversesqrt(l2)) : fb;
+}
+
+vec3 sanitize_hdr(vec3 c) {
+    vec3 s = vec3(
+        (isnan(c.x) || isinf(c.x)) ? 0.0 : c.x,
+        (isnan(c.y) || isinf(c.y)) ? 0.0 : c.y,
+        (isnan(c.z) || isinf(c.z)) ? 0.0 : c.z
+    );
+    return clamp(s, vec3(0.0), vec3(65000.0));
+}
+
+vec3 oct_decode(vec2 e) {
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * s;
+    }
+    return safe_norm3(v, vec3(0.0, 1.0, 0.0));
+}
+
+float lin_z(float d) {
+    float n = max(pc.near_z, 0.05);
+    float f = max(pc.far_z, 100.0);
+    return (n * f) / max(f - clamp(d, 0.0, 1.0) * (f - n), 1e-4);
+}
+
+// Height-correlated Smith-GGX direct sunlight BRDF (Heitz 2014 / Walter 2007)
+vec3 eval_direct_sun(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float metallic, float roughness, vec3 F0) {
+    float ndl = max(dot(N, L), 0.0);
+    if (ndl <= 1e-4) return vec3(0.0);
+    float ndv = max(dot(N, V), 1e-4);
+    vec3 H = safe_norm3(V + L, N);
+    float ndh = max(dot(N, H), 0.0);
+    float hdv = max(dot(H, V), 0.0);
+
+    float a = max(roughness * roughness, 0.002);
+    float a2 = a * a;
+    float denom_d = ndh * ndh * (a2 - 1.0) + 1.0;
+    float D = a2 / max(PI * denom_d * denom_d, 1e-6);
+
+    float gv = ndl * sqrt(ndv * ndv * (1.0 - a2) + a2);
+    float gl = ndv * sqrt(ndl * ndl * (1.0 - a2) + a2);
+    float Vis = 0.5 / max(gv + gl, 1e-5);
+
+    float om = 1.0 - hdv;
+    float om5 = om * om * om * om * om;
+    vec3 F = F0 + (vec3(1.0) - F0) * om5;
+
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    return (kD * albedo / PI + F * (D * Vis)) * radiance * ndl;
+}
+
+float hash21_f(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.5);
+    return fract(p.x * p.y);
+}
+
+float value_noise2_f(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(hash21_f(i + vec2(0.0, 0.0)), hash21_f(i + vec2(1.0, 0.0)), u.x),
+        mix(hash21_f(i + vec2(0.0, 1.0)), hash21_f(i + vec2(1.0, 1.0)), u.x),
+        u.y
+    );
+}
+
+// Analytical Height-Integrated Atmospheric Depth (exact match to pbr3d.frag & water3d.frag)
+vec3 apply_aerial_perspective(vec3 col, vec3 rel_pos, vec3 world_pos, float dist, vec3 sun_L) {
+    float fog_d = max(dist - ubo.sky_hor_fogs.w, 0.0);
+    float fog_dens = ubo.amb_col_fog.w;
+    if (fog_d <= 0.0 || fog_dens <= 1e-6) return col;
+
+    vec3 rd = safe_norm3(rel_pos, vec3(0.0, 0.0, 1.0));
+    float falloff = 0.072;
+    float cam_h = max(ubo.cam_world_time.y + 2.8, 0.0);
+    float ray_dy = rd.y * fog_d * falloff;
+    float height_int = (abs(ray_dy) > 1e-3)
+        ? (exp(-cam_h * falloff) * (1.0 - exp(-ray_dy)) / ray_dy)
+        : exp(-cam_h * falloff);
+    height_int = clamp(height_int, 0.08, 1.45);
+
+    float mist_t = ubo.cam_world_time.w * 0.14;
+    float mist_n = value_noise2_f(world_pos.xz * 0.048 + vec2(mist_t, -mist_t * 0.45));
+    float low_mist = exp(-max(world_pos.y + 2.4, 0.0) * 0.36) * (0.50 + 0.50 * mist_n);
+    float optical_d = fog_d * fog_dens * (0.24 + 0.62 * height_int + 0.26 * low_mist);
+
+    vec3 beta_ext = mix(vec3(0.94, 0.99, 1.07), vec3(1.0), pc.rain_wetness * 0.55 + pc.night_fac * 0.45);
+    vec3 transmittance = clamp(exp(-optical_d * beta_ext), vec3(0.12), vec3(1.0));
+
+    vec3 hdir = safe_norm3(vec3(rel_pos.x, max(rel_pos.y * 0.14, 0.025), rel_pos.z), vec3(0.0, 0.025, 1.0));
+    vec3 rayleigh_fog = ubo.fog_col_wet.rgb * mix(vec3(0.92, 0.97, 1.08), vec3(1.0), pc.night_fac * 0.40);
+    float cos_sun = max(dot(rd, sun_L), 0.0);
+    float c2 = cos_sun * cos_sun;
+    float mie_f = (c2 * c2) * 0.65 + pow(max(cos_sun, 1e-5), 16.0) * 0.45;
+    vec3 mie_tint = mix(ubo.sun_col_ang.rgb, vec3(1.0, 0.58, 0.26), pc.dusk_fac * 0.62);
+    vec3 scat_fog = rayleigh_fog + mie_tint * (mie_f * mix(0.07, 0.22, pc.dusk_fac) * (1.0 - pc.rain_wetness * 0.45) * (1.0 - pc.night_fac * 0.80));
+
+    vec3 inscatter = (pc.has_ibl != 0u)
+        ? mix(scat_fog, textureLod(u_ibl_prefilter, hdir, 4.0).rgb, 0.48)
+        : scat_fog;
+    return col * transmittance + inscatter * (vec3(1.0) - transmittance);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 ren_sz = max(ivec2(pc.ren_size), ivec2(1));
+    if (coord.x >= ren_sz.x || coord.y >= ren_sz.y) return;
+
+    uint rt_flags = (ubo.pt_flags.z >> 8u) & 7u;
+    if (rt_flags == 0u) rt_flags = 7u;
+    bool hybrid_base   = ((ubo.pt_flags.z >> 12u) & 1u) != 0u;
+    bool do_rt_shadows = (rt_flags & 1u) != 0u;
+    bool do_rt_refl    = (rt_flags & 2u) != 0u;
+    bool do_rt_gi      = (rt_flags & 4u) != 0u;
+
+    vec3 local_hdr = hybrid_base
+        ? sanitize_hdr(imageLoad(u_hdr_out, coord).rgb)
+        : sanitize_hdr(texelFetch(u_hdr_local, coord, 0).rgb);
+    float d0 = texelFetch(u_depth_tex, coord, 0).r;
+    vec4 gmat = texelFetch(u_gbuf_mat, coord, 0);
+
+    // Skybox and transparent-only pixels pass through directly (preserve distant skyline geometry!)
+    if (d0 >= 0.999995 || gmat.a < 0.005) {
+        if (!hybrid_base) {
+            imageStore(u_hdr_out, coord, vec4(local_hdr, 1.0));
+        }
+        return;
+    }
+
+    vec4 galb = texelFetch(u_gbuf_albedo, coord, 0);
+    vec3 albedo = galb.rgb * galb.rgb; // decode sqrt-encoded linear primary albedo
+    float metallic = clamp(galb.a, 0.0, 1.0);
+    vec3 N = oct_decode(gmat.rg);
+    float roughness = clamp(gmat.b, 0.04, 1.0);
+    float f0_scalar = clamp((gmat.a - 0.02) / 0.98, 0.04, 1.0);
+    vec3 F0 = mix(vec3(f0_scalar), albedo, metallic);
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(ren_sz);
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 wp = ubo.inv_view_proj * vec4(ndc, d0, 1.0);
+    vec3 rel_pos = wp.xyz / max(abs(wp.w), 1e-5);
+    float dist = length(rel_pos);
+    vec3 V = safe_norm3(-rel_pos, vec3(0.0, 0.0, 1.0));
+    vec3 world_pos = ubo.cam_world_time.xyz + rel_pos;
+
+    // Sample path-traced diffuse GI, ray-traced sun shadow, and specular reflections:
+    // 1:1 fetch when full-res (High/Ultra); joint bilateral 2x2 upsample when half-res (Low/Med)
+    ivec2 pt_sz = max(ivec2(pc.pt_size), ivec2(1));
+    vec4 pt_d = vec4(0.0, 0.0, 0.0, 1.0);
+    vec4 pt_s = vec4(0.0);
+    bool need_diff_tex = do_rt_shadows || do_rt_gi;
+    if (pt_sz.x == ren_sz.x && pt_sz.y == ren_sz.y) {
+        if (need_diff_tex) pt_d = texelFetch(u_pt_diff, coord, 0);
+        if (do_rt_refl)    pt_s = texelFetch(u_pt_spec, coord, 0);
+    } else {
+        ivec2 pt_max = pt_sz - ivec2(1);
+        ivec2 ren_max = ren_sz - ivec2(1);
+        float z0 = lin_z(d0);
+        float z_sig = max(z0 * 0.045, 0.09);
+        vec2 hp = uv * vec2(pt_sz) - vec2(0.5);
+        ivec2 h0 = ivec2(floor(hp));
+        vec2 hf = clamp(hp - vec2(h0), vec2(0.0), vec2(1.0));
+
+        vec4 d_sum = vec4(0.0);
+        vec4 s_sum = vec4(0.0);
+        float w_sum = 0.0;
+        for (int dy = 0; dy <= 1; ++dy) {
+            for (int dx = 0; dx <= 1; ++dx) {
+                ivec2 hc = clamp(h0 + ivec2(dx, dy), ivec2(0), pt_max);
+                float bw = ((dx == 0) ? (1.0 - hf.x) : hf.x) * ((dy == 0) ? (1.0 - hf.y) : hf.y);
+                ivec2 fc = clamp(ivec2(floor(((vec2(hc) + 0.5) / vec2(pt_sz)) * vec2(ren_sz))), ivec2(0), ren_max);
+                float zs = lin_z(texelFetch(u_depth_tex, fc, 0).r);
+                float dz = abs(zs - z0);
+                float wz = exp(-(dz * dz) / (2.0 * z_sig * z_sig));
+                vec3 ns = oct_decode(texelFetch(u_gbuf_mat, fc, 0).rg);
+                float wn = pow(max(dot(N, ns), 0.0), 6.0);
+                float w = bw * wz * wn;
+                if (need_diff_tex) d_sum += texelFetch(u_pt_diff, hc, 0) * w;
+                if (do_rt_refl)    s_sum += texelFetch(u_pt_spec, hc, 0) * w;
+                w_sum += w;
+            }
+        }
+        ivec2 hc_n = clamp(ivec2(floor(uv * vec2(pt_sz))), ivec2(0), pt_max);
+        if (need_diff_tex) pt_d = (w_sum > 1e-4) ? (d_sum / w_sum) : texelFetch(u_pt_diff, hc_n, 0);
+        if (do_rt_refl)    pt_s = (w_sum > 1e-4) ? (s_sum / w_sum) : texelFetch(u_pt_spec, hc_n, 0);
+    }
+
+    vec3 gi_irr = do_rt_gi ? sanitize_hdr(pt_d.rgb) : vec3(0.0);
+    float sun_vis = do_rt_shadows ? clamp(pt_d.a, 0.0, 1.0) : 1.0;
+    vec3 spec_refl = do_rt_refl ? sanitize_hdr(pt_s.rgb) : vec3(0.0);
+
+    // Split-sum Fresnel energy conservation (exact match to pbr3d.frag)
+    float ndv = max(dot(N, V), 0.001);
+    vec2 brdf = textureLod(u_ibl_brdf_lut, vec2(ndv, roughness), 0.0).rg;
+    vec3 FssEss = clamp(F0 * brdf.x + brdf.y, vec3(0.0), vec3(1.0));
+    float Ess = clamp(brdf.x + brdf.y, 0.0, 1.0);
+    float Ems = 1.0 - Ess;
+    vec3 Favg = F0 + (vec3(1.0) - F0) * (1.0 / 21.0);
+    vec3 FmsEms = clamp((Ems * FssEss * Favg) / max(vec3(1.0) - Favg * Ems, vec3(0.05)), vec3(0.0), vec3(1.0) - FssEss);
+    vec3 kD_env = (vec3(1.0) - (FssEss + FmsEms)) * (1.0 - metallic);
+
+    // 1. Direct Sunlight shaded at full resolution with ray-traced soft area shadows
+    vec3 sun_L = safe_norm3(ubo.sun_dir_int.xyz, vec3(0.0, 1.0, 0.0));
+    vec3 direct_sun = vec3(0.0);
+    if (do_rt_shadows) {
+        float hor_l = dot(ubo.sky_hor_fogs.rgb, vec3(0.2126, 0.7152, 0.0722));
+        float zen_l = dot(ubo.sky_zen_ambw.rgb, vec3(0.2126, 0.7152, 0.0722));
+        float day_fac = clamp(smoothstep(0.20, 0.82, hor_l + zen_l * 1.25), 0.0, 1.0) * (1.0 - pc.dusk_fac * 0.62);
+        vec3 key_tint = mix(ubo.sun_col_ang.rgb, ubo.sun_col_ang.rgb * vec3(1.07, 0.99, 0.90), pc.dusk_fac * 0.55 + day_fac * 0.28);
+        if (ubo.sun_dir_int.w > 0.005) {
+            direct_sun = eval_direct_sun(N, V, sun_L, key_tint * ubo.sun_dir_int.w, albedo, metallic, roughness, F0) * sun_vis;
+        }
+        // Subtle shadowed sky bounce fill when RT Shadows runs alongside raster IBL (without RT GI)
+        if (!do_rt_gi && sun_vis < 0.99) {
+            vec3 shadow_fill = mix(ubo.sky_hor_fogs.rgb, ubo.amb_col_fog.rgb, 0.65) * vec3(0.82, 0.93, 1.15);
+            direct_sun += shadow_fill * (0.14 * (1.0 - sun_vis)) * albedo * kD_env;
+        }
+    }
+
+    // 2. Multi-bounce indirect diffuse GI (re-modulated by full-res textured albedo)
+    vec3 indirect_diff = vec3(0.0);
+    if (do_rt_gi) {
+        float hemi_t = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+        vec3 amb_floor = mix(vec3(0.016, 0.022, 0.038), vec3(0.028, 0.038, 0.068), hemi_t) * max(pc.night_fac, pc.dusk_fac * 0.45);
+        indirect_diff = max(gi_irr, amb_floor) * albedo * kD_env;
+    }
+
+    // 3. Path-traced multi-bounce glossy/mirror specular reflections + multi-scattering lobe
+    vec3 indirect_spec = vec3(0.0);
+    if (do_rt_refl) {
+        float matte_spec_occ = 1.0;
+        if (roughness >= 0.78 && metallic <= 0.08) {
+            matte_spec_occ = do_rt_gi
+                ? clamp(dot(gi_irr, vec3(0.2126, 0.7152, 0.0722)) * 2.8 + 0.22, 0.22, 1.0)
+                : mix(0.55, 1.0, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+        }
+        vec3 ms_irr = do_rt_gi
+            ? gi_irr
+            : ((pc.has_ibl != 0u) ? (textureLod(u_ibl_prefilter, N, 5.0).rgb * pc.ibl_gain) : (ubo.amb_col_fog.rgb * pc.ibl_gain));
+        indirect_spec = spec_refl * (FssEss * matte_spec_occ) + ms_irr * FmsEms;
+
+        // Subtle physical grazing clearcoat sheen on rain-damp horizontal surfaces
+        float wet_up = smoothstep(0.45, 0.92, N.y) * smoothstep(0.05, 0.35, pc.rain_wetness) * (1.0 - metallic * 0.6);
+        if (wet_up > 0.01 && roughness < 0.52) {
+            float omv = clamp(1.0 - ndv, 0.0, 1.0);
+            float f_coat = 0.04 + 0.96 * (omv * omv * omv * omv * omv);
+            float coat_w = wet_up * smoothstep(0.52, 0.14, roughness) * 0.32;
+            if (do_rt_gi) {
+                indirect_diff *= (1.0 - f_coat * coat_w);
+            }
+            indirect_spec += spec_refl * (f_coat * coat_w);
+        }
+    }
+
+    // 4. Combine base raster/local HDR + active ray-traced channels
+    vec3 color = local_hdr + direct_sun + indirect_diff + indirect_spec;
+
+    // 5. Unified height-integrated aerial perspective
+    color = apply_aerial_perspective(color, rel_pos, world_pos, dist, sun_L);
+
+    imageStore(u_hdr_out, coord, vec4(sanitize_hdr(color), 1.0));
+}

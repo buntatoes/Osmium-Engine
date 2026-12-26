@@ -1,0 +1,1707 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Verglas Fast-RT - Hardware Ray-Query & Compute BVH Path Tracing Pipeline in @[nogc] H
+#
+# Manages Vulkan 1.2 hardware BLAS/TLAS acceleration structures (VK_KHR_ray_query +
+# VK_KHR_acceleration_structure) with automatic software compute-BVH fallback,
+# Cascaded World-Space L1 SH Irradiance Probe Volume, Checkerboard ray-scheduling,
+# Hi-Z first-hit hybrid reflections, and the 5-pass compute pipeline:
+#   0. verglas_pt_probes[_rq].comp (Toroidal L1 SH Irradiance Probe Volume update)
+#   1. verglas_pt_trace[_rq].comp  (1-bounce Ray-Query / SW BVH + Hi-Z + L1 SH closure)
+#   2. verglas_pt_temporal.comp    (EMA reprojection + checkerboard reconstruction)
+#   3. verglas_pt_atrous.comp      (3x3 Edge-Avoiding A-Trous wavelet denoiser)
+#   4. verglas_pt_compose.comp     (Full-res HDR albedo re-modulation & sun BRDF)
+
+import "math_3d"
+import "vk_context"
+import "verglas_pt_bvh"
+
+const vkpt_vk_success: I32 = 0
+const vkpt_vk_stype_shader_stage_ci: U32 = 18
+const vkpt_vk_stype_comp_pipe_ci: U32 = 29
+const vkpt_vk_stype_pipe_layout_ci: U32 = 30
+const vkpt_vk_stype_sampler_ci: U32 = 31
+const vkpt_vk_stype_dsl_ci: U32 = 32
+const vkpt_vk_stype_dp_ci: U32 = 33
+const vkpt_vk_stype_ds_ai: U32 = 34
+const vkpt_vk_stype_write_ds: U32 = 35
+
+const vkpt_vk_stype_as_build_geom: U32 = 1000150000
+const vkpt_vk_stype_as_dev_addr: U32 = 1000150002
+const vkpt_vk_stype_as_geom_insts: U32 = 1000150004
+const vkpt_vk_stype_as_geom_tris: U32 = 1000150005
+const vkpt_vk_stype_as_geom: U32 = 1000150006
+const vkpt_vk_stype_write_ds_as: U32 = 1000150007
+const vkpt_vk_stype_as_create: U32 = 1000150017
+const vkpt_vk_stype_as_build_sizes: U32 = 1000150020
+
+const vkpt_vk_fmt_rg16f: U32 = 83
+const vkpt_vk_fmt_rgba16f: U32 = 97
+const vkpt_vk_fmt_rgb32f: U32 = 106
+const vkpt_vk_index_none_khr: U32 = 1000165000
+const vkpt_vk_layout_undef: U32 = 0
+const vkpt_vk_layout_general: U32 = 1
+const vkpt_vk_layout_ds_ro: U32 = 4
+const vkpt_vk_layout_shader_ro: U32 = 5
+const vkpt_vk_usage_sampled: U32 = 4
+const vkpt_vk_usage_storage: U32 = 8
+const vkpt_vk_aspect_color: U32 = 1
+const vkpt_vk_aspect_depth: U32 = 2
+const vkpt_vk_buf_ubo: U32 = 16
+const vkpt_vk_buf_ssbo: U32 = 32
+const vkpt_vk_buf_bda: U32 = 0x00020000
+const vkpt_vk_buf_as_input: U32 = 0x00080000
+const vkpt_vk_buf_as_storage: U32 = 0x00100000
+const vkpt_vk_mem_dl: U32 = 1
+const vkpt_vk_mem_hvc: U32 = 6
+const vkpt_vk_mem_dl_hvc: U32 = 7
+const vkpt_vk_desc_sampler: U32 = 1
+const vkpt_vk_desc_storage_img: U32 = 3
+const vkpt_vk_desc_ubo: U32 = 6
+const vkpt_vk_desc_ssbo: U32 = 7
+const vkpt_vk_desc_as_khr: U32 = 1000150000
+const vkpt_vk_stage_comp: U32 = 2048
+const vkpt_vk_stage_top: U32 = 1
+const vkpt_vk_stage_frag: U32 = 128
+const vkpt_vk_stage_late_z: U32 = 512
+const vkpt_vk_stage_color_out: U32 = 1024
+const vkpt_vk_stage_transfer: U32 = 4096
+const vkpt_vk_stage_as_build: U32 = 0x02000000
+const vkpt_vk_sh_comp: U32 = 32
+const vkpt_vk_acc_sh_r: U32 = 32
+const vkpt_vk_acc_sh_w: U32 = 64
+const vkpt_vk_acc_col_r: U32 = 128
+const vkpt_vk_acc_col_w: U32 = 256
+const vkpt_vk_acc_ds_w: U32 = 1024
+const vkpt_vk_acc_tr_r: U32 = 2048
+const vkpt_vk_acc_as_r: U32 = 0x00200000
+const vkpt_vk_acc_as_w: U32 = 0x00400000
+const vkpt_vk_filter_nearest: U32 = 0
+const vkpt_vk_filter_linear: U32 = 1
+const vkpt_vk_mip_nearest: U32 = 0
+const vkpt_vk_addr_clamp: U32 = 2
+const vkpt_vk_border_black: U32 = 3
+
+const vkpt_as_type_top: U32 = 0
+const vkpt_as_type_bottom: U32 = 1
+const vkpt_as_geom_triangles: U32 = 0
+const vkpt_as_geom_instances: U32 = 2
+const vkpt_as_build_type_device: U32 = 1
+const vkpt_as_build_mode_build: U32 = 0
+const vkpt_as_flag_fast_trace: U32 = 4
+const vkpt_as_flag_fast_build: U32 = 8
+const vkpt_geom_flag_opaque: U32 = 1
+
+const vkpt_max_tlas_insts: U32 = 8192
+const vkpt_max_tlas_nodes: U32 = 16384
+const vkpt_scene_ubo_bytes: U64 = 304
+const vkpt_probe_ubo_bytes: U64 = 128
+
+@[nogc] def vkpt_max_tlas_insts_cap() -> U32 vkpt_max_tlas_insts end
+@[nogc] def vkpt_max_tlas_nodes_cap() -> U32 vkpt_max_tlas_nodes end
+
+# ── VK_KHR_acceleration_structure C ABI Structs (64-bit) ──────────────────────
+
+@[repr(C)]
+struct VkAsGeomTrianglesDataKHR
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  vertex_format: U32
+  pad1: U32
+  vertex_data: U64
+  vertex_stride: U64
+  max_vertex: U32
+  index_type: U32
+  index_data: U64
+  transform_data: U64
+end
+static_assert(sizeof[VkAsGeomTrianglesDataKHR]() == 64, "VkAsGeomTrianglesDataKHR must be 64 bytes")
+
+@[repr(C)]
+struct VkAsGeomInstancesDataKHR
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  array_of_pointers: U32
+  pad1: U32
+  data: U64
+end
+static_assert(sizeof[VkAsGeomInstancesDataKHR]() == 32, "VkAsGeomInstancesDataKHR must be 32 bytes")
+
+@[repr(C)]
+struct VkAsGeometryTrianglesKHR
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  geometry_type: U32
+  pad1: U32
+  triangles: VkAsGeomTrianglesDataKHR
+  flags: U32
+  pad2: U32
+end
+static_assert(sizeof[VkAsGeometryTrianglesKHR]() == 96, "VkAsGeometryTrianglesKHR must be 96 bytes")
+
+@[repr(C)]
+struct VkAsGeometryInstancesKHR
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  geometry_type: U32
+  pad1: U32
+  instances: VkAsGeomInstancesDataKHR
+  union_pad: StaticArray[U64, 4]
+  flags: U32
+  pad2: U32
+end
+static_assert(sizeof[VkAsGeometryInstancesKHR]() == 96, "VkAsGeometryInstancesKHR must be 96 bytes")
+
+@[repr(C)]
+struct VkAsBuildGeometryInfoKHR
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  as_type: U32
+  flags: U32
+  mode: U32
+  pad1: U32
+  src_as: U64
+  dst_as: U64
+  geometry_count: U32
+  pad2: U32
+  p_geometries: Ptr[Void]?
+  pp_geometries: Ptr[Void]?
+  scratch_data: U64
+end
+static_assert(sizeof[VkAsBuildGeometryInfoKHR]() == 80, "VkAsBuildGeometryInfoKHR must be 80 bytes")
+
+@[repr(C)]
+struct VkAsBuildSizesInfoKHR
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  as_size: U64
+  update_scratch_size: U64
+  build_scratch_size: U64
+end
+static_assert(sizeof[VkAsBuildSizesInfoKHR]() == 40, "VkAsBuildSizesInfoKHR must be 40 bytes")
+
+@[repr(C)]
+struct VkAsCreateInfoKHR
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  create_flags: U32
+  pad1: U32
+  buffer: U64
+  offset: U64
+  size: U64
+  as_type: U32
+  pad2: U32
+  device_address: U64
+end
+static_assert(sizeof[VkAsCreateInfoKHR]() == 64, "VkAsCreateInfoKHR must be 64 bytes")
+
+@[repr(C)]
+struct VkAsBuildRangeInfoKHR
+  primitive_count: U32
+  primitive_offset: U32
+  first_vertex: U32
+  transform_offset: U32
+end
+static_assert(sizeof[VkAsBuildRangeInfoKHR]() == 16, "VkAsBuildRangeInfoKHR must be 16 bytes")
+
+@[repr(C)]
+struct VkAsDeviceAddressInfoKHR
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  as_handle: U64
+end
+static_assert(sizeof[VkAsDeviceAddressInfoKHR]() == 24, "VkAsDeviceAddressInfoKHR must be 24 bytes")
+
+@[repr(C)]
+struct VkAsInstanceKHR
+  transform: StaticArray[F32, 12] # 3x4 row-major affine matrix
+  custom_index_and_mask: U32      # low 24 = customIndex, high 8 = mask
+  sbt_offset_and_flags: U32       # low 24 = sbtOffset, high 8 = VkGeometryInstanceFlagsKHR
+  as_reference: U64               # BLAS VkDeviceAddress
+end
+static_assert(sizeof[VkAsInstanceKHR]() == 64, "VkAsInstanceKHR must be 64 bytes")
+
+@[repr(C)]
+struct VkWriteDescSetAsKHR
+  s_type: U32
+  pad0: U32
+  p_next: Ptr[Void]?
+  as_count: U32
+  pad1: U32
+  p_as: Ptr[U64]?
+end
+static_assert(sizeof[VkWriteDescSetAsKHR]() == 32, "VkWriteDescSetAsKHR must be 32 bytes")
+
+@[repr(C)]
+struct VkPtBlasEntry
+  node_offset: U32
+  node_count: U32
+  tri_offset: U32
+  tri_count: U32
+  valid: U8
+  hw_built: U8
+  pad: StaticArray[U8, 2]
+  hw_as: U64
+  hw_buf: U64
+  hw_mem: U64
+  hw_bda: U64
+end
+
+@[repr(C)]
+struct VkVerglasPtState
+  ready: U8
+  targets_ready: U8
+  has_history: U8
+  blas_dirty: U8
+  blas_gpu_ready: U8
+  hw_rq_active: U8
+  probes_valid: U8
+  pad0: U8
+
+  pt_w: U32
+  pt_h: U32
+  ren_w: U32
+  ren_h: U32
+  ping: U32
+  probe_ping: U32
+  frame_counter: U32
+  last_pt_mode: U32
+  last_rt_flags: U32
+  pad1: U32
+  bound_hiz_view: U64
+
+  # Cascaded toroidal probe volume origins (world grid coords)
+  probe_c0_origin: StaticArray[I32, 4]
+  probe_c1_origin: StaticArray[I32, 4]
+
+  # CPU-side BLAS arena (appended once on mesh registration)
+  mesh_table: Ptr[VkPtBlasEntry]?
+  mesh_table_cap: U32
+  cpu_blas_nodes: Ptr[VerglasPtBvhNode]?
+  cpu_blas_node_cnt: U32
+  cpu_blas_node_cap: U32
+  cpu_blas_tris: Ptr[VerglasPtTri]?
+  cpu_blas_tri_cnt: U32
+  cpu_blas_tri_cap: U32
+
+  # CPU-side reusable per-frame TLAS scratch (SW fallback)
+  cpu_tlas_insts: Ptr[VerglasPtInstance]?
+  cpu_tlas_prims: Ptr[VptPrimInfo]?
+  tlas_node_count: U32
+  tlas_inst_count: U32
+
+  # Vulkan descriptors, layouts & pipelines
+  desc_pool: U64
+  lin_sampler: U64
+  nea_sampler: U64
+
+  dsl_probes: U64
+  dsl_trace: U64
+  dsl_temporal: U64
+  dsl_atrous: U64
+  dsl_compose: U64
+
+  pl_probes: U64
+  pl_trace: U64
+  pl_temporal: U64
+  pl_atrous: U64
+  pl_compose: U64
+
+  pipe_probes: U64
+  pipe_trace: U64
+  pipe_temporal: U64
+  pipe_atrous: U64
+  pipe_compose: U64
+
+  # fu*2 + dst_probe_slot (0..3) avoids any per-frame descriptor rewrites across ping-pong phases
+  set_probes: StaticArray[U64, 4]
+  set_trace: StaticArray[U64, 4]
+  set_temporal: StaticArray[U64, 2]
+  set_atrous_from_hist: StaticArray[U64, 2]
+  set_atrous_pp: StaticArray[U64, 4]
+  set_compose: StaticArray[U64, 4]
+
+  # GPU BLAS geometry buffers
+  blas_nodes_buf: U64
+  blas_nodes_mem: U64
+  blas_nodes_bytes: U64
+  blas_tris_buf: U64
+  blas_tris_mem: U64
+  blas_tris_bytes: U64
+
+  # SW TLAS buffers (double-buffered)
+  tlas_nodes_buf: StaticArray[U64, 2]
+  tlas_nodes_mem: StaticArray[U64, 2]
+  tlas_nodes_mapped: StaticArray[Ptr[Void]?, 2]
+  tlas_insts_buf: StaticArray[U64, 2]
+  tlas_insts_mem: StaticArray[U64, 2]
+  tlas_insts_mapped: StaticArray[Ptr[Void]?, 2]
+
+  # HW Ray-Query TLAS acceleration structures & per-instance metadata (double-buffered)
+  tlas_as: StaticArray[U64, 2]
+  tlas_as_buf: StaticArray[U64, 2]
+  tlas_as_mem: StaticArray[U64, 2]
+  tlas_scratch_buf: StaticArray[U64, 2]
+  tlas_scratch_mem: StaticArray[U64, 2]
+  tlas_scratch_bda: StaticArray[U64, 2]
+  tlas_hw_inst_buf: StaticArray[U64, 2]
+  tlas_hw_inst_mem: StaticArray[U64, 2]
+  tlas_hw_inst_mapped: StaticArray[Ptr[Void]?, 2]
+  tlas_hw_inst_bda: StaticArray[U64, 2]
+  tlas_meta_buf: StaticArray[U64, 2]
+  tlas_meta_mem: StaticArray[U64, 2]
+  tlas_meta_mapped: StaticArray[Ptr[Void]?, 2]
+
+  # Scene & Probe UBOs + Double-Buffered L1 SH Probe Volume SSBOs
+  scene_ubo_buf: StaticArray[U64, 2]
+  scene_ubo_mem: StaticArray[U64, 2]
+  scene_ubo_mapped: StaticArray[Ptr[Void]?, 2]
+  probe_ubo_buf: StaticArray[U64, 2]
+  probe_ubo_mem: StaticArray[U64, 2]
+  probe_ubo_mapped: StaticArray[Ptr[Void]?, 2]
+  probe_buf: StaticArray[U64, 2]
+  probe_mem: StaticArray[U64, 2]
+  probe_bytes: U64
+
+  # PT-resolution render targets
+  raw_diff_img: U64
+  raw_diff_mem: U64
+  raw_diff_view: U64
+  raw_spec_img: U64
+  raw_spec_mem: U64
+  raw_spec_view: U64
+
+  hist_diff_img: StaticArray[U64, 2]
+  hist_diff_mem: StaticArray[U64, 2]
+  hist_diff_view: StaticArray[U64, 2]
+  hist_spec_img: StaticArray[U64, 2]
+  hist_spec_mem: StaticArray[U64, 2]
+  hist_spec_view: StaticArray[U64, 2]
+  hist_meta_img: StaticArray[U64, 2]
+  hist_meta_mem: StaticArray[U64, 2]
+  hist_meta_view: StaticArray[U64, 2]
+  prev_gbuf_img: StaticArray[U64, 2]
+  prev_gbuf_mem: StaticArray[U64, 2]
+  prev_gbuf_view: StaticArray[U64, 2]
+
+  atrous_diff_img: StaticArray[U64, 2]
+  atrous_diff_mem: StaticArray[U64, 2]
+  atrous_diff_view: StaticArray[U64, 2]
+  atrous_spec_img: StaticArray[U64, 2]
+  atrous_spec_mem: StaticArray[U64, 2]
+  atrous_spec_view: StaticArray[U64, 2]
+end
+
+# ── Internal Vulkan Helpers ───────────────────────────────────────────────────
+
+@[nogc]
+priv def vkpt_align_up_u64(v: U64, align: U64) -> U64
+  ((v + align - 1) / align) * align
+end
+
+@[nogc]
+priv def vkpt_write_img(ctx: Ptr[OsmiumVkContext], ds: U64, bind: U32, dtype: U32, samp: U64, view: U64, layout: U32) -> Void
+  if ds == 0 or view == 0 return end
+  ii = VkDescriptorImageInfo { sampler: samp, image_view: view, image_layout: layout, pad0: 0 }
+  w = VkWriteDescriptorSet {
+    s_type: vkpt_vk_stype_write_ds, pad0: 0, p_next: nil,
+    dst_set: ds, dst_binding: bind, dst_array_element: 0,
+    descriptor_count: 1, descriptor_type: dtype,
+    p_image_info: &ii, p_buffer_info: nil, p_texel_buffer_view: nil
+  }
+  vkctx_update_desc_sets(ctx, 1, &w)
+end
+
+@[nogc]
+priv def vkpt_write_buf(ctx: Ptr[OsmiumVkContext], ds: U64, bind: U32, dtype: U32, buf: U64, bytes: U64) -> Void
+  if ds == 0 or buf == 0 or bytes == 0 return end
+  bi = VkDescriptorBufferInfo { buffer: buf, offset: 0, range: bytes }
+  w = VkWriteDescriptorSet {
+    s_type: vkpt_vk_stype_write_ds, pad0: 0, p_next: nil,
+    dst_set: ds, dst_binding: bind, dst_array_element: 0,
+    descriptor_count: 1, descriptor_type: dtype,
+    p_image_info: nil, p_buffer_info: &bi, p_texel_buffer_view: nil
+  }
+  vkctx_update_desc_sets(ctx, 1, &w)
+end
+
+@[nogc]
+priv def vkpt_write_as(ctx: Ptr[OsmiumVkContext], ds: U64, bind: U32, as_h: U64) -> Void
+  if ds == 0 or as_h == 0 return end
+  ah: U64 = as_h
+  was = VkWriteDescSetAsKHR {
+    s_type: vkpt_vk_stype_write_ds_as, pad0: 0, p_next: nil,
+    as_count: 1, pad1: 0, p_as: &ah
+  }
+  w = VkWriteDescriptorSet {
+    s_type: vkpt_vk_stype_write_ds, pad0: 0, p_next: bitcast[Ptr[Void]?](&was),
+    dst_set: ds, dst_binding: bind, dst_array_element: 0,
+    descriptor_count: 1, descriptor_type: vkpt_vk_desc_as_khr,
+    p_image_info: nil, p_buffer_info: nil, p_texel_buffer_view: nil
+  }
+  vkctx_update_desc_sets(ctx, 1, &w)
+end
+
+@[nogc]
+priv def vkpt_make_dsl(ctx: Ptr[OsmiumVkContext], binds: Ptr[VkDescriptorSetLayoutBinding], cnt: U32, out_dsl: Ptr[U64]) -> Bool
+  ci = VkDescriptorSetLayoutCreateInfo {
+    s_type: vkpt_vk_stype_dsl_ci, pad0: 0, p_next: nil, flags: 0,
+    binding_count: cnt, p_bindings: binds
+  }
+  vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&ci), out_dsl) == vkpt_vk_success
+end
+
+@[nogc]
+priv def vkpt_make_pl(ctx: Ptr[OsmiumVkContext], dsl: U64, push_bytes: U32, out_pl: Ptr[U64]) -> Bool
+  l = dsl
+  pcr = VkPushConstantRange { stage_flags: vkpt_vk_sh_comp, offset: 0, size: push_bytes }
+  pcr_cnt: U32 = 0
+  pcr_ptr: Ptr[VkPushConstantRange]? = nil
+  if push_bytes > 0
+    pcr_cnt = 1
+    pcr_ptr = &pcr
+  end
+  ci = VkPipelineLayoutCreateInfo {
+    s_type: vkpt_vk_stype_pipe_layout_ci, pad0: 0, p_next: nil, flags: 0,
+    set_layout_count: 1, p_set_layouts: &l,
+    push_constant_range_count: pcr_cnt, pad1: 0, p_push_constant_ranges: pcr_ptr
+  }
+  vkctx_create_device_obj(ctx, ctx.pfn_create_pipeline_layout, bitcast[Ptr[Void]](&ci), out_pl) == vkpt_vk_success
+end
+
+@[nogc]
+priv def vkpt_make_pipe(ctx: Ptr[OsmiumVkContext], spv: Ptr[U8], pl: U64, out_pipe: Ptr[U64]) -> Bool
+  mod = vkctx_create_shader_module(ctx, spv)
+  if mod == 0 return false end
+  ci = VkComputePipelineCreateInfo {
+    s_type: vkpt_vk_stype_comp_pipe_ci, pad0: 0, p_next: nil, flags: 0, pad1: 0,
+    stage: VkPipelineShaderStageCreateInfo {
+      s_type: vkpt_vk_stype_shader_stage_ci, pad0: 0, p_next: nil, flags: 0,
+      stage: vkpt_vk_sh_comp, module: mod, p_name: "main", p_specialization_info: nil
+    },
+    layout: pl, base_pipeline_handle: 0, base_pipeline_index: -1, pad2: 0
+  }
+  ok = vkctx_create_compute_pipeline(ctx, &ci, out_pipe) == vkpt_vk_success
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, mod)
+  ok
+end
+
+@[nogc]
+priv def vkpt_alloc_set(ctx: Ptr[OsmiumVkContext], pool: U64, dsl: U64, out_ds: Ptr[U64]) -> Bool
+  l = dsl
+  ai = VkDescriptorSetAllocateInfo {
+    s_type: vkpt_vk_stype_ds_ai, pad0: 0, p_next: nil,
+    descriptor_pool: pool, descriptor_set_count: 1, pad1: 0, p_set_layouts: &l
+  }
+  vkctx_alloc_desc_sets(ctx, &ai, out_ds) == vkpt_vk_success
+end
+
+@[nogc]
+priv def vkpt_destroy_img(ctx: Ptr[OsmiumVkContext], img: Ptr[U64], mem: Ptr[U64], view: Ptr[U64]) -> Void
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, view.*)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, img.*)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, mem.*)
+  view.* = 0; img.* = 0; mem.* = 0
+end
+
+@[nogc]
+priv def vkpt_destroy_buf(ctx: Ptr[OsmiumVkContext], buf: Ptr[U64], mem: Ptr[U64], mapped: Ptr[Ptr[Void]?]?) -> Void
+  if mapped != nil and mapped.* != nil and mem.* != 0
+    vkctx_unmap_memory(ctx, mem.*)
+    mapped.* = nil
+  end
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, buf.*)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, mem.*)
+  buf.* = 0; mem.* = 0
+end
+
+@[nogc]
+priv def vkpt_get_as_bda(ctx: Ptr[OsmiumVkContext], as_h: U64) -> U64
+  if ctx.device == 0 or as_h == 0 or ctx.pfn_get_as_dev_addr_khr == nil return 0 end
+  info = VkAsDeviceAddressInfoKHR {
+    s_type: vkpt_vk_stype_as_dev_addr, pad0: 0, p_next: nil, as_handle: as_h
+  }
+  fp = bitcast[PfnVkGetAsDevAddrKhr](ctx.pfn_get_as_dev_addr_khr)
+  fp(ctx.device, bitcast[Ptr[Void]](&info))
+end
+
+@[nogc]
+def vkpt_destroy_targets(ctx: Ptr[OsmiumVkContext], pt: Ptr[VkVerglasPtState]) -> Void
+  vkpt_destroy_img(ctx, &pt.raw_diff_img, &pt.raw_diff_mem, &pt.raw_diff_view)
+  vkpt_destroy_img(ctx, &pt.raw_spec_img, &pt.raw_spec_mem, &pt.raw_spec_view)
+  i: Usize = 0
+  while i < 2
+    vkpt_destroy_img(ctx, &pt.hist_diff_img[i], &pt.hist_diff_mem[i], &pt.hist_diff_view[i])
+    vkpt_destroy_img(ctx, &pt.hist_spec_img[i], &pt.hist_spec_mem[i], &pt.hist_spec_view[i])
+    vkpt_destroy_img(ctx, &pt.hist_meta_img[i], &pt.hist_meta_mem[i], &pt.hist_meta_view[i])
+    vkpt_destroy_img(ctx, &pt.prev_gbuf_img[i], &pt.prev_gbuf_mem[i], &pt.prev_gbuf_view[i])
+    vkpt_destroy_img(ctx, &pt.atrous_diff_img[i], &pt.atrous_diff_mem[i], &pt.atrous_diff_view[i])
+    vkpt_destroy_img(ctx, &pt.atrous_spec_img[i], &pt.atrous_spec_mem[i], &pt.atrous_spec_view[i])
+    i = i + 1
+  end
+  pt.targets_ready = 0
+  pt.has_history = 0
+  pt.pt_w = 0
+  pt.pt_h = 0
+  pt.bound_hiz_view = 0
+end
+
+# ── Lifecycle Init / Shutdown ─────────────────────────────────────────────────
+
+@[nogc]
+priv def vkpt_init_hw_tlas_slots(ctx: Ptr[OsmiumVkContext], pt: Ptr[VkVerglasPtState]) -> Bool
+  if ctx.pfn_get_as_build_sizes_khr == nil or ctx.pfn_create_as_khr == nil return false end
+  fp_sz = bitcast[PfnVkGetAsBuildSizesKhr](ctx.pfn_get_as_build_sizes_khr)
+  inst_bytes: U64 = vkpt_max_tlas_insts.to_u64 * sizeof[VkAsInstanceKHR]().to_u64
+  meta_bytes: U64 = vkpt_max_tlas_insts.to_u64 * sizeof[VerglasPtInstanceMeta]().to_u64
+  max_prims: U32 = vkpt_max_tlas_insts
+
+  fi: Usize = 0
+  while fi < 2
+    if !vkctx_create_buffer(ctx, inst_bytes, vkpt_vk_buf_as_input | vkpt_vk_buf_bda, vkpt_vk_mem_dl_hvc, &pt.tlas_hw_inst_buf[fi], &pt.tlas_hw_inst_mem[fi])
+      return false
+    end
+    _ = vkctx_map_memory(ctx, pt.tlas_hw_inst_mem[fi], 0, inst_bytes, &pt.tlas_hw_inst_mapped[fi])
+    pt.tlas_hw_inst_bda[fi] = vkctx_get_buffer_device_address(ctx, pt.tlas_hw_inst_buf[fi])
+    if pt.tlas_hw_inst_bda[fi] == 0 return false end
+
+    if !vkctx_create_buffer(ctx, meta_bytes, vkpt_vk_buf_ssbo, vkpt_vk_mem_dl_hvc, &pt.tlas_meta_buf[fi], &pt.tlas_meta_mem[fi])
+      return false
+    end
+    _ = vkctx_map_memory(ctx, pt.tlas_meta_mem[fi], 0, meta_bytes, &pt.tlas_meta_mapped[fi])
+
+    geom = VkAsGeometryInstancesKHR {
+      s_type: vkpt_vk_stype_as_geom, pad0: 0, p_next: nil,
+      geometry_type: vkpt_as_geom_instances, pad1: 0,
+      instances: VkAsGeomInstancesDataKHR {
+        s_type: vkpt_vk_stype_as_geom_insts, pad0: 0, p_next: nil,
+        array_of_pointers: 0, pad1: 0, data: pt.tlas_hw_inst_bda[fi]
+      },
+      union_pad: [0, 0, 0, 0],
+      flags: 0, pad2: 0
+    }
+    bgi = VkAsBuildGeometryInfoKHR {
+      s_type: vkpt_vk_stype_as_build_geom, pad0: 0, p_next: nil,
+      as_type: vkpt_as_type_top, flags: vkpt_as_flag_fast_build, mode: vkpt_as_build_mode_build, pad1: 0,
+      src_as: 0, dst_as: 0, geometry_count: 1, pad2: 0,
+      p_geometries: bitcast[Ptr[Void]?](&geom), pp_geometries: nil, scratch_data: 0
+    }
+    sz = VkAsBuildSizesInfoKHR {
+      s_type: vkpt_vk_stype_as_build_sizes, pad0: 0, p_next: nil,
+      as_size: 0, update_scratch_size: 0, build_scratch_size: 0
+    }
+    fp_sz(ctx.device, vkpt_as_build_type_device, bitcast[Ptr[Void]](&bgi), &max_prims, bitcast[Ptr[Void]](&sz))
+    if sz.as_size == 0 return false end
+
+    as_alloc = vkpt_align_up_u64(sz.as_size, 256)
+    if !vkctx_create_buffer(ctx, as_alloc, vkpt_vk_buf_as_storage | vkpt_vk_buf_bda, vkpt_vk_mem_dl, &pt.tlas_as_buf[fi], &pt.tlas_as_mem[fi])
+      return false
+    end
+    asci = VkAsCreateInfoKHR {
+      s_type: vkpt_vk_stype_as_create, pad0: 0, p_next: nil,
+      create_flags: 0, pad1: 0, buffer: pt.tlas_as_buf[fi],
+      offset: 0, size: sz.as_size, as_type: vkpt_as_type_top, pad2: 0, device_address: 0
+    }
+    if vkctx_create_device_obj(ctx, ctx.pfn_create_as_khr, bitcast[Ptr[Void]](&asci), &pt.tlas_as[fi]) != vkpt_vk_success
+      return false
+    end
+
+    sc_alloc = sz.build_scratch_size + 256
+    if sc_alloc < 4096 sc_alloc = 4096 end
+    if !vkctx_create_buffer(ctx, sc_alloc, vkpt_vk_buf_ssbo | vkpt_vk_buf_bda, vkpt_vk_mem_dl, &pt.tlas_scratch_buf[fi], &pt.tlas_scratch_mem[fi])
+      return false
+    end
+    sc_bda = vkctx_get_buffer_device_address(ctx, pt.tlas_scratch_buf[fi])
+    if sc_bda == 0 return false end
+    pt.tlas_scratch_bda[fi] = vkpt_align_up_u64(sc_bda, 256)
+    fi = fi + 1
+  end
+  true
+end
+
+@[nogc]
+def vkpt_init(ctx: Ptr[OsmiumVkContext]) -> Ptr[VkVerglasPtState]?
+  if ctx.vulkan_active == 0 return nil end
+  mem_opt = vkctx_calloc(1, sizeof[VkVerglasPtState]())
+  if mem_opt == nil return nil end
+  pt = bitcast[Ptr[VkVerglasPtState]](mem_opt)
+
+  pt.hw_rq_active = ctx.ray_query_active
+
+  # Samplers
+  s_lin = VkSamplerCreateInfo {
+    s_type: vkpt_vk_stype_sampler_ci, pad0: 0, p_next: nil, flags: 0,
+    mag_filter: vkpt_vk_filter_linear, min_filter: vkpt_vk_filter_linear,
+    mipmap_mode: vkpt_vk_mip_nearest,
+    address_mode_u: vkpt_vk_addr_clamp, address_mode_v: vkpt_vk_addr_clamp, address_mode_w: vkpt_vk_addr_clamp,
+    mip_lod_bias: 0.0, anisotropy_enable: 0, max_anisotropy: 1.0,
+    compare_enable: 0, compare_op: 0, min_lod: 0.0, max_lod: 0.0,
+    border_color: vkpt_vk_border_black, unnormalized_coordinates: 0
+  }
+  s_nea = VkSamplerCreateInfo {
+    s_type: vkpt_vk_stype_sampler_ci, pad0: 0, p_next: nil, flags: 0,
+    mag_filter: vkpt_vk_filter_nearest, min_filter: vkpt_vk_filter_nearest,
+    mipmap_mode: vkpt_vk_mip_nearest,
+    address_mode_u: vkpt_vk_addr_clamp, address_mode_v: vkpt_vk_addr_clamp, address_mode_w: vkpt_vk_addr_clamp,
+    mip_lod_bias: 0.0, anisotropy_enable: 0, max_anisotropy: 1.0,
+    compare_enable: 0, compare_op: 0, min_lod: 0.0, max_lod: 0.0,
+    border_color: vkpt_vk_border_black, unnormalized_coordinates: 0
+  }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_sampler, bitcast[Ptr[Void]](&s_lin), &pt.lin_sampler) != vkpt_vk_success
+    vkpt_shutdown(ctx, pt); return nil
+  end
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_sampler, bitcast[Ptr[Void]](&s_nea), &pt.nea_sampler) != vkpt_vk_success
+    vkpt_shutdown(ctx, pt); return nil
+  end
+
+  # Verify HW TLAS creation early; fall back seamlessly to SW compute BVH if unavailable
+  if pt.hw_rq_active != 0
+    if !vkpt_init_hw_tlas_slots(ctx, pt)
+      pt.hw_rq_active = 0
+    end
+  end
+
+  # Descriptor pool (only include ACCELERATION_STRUCTURE_KHR pool type when extension is active)
+  psizes: StaticArray[VkDescriptorPoolSize, 5] = [
+    VkDescriptorPoolSize { desc_type: vkpt_vk_desc_sampler, descriptor_count: 192 },
+    VkDescriptorPoolSize { desc_type: vkpt_vk_desc_storage_img, descriptor_count: 64 },
+    VkDescriptorPoolSize { desc_type: vkpt_vk_desc_ubo, descriptor_count: 32 },
+    VkDescriptorPoolSize { desc_type: vkpt_vk_desc_ssbo, descriptor_count: 96 },
+    VkDescriptorPoolSize { desc_type: vkpt_vk_desc_as_khr, descriptor_count: 16 }
+  ]
+  psize_cnt: U32 = 4
+  if pt.hw_rq_active != 0 psize_cnt = 5 end
+  dpci = VkDescriptorPoolCreateInfo {
+    s_type: vkpt_vk_stype_dp_ci, pad0: 0, p_next: nil, flags: 0,
+    max_sets: 48, pool_size_count: psize_cnt, pad1: 0, p_pool_sizes: &psizes[0]
+  }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_desc_pool, bitcast[Ptr[Void]](&dpci), &pt.desc_pool) != vkpt_vk_success
+    vkpt_shutdown(ctx, pt); return nil
+  end
+
+  # Descriptor Set Layouts for Probes + Trace (HW Ray Query vs SW Compute BVH)
+  ok = true
+  if pt.hw_rq_active != 0
+    b_pr_rq: StaticArray[VkDescriptorSetLayoutBinding, 9] = [
+      VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vkpt_vk_desc_ubo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vkpt_vk_desc_ubo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vkpt_vk_desc_as_khr, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 5, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 6, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 7, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 8, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil }
+    ]
+    b_tr_rq: StaticArray[VkDescriptorSetLayoutBinding, 15] = [
+      VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 5, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 6, descriptor_type: vkpt_vk_desc_ubo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 7, descriptor_type: vkpt_vk_desc_ubo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 8, descriptor_type: vkpt_vk_desc_as_khr, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 9, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 10, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 11, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 12, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 13, descriptor_type: vkpt_vk_desc_storage_img, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 14, descriptor_type: vkpt_vk_desc_storage_img, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil }
+    ]
+    ok = ok and vkpt_make_dsl(ctx, &b_pr_rq[0], 9, &pt.dsl_probes)
+    ok = ok and vkpt_make_dsl(ctx, &b_tr_rq[0], 15, &pt.dsl_trace)
+    ok = ok and vkpt_make_pl(ctx, pt.dsl_probes, 0, &pt.pl_probes)
+    ok = ok and vkpt_make_pl(ctx, pt.dsl_trace, 0, &pt.pl_trace)
+    ok = ok and vkpt_make_pipe(ctx, "verglas_pt_probes_rq.comp.spv", pt.pl_probes, &pt.pipe_probes)
+    ok = ok and vkpt_make_pipe(ctx, "verglas_pt_trace_rq.comp.spv", pt.pl_trace, &pt.pipe_trace)
+  else
+    b_pr_sw: StaticArray[VkDescriptorSetLayoutBinding, 10] = [
+      VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vkpt_vk_desc_ubo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vkpt_vk_desc_ubo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 5, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 6, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 7, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 8, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 9, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil }
+    ]
+    b_tr_sw: StaticArray[VkDescriptorSetLayoutBinding, 16] = [
+      VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 5, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 6, descriptor_type: vkpt_vk_desc_ubo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 7, descriptor_type: vkpt_vk_desc_ubo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 8, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 9, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 10, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 11, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 12, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 13, descriptor_type: vkpt_vk_desc_ssbo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 14, descriptor_type: vkpt_vk_desc_storage_img, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+      VkDescriptorSetLayoutBinding { binding: 15, descriptor_type: vkpt_vk_desc_storage_img, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil }
+    ]
+    ok = ok and vkpt_make_dsl(ctx, &b_pr_sw[0], 10, &pt.dsl_probes)
+    ok = ok and vkpt_make_dsl(ctx, &b_tr_sw[0], 16, &pt.dsl_trace)
+    ok = ok and vkpt_make_pl(ctx, pt.dsl_probes, 0, &pt.pl_probes)
+    ok = ok and vkpt_make_pl(ctx, pt.dsl_trace, 0, &pt.pl_trace)
+    ok = ok and vkpt_make_pipe(ctx, "verglas_pt_probes.comp.spv", pt.pl_probes, &pt.pipe_probes)
+    ok = ok and vkpt_make_pipe(ctx, "verglas_pt_trace.comp.spv", pt.pl_trace, &pt.pipe_trace)
+  end
+
+  b_tmp: StaticArray[VkDescriptorSetLayoutBinding, 13] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 5, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 6, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 7, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 8, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 9, descriptor_type: vkpt_vk_desc_storage_img, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 10, descriptor_type: vkpt_vk_desc_storage_img, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 11, descriptor_type: vkpt_vk_desc_storage_img, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 12, descriptor_type: vkpt_vk_desc_storage_img, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil }
+  ]
+  b_at: StaticArray[VkDescriptorSetLayoutBinding, 7] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 5, descriptor_type: vkpt_vk_desc_storage_img, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 6, descriptor_type: vkpt_vk_desc_storage_img, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil }
+  ]
+  b_cmp: StaticArray[VkDescriptorSetLayoutBinding, 10] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 5, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 6, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 7, descriptor_type: vkpt_vk_desc_sampler, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 8, descriptor_type: vkpt_vk_desc_ubo, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 9, descriptor_type: vkpt_vk_desc_storage_img, descriptor_count: 1, stage_flags: vkpt_vk_sh_comp, p_immutable_samplers: nil }
+  ]
+
+  ok = ok and vkpt_make_dsl(ctx, &b_tmp[0], 13, &pt.dsl_temporal)
+  ok = ok and vkpt_make_dsl(ctx, &b_at[0], 7, &pt.dsl_atrous)
+  ok = ok and vkpt_make_dsl(ctx, &b_cmp[0], 10, &pt.dsl_compose)
+  ok = ok and vkpt_make_pl(ctx, pt.dsl_temporal, 48, &pt.pl_temporal)
+  ok = ok and vkpt_make_pl(ctx, pt.dsl_atrous, 48, &pt.pl_atrous)
+  ok = ok and vkpt_make_pl(ctx, pt.dsl_compose, 48, &pt.pl_compose)
+  ok = ok and vkpt_make_pipe(ctx, "verglas_pt_temporal.comp.spv", pt.pl_temporal, &pt.pipe_temporal)
+  ok = ok and vkpt_make_pipe(ctx, "verglas_pt_atrous.comp.spv", pt.pl_atrous, &pt.pipe_atrous)
+  ok = ok and vkpt_make_pipe(ctx, "verglas_pt_compose.comp.spv", pt.pl_compose, &pt.pipe_compose)
+  if !ok
+    _ = vkctx_printf("[osmium][warn] Verglas PT compute pipeline load failed\n")
+    vkpt_shutdown(ctx, pt)
+    return nil
+  end
+
+  # Allocate descriptor sets
+  fi: Usize = 0
+  while fi < 2
+    _ = vkpt_alloc_set(ctx, pt.desc_pool, pt.dsl_temporal, &pt.set_temporal[fi])
+    _ = vkpt_alloc_set(ctx, pt.desc_pool, pt.dsl_atrous, &pt.set_atrous_from_hist[fi])
+    fi = fi + 1
+  end
+  ci: Usize = 0
+  while ci < 4
+    _ = vkpt_alloc_set(ctx, pt.desc_pool, pt.dsl_probes, &pt.set_probes[ci])
+    _ = vkpt_alloc_set(ctx, pt.desc_pool, pt.dsl_trace, &pt.set_trace[ci])
+    _ = vkpt_alloc_set(ctx, pt.desc_pool, pt.dsl_atrous, &pt.set_atrous_pp[ci])
+    _ = vkpt_alloc_set(ctx, pt.desc_pool, pt.dsl_compose, &pt.set_compose[ci])
+    ci = ci + 1
+  end
+
+  # Allocate Double-Buffered L1 SH Probe Volume SSBOs (2 * 1.25 MiB DEVICE_LOCAL)
+  pt.probe_bytes = vpt_probe_count().to_u64 * sizeof[VerglasPtProbe]().to_u64
+  fi = 0
+  while fi < 2
+    if !vkctx_create_buffer(ctx, pt.probe_bytes, vkpt_vk_buf_ssbo, vkpt_vk_mem_dl, &pt.probe_buf[fi], &pt.probe_mem[fi])
+      vkpt_shutdown(ctx, pt); return nil
+    end
+    if !vkctx_create_buffer(ctx, vkpt_scene_ubo_bytes, vkpt_vk_buf_ubo, vkpt_vk_mem_dl_hvc, &pt.scene_ubo_buf[fi], &pt.scene_ubo_mem[fi])
+      vkpt_shutdown(ctx, pt); return nil
+    end
+    _ = vkctx_map_memory(ctx, pt.scene_ubo_mem[fi], 0, vkpt_scene_ubo_bytes, &pt.scene_ubo_mapped[fi])
+    if !vkctx_create_buffer(ctx, vkpt_probe_ubo_bytes, vkpt_vk_buf_ubo, vkpt_vk_mem_dl_hvc, &pt.probe_ubo_buf[fi], &pt.probe_ubo_mem[fi])
+      vkpt_shutdown(ctx, pt); return nil
+    end
+    _ = vkctx_map_memory(ctx, pt.probe_ubo_mem[fi], 0, vkpt_probe_ubo_bytes, &pt.probe_ubo_mapped[fi])
+    fi = fi + 1
+  end
+
+  # Allocate SW TLAS SSBOs only when running SW fallback (saves ~2.5 MB VRAM on HW GPUs)
+  tn_bytes: U64 = vkpt_max_tlas_nodes.to_u64 * sizeof[VerglasPtBvhNode]().to_u64
+  ti_bytes: U64 = vkpt_max_tlas_insts.to_u64 * sizeof[VerglasPtInstance]().to_u64
+  meta_bytes: U64 = vkpt_max_tlas_insts.to_u64 * sizeof[VerglasPtInstanceMeta]().to_u64
+  if pt.hw_rq_active == 0
+    fi = 0
+    while fi < 2
+      if !vkctx_create_buffer(ctx, tn_bytes, vkpt_vk_buf_ssbo, vkpt_vk_mem_dl_hvc, &pt.tlas_nodes_buf[fi], &pt.tlas_nodes_mem[fi])
+        vkpt_shutdown(ctx, pt); return nil
+      end
+      _ = vkctx_map_memory(ctx, pt.tlas_nodes_mem[fi], 0, tn_bytes, &pt.tlas_nodes_mapped[fi])
+      if !vkctx_create_buffer(ctx, ti_bytes, vkpt_vk_buf_ssbo, vkpt_vk_mem_dl_hvc, &pt.tlas_insts_buf[fi], &pt.tlas_insts_mem[fi])
+        vkpt_shutdown(ctx, pt); return nil
+      end
+      _ = vkctx_map_memory(ctx, pt.tlas_insts_mem[fi], 0, ti_bytes, &pt.tlas_insts_mapped[fi])
+      fi = fi + 1
+    end
+    pt.cpu_tlas_insts = bitcast[Ptr[VerglasPtInstance]?](vkctx_malloc(vkpt_max_tlas_insts.to_usize * sizeof[VerglasPtInstance]()))
+    pt.cpu_tlas_prims = bitcast[Ptr[VptPrimInfo]?](vkctx_malloc(vkpt_max_tlas_insts.to_usize * sizeof[VptPrimInfo]()))
+  end
+
+  # Bind static UBO/TLAS/Probe SSBO descriptors across all 4 (fu * 2 + dst_probe) slots
+  fi = 0
+  while fi < 2
+    vkpt_write_buf(ctx, pt.set_compose[fi * 2], 8, vkpt_vk_desc_ubo, pt.scene_ubo_buf[fi], vkpt_scene_ubo_bytes)
+    vkpt_write_buf(ctx, pt.set_compose[fi * 2 + 1], 8, vkpt_vk_desc_ubo, pt.scene_ubo_buf[fi], vkpt_scene_ubo_bytes)
+    dp: Usize = 0
+    while dp < 2
+      slot = fi * 2 + dp
+      ps = pt.set_probes[slot]
+      ts = pt.set_trace[slot]
+      if pt.hw_rq_active != 0
+        vkpt_write_buf(ctx, ps, 1, vkpt_vk_desc_ubo, pt.scene_ubo_buf[fi], vkpt_scene_ubo_bytes)
+        vkpt_write_buf(ctx, ps, 2, vkpt_vk_desc_ubo, pt.probe_ubo_buf[fi], vkpt_probe_ubo_bytes)
+        vkpt_write_as(ctx, ps, 3, pt.tlas_as[fi])
+        vkpt_write_buf(ctx, ps, 4, vkpt_vk_desc_ssbo, pt.tlas_meta_buf[fi], meta_bytes)
+        vkpt_write_buf(ctx, ps, 7, vkpt_vk_desc_ssbo, pt.probe_buf[1 - dp], pt.probe_bytes)
+        vkpt_write_buf(ctx, ps, 8, vkpt_vk_desc_ssbo, pt.probe_buf[dp], pt.probe_bytes)
+
+        vkpt_write_buf(ctx, ts, 6, vkpt_vk_desc_ubo, pt.scene_ubo_buf[fi], vkpt_scene_ubo_bytes)
+        vkpt_write_buf(ctx, ts, 7, vkpt_vk_desc_ubo, pt.probe_ubo_buf[fi], vkpt_probe_ubo_bytes)
+        vkpt_write_as(ctx, ts, 8, pt.tlas_as[fi])
+        vkpt_write_buf(ctx, ts, 9, vkpt_vk_desc_ssbo, pt.tlas_meta_buf[fi], meta_bytes)
+        vkpt_write_buf(ctx, ts, 12, vkpt_vk_desc_ssbo, pt.probe_buf[dp], pt.probe_bytes)
+      else
+        vkpt_write_buf(ctx, ps, 1, vkpt_vk_desc_ubo, pt.scene_ubo_buf[fi], vkpt_scene_ubo_bytes)
+        vkpt_write_buf(ctx, ps, 2, vkpt_vk_desc_ubo, pt.probe_ubo_buf[fi], vkpt_probe_ubo_bytes)
+        vkpt_write_buf(ctx, ps, 3, vkpt_vk_desc_ssbo, pt.tlas_nodes_buf[fi], tn_bytes)
+        vkpt_write_buf(ctx, ps, 4, vkpt_vk_desc_ssbo, pt.tlas_insts_buf[fi], ti_bytes)
+        vkpt_write_buf(ctx, ps, 8, vkpt_vk_desc_ssbo, pt.probe_buf[1 - dp], pt.probe_bytes)
+        vkpt_write_buf(ctx, ps, 9, vkpt_vk_desc_ssbo, pt.probe_buf[dp], pt.probe_bytes)
+
+        vkpt_write_buf(ctx, ts, 6, vkpt_vk_desc_ubo, pt.scene_ubo_buf[fi], vkpt_scene_ubo_bytes)
+        vkpt_write_buf(ctx, ts, 7, vkpt_vk_desc_ubo, pt.probe_ubo_buf[fi], vkpt_probe_ubo_bytes)
+        vkpt_write_buf(ctx, ts, 8, vkpt_vk_desc_ssbo, pt.tlas_nodes_buf[fi], tn_bytes)
+        vkpt_write_buf(ctx, ts, 9, vkpt_vk_desc_ssbo, pt.tlas_insts_buf[fi], ti_bytes)
+        vkpt_write_buf(ctx, ts, 13, vkpt_vk_desc_ssbo, pt.probe_buf[dp], pt.probe_bytes)
+      end
+      dp = dp + 1
+    end
+    fi = fi + 1
+  end
+
+  pt.ready = 1
+  if pt.hw_rq_active != 0
+    _ = vkctx_printf("[osmium] Verglas Fast-RT initialized (HW VK_KHR_ray_query + L1 SH Probe Volume + Hi-Z + Checkerboard + 3x3 A-Trous)\n")
+  else
+    _ = vkctx_printf("[osmium] Verglas Fast-RT initialized (SW Compute 2-Level SAH BVH + L1 SH Probe Volume + Hi-Z + Checkerboard + 3x3 A-Trous)\n")
+  end
+  pt
+end
+
+@[nogc]
+def vkpt_shutdown(ctx: Ptr[OsmiumVkContext], pt_opt: Ptr[VkVerglasPtState]?) -> Void
+  if pt_opt == nil return end
+  pt: Ptr[VkVerglasPtState] = pt_opt
+  vkpt_destroy_targets(ctx, pt)
+
+  # Destroy per-mesh HW BLAS acceleration structures
+  mt_opt = pt.mesh_table
+  if mt_opt != nil
+    mt: Ptr[VkPtBlasEntry] = mt_opt
+    mi: U32 = 0
+    while mi < pt.mesh_table_cap
+      be = &mt[mi.to_usize]
+      if be.hw_as != 0
+        vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_as_khr, be.hw_as)
+        be.hw_as = 0
+      end
+      vkpt_destroy_buf(ctx, &be.hw_buf, &be.hw_mem, nil)
+      be.hw_built = 0
+      be.hw_bda = 0
+      mi = mi + 1
+    end
+  end
+
+  vkpt_destroy_buf(ctx, &pt.blas_nodes_buf, &pt.blas_nodes_mem, nil)
+  vkpt_destroy_buf(ctx, &pt.blas_tris_buf, &pt.blas_tris_mem, nil)
+  fi: Usize = 0
+  while fi < 2
+    if pt.tlas_as[fi] != 0
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_as_khr, pt.tlas_as[fi])
+      pt.tlas_as[fi] = 0
+    end
+    vkpt_destroy_buf(ctx, &pt.tlas_as_buf[fi], &pt.tlas_as_mem[fi], nil)
+    vkpt_destroy_buf(ctx, &pt.tlas_scratch_buf[fi], &pt.tlas_scratch_mem[fi], nil)
+    vkpt_destroy_buf(ctx, &pt.tlas_hw_inst_buf[fi], &pt.tlas_hw_inst_mem[fi], &pt.tlas_hw_inst_mapped[fi])
+    vkpt_destroy_buf(ctx, &pt.tlas_meta_buf[fi], &pt.tlas_meta_mem[fi], &pt.tlas_meta_mapped[fi])
+    vkpt_destroy_buf(ctx, &pt.tlas_nodes_buf[fi], &pt.tlas_nodes_mem[fi], &pt.tlas_nodes_mapped[fi])
+    vkpt_destroy_buf(ctx, &pt.tlas_insts_buf[fi], &pt.tlas_insts_mem[fi], &pt.tlas_insts_mapped[fi])
+    vkpt_destroy_buf(ctx, &pt.scene_ubo_buf[fi], &pt.scene_ubo_mem[fi], &pt.scene_ubo_mapped[fi])
+    vkpt_destroy_buf(ctx, &pt.probe_ubo_buf[fi], &pt.probe_ubo_mem[fi], &pt.probe_ubo_mapped[fi])
+    vkpt_destroy_buf(ctx, &pt.probe_buf[fi], &pt.probe_mem[fi], nil)
+    fi = fi + 1
+  end
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, pt.pipe_probes)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, pt.pipe_trace)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, pt.pipe_temporal)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, pt.pipe_atrous)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, pt.pipe_compose)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, pt.pl_probes)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, pt.pl_trace)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, pt.pl_temporal)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, pt.pl_atrous)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, pt.pl_compose)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, pt.dsl_probes)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, pt.dsl_trace)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, pt.dsl_temporal)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, pt.dsl_atrous)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, pt.dsl_compose)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_pool, pt.desc_pool)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_sampler, pt.lin_sampler)
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_sampler, pt.nea_sampler)
+
+  if pt.mesh_table != nil vkctx_free(bitcast[Ptr[U8]?](pt.mesh_table)) end
+  if pt.cpu_blas_nodes != nil vkctx_free(bitcast[Ptr[U8]?](pt.cpu_blas_nodes)) end
+  if pt.cpu_blas_tris != nil vkctx_free(bitcast[Ptr[U8]?](pt.cpu_blas_tris)) end
+  if pt.cpu_tlas_insts != nil vkctx_free(bitcast[Ptr[U8]?](pt.cpu_tlas_insts)) end
+  if pt.cpu_tlas_prims != nil vkctx_free(bitcast[Ptr[U8]?](pt.cpu_tlas_prims)) end
+  vkctx_free(bitcast[Ptr[U8]?](pt))
+end
+
+# ── BLAS Mesh Registration & Lazy GPU Upload / HW BLAS Build ──────────────────
+
+@[nogc]
+def vkpt_register_mesh(
+  pt_opt: Ptr[VkVerglasPtState]?,
+  mesh_id: U32,
+  verts_bytes: Ptr[U8]?,
+  vert_count: U32,
+  vert_stride: Usize,
+  indices: Ptr[U32]?,
+  index_count: U32
+) -> Void
+  if pt_opt == nil or verts_bytes == nil or indices == nil or vert_count < 3 or index_count < 3 return end
+  pt: Ptr[VkVerglasPtState] = pt_opt
+
+  if mesh_id >= pt.mesh_table_cap or pt.mesh_table == nil
+    ncap = pt.mesh_table_cap * 2
+    if ncap < 64 ncap = 64 end
+    while ncap <= mesh_id ncap = ncap * 2 end
+    np_opt = vkctx_realloc(bitcast[Ptr[U8]?](pt.mesh_table), ncap.to_usize * sizeof[VkPtBlasEntry]())
+    if np_opt == nil return end
+    old_cap = pt.mesh_table_cap
+    pt.mesh_table = bitcast[Ptr[VkPtBlasEntry]?](np_opt)
+    if ncap > old_cap
+      mt_clr: Ptr[VkPtBlasEntry] = bitcast[Ptr[VkPtBlasEntry]](np_opt)
+      _ = vkctx_memset(bitcast[Ptr[Void]](&mt_clr[old_cap.to_usize]), 0, (ncap - old_cap).to_usize * sizeof[VkPtBlasEntry]())
+    end
+    pt.mesh_table_cap = ncap
+  end
+
+  tri_cap_need = index_count / 3
+  if tri_cap_need == 0 return end
+  node_cap_need = tri_cap_need * 2 + 2
+
+  if pt.cpu_blas_tri_cnt + tri_cap_need > pt.cpu_blas_tri_cap or pt.cpu_blas_tris == nil
+    nc = pt.cpu_blas_tri_cap * 2
+    if nc < 4096 nc = 4096 end
+    while nc < pt.cpu_blas_tri_cnt + tri_cap_need nc = nc * 2 end
+    nt_opt = vkctx_realloc(bitcast[Ptr[U8]?](pt.cpu_blas_tris), nc.to_usize * sizeof[VerglasPtTri]())
+    if nt_opt == nil return end
+    pt.cpu_blas_tris = bitcast[Ptr[VerglasPtTri]?](nt_opt)
+    pt.cpu_blas_tri_cap = nc
+  end
+  if pt.cpu_blas_node_cnt + node_cap_need > pt.cpu_blas_node_cap or pt.cpu_blas_nodes == nil
+    nc = pt.cpu_blas_node_cap * 2
+    if nc < 8192 nc = 8192 end
+    while nc < pt.cpu_blas_node_cnt + node_cap_need nc = nc * 2 end
+    nn_opt = vkctx_realloc(bitcast[Ptr[U8]?](pt.cpu_blas_nodes), nc.to_usize * sizeof[VerglasPtBvhNode]())
+    if nn_opt == nil return end
+    pt.cpu_blas_nodes = bitcast[Ptr[VerglasPtBvhNode]?](nn_opt)
+    pt.cpu_blas_node_cap = nc
+  end
+
+  bn_opt = pt.cpu_blas_nodes
+  bt_opt = pt.cpu_blas_tris
+  mt_opt = pt.mesh_table
+  if bn_opt == nil or bt_opt == nil or mt_opt == nil return end
+  bn: Ptr[VerglasPtBvhNode] = bn_opt
+  bt: Ptr[VerglasPtTri] = bt_opt
+  mt: Ptr[VkPtBlasEntry] = mt_opt
+
+  n_off = pt.cpu_blas_node_cnt
+  t_off = pt.cpu_blas_tri_cnt
+  built_tris: U32 = 0
+  built_nodes = vpt_build_blas(
+    verts_bytes, vert_count, vert_stride, indices, index_count,
+    &bn[n_off.to_usize], node_cap_need,
+    &bt[t_off.to_usize], tri_cap_need,
+    &built_tris
+  )
+  if built_nodes > 0 and built_tris > 0
+    mt[mesh_id.to_usize] = VkPtBlasEntry {
+      node_offset: n_off, node_count: built_nodes,
+      tri_offset: t_off, tri_count: built_tris,
+      valid: 1, hw_built: 0, pad: [0, 0],
+      hw_as: 0, hw_buf: 0, hw_mem: 0, hw_bda: 0
+    }
+    pt.cpu_blas_node_cnt = n_off + built_nodes
+    pt.cpu_blas_tri_cnt = t_off + built_tris
+    pt.blas_dirty = 1
+  end
+end
+
+@[nogc]
+priv def vkpt_build_hw_blas_pending(ctx: Ptr[OsmiumVkContext], pt: Ptr[VkVerglasPtState]) -> Bool
+  mt_opt = pt.mesh_table
+  bt_opt = pt.cpu_blas_tris
+  if mt_opt == nil or bt_opt == nil return false end
+  if ctx.pfn_get_as_build_sizes_khr == nil or ctx.pfn_create_as_khr == nil or ctx.pfn_cmd_build_as_khr == nil
+    return false
+  end
+  mt: Ptr[VkPtBlasEntry] = mt_opt
+  bt: Ptr[VerglasPtTri] = bt_opt
+  fp_sz = bitcast[PfnVkGetAsBuildSizesKhr](ctx.pfn_get_as_build_sizes_khr)
+  fp_build = bitcast[PfnVkCmdBuildAsKhr](ctx.pfn_cmd_build_as_khr)
+
+  pending_cnt: U32 = 0
+  total_vtx_bytes: U64 = 0
+  max_scratch: U64 = 0
+  mi: U32 = 0
+  while mi < pt.mesh_table_cap
+    be = &mt[mi.to_usize]
+    if be.valid != 0 and be.hw_built == 0 and be.tri_count > 0
+      tcnt = be.tri_count
+      total_vtx_bytes = total_vtx_bytes + vkpt_align_up_u64(tcnt.to_u64 * 36, 16)
+      geom_q = VkAsGeometryTrianglesKHR {
+        s_type: vkpt_vk_stype_as_geom, pad0: 0, p_next: nil,
+        geometry_type: vkpt_as_geom_triangles, pad1: 0,
+        triangles: VkAsGeomTrianglesDataKHR {
+          s_type: vkpt_vk_stype_as_geom_tris, pad0: 0, p_next: nil,
+          vertex_format: vkpt_vk_fmt_rgb32f, pad1: 0,
+          vertex_data: 0, vertex_stride: 12,
+          max_vertex: tcnt * 3 - 1, index_type: vkpt_vk_index_none_khr,
+          index_data: 0, transform_data: 0
+        },
+        flags: vkpt_geom_flag_opaque, pad2: 0
+      }
+      bgi_q = VkAsBuildGeometryInfoKHR {
+        s_type: vkpt_vk_stype_as_build_geom, pad0: 0, p_next: nil,
+        as_type: vkpt_as_type_bottom, flags: vkpt_as_flag_fast_trace, mode: vkpt_as_build_mode_build, pad1: 0,
+        src_as: 0, dst_as: 0, geometry_count: 1, pad2: 0,
+        p_geometries: bitcast[Ptr[Void]?](&geom_q), pp_geometries: nil, scratch_data: 0
+      }
+      sz_q = VkAsBuildSizesInfoKHR {
+        s_type: vkpt_vk_stype_as_build_sizes, pad0: 0, p_next: nil,
+        as_size: 0, update_scratch_size: 0, build_scratch_size: 0
+      }
+      prim_c: U32 = tcnt
+      fp_sz(ctx.device, vkpt_as_build_type_device, bitcast[Ptr[Void]](&bgi_q), &prim_c, bitcast[Ptr[Void]](&sz_q))
+      if sz_q.as_size > 0
+        if sz_q.build_scratch_size > max_scratch max_scratch = sz_q.build_scratch_size end
+        as_alloc = vkpt_align_up_u64(sz_q.as_size, 256)
+        if vkctx_create_buffer(ctx, as_alloc, vkpt_vk_buf_as_storage | vkpt_vk_buf_bda, vkpt_vk_mem_dl, &be.hw_buf, &be.hw_mem)
+          asci = VkAsCreateInfoKHR {
+            s_type: vkpt_vk_stype_as_create, pad0: 0, p_next: nil,
+            create_flags: 0, pad1: 0, buffer: be.hw_buf,
+            offset: 0, size: sz_q.as_size, as_type: vkpt_as_type_bottom, pad2: 0, device_address: 0
+          }
+          if vkctx_create_device_obj(ctx, ctx.pfn_create_as_khr, bitcast[Ptr[Void]](&asci), &be.hw_as) == vkpt_vk_success
+            be.hw_bda = vkpt_get_as_bda(ctx, be.hw_as)
+            pending_cnt = pending_cnt + 1
+          else
+            vkpt_destroy_buf(ctx, &be.hw_buf, &be.hw_mem, nil)
+          end
+        end
+      end
+    end
+    mi = mi + 1
+  end
+
+  if pending_cnt == 0 or total_vtx_bytes == 0 return true end
+
+  vtx_buf: U64 = 0; vtx_mem: U64 = 0
+  sc_buf: U64 = 0; sc_mem: U64 = 0
+  if !vkctx_create_buffer(ctx, total_vtx_bytes, vkpt_vk_buf_as_input | vkpt_vk_buf_bda, vkpt_vk_mem_dl_hvc, &vtx_buf, &vtx_mem)
+    return false
+  end
+  sc_alloc = max_scratch + 256
+  if sc_alloc < 4096 sc_alloc = 4096 end
+  if !vkctx_create_buffer(ctx, sc_alloc, vkpt_vk_buf_ssbo | vkpt_vk_buf_bda, vkpt_vk_mem_dl, &sc_buf, &sc_mem)
+    vkpt_destroy_buf(ctx, &vtx_buf, &vtx_mem, nil)
+    return false
+  end
+
+  vtx_bda = vkctx_get_buffer_device_address(ctx, vtx_buf)
+  sc_bda = vkpt_align_up_u64(vkctx_get_buffer_device_address(ctx, sc_buf), 256)
+  vp_opt: Ptr[Void]? = nil
+  if vkctx_map_memory(ctx, vtx_mem, 0, total_vtx_bytes, &vp_opt) != vkpt_vk_success or vp_opt == nil
+    vkpt_destroy_buf(ctx, &vtx_buf, &vtx_mem, nil)
+    vkpt_destroy_buf(ctx, &sc_buf, &sc_mem, nil)
+    return false
+  end
+  vbytes: Ptr[U8] = bitcast[Ptr[U8]](vp_opt)
+
+  # Pack triangles (v0, v0+e1, v0+e2) in exact 1:1 order with cpu_blas_tris so primitiveID matches blas_tris[tri_offset + pid]
+  cur_off: U64 = 0
+  mi = 0
+  while mi < pt.mesh_table_cap
+    be = &mt[mi.to_usize]
+    if be.valid != 0 and be.hw_built == 0 and be.hw_as != 0 and be.tri_count > 0
+      dst_f = bitcast[Ptr[F32]](&vbytes[cur_off.to_usize])
+      ti: U32 = 0
+      while ti < be.tri_count
+        tr = &bt[(be.tri_offset + ti).to_usize]
+        base = (ti * 9).to_usize
+        dst_f[base + 0] = tr.v0[0]; dst_f[base + 1] = tr.v0[1]; dst_f[base + 2] = tr.v0[2]
+        dst_f[base + 3] = tr.v0[0] + tr.e1[0]; dst_f[base + 4] = tr.v0[1] + tr.e1[1]; dst_f[base + 5] = tr.v0[2] + tr.e1[2]
+        dst_f[base + 6] = tr.v0[0] + tr.e2[0]; dst_f[base + 7] = tr.v0[1] + tr.e2[1]; dst_f[base + 8] = tr.v0[2] + tr.e2[2]
+        ti = ti + 1
+      end
+      cur_off = cur_off + vkpt_align_up_u64(be.tri_count.to_u64 * 36, 16)
+    end
+    mi = mi + 1
+  end
+  vkctx_unmap_memory(ctx, vtx_mem)
+
+  cmd = vkctx_begin_one_shot(ctx)
+  if cmd != 0
+    cur_off = 0
+    mi = 0
+    while mi < pt.mesh_table_cap
+      be = &mt[mi.to_usize]
+      if be.valid != 0 and be.hw_built == 0 and be.hw_as != 0 and be.tri_count > 0
+        tcnt = be.tri_count
+        geom = VkAsGeometryTrianglesKHR {
+          s_type: vkpt_vk_stype_as_geom, pad0: 0, p_next: nil,
+          geometry_type: vkpt_as_geom_triangles, pad1: 0,
+          triangles: VkAsGeomTrianglesDataKHR {
+            s_type: vkpt_vk_stype_as_geom_tris, pad0: 0, p_next: nil,
+            vertex_format: vkpt_vk_fmt_rgb32f, pad1: 0,
+            vertex_data: vtx_bda + cur_off, vertex_stride: 12,
+            max_vertex: tcnt * 3 - 1, index_type: vkpt_vk_index_none_khr,
+            index_data: 0, transform_data: 0
+          },
+          flags: vkpt_geom_flag_opaque, pad2: 0
+        }
+        bgi = VkAsBuildGeometryInfoKHR {
+          s_type: vkpt_vk_stype_as_build_geom, pad0: 0, p_next: nil,
+          as_type: vkpt_as_type_bottom, flags: vkpt_as_flag_fast_trace, mode: vkpt_as_build_mode_build, pad1: 0,
+          src_as: 0, dst_as: be.hw_as, geometry_count: 1, pad2: 0,
+          p_geometries: bitcast[Ptr[Void]?](&geom), pp_geometries: nil, scratch_data: sc_bda
+        }
+        rng = VkAsBuildRangeInfoKHR {
+          primitive_count: tcnt, primitive_offset: 0, first_vertex: 0, transform_offset: 0
+        }
+        rng_ptr: Ptr[Void] = bitcast[Ptr[Void]](&rng)
+        fp_build(cmd, 1, bitcast[Ptr[Void]](&bgi), &rng_ptr)
+        vkctx_cmd_memory_barrier(ctx, cmd, vkpt_vk_stage_as_build, vkpt_vk_stage_as_build, vkpt_vk_acc_as_w, vkpt_vk_acc_as_r | vkpt_vk_acc_as_w)
+        be.hw_built = 1
+        cur_off = cur_off + vkpt_align_up_u64(tcnt.to_u64 * 36, 16)
+      end
+      mi = mi + 1
+    end
+    vkctx_end_one_shot(ctx, cmd)
+  end
+
+  vkpt_destroy_buf(ctx, &vtx_buf, &vtx_mem, nil)
+  vkpt_destroy_buf(ctx, &sc_buf, &sc_mem, nil)
+  true
+end
+
+@[nogc]
+def vkpt_sync_blas_gpu(ctx: Ptr[OsmiumVkContext], pt: Ptr[VkVerglasPtState]) -> Bool
+  if pt.cpu_blas_node_cnt == 0 or pt.cpu_blas_tri_cnt == 0 return false end
+  if pt.blas_dirty == 0 and pt.blas_gpu_ready != 0 return true end
+
+  tb_req: U64 = pt.cpu_blas_tri_cnt.to_u64 * sizeof[VerglasPtTri]().to_u64
+  if tb_req > pt.blas_tris_bytes or pt.blas_tris_buf == 0
+    vkctx_device_wait_idle(ctx)
+    vkpt_destroy_buf(ctx, &pt.blas_tris_buf, &pt.blas_tris_mem, nil)
+    alloc_t = tb_req + (tb_req / 2)
+    if alloc_t < 262144 alloc_t = 262144 end
+    if !vkctx_create_buffer(ctx, alloc_t, vkpt_vk_buf_ssbo, vkpt_vk_mem_dl_hvc, &pt.blas_tris_buf, &pt.blas_tris_mem)
+      return false
+    end
+    pt.blas_tris_bytes = alloc_t
+  end
+
+  p: Ptr[Void]? = nil
+  if vkctx_map_memory(ctx, pt.blas_tris_mem, 0, tb_req, &p) == vkpt_vk_success and p != nil and pt.cpu_blas_tris != nil
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](p), bitcast[Ptr[U8]](pt.cpu_blas_tris), tb_req.to_usize)
+    vkctx_unmap_memory(ctx, pt.blas_tris_mem)
+  end
+
+  if pt.hw_rq_active != 0
+    if !vkpt_build_hw_blas_pending(ctx, pt) return false end
+    si: Usize = 0
+    while si < 4
+      vkpt_write_buf(ctx, pt.set_probes[si], 5, vkpt_vk_desc_ssbo, pt.blas_tris_buf, pt.blas_tris_bytes)
+      vkpt_write_buf(ctx, pt.set_trace[si], 10, vkpt_vk_desc_ssbo, pt.blas_tris_buf, pt.blas_tris_bytes)
+      si = si + 1
+    end
+  else
+    nb_req: U64 = pt.cpu_blas_node_cnt.to_u64 * sizeof[VerglasPtBvhNode]().to_u64
+    if nb_req > pt.blas_nodes_bytes or pt.blas_nodes_buf == 0
+      vkctx_device_wait_idle(ctx)
+      vkpt_destroy_buf(ctx, &pt.blas_nodes_buf, &pt.blas_nodes_mem, nil)
+      alloc_n = nb_req + (nb_req / 2)
+      if alloc_n < 262144 alloc_n = 262144 end
+      if !vkctx_create_buffer(ctx, alloc_n, vkpt_vk_buf_ssbo, vkpt_vk_mem_dl_hvc, &pt.blas_nodes_buf, &pt.blas_nodes_mem)
+        return false
+      end
+      pt.blas_nodes_bytes = alloc_n
+    end
+    p = nil
+    if vkctx_map_memory(ctx, pt.blas_nodes_mem, 0, nb_req, &p) == vkpt_vk_success and p != nil and pt.cpu_blas_nodes != nil
+      _ = vkctx_memcpy(bitcast[Ptr[U8]](p), bitcast[Ptr[U8]](pt.cpu_blas_nodes), nb_req.to_usize)
+      vkctx_unmap_memory(ctx, pt.blas_nodes_mem)
+    end
+    si: Usize = 0
+    while si < 4
+      vkpt_write_buf(ctx, pt.set_probes[si], 5, vkpt_vk_desc_ssbo, pt.blas_nodes_buf, pt.blas_nodes_bytes)
+      vkpt_write_buf(ctx, pt.set_probes[si], 6, vkpt_vk_desc_ssbo, pt.blas_tris_buf, pt.blas_tris_bytes)
+      vkpt_write_buf(ctx, pt.set_trace[si], 10, vkpt_vk_desc_ssbo, pt.blas_nodes_buf, pt.blas_nodes_bytes)
+      vkpt_write_buf(ctx, pt.set_trace[si], 11, vkpt_vk_desc_ssbo, pt.blas_tris_buf, pt.blas_tris_bytes)
+      si = si + 1
+    end
+  end
+
+  pt.blas_dirty = 0
+  pt.blas_gpu_ready = 1
+  true
+end
+
+# ── PT Render Target Allocation & Descriptor Binding ──────────────────────────
+
+@[nogc]
+def vkpt_ensure_targets(
+  ctx: Ptr[OsmiumVkContext],
+  pt: Ptr[VkVerglasPtState],
+  pt_w: U32,
+  pt_h: U32,
+  ren_w: U32,
+  ren_h: U32,
+  hdr_scene_view: U64,
+  gbuf_mat_view: U64,
+  gbuf_albedo_view: U64,
+  velocity_view: U64,
+  depth_view: U64,
+  hiz_full_view: U64,
+  ibl_env_cube_view: U64,
+  ibl_prefilter_cube_view: U64,
+  ibl_brdf_view: U64,
+  cube_sampler: U64,
+  aaa_hdr_view: U64,
+  lights_buf0: U64,
+  lights_buf1: U64,
+  lights_bytes: U64
+) -> Bool
+  if pt_w < 1 or pt_h < 1 or ren_w < 1 or ren_h < 1 return false end
+  eff_hiz_view = hiz_full_view
+  if eff_hiz_view == 0 eff_hiz_view = hdr_scene_view end
+  if pt.targets_ready != 0 and pt.pt_w == pt_w and pt.pt_h == pt_h and pt.ren_w == ren_w and pt.ren_h == ren_h and pt.bound_hiz_view == eff_hiz_view
+    return true
+  end
+
+  vkctx_device_wait_idle(ctx)
+  vkpt_destroy_targets(ctx, pt)
+  pt.pt_w = pt_w
+  pt.pt_h = pt_h
+  pt.ren_w = ren_w
+  pt.ren_h = ren_h
+  pt.bound_hiz_view = eff_hiz_view
+
+  urw = vkpt_vk_usage_storage | vkpt_vk_usage_sampled
+  ok = true
+  ok = ok and vkctx_create_image_2d(ctx, pt_w, pt_h, vkpt_vk_fmt_rgba16f, urw, vkpt_vk_aspect_color, 1, 1, &pt.raw_diff_img, &pt.raw_diff_mem, &pt.raw_diff_view)
+  ok = ok and vkctx_create_image_2d(ctx, pt_w, pt_h, vkpt_vk_fmt_rgba16f, urw, vkpt_vk_aspect_color, 1, 1, &pt.raw_spec_img, &pt.raw_spec_mem, &pt.raw_spec_view)
+  i: Usize = 0
+  while i < 2
+    ok = ok and vkctx_create_image_2d(ctx, pt_w, pt_h, vkpt_vk_fmt_rgba16f, urw, vkpt_vk_aspect_color, 1, 1, &pt.hist_diff_img[i], &pt.hist_diff_mem[i], &pt.hist_diff_view[i])
+    ok = ok and vkctx_create_image_2d(ctx, pt_w, pt_h, vkpt_vk_fmt_rgba16f, urw, vkpt_vk_aspect_color, 1, 1, &pt.hist_spec_img[i], &pt.hist_spec_mem[i], &pt.hist_spec_view[i])
+    ok = ok and vkctx_create_image_2d(ctx, pt_w, pt_h, vkpt_vk_fmt_rg16f, urw, vkpt_vk_aspect_color, 1, 1, &pt.hist_meta_img[i], &pt.hist_meta_mem[i], &pt.hist_meta_view[i])
+    ok = ok and vkctx_create_image_2d(ctx, pt_w, pt_h, vkpt_vk_fmt_rgba16f, urw, vkpt_vk_aspect_color, 1, 1, &pt.prev_gbuf_img[i], &pt.prev_gbuf_mem[i], &pt.prev_gbuf_view[i])
+    ok = ok and vkctx_create_image_2d(ctx, pt_w, pt_h, vkpt_vk_fmt_rgba16f, urw, vkpt_vk_aspect_color, 1, 1, &pt.atrous_diff_img[i], &pt.atrous_diff_mem[i], &pt.atrous_diff_view[i])
+    ok = ok and vkctx_create_image_2d(ctx, pt_w, pt_h, vkpt_vk_fmt_rgba16f, urw, vkpt_vk_aspect_color, 1, 1, &pt.atrous_spec_img[i], &pt.atrous_spec_mem[i], &pt.atrous_spec_view[i])
+    i = i + 1
+  end
+  if !ok
+    vkpt_destroy_targets(ctx, pt)
+    return false
+  end
+
+  cmd = vkctx_begin_one_shot(ctx)
+  if cmd != 0
+    vkctx_cmd_image_barrier_sub(ctx, cmd, pt.raw_diff_img, vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_top, vkpt_vk_stage_comp, 0, vkpt_vk_acc_sh_r, vkpt_vk_layout_undef, vkpt_vk_layout_shader_ro)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, pt.raw_spec_img, vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_top, vkpt_vk_stage_comp, 0, vkpt_vk_acc_sh_r, vkpt_vk_layout_undef, vkpt_vk_layout_shader_ro)
+    i = 0
+    while i < 2
+      vkctx_cmd_image_barrier_sub(ctx, cmd, pt.hist_diff_img[i], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_top, vkpt_vk_stage_comp, 0, vkpt_vk_acc_sh_r, vkpt_vk_layout_undef, vkpt_vk_layout_shader_ro)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, pt.hist_spec_img[i], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_top, vkpt_vk_stage_comp, 0, vkpt_vk_acc_sh_r, vkpt_vk_layout_undef, vkpt_vk_layout_shader_ro)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, pt.hist_meta_img[i], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_top, vkpt_vk_stage_comp, 0, vkpt_vk_acc_sh_r, vkpt_vk_layout_undef, vkpt_vk_layout_shader_ro)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, pt.prev_gbuf_img[i], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_top, vkpt_vk_stage_comp, 0, vkpt_vk_acc_sh_r, vkpt_vk_layout_undef, vkpt_vk_layout_shader_ro)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, pt.atrous_diff_img[i], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_top, vkpt_vk_stage_comp, 0, vkpt_vk_acc_sh_r, vkpt_vk_layout_undef, vkpt_vk_layout_shader_ro)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, pt.atrous_spec_img[i], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_top, vkpt_vk_stage_comp, 0, vkpt_vk_acc_sh_r, vkpt_vk_layout_undef, vkpt_vk_layout_shader_ro)
+      i = i + 1
+    end
+    vkctx_end_one_shot(ctx, cmd)
+  end
+
+  lbufs: StaticArray[U64, 2] = [lights_buf0, lights_buf1]
+  fi: Usize = 0
+  while fi < 2
+    # 0 & 1. Probes + Trace sets for both probe ping-pong phases
+    dp: Usize = 0
+    while dp < 2
+      slot = fi * 2 + dp
+      ps = pt.set_probes[slot]
+      ts = pt.set_trace[slot]
+      vkpt_write_img(ctx, ps, 0, vkpt_vk_desc_sampler, cube_sampler, ibl_env_cube_view, vkpt_vk_layout_shader_ro)
+
+      vkpt_write_img(ctx, ts, 0, vkpt_vk_desc_sampler, pt.lin_sampler, hdr_scene_view, vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, ts, 1, vkpt_vk_desc_sampler, pt.nea_sampler, gbuf_mat_view, vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, ts, 2, vkpt_vk_desc_sampler, pt.nea_sampler, gbuf_albedo_view, vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, ts, 3, vkpt_vk_desc_sampler, pt.nea_sampler, depth_view, vkpt_vk_layout_ds_ro)
+      vkpt_write_img(ctx, ts, 4, vkpt_vk_desc_sampler, cube_sampler, ibl_env_cube_view, vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, ts, 5, vkpt_vk_desc_sampler, pt.nea_sampler, eff_hiz_view, vkpt_vk_layout_shader_ro)
+
+      if pt.hw_rq_active != 0
+        vkpt_write_buf(ctx, ps, 6, vkpt_vk_desc_ssbo, lbufs[fi], lights_bytes)
+        vkpt_write_buf(ctx, ts, 11, vkpt_vk_desc_ssbo, lbufs[fi], lights_bytes)
+        vkpt_write_img(ctx, ts, 13, vkpt_vk_desc_storage_img, 0, pt.raw_diff_view, vkpt_vk_layout_general)
+        vkpt_write_img(ctx, ts, 14, vkpt_vk_desc_storage_img, 0, pt.raw_spec_view, vkpt_vk_layout_general)
+      else
+        vkpt_write_buf(ctx, ps, 7, vkpt_vk_desc_ssbo, lbufs[fi], lights_bytes)
+        vkpt_write_buf(ctx, ts, 12, vkpt_vk_desc_ssbo, lbufs[fi], lights_bytes)
+        vkpt_write_img(ctx, ts, 14, vkpt_vk_desc_storage_img, 0, pt.raw_diff_view, vkpt_vk_layout_general)
+        vkpt_write_img(ctx, ts, 15, vkpt_vk_desc_storage_img, 0, pt.raw_spec_view, vkpt_vk_layout_general)
+      end
+      dp = dp + 1
+    end
+
+    # 2. Temporal set[dst=fi]
+    src_i: Usize = 1 - fi
+    vkpt_write_img(ctx, pt.set_temporal[fi], 0, vkpt_vk_desc_sampler, pt.nea_sampler, pt.raw_diff_view, vkpt_vk_layout_shader_ro)
+    vkpt_write_img(ctx, pt.set_temporal[fi], 1, vkpt_vk_desc_sampler, pt.nea_sampler, pt.raw_spec_view, vkpt_vk_layout_shader_ro)
+    vkpt_write_img(ctx, pt.set_temporal[fi], 2, vkpt_vk_desc_sampler, pt.nea_sampler, gbuf_mat_view, vkpt_vk_layout_shader_ro)
+    vkpt_write_img(ctx, pt.set_temporal[fi], 3, vkpt_vk_desc_sampler, pt.nea_sampler, depth_view, vkpt_vk_layout_ds_ro)
+    vkpt_write_img(ctx, pt.set_temporal[fi], 4, vkpt_vk_desc_sampler, pt.nea_sampler, velocity_view, vkpt_vk_layout_shader_ro)
+    vkpt_write_img(ctx, pt.set_temporal[fi], 5, vkpt_vk_desc_sampler, pt.nea_sampler, pt.hist_diff_view[src_i], vkpt_vk_layout_shader_ro)
+    vkpt_write_img(ctx, pt.set_temporal[fi], 6, vkpt_vk_desc_sampler, pt.nea_sampler, pt.hist_spec_view[src_i], vkpt_vk_layout_shader_ro)
+    vkpt_write_img(ctx, pt.set_temporal[fi], 7, vkpt_vk_desc_sampler, pt.nea_sampler, pt.hist_meta_view[src_i], vkpt_vk_layout_shader_ro)
+    vkpt_write_img(ctx, pt.set_temporal[fi], 8, vkpt_vk_desc_sampler, pt.nea_sampler, pt.prev_gbuf_view[src_i], vkpt_vk_layout_shader_ro)
+    vkpt_write_img(ctx, pt.set_temporal[fi], 9, vkpt_vk_desc_storage_img, 0, pt.hist_diff_view[fi], vkpt_vk_layout_general)
+    vkpt_write_img(ctx, pt.set_temporal[fi], 10, vkpt_vk_desc_storage_img, 0, pt.hist_spec_view[fi], vkpt_vk_layout_general)
+    vkpt_write_img(ctx, pt.set_temporal[fi], 11, vkpt_vk_desc_storage_img, 0, pt.hist_meta_view[fi], vkpt_vk_layout_general)
+    vkpt_write_img(ctx, pt.set_temporal[fi], 12, vkpt_vk_desc_storage_img, 0, pt.prev_gbuf_view[fi], vkpt_vk_layout_general)
+
+    # 3a. A-Trous Iter 0
+    vkpt_write_img(ctx, pt.set_atrous_from_hist[fi], 0, vkpt_vk_desc_sampler, pt.nea_sampler, pt.hist_diff_view[fi], vkpt_vk_layout_shader_ro)
+    vkpt_write_img(ctx, pt.set_atrous_from_hist[fi], 1, vkpt_vk_desc_sampler, pt.nea_sampler, pt.hist_spec_view[fi], vkpt_vk_layout_shader_ro)
+    vkpt_write_img(ctx, pt.set_atrous_from_hist[fi], 2, vkpt_vk_desc_sampler, pt.nea_sampler, gbuf_mat_view, vkpt_vk_layout_shader_ro)
+    vkpt_write_img(ctx, pt.set_atrous_from_hist[fi], 3, vkpt_vk_desc_sampler, pt.nea_sampler, depth_view, vkpt_vk_layout_ds_ro)
+    vkpt_write_img(ctx, pt.set_atrous_from_hist[fi], 4, vkpt_vk_desc_sampler, pt.nea_sampler, pt.hist_meta_view[fi], vkpt_vk_layout_shader_ro)
+    vkpt_write_img(ctx, pt.set_atrous_from_hist[fi], 5, vkpt_vk_desc_storage_img, 0, pt.atrous_diff_view[0], vkpt_vk_layout_general)
+    vkpt_write_img(ctx, pt.set_atrous_from_hist[fi], 6, vkpt_vk_desc_storage_img, 0, pt.atrous_spec_view[0], vkpt_vk_layout_general)
+
+    # 3b. A-Trous Ping-Pong
+    ppd: Usize = 0
+    while ppd < 2
+      aps = pt.set_atrous_pp[fi * 2 + ppd]
+      vkpt_write_img(ctx, aps, 0, vkpt_vk_desc_sampler, pt.nea_sampler, pt.atrous_diff_view[ppd], vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, aps, 1, vkpt_vk_desc_sampler, pt.nea_sampler, pt.atrous_spec_view[ppd], vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, aps, 2, vkpt_vk_desc_sampler, pt.nea_sampler, gbuf_mat_view, vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, aps, 3, vkpt_vk_desc_sampler, pt.nea_sampler, depth_view, vkpt_vk_layout_ds_ro)
+      vkpt_write_img(ctx, aps, 4, vkpt_vk_desc_sampler, pt.nea_sampler, pt.hist_meta_view[fi], vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, aps, 5, vkpt_vk_desc_storage_img, 0, pt.atrous_diff_view[1 - ppd], vkpt_vk_layout_general)
+      vkpt_write_img(ctx, aps, 6, vkpt_vk_desc_storage_img, 0, pt.atrous_spec_view[1 - ppd], vkpt_vk_layout_general)
+      ppd = ppd + 1
+    end
+
+    # 4. Compose sets
+    aslot: Usize = 0
+    while aslot < 2
+      cs = pt.set_compose[fi * 2 + aslot]
+      vkpt_write_img(ctx, cs, 0, vkpt_vk_desc_sampler, pt.nea_sampler, hdr_scene_view, vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, cs, 1, vkpt_vk_desc_sampler, pt.nea_sampler, gbuf_mat_view, vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, cs, 2, vkpt_vk_desc_sampler, pt.nea_sampler, gbuf_albedo_view, vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, cs, 3, vkpt_vk_desc_sampler, pt.nea_sampler, depth_view, vkpt_vk_layout_ds_ro)
+      vkpt_write_img(ctx, cs, 4, vkpt_vk_desc_sampler, pt.nea_sampler, pt.atrous_diff_view[aslot], vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, cs, 5, vkpt_vk_desc_sampler, pt.nea_sampler, pt.atrous_spec_view[aslot], vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, cs, 6, vkpt_vk_desc_sampler, pt.lin_sampler, ibl_brdf_view, vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, cs, 7, vkpt_vk_desc_sampler, cube_sampler, ibl_prefilter_cube_view, vkpt_vk_layout_shader_ro)
+      vkpt_write_img(ctx, cs, 9, vkpt_vk_desc_storage_img, 0, aaa_hdr_view, vkpt_vk_layout_general)
+      aslot = aslot + 1
+    end
+    fi = fi + 1
+  end
+
+  pt.targets_ready = 1
+  pt.has_history = 0
+  true
+end
+
+# ── Execute Full 5-Pass Verglas Fast-RT Pipeline ──────────────────────────────
+
+@[nogc]
+def vkpt_run_passes(
+  ctx: Ptr[OsmiumVkContext],
+  pt: Ptr[VkVerglasPtState],
+  cmd: U64,
+  fu: Usize,
+  gbuf_mat_img: U64,
+  gbuf_albedo_img: U64,
+  velocity_img: U64,
+  depth_img: U64,
+  aaa_hdr_img: U64,
+  scene_ubo: Ptr[VerglasPtSceneUbo],
+  pt_mode: U32,
+  rt_flags: U32,
+  hybrid_base: U32,
+  has_hiz: Bool,
+  ibl_gain: F32,
+  rain_wetness: F32,
+  dusk_fac: F32,
+  night_fac: F32,
+  has_ibl: U32,
+  reset_hist: Bool,
+  io_dc: Ptr[U32]
+) -> Void
+  if pt.ready == 0 or pt.targets_ready == 0 or pt.blas_gpu_ready == 0 return end
+  eff_rt_flags = rt_flags & 7
+  if eff_rt_flags == 0 eff_rt_flags = 7 end
+  _ = hybrid_base
+
+  qp = vpt_quality_params(pt_mode)
+  need_probes = ((eff_rt_flags & 6) != 0)
+  rst_probes = reset_hist or (pt.probes_valid == 0)
+
+  # Pack Fast-RT feature bits (checkerboard, Hi-Z, probes) into scene_ubo.pt_flags[2]
+  if qp.checkerboard != 0
+    scene_ubo.pt_flags[2] = scene_ubo.pt_flags[2] | (1 << 13)
+  end
+  if has_hiz
+    scene_ubo.pt_flags[2] = scene_ubo.pt_flags[2] | (1 << 14)
+  end
+  if need_probes
+    scene_ubo.pt_flags[2] = scene_ubo.pt_flags[2] | (1 << 15)
+  end
+
+  # Upload Scene UBO
+  um_opt = pt.scene_ubo_mapped[fu]
+  if um_opt != nil
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](um_opt), bitcast[Ptr[U8]](scene_ubo), vkpt_scene_ubo_bytes.to_usize)
+  end
+
+  # Update & upload Cascaded World-Space L1 SH Probe UBO
+  c0_prev = StaticArray[I32, 4].zero()
+  c1_prev = StaticArray[I32, 4].zero()
+  if need_probes
+    _ = vpt_update_probe_cascades(
+      scene_ubo.cam_world_time[0], scene_ubo.cam_world_time[1], scene_ubo.cam_world_time[2],
+      &pt.probe_c0_origin[0], &pt.probe_c1_origin[0],
+      &c0_prev[0], &c1_prev[0], rst_probes
+    )
+  end
+  rst_pr_u: U32 = 0
+  if rst_probes rst_pr_u = 1 end
+  rays_pr: U32 = 16
+  if pt.hw_rq_active == 0 rays_pr = 12 end
+  p_ubo = VerglasPtProbeUbo {
+    c0_origin: pt.probe_c0_origin,
+    c1_origin: pt.probe_c1_origin,
+    c0_prev_origin: c0_prev,
+    c1_prev_origin: c1_prev,
+    grid_dims: [vpt_probe_gx(), vpt_probe_gy(), vpt_probe_gz(), vpt_probe_cascade_count()],
+    spacings: [vpt_probe_c0_spacing(), vpt_probe_c1_spacing(), 0.0, 0.0],
+    slice_cfg: [pt.frame_counter & 7, rays_pr, rst_pr_u, pt.frame_counter],
+    hyst_cfg: [0.94, 0.28, 0.12, 0.0]
+  }
+  pm_opt = pt.probe_ubo_mapped[fu]
+  if pm_opt != nil
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](pm_opt), bitcast[Ptr[U8]](&p_ubo), vkpt_probe_ubo_bytes.to_usize)
+  end
+
+  # 0a. Build GPU TLAS on command buffer when HW VK_KHR_ray_query is active
+  if pt.hw_rq_active != 0 and pt.tlas_inst_count > 0 and ctx.pfn_cmd_build_as_khr != nil
+    geom = VkAsGeometryInstancesKHR {
+      s_type: vkpt_vk_stype_as_geom, pad0: 0, p_next: nil,
+      geometry_type: vkpt_as_geom_instances, pad1: 0,
+      instances: VkAsGeomInstancesDataKHR {
+        s_type: vkpt_vk_stype_as_geom_insts, pad0: 0, p_next: nil,
+        array_of_pointers: 0, pad1: 0, data: pt.tlas_hw_inst_bda[fu]
+      },
+      union_pad: [0, 0, 0, 0],
+      flags: 0, pad2: 0
+    }
+    bgi = VkAsBuildGeometryInfoKHR {
+      s_type: vkpt_vk_stype_as_build_geom, pad0: 0, p_next: nil,
+      as_type: vkpt_as_type_top, flags: vkpt_as_flag_fast_build, mode: vkpt_as_build_mode_build, pad1: 0,
+      src_as: 0, dst_as: pt.tlas_as[fu], geometry_count: 1, pad2: 0,
+      p_geometries: bitcast[Ptr[Void]?](&geom), pp_geometries: nil, scratch_data: pt.tlas_scratch_bda[fu]
+    }
+    rng = VkAsBuildRangeInfoKHR {
+      primitive_count: pt.tlas_inst_count, primitive_offset: 0, first_vertex: 0, transform_offset: 0
+    }
+    rng_ptr: Ptr[Void] = bitcast[Ptr[Void]](&rng)
+    fp_build = bitcast[PfnVkCmdBuildAsKhr](ctx.pfn_cmd_build_as_khr)
+    fp_build(cmd, 1, bitcast[Ptr[Void]](&bgi), &rng_ptr)
+    vkctx_cmd_memory_barrier(ctx, cmd, vkpt_vk_stage_as_build, vkpt_vk_stage_comp, vkpt_vk_acc_as_w, vkpt_vk_acc_as_r)
+    io_dc[0] = io_dc[0] + 1
+  end
+
+  # Ensure G-buffer MRT & depth writes are visible to compute
+  vkctx_cmd_image_barrier_sub(ctx, cmd, ctx.rt_scene.image, vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_color_out, vkpt_vk_stage_comp, vkpt_vk_acc_col_w, vkpt_vk_acc_sh_r, vkpt_vk_layout_shader_ro, vkpt_vk_layout_shader_ro)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, gbuf_mat_img, vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_color_out, vkpt_vk_stage_comp, vkpt_vk_acc_col_w, vkpt_vk_acc_sh_r, vkpt_vk_layout_shader_ro, vkpt_vk_layout_shader_ro)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, gbuf_albedo_img, vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_color_out, vkpt_vk_stage_comp, vkpt_vk_acc_col_w, vkpt_vk_acc_sh_r, vkpt_vk_layout_shader_ro, vkpt_vk_layout_shader_ro)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, velocity_img, vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_color_out, vkpt_vk_stage_comp, vkpt_vk_acc_col_w, vkpt_vk_acc_sh_r, vkpt_vk_layout_shader_ro, vkpt_vk_layout_shader_ro)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, depth_img, vkpt_vk_aspect_depth, 0, 1, 0, 1, vkpt_vk_stage_late_z, vkpt_vk_stage_comp, vkpt_vk_acc_ds_w, vkpt_vk_acc_sh_r, vkpt_vk_layout_ds_ro, vkpt_vk_layout_ds_ro)
+
+  # 0b. Cascaded World-Space L1 SH Irradiance Probe Update (1/8th probes + newly wrapped slices)
+  cur_pr: Usize = (pt.probe_ping & 1).to_usize
+  if need_probes
+    dst_pr: Usize = 1 - cur_pr
+    vkctx_cmd_bind_compute_pipeline(ctx, cmd, pt.pipe_probes)
+    pset: U64 = pt.set_probes[fu * 2 + dst_pr]
+    vkctx_cmd_bind_compute_desc_sets(ctx, cmd, pt.pl_probes, 0, 1, &pset)
+    vkctx_cmd_dispatch(ctx, cmd, (vpt_probe_count() + 63) / 64, 1, 1)
+    vkctx_cmd_memory_barrier(ctx, cmd, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_w, vkpt_vk_acc_sh_r)
+    pt.probe_ping = dst_pr.to_u32
+    pt.probes_valid = 1
+    cur_pr = dst_pr
+    io_dc[0] = io_dc[0] + 1
+  end
+
+  pgx: U32 = (pt.pt_w + 7) / 8
+  pgy: U32 = (pt.pt_h + 7) / 8
+  trace_w = pt.pt_w
+  if qp.checkerboard != 0 trace_w = (pt.pt_w + 1) / 2 end
+  tgx: U32 = (trace_w + 7) / 8
+
+  # 1. Primary 1-Bounce Ray-Query / SW BVH Path Trace + Hi-Z First-Hit Reflections -> raw_diff, raw_spec
+  vkctx_cmd_image_barrier_sub(ctx, cmd, pt.raw_diff_img, vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_r, vkpt_vk_acc_sh_w, vkpt_vk_layout_shader_ro, vkpt_vk_layout_general)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, pt.raw_spec_img, vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_r, vkpt_vk_acc_sh_w, vkpt_vk_layout_shader_ro, vkpt_vk_layout_general)
+  vkctx_cmd_bind_compute_pipeline(ctx, cmd, pt.pipe_trace)
+  trs: U64 = pt.set_trace[fu * 2 + cur_pr]
+  vkctx_cmd_bind_compute_desc_sets(ctx, cmd, pt.pl_trace, 0, 1, &trs)
+  vkctx_cmd_dispatch(ctx, cmd, tgx, pgy, 1)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, pt.raw_diff_img, vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_w, vkpt_vk_acc_sh_r, vkpt_vk_layout_general, vkpt_vk_layout_shader_ro)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, pt.raw_spec_img, vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_w, vkpt_vk_acc_sh_r, vkpt_vk_layout_general, vkpt_vk_layout_shader_ro)
+  io_dc[0] = io_dc[0] + 1
+
+  # 2. Spatiotemporal EMA Accumulation + Checkerboard Cross Reconstruction -> hist[dst]
+  dst_p: U32 = 1 - (pt.ping & 1)
+  dst_u = dst_p.to_usize
+  vkctx_cmd_image_barrier_sub(ctx, cmd, pt.hist_diff_img[dst_u], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_r, vkpt_vk_acc_sh_w, vkpt_vk_layout_shader_ro, vkpt_vk_layout_general)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, pt.hist_spec_img[dst_u], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_r, vkpt_vk_acc_sh_w, vkpt_vk_layout_shader_ro, vkpt_vk_layout_general)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, pt.hist_meta_img[dst_u], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_r, vkpt_vk_acc_sh_w, vkpt_vk_layout_shader_ro, vkpt_vk_layout_general)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, pt.prev_gbuf_img[dst_u], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_r, vkpt_vk_acc_sh_w, vkpt_vk_layout_shader_ro, vkpt_vk_layout_general)
+
+  rst_u: U32 = 0
+  if reset_hist or pt.has_history == 0 or pt.last_pt_mode != pt_mode or pt.last_rt_flags != eff_rt_flags rst_u = 1 end
+  tpush = VerglasPtTemporalPush {
+    pt_w: pt.pt_w, pt_h: pt.pt_h, ren_w: pt.ren_w, ren_h: pt.ren_h,
+    near_z: scene_ubo.pt_cfg[2], far_z: scene_ubo.pt_cfg[3],
+    max_hist_frames: qp.max_hist_frames, reset_history: rst_u,
+    frame_index: pt.frame_counter, pt_mode: pt_mode, rt_flags: eff_rt_flags,
+    checkerboard: qp.checkerboard.to_u32
+  }
+  vkctx_cmd_bind_compute_pipeline(ctx, cmd, pt.pipe_temporal)
+  tmps: U64 = pt.set_temporal[dst_u]
+  vkctx_cmd_bind_compute_desc_sets(ctx, cmd, pt.pl_temporal, 0, 1, &tmps)
+  vkctx_cmd_push_constants(ctx, cmd, pt.pl_temporal, vkpt_vk_sh_comp, 0, 48, bitcast[Ptr[Void]](&tpush))
+  vkctx_cmd_dispatch(ctx, cmd, pgx, pgy, 1)
+
+  vkctx_cmd_image_barrier_sub(ctx, cmd, pt.hist_diff_img[dst_u], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_w, vkpt_vk_acc_sh_r, vkpt_vk_layout_general, vkpt_vk_layout_shader_ro)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, pt.hist_spec_img[dst_u], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_w, vkpt_vk_acc_sh_r, vkpt_vk_layout_general, vkpt_vk_layout_shader_ro)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, pt.hist_meta_img[dst_u], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_w, vkpt_vk_acc_sh_r, vkpt_vk_layout_general, vkpt_vk_layout_shader_ro)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, pt.prev_gbuf_img[dst_u], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_w, vkpt_vk_acc_sh_r, vkpt_vk_layout_general, vkpt_vk_layout_shader_ro)
+  io_dc[0] = io_dc[0] + 1
+
+  # 3. 3x3 Edge-Avoiding A-Trous Wavelet Denoiser (2-3 passes: step = 1, 2, [4])
+  vkctx_cmd_bind_compute_pipeline(ctx, cmd, pt.pipe_atrous)
+  iters = qp.atrous_iters
+  if eff_rt_flags == 1 and iters > 2 iters = 2 end
+  if iters < 1 iters = 1 end
+  if iters > 3 iters = 3 end
+
+  final_slot: Usize = 0
+  step_sz: I32 = 1
+  it: U32 = 0
+  while it < iters
+    w_slot: Usize = (it & 1).to_usize
+    vkctx_cmd_image_barrier_sub(ctx, cmd, pt.atrous_diff_img[w_slot], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_r, vkpt_vk_acc_sh_w, vkpt_vk_layout_shader_ro, vkpt_vk_layout_general)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, pt.atrous_spec_img[w_slot], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_r, vkpt_vk_acc_sh_w, vkpt_vk_layout_shader_ro, vkpt_vk_layout_general)
+
+    aset: U64 = 0
+    if it == 0
+      aset = pt.set_atrous_from_hist[dst_u]
+    elsif w_slot == 1
+      aset = pt.set_atrous_pp[dst_u * 2]
+    else
+      aset = pt.set_atrous_pp[dst_u * 2 + 1]
+    end
+    apush = VerglasPtAtrousPush {
+      pt_w: pt.pt_w, pt_h: pt.pt_h, ren_w: pt.ren_w, ren_h: pt.ren_h,
+      step_size: step_sz, iter_index: it.to_i32,
+      near_z: scene_ubo.pt_cfg[2], far_z: scene_ubo.pt_cfg[3],
+      phi_depth: 0.045, phi_normal: 48.0, phi_rough: 0.14, rt_flags: eff_rt_flags
+    }
+    vkctx_cmd_bind_compute_desc_sets(ctx, cmd, pt.pl_atrous, 0, 1, &aset)
+    vkctx_cmd_push_constants(ctx, cmd, pt.pl_atrous, vkpt_vk_sh_comp, 0, 48, bitcast[Ptr[Void]](&apush))
+    vkctx_cmd_dispatch(ctx, cmd, pgx, pgy, 1)
+
+    vkctx_cmd_image_barrier_sub(ctx, cmd, pt.atrous_diff_img[w_slot], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_w, vkpt_vk_acc_sh_r, vkpt_vk_layout_general, vkpt_vk_layout_shader_ro)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, pt.atrous_spec_img[w_slot], vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_w, vkpt_vk_acc_sh_r, vkpt_vk_layout_general, vkpt_vk_layout_shader_ro)
+    final_slot = w_slot
+    step_sz = step_sz * 2
+    io_dc[0] = io_dc[0] + 1
+    it = it + 1
+  end
+
+  # 4. Full-Resolution Physically-Based HDR Composite -> aaa_hdr_img
+  vkctx_cmd_image_barrier_sub(ctx, cmd, aaa_hdr_img, vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_frag | vkpt_vk_stage_comp, vkpt_vk_stage_comp, vkpt_vk_acc_sh_r | vkpt_vk_acc_sh_w, vkpt_vk_acc_sh_r | vkpt_vk_acc_sh_w, vkpt_vk_layout_shader_ro, vkpt_vk_layout_general)
+  vkctx_cmd_bind_compute_pipeline(ctx, cmd, pt.pipe_compose)
+  cset: U64 = pt.set_compose[fu * 2 + final_slot]
+  cpush = VerglasPtComposePush {
+    ren_w: pt.ren_w, ren_h: pt.ren_h, pt_w: pt.pt_w, pt_h: pt.pt_h,
+    near_z: scene_ubo.pt_cfg[2], far_z: scene_ubo.pt_cfg[3],
+    ibl_gain: ibl_gain, pt_mode: pt_mode,
+    rain_wetness: rain_wetness, dusk_fac: dusk_fac, night_fac: night_fac, has_ibl: has_ibl
+  }
+  vkctx_cmd_bind_compute_desc_sets(ctx, cmd, pt.pl_compose, 0, 1, &cset)
+  vkctx_cmd_push_constants(ctx, cmd, pt.pl_compose, vkpt_vk_sh_comp, 0, 48, bitcast[Ptr[Void]](&cpush))
+  vkctx_cmd_dispatch(ctx, cmd, (pt.ren_w + 7) / 8, (pt.ren_h + 7) / 8, 1)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, aaa_hdr_img, vkpt_vk_aspect_color, 0, 1, 0, 1, vkpt_vk_stage_comp, vkpt_vk_stage_color_out | vkpt_vk_stage_frag | vkpt_vk_stage_comp | vkpt_vk_stage_transfer, vkpt_vk_acc_sh_w, vkpt_vk_acc_col_r | vkpt_vk_acc_col_w | vkpt_vk_acc_sh_r | vkpt_vk_acc_tr_r, vkpt_vk_layout_general, vkpt_vk_layout_shader_ro)
+  io_dc[0] = io_dc[0] + 1
+
+  pt.ping = dst_p
+  pt.has_history = 1
+  pt.last_pt_mode = pt_mode
+  pt.last_rt_flags = eff_rt_flags
+  pt.frame_counter = pt.frame_counter + 1
+end

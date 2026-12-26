@@ -1,0 +1,276 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Half-resolution physically accurate roughness-aware stochastic GGX Hi-Z SSR.
+// Works uniformly across EVERY reflective surface (windows, alloy armor, wet stone, steel, weapons).
+// Output (RGBA16F): .rgb = local reflected HDR radiance, .a = hit confidence [0..1].
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_hdr_scene;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_mat;
+layout(set = 0, binding = 2) uniform sampler2D u_depth_tex;
+layout(set = 0, binding = 3) uniform sampler2D u_hiz_depth;
+layout(set = 0, binding = 4) uniform samplerCube u_ibl_prefilter;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D u_ssr_out;
+
+layout(set = 0, binding = 6, std140) uniform SsrParamsUBO {
+    mat4 view_proj;
+    mat4 inv_view_proj;
+    vec4 dims;       // xy = half_res, zw = render_res
+    vec4 scene_dims; // xy = full_rt_res, z = near_z, w = far_z
+    vec4 ssr_params; // x = enabled_strength, y = max_roughness, z = rain_wetness, w = frame_index
+} ubo;
+
+const float PI = 3.14159265359;
+
+vec3 safe_norm3(vec3 v, vec3 fallback) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-10) ? (v * inversesqrt(l2)) : fallback;
+}
+
+vec3 oct_decode(vec2 e) {
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * s;
+    }
+    return safe_norm3(v, vec3(0.0, 1.0, 0.0));
+}
+
+vec3 reconstruct_rel_pos(vec2 uv, float d) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec4 wp = ubo.inv_view_proj * vec4(ndc, d, 1.0);
+    return wp.xyz / max(abs(wp.w), 1e-5);
+}
+
+float lin_z(float d) {
+    float n = max(ubo.scene_dims.z, 0.05);
+    float f = max(ubo.scene_dims.w, 100.0);
+    return (n * f) / max(f - clamp(d, 0.0, 1.0) * (f - n), 1e-4);
+}
+
+float ign_temporal(vec2 p, float frame) {
+    vec2 q = p + vec2(5.588238, 5.588238) * fract(frame * 0.61803398875);
+    return fract(52.9829189 * fract(dot(q, vec2(0.06711056, 0.00583715))));
+}
+
+// Heitz (2018) GGX Visible Normal Distribution Function (VNDF) sampling (zero backfacing rays!)
+vec3 sample_ggx_vndf(vec3 V_ts, float alpha, vec2 u) {
+    vec3 Vh = safe_norm3(vec3(alpha * V_ts.x, alpha * V_ts.y, V_ts.z), vec3(0.0, 0.0, 1.0));
+    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    vec3 T1 = lensq > 1e-6 ? vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+    vec3 T2 = cross(Vh, T1);
+
+    float r = sqrt(clamp(u.x, 0.0, 0.999));
+    float phi = 2.0 * PI * u.y;
+    float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    float s = 0.5 * (1.0 + Vh.z);
+    t2 = (1.0 - s) * sqrt(max(1.0 - t1 * t1, 0.0)) + s * t2;
+
+    vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+    return safe_norm3(vec3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)), vec3(0.0, 0.0, 1.0));
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 half_sz = max(ivec2(ubo.dims.xy), ivec2(1));
+    if (coord.x >= half_sz.x || coord.y >= half_sz.y) return;
+
+    if (ubo.ssr_params.x <= 0.01) {
+        imageStore(u_ssr_out, coord, vec4(0.0));
+        return;
+    }
+
+    ivec2 ren_sz = max(ivec2(ubo.dims.zw), ivec2(1));
+    ivec2 ren_max = ren_sz - ivec2(1);
+    vec2 uv = (vec2(coord) + 0.5) / vec2(half_sz);
+    ivec2 fc = clamp(ivec2(floor(uv * vec2(ren_sz))), ivec2(0), ren_max);
+
+    float d0 = texelFetch(u_depth_tex, fc, 0).r;
+    vec4 gb = texelFetch(u_gbuf_mat, fc, 0);
+    if (d0 >= 0.9996 || gb.a < 0.005) {
+        imageStore(u_ssr_out, coord, vec4(0.0));
+        return;
+    }
+
+    float roughness = clamp(gb.b, 0.04, 1.0);
+    float f0_eff = clamp((gb.a - 0.02) / 0.98, 0.04, 1.0);
+    float max_r = clamp(ubo.ssr_params.y, 0.30, 0.56);
+    // Allow slightly rougher reflections on high-reflectance metals & wet coated surfaces
+    float rough_limit = mix(max_r * 0.82, max_r, clamp((f0_eff - 0.04) * 2.0, 0.0, 1.0));
+    if (roughness >= rough_limit) {
+        imageStore(u_ssr_out, coord, vec4(0.0));
+        return;
+    }
+
+    vec3 rel_pos = reconstruct_rel_pos(uv, d0);
+    float dist = length(rel_pos);
+    if (dist < 0.25 || dist > 95.0) {
+        imageStore(u_ssr_out, coord, vec4(0.0));
+        return;
+    }
+
+    vec3 V = -rel_pos / dist;
+    vec3 N = oct_decode(gb.rg);
+    float ndv = max(dot(N, V), 0.001);
+
+    // Build TBN around world normal N and importance-sample GGX lobe (biased to core lobe to prevent fireflies)
+    vec3 up_ref = abs(N.y) < 0.98 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = safe_norm3(cross(up_ref, N), vec3(1.0, 0.0, 0.0));
+    vec3 B = cross(N, T);
+    vec3 V_ts = vec3(dot(V, T), dot(V, B), ndv);
+
+    float n1 = ign_temporal(vec2(coord), ubo.ssr_params.w);
+    float n2 = ign_temporal(vec2(coord) + vec2(37.0, 17.0), ubo.ssr_params.w + 13.0);
+    // Bias GGX sampling toward the specular core (u.x <= 0.72) for low-variance glossy reflections
+    float sample_r = clamp(roughness * roughness, 0.0015, 0.55);
+    vec3 H_ts = (roughness < 0.07) ? vec3(0.0, 0.0, 1.0) : sample_ggx_vndf(V_ts, sample_r, vec2(n1 * 0.72, n2));
+    vec3 H = safe_norm3(T * H_ts.x + B * H_ts.y + N * H_ts.z, N);
+    vec3 R = reflect(-V, H);
+    if (dot(R, N) <= 0.02) {
+        R = reflect(-V, N);
+    }
+
+    // Clip reflection ray cleanly against frustum bounds in clip space
+    vec3 P0 = rel_pos + N * (0.045 + 0.004 * dist) + R * 0.05;
+    vec4 c0 = ubo.view_proj * vec4(P0, 1.0);
+    vec4 cd = ubo.view_proj * vec4(R, 0.0);
+    if (c0.w <= 0.05) {
+        imageStore(u_ssr_out, coord, vec4(0.0));
+        return;
+    }
+
+    float t_max = 68.0;
+    if (cd.w < -1e-6) t_max = min(t_max, max((0.12 - c0.w) / cd.w, 0.0));
+    if (c0.x + c0.w >= 0.0 && cd.x + cd.w < -1e-6) t_max = min(t_max, -(c0.x + c0.w) / (cd.x + cd.w));
+    if (c0.w - c0.x >= 0.0 && cd.w - cd.x < -1e-6) t_max = min(t_max, -(c0.w - c0.x) / (cd.w - cd.x));
+    if (c0.y + c0.w >= 0.0 && cd.y + cd.w < -1e-6) t_max = min(t_max, -(c0.y + c0.w) / (cd.y + cd.w));
+    if (c0.w - c0.y >= 0.0 && cd.w - cd.y < -1e-6) t_max = min(t_max, -(c0.w - c0.y) / (cd.w - cd.y));
+    if (c0.z >= 0.0 && cd.z < -1e-6) t_max = min(t_max, -c0.z / cd.z);
+    if (c0.w - c0.z >= 0.0 && cd.w - cd.z < -1e-6) t_max = min(t_max, -(c0.w - c0.z) / (cd.w - cd.z));
+
+    if (t_max <= 0.06) {
+        imageStore(u_ssr_out, coord, vec4(0.0));
+        return;
+    }
+
+    vec4 c1 = c0 + cd * t_max;
+    vec3 ndc0 = c0.xyz / c0.w;
+    vec3 ndc1 = c1.xyz / c1.w;
+    vec2 uv0 = ndc0.xy * 0.5 + 0.5;
+    vec2 uv1 = ndc1.xy * 0.5 + 0.5;
+    float inv_w0 = 1.0 / c0.w;
+    float inv_w1 = 1.0 / c1.w;
+
+    // Monotonic Hi-Z accelerated screen-space march (cooldown-gated mip ascent eliminates mip oscillation)
+    const int MAX_STEPS = 32;
+    int mip = 0;
+    int miss_streak = 0;
+    float base_step = 1.0 / float(MAX_STEPS);
+    float a = (0.30 + 0.70 * n1) * base_step * 0.75;
+    float prev_a = 0.0;
+    float prev_ray_z = c0.w;
+    float prev_err = -1.0;
+    bool hit = false;
+    vec2 hit_uv = uv;
+    float hit_dist = t_max;
+
+    for (int i = 0; i < MAX_STEPS; ++i) {
+        if (a > 1.0) break;
+        vec2 cur_uv = mix(uv0, uv1, a);
+        if (cur_uv.x <= 0.002 || cur_uv.x >= 0.998 || cur_uv.y <= 0.002 || cur_uv.y >= 0.998) break;
+
+        float ray_d = mix(ndc0.z, ndc1.z, a);
+        float ray_z = 1.0 / max(mix(inv_w0, inv_w1, a), 1e-5);
+        float cell_d = (mip == 0)
+            ? texelFetch(u_depth_tex, clamp(ivec2(floor(cur_uv * vec2(ren_sz))), ivec2(0), ren_max), 0).r
+            : textureLod(u_hiz_depth, cur_uv, float(mip)).r;
+
+        if (ray_d > cell_d && cell_d < 0.9996) {
+            if (mip > 0) {
+                // Step back to last clear position, drop mip level, and advance one fine step (no stall/oscillation)
+                mip -= 1;
+                miss_streak = 0;
+                float fine_step = base_step * mix(0.65, 1.55, prev_a) * exp2(float(mip) * 0.65);
+                a = prev_a + fine_step * 0.5;
+                continue;
+            }
+            float scene_z = lin_z(cell_d);
+            float err = ray_z - scene_z;
+            float step_z = max(abs(ray_z - prev_ray_z), 0.04);
+            float thick = clamp(0.16 + scene_z * 0.026 + step_z * 1.10, 0.16, 1.35);
+            if (prev_err <= 0.05 && err > 0.0 && err < thick) {
+                // 4-step binary refinement at mip 0
+                float lo = prev_a;
+                float hi = a;
+                for (int b = 0; b < 4; ++b) {
+                    float mid = 0.5 * (lo + hi);
+                    vec2 muv = clamp(mix(uv0, uv1, mid), vec2(0.002), vec2(0.998));
+                    float md = texelFetch(u_depth_tex, clamp(ivec2(floor(muv * vec2(ren_sz))), ivec2(0), ren_max), 0).r;
+                    float m_rz = 1.0 / max(mix(inv_w0, inv_w1, mid), 1e-5);
+                    float m_sz = lin_z(md);
+                    if (md < 0.9996 && m_rz > m_sz && (m_rz - m_sz) < thick) hi = mid; else lo = mid;
+                }
+                vec2 fuv = clamp(mix(uv0, uv1, hi), vec2(0.002), vec2(0.998));
+                ivec2 hit_fc = clamp(ivec2(floor(fuv * vec2(ren_sz))), ivec2(0), ren_max);
+                float fd = texelFetch(u_depth_tex, hit_fc, 0).r;
+                if (fd < 0.9996) {
+                    vec3 hit_rel = reconstruct_rel_pos(fuv, fd);
+                    float rd_m = length(hit_rel - rel_pos);
+                    vec3 hit_N = oct_decode(texelFetch(u_gbuf_mat, hit_fc, 0).rg);
+                    bool grazing_self = (rd_m < 0.85 && dot(hit_N, N) > 0.92 && abs(dot(hit_rel - rel_pos, N)) < 0.12);
+                    // Reject near-camera viewmodel self-reflection and grazing self-plane artifacts
+                    if (!grazing_self && rd_m > 0.16 && !(dist > 1.2 && length(hit_rel) < 0.72)) {
+                        hit = true;
+                        hit_uv = fuv;
+                        hit_dist = rd_m;
+                        break;
+                    }
+                }
+            }
+            prev_err = err;
+            miss_streak = 0;
+        } else {
+            prev_err = -1.0;
+            miss_streak += 1;
+            if (miss_streak >= 3 && mip < 2) {
+                mip += 1;
+                miss_streak = 0;
+            }
+        }
+
+        prev_a = a;
+        prev_ray_z = ray_z;
+        float step_sz = base_step * mix(0.65, 1.80, a) * exp2(float(mip) * 0.65);
+        a += step_sz;
+    }
+
+    if (!hit) {
+        imageStore(u_ssr_out, coord, vec4(0.0));
+        return;
+    }
+
+    // Sample reflected HDR color from active render region of rt_scene
+    vec2 full_rt = max(ubo.scene_dims.xy, vec2(1.0));
+    vec2 uv_scale = vec2(ren_sz) / full_rt;
+    vec2 texel = 1.0 / full_rt;
+    vec2 sample_uv = clamp(hit_uv * uv_scale, 0.5 * texel, uv_scale - 0.5 * texel);
+    vec3 refl_hdr = max(textureLod(u_hdr_scene, sample_uv, 0.0).rgb, vec3(0.0));
+    if (any(isnan(refl_hdr)) || any(isinf(refl_hdr))) refl_hdr = vec3(0.0);
+
+    // Firefly clamp preserves specular energy while keeping stochastic glossy reflections clean
+    float refl_luma = dot(refl_hdr, vec3(0.2126, 0.7152, 0.0722));
+    if (refl_luma > 6.5) {
+        refl_hdr *= (6.5 + log2(1.0 + refl_luma - 6.5)) / refl_luma;
+    }
+
+    vec2 edge_fade = smoothstep(vec2(0.0), vec2(0.08), hit_uv)
+                   * smoothstep(vec2(0.0), vec2(0.08), vec2(1.0) - hit_uv);
+    float rough_fade = 1.0 - smoothstep(rough_limit * 0.65, rough_limit, roughness);
+    float dist_fade = smoothstep(95.0, 52.0, dist) * smoothstep(68.0, 34.0, hit_dist);
+    float back_fade = smoothstep(-0.35, 0.15, dot(R, -V)); // fade rays shooting directly back behind camera
+    float conf = clamp(edge_fade.x * edge_fade.y * rough_fade * dist_fade * mix(0.55, 1.0, back_fade) * ubo.ssr_params.x, 0.0, 1.0);
+
+    imageStore(u_ssr_out, coord, vec4(refl_hdr, conf));
+}

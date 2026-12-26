@@ -1,0 +1,60 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Hierarchical Min-Z depth pyramid generator (6 mips, R32F) for fast Hi-Z SSR & occlusion.
+// Mode 0: copies hardware depth to mip 0. Mode 1: conservative 2x2 (3x3 on odd edges) min-Z downsample.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src_depth;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D u_dst_depth;
+
+layout(push_constant) uniform HiZPush {
+    uvec2 src_size;
+    uvec2 dst_size;
+    uint mode; // 0 = copy from hardware depth, 1 = conservative min downsample
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= int(pc.dst_size.x) || coord.y >= int(pc.dst_size.y)) return;
+
+    ivec2 src_max = max(ivec2(pc.src_size) - ivec2(1), ivec2(0));
+    if (pc.mode == 0u) {
+        ivec2 sc = clamp(coord, ivec2(0), src_max);
+        float d = texelFetch(u_src_depth, sc, 0).r;
+        if (isnan(d) || isinf(d)) d = 1.0;
+        imageStore(u_dst_depth, coord, vec4(clamp(d, 0.0, 1.0), 0.0, 0.0, 0.0));
+        return;
+    }
+
+    ivec2 base = coord * 2;
+    float d00 = texelFetch(u_src_depth, clamp(base + ivec2(0, 0), ivec2(0), src_max), 0).r;
+    float d10 = texelFetch(u_src_depth, clamp(base + ivec2(1, 0), ivec2(0), src_max), 0).r;
+    float d01 = texelFetch(u_src_depth, clamp(base + ivec2(0, 1), ivec2(0), src_max), 0).r;
+    float d11 = texelFetch(u_src_depth, clamp(base + ivec2(1, 1), ivec2(0), src_max), 0).r;
+    float min_d = min(min(d00, d10), min(d01, d11));
+
+    // Conservative extra taps along odd-dimension borders so silhouette occluders are never skipped
+    bool odd_x = (pc.src_size.x & 1u) != 0u && (coord.x == int(pc.dst_size.x) - 1);
+    bool odd_y = (pc.src_size.y & 1u) != 0u && (coord.y == int(pc.dst_size.y) - 1);
+    if (odd_x) {
+        float d20 = texelFetch(u_src_depth, clamp(base + ivec2(2, 0), ivec2(0), src_max), 0).r;
+        float d21 = texelFetch(u_src_depth, clamp(base + ivec2(2, 1), ivec2(0), src_max), 0).r;
+        min_d = min(min_d, min(d20, d21));
+    }
+    if (odd_y) {
+        float d02 = texelFetch(u_src_depth, clamp(base + ivec2(0, 2), ivec2(0), src_max), 0).r;
+        float d12 = texelFetch(u_src_depth, clamp(base + ivec2(1, 2), ivec2(0), src_max), 0).r;
+        min_d = min(min_d, min(d02, d12));
+    }
+    if (odd_x && odd_y) {
+        float d22 = texelFetch(u_src_depth, clamp(base + ivec2(2, 2), ivec2(0), src_max), 0).r;
+        min_d = min(min_d, d22);
+    }
+
+    if (isnan(min_d) || isinf(min_d)) min_d = 1.0;
+    imageStore(u_dst_depth, coord, vec4(clamp(min_d, 0.0, 1.0), 0.0, 0.0, 0.0));
+}

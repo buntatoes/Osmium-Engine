@@ -1,0 +1,395 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Unit tests for Verglas Path Tracing (clean-room 2-level SAH BVH, ABI, R2 sampling,
+# ray-BVH reference traversal, cascaded L1 SH probes, and settings codec).
+
+import "std/test" as t
+import fs
+import "verglas_pt_bvh" as vpt
+
+extern "C" def vptt_fabsf(x: F32) -> F32 = "fabsf"
+
+def near_f(a: F32, b: F32, eps: F32) -> Bool
+  vptt_fabsf(a - b) <= eps
+end
+
+def check_spv(path_str: String) -> Bool
+  rb = fs.read_bytes(path_str)
+  match rb
+  when .ok(bytes)
+    if bytes.len < 20 return false end
+    bytes[0] == 0x03 and bytes[1] == 0x02 and bytes[2] == 0x23 and bytes[3] == 0x07
+  else
+    false
+  end
+end
+
+def test_verglas_pt_abi_and_spirv() -> Void
+  t.assert_eq_u64(sizeof[vpt.VerglasPtTri]().to_u64, 64, "VerglasPtTri == 64B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtBvhNode]().to_u64, 32, "VerglasPtBvhNode == 32B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtInstance]().to_u64, 160, "VerglasPtInstance == 160B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtSceneUbo]().to_u64, 304, "VerglasPtSceneUbo == 304B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtTemporalPush]().to_u64, 48, "VerglasPtTemporalPush == 48B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtAtrousPush]().to_u64, 48, "VerglasPtAtrousPush == 48B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtComposePush]().to_u64, 48, "VerglasPtComposePush == 48B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtProbe]().to_u64, 64, "VerglasPtProbe == 64B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtProbeUbo]().to_u64, 128, "VerglasPtProbeUbo == 128B")
+  t.assert_eq_u64(sizeof[vpt.VerglasPtInstanceMeta]().to_u64, 48, "VerglasPtInstanceMeta == 48B")
+
+  if fs.is_file("build/shaders/verglas_pt_trace.comp.spv")
+    t.assert(check_spv("build/shaders/verglas_pt_probes.comp.spv"), "verglas_pt_probes.comp.spv valid")
+    t.assert(check_spv("build/shaders/verglas_pt_probes_rq.comp.spv"), "verglas_pt_probes_rq.comp.spv valid")
+    t.assert(check_spv("build/shaders/verglas_pt_trace.comp.spv"), "verglas_pt_trace.comp.spv valid")
+    t.assert(check_spv("build/shaders/verglas_pt_trace_rq.comp.spv"), "verglas_pt_trace_rq.comp.spv valid")
+    t.assert(check_spv("build/shaders/verglas_pt_temporal.comp.spv"), "verglas_pt_temporal.comp.spv valid")
+    t.assert(check_spv("build/shaders/verglas_pt_atrous.comp.spv"), "verglas_pt_atrous.comp.spv valid")
+    t.assert(check_spv("build/shaders/verglas_pt_compose.comp.spv"), "verglas_pt_compose.comp.spv valid")
+    t.assert(check_spv("build/shaders/verglas_depth_dilate.comp.spv"), "verglas_depth_dilate.comp.spv valid")
+  end
+end
+
+def test_verglas_pt_quality_presets() -> Void
+  q0 = vpt.vpt_quality_params(0)
+  t.assert_eq_u64(q0.spp.to_u64, 0, "OFF spp == 0")
+  t.assert_eq_u64(q0.max_bounces.to_u64, 0, "OFF bounces == 0")
+  t.assert_eq_u64(q0.checkerboard.to_u64, 0, "OFF checkerboard == 0")
+
+  q1 = vpt.vpt_quality_params(1)
+  t.assert_eq_u64(q1.spp.to_u64, 1, "LOW spp == 1")
+  t.assert_eq_u64(q1.max_bounces.to_u64, 1, "LOW 1-bounce + Probe Volume")
+  t.assert_eq_u64(q1.full_res.to_u64, 0, "LOW half-res")
+  t.assert_eq_u64(q1.checkerboard.to_u64, 1, "LOW checkerboard active")
+  t.assert_eq_u64(q1.atrous_iters.to_u64, 2, "LOW 2 3x3 A-Trous passes")
+
+  q2 = vpt.vpt_quality_params(2)
+  t.assert_eq_u64(q2.spp.to_u64, 1, "MED spp == 1")
+  t.assert_eq_u64(q2.max_bounces.to_u64, 1, "MED 1-bounce + Probe Volume")
+  t.assert_eq_u64(q2.full_res.to_u64, 0, "MED half-res")
+  t.assert_eq_u64(q2.checkerboard.to_u64, 0, "MED full-rate half-res")
+  t.assert_eq_u64(q2.atrous_iters.to_u64, 3, "MED 3 3x3 A-Trous passes")
+
+  q3 = vpt.vpt_quality_params(3)
+  t.assert_eq_u64(q3.spp.to_u64, 1, "HIGH spp == 1")
+  t.assert_eq_u64(q3.max_bounces.to_u64, 1, "HIGH 1-bounce + Probe Volume")
+  t.assert_eq_u64(q3.full_res.to_u64, 1, "HIGH full-res")
+  t.assert_eq_u64(q3.checkerboard.to_u64, 1, "HIGH checkerboard active")
+  t.assert_eq_u64(q3.atrous_iters.to_u64, 3, "HIGH 3 3x3 A-Trous passes")
+
+  q4 = vpt.vpt_quality_params(4)
+  t.assert_eq_u64(q4.spp.to_u64, 1, "ULTRA full-rate 1 spp + Probe Volume")
+  t.assert_eq_u64(q4.max_bounces.to_u64, 1, "ULTRA 1-bounce + Probe Volume")
+  t.assert_eq_u64(q4.full_res.to_u64, 1, "ULTRA full-res")
+  t.assert_eq_u64(q4.checkerboard.to_u64, 0, "ULTRA full-rate (no checkerboard)")
+  t.assert_eq_u64(q4.atrous_iters.to_u64, 3, "ULTRA 3 3x3 A-Trous passes")
+end
+
+def test_verglas_pt_r2_quasirandom() -> Void
+  q00: U32 = 0; q10: U32 = 0; q01: U32 = 0; q11: U32 = 0
+  i: U32 = 0
+  while i < 128
+    rx: F32 = 0.0
+    ry: F32 = 0.0
+    vpt.vpt_r2_sample(i, &rx, &ry)
+    t.assert(rx >= 0.0 and rx < 1.0, "R2 x in [0,1)")
+    t.assert(ry >= 0.0 and ry < 1.0, "R2 y in [0,1)")
+    if rx < 0.5 and ry < 0.5 q00 += 1
+    elsif rx >= 0.5 and ry < 0.5 q10 += 1
+    elsif rx < 0.5 and ry >= 0.5 q01 += 1
+    else q11 += 1
+    end
+    i += 1
+  end
+  # Low-discrepancy R2 sequence distributes uniformly across all 4 quadrants (~32 each)
+  t.assert(q00 >= 28 and q10 >= 28 and q01 >= 28 and q11 >= 28, "R2 evenly stratified across quadrants")
+end
+
+def make_trs_mat(tx: F32, ty: F32, tz: F32, sx: F32, sy: F32, sz: F32, rot_y_45: Bool) -> StaticArray[F32, 16]
+  c: F32 = 1.0
+  s: F32 = 0.0
+  if rot_y_45
+    c = 0.70710678
+    s = 0.70710678
+  end
+  # Column-major 4x4: col0 = (c*sx, 0, -s*sx, 0), col1 = (0, sy, 0, 0), col2 = (s*sz, 0, c*sz, 0), col3 = (tx, ty, tz, 1)
+  [
+    c * sx, 0.0, -s * sx, 0.0,
+    0.0, sy, 0.0, 0.0,
+    s * sz, 0.0, c * sz, 0.0,
+    tx, ty, tz, 1.0
+  ]
+end
+
+def test_verglas_pt_blas_tlas_and_cpu_trace() -> Void
+  # Unit cube [-0.5, +0.5]^3 stored with 32-byte interleaved stride (testing arbitrary vertex stride)
+  verts = StaticArray[F32, 64].zero() # 8 verts * 8 floats (32 bytes)
+  coords: StaticArray[F32, 24] = [
+    -0.5, -0.5, -0.5,
+     0.5, -0.5, -0.5,
+     0.5,  0.5, -0.5,
+    -0.5,  0.5, -0.5,
+    -0.5, -0.5,  0.5,
+     0.5, -0.5,  0.5,
+     0.5,  0.5,  0.5,
+    -0.5,  0.5,  0.5
+  ]
+  vi: Usize = 0
+  while vi < 8
+    verts[vi * 8 + 0] = coords[vi * 3 + 0]
+    verts[vi * 8 + 1] = coords[vi * 3 + 1]
+    verts[vi * 8 + 2] = coords[vi * 3 + 2]
+    vi += 1
+  end
+  indices: StaticArray[U32, 36] = [
+    4, 5, 6,  4, 6, 7, # +Z front
+    1, 0, 3,  1, 3, 2, # -Z back
+    5, 1, 2,  5, 2, 6, # +X right
+    0, 4, 7,  0, 7, 3, # -X left
+    7, 6, 2,  7, 2, 3, # +Y top
+    0, 1, 5,  0, 5, 4  # -Y bottom
+  ]
+
+  blas_nodes = StaticArray[vpt.VerglasPtBvhNode, 32].zero()
+  blas_tris = StaticArray[vpt.VerglasPtTri, 16].zero()
+  built_tris: U32 = 0
+  bn = vpt.vpt_build_blas(
+    bitcast[Ptr[U8]?](&verts[0]), 8, 32,
+    &indices[0], 36,
+    &blas_nodes[0], 32,
+    &blas_tris[0], 16,
+    &built_tris
+  )
+  t.assert(bn >= 3, "cube BLAS subdivided into multiple nodes")
+  t.assert_eq_u64(built_tris.to_u64, 12, "cube BLAS contains 12 triangles")
+  t.assert(near_f(blas_nodes[0].bmin_x, -0.5, 0.001) and near_f(blas_nodes[0].bmax_x, 0.5, 0.001), "root AABB X")
+  t.assert(near_f(blas_nodes[0].bmin_z, -0.5, 0.001) and near_f(blas_nodes[0].bmax_z, 0.5, 0.001), "root AABB Z")
+
+  # Build 3-instance TLAS (near shadow caster, far scaled caster, rotated non-shadow caster)
+  in_insts = StaticArray[vpt.VerglasPtInstance, 4].zero()
+  out_insts = StaticArray[vpt.VerglasPtInstance, 4].zero()
+  tlas_nodes = StaticArray[vpt.VerglasPtBvhNode, 16].zero()
+
+  m0 = make_trs_mat(0.0, 0.0, -4.0, 1.0, 1.0, 1.0, false)
+  t.assert(vpt.vpt_fill_instance_xform(&m0[0], -0.5, -0.5, -0.5, 0.5, 0.5, 0.5, &in_insts[0]), "xform 0 ok")
+  in_insts[0].nrm_r0[3] = vpt.vpt_u32_to_f32_bits(0)
+  in_insts[0].nrm_r1[3] = vpt.vpt_u32_to_f32_bits(0)
+  in_insts[0].nrm_r2[3] = vpt.vpt_u32_to_f32_bits(vpt.vpt_flag_cast_shadow())
+  in_insts[0].aabb_min_id[3] = vpt.vpt_u32_to_f32_bits(100)
+
+  m1 = make_trs_mat(0.0, 0.0, -9.0, 2.0, 2.0, 2.0, false)
+  t.assert(vpt.vpt_fill_instance_xform(&m1[0], -0.5, -0.5, -0.5, 0.5, 0.5, 0.5, &in_insts[1]), "xform 1 ok")
+  in_insts[1].nrm_r0[3] = vpt.vpt_u32_to_f32_bits(0)
+  in_insts[1].nrm_r1[3] = vpt.vpt_u32_to_f32_bits(0)
+  in_insts[1].nrm_r2[3] = vpt.vpt_u32_to_f32_bits(vpt.vpt_flag_cast_shadow())
+  in_insts[1].aabb_min_id[3] = vpt.vpt_u32_to_f32_bits(200)
+
+  m2 = make_trs_mat(5.0, 0.0, -4.0, 1.0, 2.0, 1.0, true)
+  t.assert(vpt.vpt_fill_instance_xform(&m2[0], -0.5, -0.5, -0.5, 0.5, 0.5, 0.5, &in_insts[2]), "xform 2 ok")
+  in_insts[2].nrm_r0[3] = vpt.vpt_u32_to_f32_bits(0)
+  in_insts[2].nrm_r1[3] = vpt.vpt_u32_to_f32_bits(0)
+  in_insts[2].nrm_r2[3] = vpt.vpt_u32_to_f32_bits(0) # no cast_shadow flag
+  in_insts[2].aabb_min_id[3] = vpt.vpt_u32_to_f32_bits(300)
+
+  tn = vpt.vpt_build_tlas(&in_insts[0], 3, &tlas_nodes[0], 16, &out_insts[0], nil)
+  t.assert(tn >= 3, "3-instance TLAS built")
+
+  # 1. Nearest hit: origin (0,0,0) -> -Z hits front of cube 0 at z = -3.5 (t = 3.5)
+  h0 = vpt.vpt_trace_tlas_cpu(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0, &tlas_nodes[0], tn, &out_insts[0], &blas_nodes[0], &blas_tris[0], false)
+  t.assert_eq_u64(h0.hit.to_u64, 1, "ray hits near cube")
+  t.assert(near_f(h0.t, 3.5, 0.002), "hit distance == 3.5")
+  t.assert(near_f(h0.nz, 1.0, 0.01), "front normal points +Z toward ray")
+  t.assert_eq_u64(vpt.vpt_f32_to_u32_bits(out_insts[h0.inst_idx.to_usize].aabb_min_id[3]).to_u64, 100, "nearest instance tag == 100")
+
+  # 2. Behind cube 0: origin (0,0,-6) -> -Z hits scaled cube 1 front face at z = -8.0 (t = 2.0)
+  h1 = vpt.vpt_trace_tlas_cpu(0.0, 0.0, -6.0, 0.0, 0.0, -1.0, 0.001, 100.0, &tlas_nodes[0], tn, &out_insts[0], &blas_nodes[0], &blas_tris[0], false)
+  t.assert_eq_u64(h1.hit.to_u64, 1, "ray hits scaled far cube")
+  t.assert(near_f(h1.t, 2.0, 0.002), "far cube distance == 2.0")
+  t.assert_eq_u64(vpt.vpt_f32_to_u32_bits(out_insts[h1.inst_idx.to_usize].aabb_min_id[3]).to_u64, 200, "far instance tag == 200")
+
+  # 3. Clean miss
+  hm = vpt.vpt_trace_tlas_cpu(0.0, 6.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0, &tlas_nodes[0], tn, &out_insts[0], &blas_nodes[0], &blas_tris[0], false)
+  t.assert_eq_u64(hm.hit.to_u64, 0, "off-axis ray misses cleanly")
+
+  # 4. Rotated 45-deg cube at (5,0,-4): front corner is at z = -4 + sqrt(0.5) => t = 4 - 0.7071 = 3.2929
+  h2 = vpt.vpt_trace_tlas_cpu(5.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0, &tlas_nodes[0], tn, &out_insts[0], &blas_nodes[0], &blas_tris[0], false)
+  t.assert_eq_u64(h2.hit.to_u64, 1, "ray hits rotated cube")
+  t.assert(near_f(h2.t, 3.2929, 0.01), "rotated cube corner distance")
+  t.assert(h2.nz > 0.5, "rotated cube normal faces ray")
+
+  # 5. Shadow any-hit flag filtering: instance 2 lacks cast_shadow so any_hit ignores it; instance 0 has it
+  hs_skip = vpt.vpt_trace_tlas_cpu(5.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0, &tlas_nodes[0], tn, &out_insts[0], &blas_nodes[0], &blas_tris[0], true)
+  t.assert_eq_u64(hs_skip.hit.to_u64, 0, "any_hit skips non-shadow-casting instance")
+  hs_hit = vpt.vpt_trace_tlas_cpu(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 100.0, &tlas_nodes[0], tn, &out_insts[0], &blas_nodes[0], &blas_tris[0], true)
+  t.assert_eq_u64(hs_hit.hit.to_u64, 1, "any_hit occludes shadow-casting instance")
+end
+
+def test_verglas_pt_64_instance_grid_and_edge_cases() -> Void
+  # Degenerate + valid triangle BLAS
+  dv: StaticArray[F32, 18] = [
+    0.0, 0.0, 0.0,  0.0, 0.0, 0.0,  1.0, 0.0, 0.0, # degenerate zero-area tri
+    -1.0, -1.0, 0.0,  1.0, -1.0, 0.0,  0.0, 1.0, 0.0
+  ]
+  di: StaticArray[U32, 6] = [0, 1, 2, 3, 4, 5]
+  dn = StaticArray[vpt.VerglasPtBvhNode, 8].zero()
+  dt = StaticArray[vpt.VerglasPtTri, 4].zero()
+  dt_cnt: U32 = 0
+  dnc = vpt.vpt_build_blas(bitcast[Ptr[U8]?](&dv[0]), 6, 12, &di[0], 6, &dn[0], 8, &dt[0], 4, &dt_cnt)
+  t.assert_eq_u64(dnc.to_u64, 1, "degenerate tri skipped cleanly")
+  t.assert_eq_u64(dt_cnt.to_u64, 1, "1 valid tri kept")
+
+  # Empty / nil safety
+  t.assert_eq_u64(vpt.vpt_build_blas(nil, 0, 12, nil, 0, nil, 0, nil, 0, nil).to_u64, 0, "nil BLAS returns 0")
+  t.assert_eq_u64(vpt.vpt_build_tlas(nil, 0, nil, 0, nil, nil).to_u64, 0, "nil TLAS returns 0")
+
+  # 8x8 = 64-instance SAH TLAS stress check (multi-level internal nodes)
+  in64 = StaticArray[vpt.VerglasPtInstance, 64].zero()
+  out64 = StaticArray[vpt.VerglasPtInstance, 64].zero()
+  nodes64 = StaticArray[vpt.VerglasPtBvhNode, 128].zero()
+  gx: U32 = 0
+  while gx < 8
+    gz: U32 = 0
+    while gz < 8
+      idx = gx * 8 + gz
+      m = make_trs_mat(gx.to_f32 * 4.0, 0.0, -4.0 - gz.to_f32 * 4.0, 1.0, 1.0, 1.0, false)
+      _ = vpt.vpt_fill_instance_xform(&m[0], -1.0, -1.0, -0.1, 1.0, 1.0, 0.1, &in64[idx.to_usize])
+      in64[idx.to_usize].nrm_r0[3] = vpt.vpt_u32_to_f32_bits(0)
+      in64[idx.to_usize].nrm_r1[3] = vpt.vpt_u32_to_f32_bits(0)
+      in64[idx.to_usize].nrm_r2[3] = vpt.vpt_u32_to_f32_bits(vpt.vpt_flag_cast_shadow())
+      in64[idx.to_usize].aabb_min_id[3] = vpt.vpt_u32_to_f32_bits(idx)
+      gz += 1
+    end
+    gx += 1
+  end
+  tn64 = vpt.vpt_build_tlas(&in64[0], 64, &nodes64[0], 128, &out64[0], nil)
+  t.assert(tn64 >= 31, "64-instance SAH TLAS has deep tree")
+
+  # Shoot straight down column gx=5 (x=20) from z=0 along -Z -> hits (5, 0) at z = -4.0
+  h50 = vpt.vpt_trace_tlas_cpu(20.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.001, 200.0, &nodes64[0], tn64, &out64[0], &dn[0], &dt[0], false)
+  t.assert_eq_u64(h50.hit.to_u64, 1, "64-instance grid ray hits column 5 row 0")
+  t.assert(near_f(h50.t, 4.0, 0.01), "column 5 row 0 distance == 4.0")
+  t.assert_eq_u64(vpt.vpt_f32_to_u32_bits(out64[h50.inst_idx.to_usize].aabb_min_id[3]).to_u64, 40, "hit instance id == 5*8+0 == 40")
+end
+
+def test_verglas_rt_and_upscaling_abi_packing() -> Void
+  # 1. Legacy backwards compatibility: existing High + Verglas TAA + 80% RCAS + Native (bit 19 == 0)
+  leg_taa: U32 = (3 << 20) | (3 << 16) | (80 << 8) | 5
+  d_leg = vpt.vpt_decode_render_settings(leg_taa)
+  t.assert_eq_u64(d_leg.scale_qual.to_u64, 5, "legacy scale_qual == 5 (Native)")
+  t.assert_eq_u64(d_leg.aa_backend.to_u64, 3, "legacy aa_backend == 3 (TAA)")
+  t.assert_eq_u64(d_leg.rcas_sharpness_pct.to_u64, 80, "legacy RCAS == 80%")
+  t.assert_eq_u64(d_leg.gfx_preset.to_u64, 3, "legacy gfx_preset == 3 (High)")
+  t.assert_eq_u64(d_leg.rt_quality.to_u64, 0, "legacy RT quality == 0")
+  t.assert_eq_u64(d_leg.rt_flags.to_u64, 0, "legacy RT flags == 0")
+  t.assert_eq_u64(d_leg.drs_enabled.to_u64, 0, "legacy DRS == 0")
+
+  # 2. Legacy full Path Tracing Ultra (bit 19 == 0, pt_mode == 4 -> implies all 3 RT flags)
+  leg_pt: U32 = (4 << 24) | (4 << 20) | (3 << 16) | (80 << 8) | 5
+  d_pt = vpt.vpt_decode_render_settings(leg_pt)
+  t.assert_eq_u64(d_pt.rt_quality.to_u64, 4, "legacy PT Ultra quality == 4")
+  t.assert_eq_u64(d_pt.rt_flags.to_u64, vpt.vpt_rt_flag_all().to_u64, "legacy PT implies Shadows+Refl+GI")
+
+  # 3. Selective Ray Tracing combinations (bit 19 == 1)
+  sel_sr = vpt.vpt_pack_render_settings(5, 3, 75, false, 3, 4, 3, vpt.vpt_rt_flag_shadows() | vpt.vpt_rt_flag_reflections(), true)
+  d_sr = vpt.vpt_decode_render_settings(sel_sr)
+  t.assert_eq_u64(d_sr.rt_flags_explicit.to_u64, 1, "explicit RT flag set")
+  t.assert_eq_u64(d_sr.rt_quality.to_u64, 3, "selective RT quality == HIGH (3)")
+  t.assert_eq_u64(d_sr.rt_flags.to_u64, 3, "selective RT Shadows+Reflections without GI")
+
+  sel_sh_only = vpt.vpt_pack_render_settings(2, 3, 0, true, 5, 3, 0, vpt.vpt_rt_flag_shadows(), true)
+  d_sh = vpt.vpt_decode_render_settings(sel_sh_only)
+  t.assert_eq_u64(d_sh.rt_flags.to_u64, 1, "RT Shadows only flag == 1")
+  t.assert_eq_u64(d_sh.rt_quality.to_u64, 2, "RT toggle ON with quality 0 auto-defaults to MED (2)")
+  t.assert_eq_u64(d_sh.rcas_sharpness_pct.to_u64, 0, "explicit 0% RCAS preserved verbatim")
+  t.assert_eq_u64(d_sh.drs_enabled.to_u64, 1, "DRS enabled bit preserved")
+  t.assert_eq_u64(d_sh.drs_target_fps.to_u64, 120, "DRS code 5 == 120 FPS")
+
+  sel_off = vpt.vpt_pack_render_settings(6, 2, 100, true, 6, 2, 4, 0, true)
+  d_off = vpt.vpt_decode_render_settings(sel_off)
+  t.assert_eq_u64(d_off.rt_quality.to_u64, 0, "explicit rt_flags==0 disables RT cleanly")
+  t.assert_eq_u64(d_off.rt_flags.to_u64, 0, "explicit rt_flags==0 keeps mask 0")
+  t.assert_eq_u64(d_off.scale_qual.to_u64, 6, "Ultra Performance scale_qual == 6")
+  t.assert_eq_u64(d_off.aa_backend.to_u64, 2, "Verglas Spatial backend == 2")
+  t.assert_eq_u64(d_off.rcas_sharpness_pct.to_u64, 100, "100% RCAS preserved")
+  t.assert_eq_u64(d_off.drs_target_fps.to_u64, 144, "DRS code 6 == 144 FPS")
+
+  # 4. All 6 Verglas scale presets & ratios + DRS target FPS codes
+  t.assert(near_f(vpt.vpt_scale_ratio_for_qual(5), 1.0, 0.001), "Native == 100%")
+  t.assert(near_f(vpt.vpt_scale_ratio_for_qual(1), 1.0 / 1.3, 0.001), "Ultra Quality == 77%")
+  t.assert(near_f(vpt.vpt_scale_ratio_for_qual(2), 1.0 / 1.5, 0.001), "Quality == 67%")
+  t.assert(near_f(vpt.vpt_scale_ratio_for_qual(3), 1.0 / 1.7, 0.001), "Balanced == 59%")
+  t.assert(near_f(vpt.vpt_scale_ratio_for_qual(4), 0.5, 0.001), "Performance == 50%")
+  t.assert(near_f(vpt.vpt_scale_ratio_for_qual(6), 1.0 / 3.0, 0.001), "Ultra Perf == 33%")
+  t.assert_eq_u64(vpt.vpt_drs_target_fps_for_code(0).to_u64, 60, "DRS code 0 == 60 FPS")
+  t.assert_eq_u64(vpt.vpt_drs_target_fps_for_code(1).to_u64, 30, "DRS code 1 == 30 FPS")
+  t.assert_eq_u64(vpt.vpt_drs_target_fps_for_code(2).to_u64, 45, "DRS code 2 == 45 FPS")
+  t.assert_eq_u64(vpt.vpt_drs_target_fps_for_code(3).to_u64, 60, "DRS code 3 == 60 FPS")
+  t.assert_eq_u64(vpt.vpt_drs_target_fps_for_code(4).to_u64, 90, "DRS code 4 == 90 FPS")
+  t.assert_eq_u64(vpt.vpt_drs_target_fps_for_code(5).to_u64, 120, "DRS code 5 == 120 FPS")
+  t.assert_eq_u64(vpt.vpt_drs_target_fps_for_code(6).to_u64, 144, "DRS code 6 == 144 FPS")
+end
+
+extern "C" def vptt_cosf(x: F32) -> F32 = "cosf"
+extern "C" def vptt_sinf(x: F32) -> F32 = "sinf"
+extern "C" def vptt_sqrtf(x: F32) -> F32 = "sqrtf"
+
+def test_verglas_pt_l1_sh_probe_volume() -> Void
+  # 1. Negative toroidal wrap stays strictly in-bounds [0..20479]
+  idx_neg0 = vpt.vpt_probe_toroidal_idx(0, -1, -1, -1)
+  t.assert(idx_neg0 < 10240, "negative C0 toroidal wrap stays in cascade 0")
+  t.assert_eq_u64(idx_neg0.to_u64, (9 * 32 + 31) * 32 + 31, "(-1,-1,-1) wraps to (31,9,31)")
+  idx_neg1 = vpt.vpt_probe_toroidal_idx(1, -33, -11, -65)
+  t.assert(idx_neg1 >= 10240 and idx_neg1 < 20480, "negative C1 toroidal wrap stays in cascade 1")
+
+  # 2. Cascade snapping & selective boundary invalidation
+  c0 = StaticArray[I32, 4].zero()
+  c1 = StaticArray[I32, 4].zero()
+  c0p = StaticArray[I32, 4].zero()
+  c1p = StaticArray[I32, 4].zero()
+  inv_reset = vpt.vpt_update_probe_cascades(0.0, 2.0, 0.0, &c0[0], &c1[0], &c0p[0], &c1p[0], true)
+  t.assert_eq_u64(inv_reset.to_u64, 20480, "reset invalidates all 20480 probes")
+
+  # Stationary camera invalidates zero probes
+  inv_still = vpt.vpt_update_probe_cascades(0.5, 2.0, 0.5, &c0[0], &c1[0], &c0p[0], &c1p[0], false)
+  t.assert_eq_u64(inv_still.to_u64, 0, "sub-cell camera move invalidates 0 probes")
+
+  # Moving +2.25m along X shifts Cascade 0 by 1 cell (320 boundary probes) while Cascade 1 stays fixed
+  inv_step = vpt.vpt_update_probe_cascades(2.75, 2.0, 0.5, &c0[0], &c1[0], &c0p[0], &c1p[0], false)
+  t.assert_eq_u64(inv_step.to_u64, 320, "1-cell C0 shift invalidates exactly 10*32 == 320 boundary probes")
+
+  # 3. L1 SH projection & demodulated irradiance integration accuracy (Fibonacci sphere 512 dirs)
+  pr_const = vpt.VerglasPtProbe {
+    sh_r: [0.0, 0.0, 0.0, 0.0], sh_g: [0.0, 0.0, 0.0, 0.0],
+    sh_b: [0.0, 0.0, 0.0, 0.0], meta: [1.0, 10.0, 1.0, 0.0]
+  }
+  pr_hemi = vpt.VerglasPtProbe {
+    sh_r: [0.0, 0.0, 0.0, 0.0], sh_g: [0.0, 0.0, 0.0, 0.0],
+    sh_b: [0.0, 0.0, 0.0, 0.0], meta: [1.0, 10.0, 1.0, 0.0]
+  }
+  n_dirs: U32 = 512
+  sw: F32 = (4.0 * 3.14159265) / n_dirs.to_f32
+  ga: F32 = 2.39996323
+  di: U32 = 0
+  while di < n_dirs
+    u = (di.to_f32 + 0.5) / n_dirs.to_f32
+    y = 1.0 - 2.0 * u
+    r_xz = vptt_sqrtf(1.0 - y * y)
+    phi = ga * di.to_f32
+    dx = r_xz * vptt_cosf(phi)
+    dz = r_xz * vptt_sinf(phi)
+    vpt.vpt_sh_accum_dir(&pr_const, dx, y, dz, 1.0, 0.5, 0.25, sw)
+    if y > 0.0
+      vpt.vpt_sh_accum_dir(&pr_hemi, dx, y, dz, 1.0, 1.0, 1.0, sw)
+    end
+    di += 1
+  end
+
+  rgb = StaticArray[F32, 3].zero()
+  vpt.vpt_sh_eval_irradiance(&pr_const, 0.0, 1.0, 0.0, &rgb[0])
+  t.assert(near_f(rgb[0], 1.0, 0.02) and near_f(rgb[1], 0.5, 0.02) and near_f(rgb[2], 0.25, 0.02), "constant sky sphere integrates to exact RGB")
+
+  vpt.vpt_sh_eval_irradiance(&pr_hemi, 0.0, 1.0, 0.0, &rgb[0])
+  t.assert(near_f(rgb[0], 1.0, 0.03), "upper hemisphere sky at +Y evaluates to ~1.0")
+  vpt.vpt_sh_eval_irradiance(&pr_hemi, 1.0, 0.0, 0.0, &rgb[0])
+  t.assert(near_f(rgb[0], 0.5, 0.03), "upper hemisphere sky at +X evaluates to ~0.5")
+  vpt.vpt_sh_eval_irradiance(&pr_hemi, 0.0, -1.0, 0.0, &rgb[0])
+  t.assert(rgb[0] >= 0.0 and rgb[0] < 0.04, "upper hemisphere sky at -Y evaluates to ~0.0 (non-negative)")
+end

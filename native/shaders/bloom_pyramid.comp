@@ -1,0 +1,134 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Physically based 5-level Dual-Filter Pyramid Bloom (Jimenez 2014 / COD:AW).
+// Mode 0: Karis anti-firefly 13-tap extract + downsample (full HDR -> mip 0, 1/2 res)
+// Mode 1: Energy-preserving 13-tap downsample (mip k -> mip k+1)
+// Mode 2: 9-tap tent upsample + progressive additive combine with subtle optical halation
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src_tex;   // input mip (or full HDR in mode 0)
+layout(set = 0, binding = 1) uniform sampler2D u_lower_tex; // coarser upsampled mip (mode 2 only)
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D u_dst_img;
+
+layout(push_constant) uniform BloomPyrPush {
+    uvec2 dst_size;
+    vec2 src_uv_scale; // active UV scale in u_src_tex (1.0 for mips; scaled for top-left atlas)
+    float threshold;
+    float soft_knee;
+    float filter_radius;
+    uint mode; // 0 = extract+karis down, 1 = 13-tap down, 2 = 9-tap tent upsample+combine
+} pc;
+
+vec3 sanitize_hdr(vec3 c) {
+    vec3 s = vec3(
+        (isnan(c.x) || isinf(c.x)) ? 0.0 : c.x,
+        (isnan(c.y) || isinf(c.y)) ? 0.0 : c.y,
+        (isnan(c.z) || isinf(c.z)) ? 0.0 : c.z
+    );
+    return clamp(s, vec3(0.0), vec3(48.0));
+}
+
+float luma_709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float karis_w(vec3 c) {
+    return 1.0 / (1.0 + luma_709(c));
+}
+
+vec3 sample_clamped(sampler2D tex, vec2 uv, vec2 uv_max, vec2 half_px) {
+    return sanitize_hdr(textureLod(tex, clamp(uv, half_px, max(half_px, uv_max - half_px)), 0.0).rgb);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dsz = max(ivec2(pc.dst_size), ivec2(1));
+    if (coord.x >= dsz.x || coord.y >= dsz.y) return;
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(dsz);
+    vec2 src_sz = max(vec2(textureSize(u_src_tex, 0)), vec2(1.0));
+    vec2 stex = 1.0 / src_sz;
+    vec2 uv_sc = (pc.src_uv_scale.x > 0.01 && pc.src_uv_scale.y > 0.01) ? pc.src_uv_scale : vec2(1.0);
+
+    if (pc.mode == 0u || pc.mode == 1u) {
+        // 13-tap Jimenez downsample filter
+        vec2 c_uv = uv * uv_sc;
+        vec2 hp = 0.5 * stex;
+
+        vec3 a = sample_clamped(u_src_tex, c_uv + vec2(-2.0, -2.0) * stex, uv_sc, hp);
+        vec3 b = sample_clamped(u_src_tex, c_uv + vec2( 0.0, -2.0) * stex, uv_sc, hp);
+        vec3 c = sample_clamped(u_src_tex, c_uv + vec2( 2.0, -2.0) * stex, uv_sc, hp);
+        vec3 d = sample_clamped(u_src_tex, c_uv + vec2(-1.0, -1.0) * stex, uv_sc, hp);
+        vec3 e = sample_clamped(u_src_tex, c_uv + vec2( 1.0, -1.0) * stex, uv_sc, hp);
+        vec3 f = sample_clamped(u_src_tex, c_uv + vec2(-2.0,  0.0) * stex, uv_sc, hp);
+        vec3 g = sample_clamped(u_src_tex, c_uv,                           uv_sc, hp);
+        vec3 h = sample_clamped(u_src_tex, c_uv + vec2( 2.0,  0.0) * stex, uv_sc, hp);
+        vec3 i = sample_clamped(u_src_tex, c_uv + vec2(-1.0,  1.0) * stex, uv_sc, hp);
+        vec3 j = sample_clamped(u_src_tex, c_uv + vec2( 1.0,  1.0) * stex, uv_sc, hp);
+        vec3 k = sample_clamped(u_src_tex, c_uv + vec2(-2.0,  2.0) * stex, uv_sc, hp);
+        vec3 l = sample_clamped(u_src_tex, c_uv + vec2( 0.0,  2.0) * stex, uv_sc, hp);
+        vec3 m = sample_clamped(u_src_tex, c_uv + vec2( 2.0,  2.0) * stex, uv_sc, hp);
+
+        vec3 g0 = (d + e + i + j) * 0.25;
+        vec3 g1 = (a + b + f + g) * 0.25;
+        vec3 g2 = (b + c + g + h) * 0.25;
+        vec3 g3 = (f + g + k + l) * 0.25;
+        vec3 g4 = (g + h + l + m) * 0.25;
+
+        vec3 res;
+        if (pc.mode == 0u) {
+            // Partial Karis average prevents sub-pixel specular fireflies from blinking
+            float w0 = 0.50 * karis_w(g0);
+            float w1 = 0.125 * karis_w(g1);
+            float w2 = 0.125 * karis_w(g2);
+            float w3 = 0.125 * karis_w(g3);
+            float w4 = 0.125 * karis_w(g4);
+            res = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-4);
+
+            // Physically calibrated soft-knee threshold keeps daylight overcast skies haze-free
+            float lum_max = max(res.r, max(res.g, res.b));
+            float lum_rel = luma_709(res);
+            float lum = mix(lum_rel, lum_max, 0.72);
+            float th = max(pc.threshold, 0.5);
+            float knee = max(pc.soft_knee, 0.05);
+            float rq = clamp(lum - th + knee, 0.0, 2.0 * knee);
+            float w = max((rq * rq) / (4.0 * knee + 1e-5), lum - th);
+
+            // Subtle optical chromatic halation on genuine high-energy emitters
+            float hal_w = smoothstep(th * 1.6, th * 4.2, lum);
+            float is_cool = smoothstep(-0.05, 0.35, res.b - res.r);
+            vec3 hal_tint = mix(vec3(1.0), mix(vec3(1.12, 0.93, 0.82), vec3(0.88, 1.02, 1.18), is_cool), hal_w * 0.32);
+            res = res * hal_tint * (w / max(lum, 1e-4));
+            res = min(res, vec3(18.0));
+        } else {
+            res = g0 * 0.5 + (g1 + g2 + g3 + g4) * 0.125;
+        }
+
+        imageStore(u_dst_img, coord, vec4(max(res, vec3(0.0)), 1.0));
+        return;
+    }
+
+    // Mode 2: 9-tap tent upsample of u_lower_tex + energy-balanced combine with u_src_tex
+    vec2 lo_sz = max(vec2(textureSize(u_lower_tex, 0)), vec2(1.0));
+    vec2 ltex = (1.0 / lo_sz) * max(pc.filter_radius, 0.5);
+    vec2 lhp = 0.5 / lo_sz;
+
+    vec3 a = sample_clamped(u_lower_tex, uv + vec2(-1.0, -1.0) * ltex, vec2(1.0), lhp);
+    vec3 b = sample_clamped(u_lower_tex, uv + vec2( 0.0, -1.0) * ltex, vec2(1.0), lhp);
+    vec3 c = sample_clamped(u_lower_tex, uv + vec2( 1.0, -1.0) * ltex, vec2(1.0), lhp);
+    vec3 d = sample_clamped(u_lower_tex, uv + vec2(-1.0,  0.0) * ltex, vec2(1.0), lhp);
+    vec3 e = sample_clamped(u_lower_tex, uv,                           vec2(1.0), lhp);
+    vec3 f = sample_clamped(u_lower_tex, uv + vec2( 1.0,  0.0) * ltex, vec2(1.0), lhp);
+    vec3 g = sample_clamped(u_lower_tex, uv + vec2(-1.0,  1.0) * ltex, vec2(1.0), lhp);
+    vec3 h = sample_clamped(u_lower_tex, uv + vec2( 0.0,  1.0) * ltex, vec2(1.0), lhp);
+    vec3 i = sample_clamped(u_lower_tex, uv + vec2( 1.0,  1.0) * ltex, vec2(1.0), lhp);
+
+    vec3 up_tent = (e * 4.0 + (b + d + f + h) * 2.0 + (a + c + g + i)) * (1.0 / 16.0);
+    vec3 base_mip = sample_clamped(u_src_tex, uv, vec2(1.0), 0.5 * stex);
+
+    // Weighted energy-conserving combine avoids progressive runaway brightness across 5 mips
+    float scatter = clamp(pc.soft_knee, 0.25, 0.85);
+    vec3 combined = mix(base_mip, up_tent, scatter) + up_tent * 0.22;
+    imageStore(u_dst_img, coord, vec4(clamp(combined, vec3(0.0), vec3(24.0)), 1.0));
+}

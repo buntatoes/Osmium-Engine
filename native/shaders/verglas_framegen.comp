@@ -6,8 +6,9 @@
 // - Closest-depth 3x3 dilated forward/backward flow lookup
 // - Forward-backward motion consistency check
 // - Background-biased disocclusion hole filling + foreground edge preservation
-// - Perceptual luma-similarity confidence gating
-// - Reactive/HUD exclusion and clean scene-cut fallback
+// - Perceptual Reinhard luma-similarity confidence gating
+// - Confidence-gated smooth fallback toward nearest real frame on disocclusions
+// - Reactive/HUD and optional UI alpha exclusion with clean scene-cut fallback
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -28,7 +29,10 @@ layout(push_constant) uniform FrameGenPush {
     float near_plane;
     float far_plane;
     float global_confidence;
-    uint flags; // bit 0: reset_on_cut, bit 1: reversed_z
+    // bit 0: reset_on_cut, bit 1: reversed_z
+    // bit 2: legacy_curr_fallback (disable nearest-real-frame fallback)
+    // bit 3: use_alpha_ui_mask (treat u_curr_frame.a as additional UI exclusion)
+    uint flags;
     uint _pad;
 } pc;
 
@@ -48,8 +52,9 @@ vec2 sanitize_vec2(vec2 v) {
     );
 }
 
-float luma_sqrt(vec3 lin) {
-    return dot(sqrt(max(lin, vec3(0.0))), vec3(0.2126, 0.7152, 0.0722));
+float luma_reinhard(vec3 lin) {
+    float lum = max(dot(max(lin, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    return lum / (1.0 + lum);
 }
 
 float linearize_depth(float raw_depth, bool reversed_z) {
@@ -89,27 +94,40 @@ void main() {
 
     bool reset_on_cut = (pc.flags & 1u) != 0u;
     bool reversed_z = (pc.flags & 2u) != 0u;
+    bool legacy_curr_fallback = (pc.flags & 4u) != 0u;
+    bool use_alpha_ui_mask = (pc.flags & 8u) != 0u;
 
+    float t = clamp(pc.interp_t, 0.0, 1.0);
     vec2 uv = (vec2(coord) + vec2(0.5)) * pc.inv_output_size;
-    vec3 curr_direct = sanitize_hdr(textureLod(u_curr_frame, uv, 0.0).rgb);
+    vec4 curr_rgba = textureLod(u_curr_frame, uv, 0.0);
+    vec3 curr_direct = sanitize_hdr(curr_rgba.rgb);
+    vec3 prev_direct = sanitize_hdr(textureLod(u_prev_frame, uv, 0.0).rgb);
+    vec3 nearest_real = (legacy_curr_fallback || t >= 0.5) ? curr_direct : prev_direct;
     float glob_conf = clamp(pc.global_confidence, 0.0, 1.0);
 
-    if (reset_on_cut || glob_conf <= 0.05) {
+    if (reset_on_cut) {
         imageStore(u_out_interp, coord, vec4(curr_direct, 1.0));
+        return;
+    }
+    if (glob_conf <= 0.05) {
+        imageStore(u_out_interp, coord, vec4(nearest_real, 1.0));
         return;
     }
 
     vec2 masks = clamp(textureLod(u_reactive_hud_mask, uv, 0.0).rg, vec2(0.0), vec2(1.0));
     float reactive = masks.x;
     float hud_mask = masks.y;
+    float alpha_ui = use_alpha_ui_mask
+        ? clamp((isnan(curr_rgba.a) || isinf(curr_rgba.a)) ? 0.0 : curr_rgba.a, 0.0, 1.0)
+        : 0.0;
+    float ui_mask = max(hud_mask, alpha_ui);
 
     // Preserve unwarped HUD/UI elements cleanly without swim or double-vision.
-    if (hud_mask >= 0.99) {
+    if (ui_mask >= 0.99) {
         imageStore(u_out_interp, coord, vec4(curr_direct, 1.0));
         return;
     }
 
-    float t = clamp(pc.interp_t, 0.0, 1.0);
     vec2 mv_back = dilated_mv(u_motion_curr_to_prev, u_curr_depth, coord, reversed_z);
     vec2 mv_fwd = dilated_mv(u_motion_prev_to_curr, u_prev_depth, coord, reversed_z);
 
@@ -132,11 +150,11 @@ void main() {
                     + length((mv_fwd + back_at_curr) * vec2(pc.output_size));
     float flow_conf = 1.0 - smoothstep(1.0, 8.0, fb_err_px);
 
-    // Perceptual luma-agreement confidence damps ghosting on inconsistent lighting/particles.
-    float lp = luma_sqrt(col_prev);
-    float lc = luma_sqrt(col_curr);
-    float luma_err = abs(lp - lc) / max(max(lp, lc), 0.15);
-    float luma_conf = 1.0 - smoothstep(0.35, 1.15, luma_err) * 0.5;
+    // Perceptual Reinhard luma-agreement confidence damps ghosting on inconsistent lighting/sparks.
+    float lp = luma_reinhard(col_prev);
+    float lc = luma_reinhard(col_curr);
+    float luma_err = abs(lp - lc) / max(max(lp, lc), 0.12);
+    float luma_conf = 1.0 - smoothstep(0.30, 1.10, luma_err) * 0.55;
 
     float d_prev = linearize_depth(textureLod(u_prev_depth, safe_uv_prev, 0.0).r, reversed_z);
     float d_curr = linearize_depth(textureLod(u_curr_depth, safe_uv_curr, 0.0).r, reversed_z);
@@ -167,13 +185,16 @@ void main() {
     }
 
     float w_sum = w_prev + w_curr;
-    vec3 warped = (w_sum > 1e-5) ? ((col_prev * w_prev + col_curr * w_curr) / w_sum) : curr_direct;
+    vec3 warped = (w_sum > 1e-5) ? ((col_prev * w_prev + col_curr * w_curr) / w_sum) : nearest_real;
 
-    // If both flow fails and depth diverges strongly, fall back to clean unwarped background/curr.
-    float eff_conf = glob_conf * mix(flow_conf * luma_conf, 1.0, (abs(rel_diff) > 0.15 && flow_conf < 0.45) ? 0.35 : 0.0);
-    float warp_mix = clamp(eff_conf * (1.0 - reactive * 0.85), 0.0, 1.0);
-    vec3 blended = mix(curr_direct, warped, warp_mix);
-    vec3 final_rgb = mix(blended, curr_direct, hud_mask);
+    // Confidence-gated smooth fallback toward the nearest real frame on low-confidence flow
+    // or severe disocclusions avoids double-vision and popping.
+    float disocc_penalty = smoothstep(0.08, 0.25, abs(rel_diff)) * (1.0 - flow_conf);
+    float eff_conf = glob_conf * flow_conf * luma_conf * (1.0 - disocc_penalty * 0.65);
+    float warp_gate = smoothstep(0.08, 0.72, eff_conf);
+    float warp_mix = clamp(warp_gate * (1.0 - reactive * 0.85), 0.0, 1.0);
+    vec3 blended = mix(nearest_real, warped, warp_mix);
+    vec3 final_rgb = mix(blended, curr_direct, ui_mask);
 
     imageStore(u_out_interp, coord, vec4(sanitize_hdr(final_rgb), 1.0));
 }

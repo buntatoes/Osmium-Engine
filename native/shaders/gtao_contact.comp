@@ -1,0 +1,232 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Half-resolution Ground-Truth Ambient Occlusion (GTAO, Jimenez 2016) +
+// 16-step Screen-Space Contact Shadows (SSCS) using per-pixel normal-mapped G-Buffer normals.
+// Output (RG16F): .r = GTAO visibility [0..1], .g = Sun Contact Shadow visibility [0..1].
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_mat;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D u_gtao_out;
+
+layout(set = 0, binding = 3, std140) uniform GtaoParamsUBO {
+    mat4 view_mat;       // world-rotation view matrix (camera-relative world -> view space)
+    mat4 inv_proj;       // inverse projection
+    vec4 dims;           // xy = half_res, zw = render_res
+    vec4 proj_params;    // x = near_z, y = far_z, z = tan_half_fov, w = aspect
+    vec4 ao_params;      // x = radius_m, y = strength, z = ssao_enabled, w = contact_strength
+    vec4 sun_view_frame; // xyz = sun dir in view space (+X right, +Y up, -Z forward? note: +Z forward here), w = frame_index
+} ubo;
+
+const float PI = 3.14159265359;
+const float HALF_PI = 1.57079632679;
+
+vec3 oct_decode(vec2 e) {
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * s;
+    }
+    float l2 = dot(v, v);
+    return (l2 > 1e-10) ? (v * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
+}
+
+float linearize_depth(float d) {
+    float n = max(ubo.proj_params.x, 0.05);
+    float f = max(ubo.proj_params.y, 100.0);
+    return (n * f) / max(f - clamp(d, 0.0, 1.0) * (f - n), 1e-4);
+}
+
+// View space convention: +X right, +Y up, +Z forward (distance from camera)
+vec3 view_pos_from_uv(vec2 uv, float d) {
+    float z = linearize_depth(d);
+    float tan_h = max(ubo.proj_params.z, 0.15);
+    float aspect = max(ubo.proj_params.w, 0.5);
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return vec3(ndc.x * z * tan_h * aspect, ndc.y * z * tan_h, z);
+}
+
+vec2 project_view_to_uv(vec3 vp) {
+    float tan_h = max(ubo.proj_params.z, 0.15);
+    float aspect = max(ubo.proj_params.w, 0.5);
+    float z = max(vp.z, 0.05);
+    return vec2((vp.x / (z * tan_h * aspect)) * 0.5 + 0.5, 0.5 - (vp.y / (z * tan_h)) * 0.5);
+}
+
+float ign_temporal(vec2 p, float frame) {
+    vec2 q = p + vec2(5.588238, 5.588238) * fract(frame * 0.61803398875);
+    return fract(52.9829189 * fract(dot(q, vec2(0.06711056, 0.00583715))));
+}
+
+float fast_acos(float x) {
+    float ax = clamp(abs(x), 0.0, 1.0);
+    float res = -0.156583 * ax + HALF_PI;
+    res *= sqrt(max(1.0 - ax, 0.0));
+    return (x >= 0.0) ? res : (PI - res);
+}
+
+float gtao_integrate_arc(float h1, float h2, float n) {
+    float cos_n = cos(n);
+    float sin_n = sin(n);
+    return 0.25 * (-cos(2.0 * h1 - n) + cos_n + 2.0 * h1 * sin_n)
+         + 0.25 * (-cos(2.0 * h2 - n) + cos_n + 2.0 * h2 * sin_n);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 half_sz = max(ivec2(ubo.dims.xy), ivec2(1));
+    if (coord.x >= half_sz.x || coord.y >= half_sz.y) return;
+
+    ivec2 ren_sz = max(ivec2(ubo.dims.zw), ivec2(1));
+    ivec2 ren_max = ren_sz - ivec2(1);
+    vec2 uv = (vec2(coord) + 0.5) / vec2(half_sz);
+    ivec2 full_c = clamp(ivec2(floor(uv * vec2(ren_sz))), ivec2(0), ren_max);
+
+    float d0 = texelFetch(u_depth_tex, full_c, 0).r;
+    vec4 gb = texelFetch(u_gbuf_mat, full_c, 0);
+    if (d0 >= 0.9996 || gb.a < 0.004) {
+        imageStore(u_gtao_out, coord, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 p0 = view_pos_from_uv(uv, d0);
+    float z0 = p0.z;
+    vec3 V = normalize(-p0); // toward camera
+
+    // Transform world shading normal from G-buffer into (+X right, +Y up, +Z forward) view space
+    vec3 world_n = oct_decode(gb.rg);
+    vec3 vn_rh = mat3(ubo.view_mat) * world_n; // Vulkan view space has -Z forward
+    vec3 N = vec3(vn_rh.x, vn_rh.y, -vn_rh.z);
+    float nlen2 = dot(N, N);
+    N = (nlen2 > 1e-8) ? (N * inversesqrt(nlen2)) : vec3(0.0, 0.0, -1.0);
+    if (dot(N, V) < -0.15) N = normalize(N - V * (dot(N, V) + 0.05));
+
+    float noise = ign_temporal(vec2(coord), ubo.sun_view_frame.w);
+    float noise2 = fract(noise * 2.7182818 + 0.381966);
+
+    // 1. Ground-Truth Ambient Occlusion (GTAO): 3 slices x 4 steps per side = 24 bilateral taps
+    float ao_vis = 1.0;
+    if (ubo.ao_params.z > 0.5 && ubo.ao_params.y > 0.01 && z0 > 0.22 && z0 < 78.0) {
+        float vm_fade = smoothstep(0.22, 0.75, z0);
+        float dist_fade = (1.0 - smoothstep(42.0, 78.0, z0)) * vm_fade;
+        float world_rad = clamp(ubo.ao_params.x * 0.85, 0.35, 1.45);
+        float proj_scale = float(ren_sz.y) / (2.0 * max(ubo.proj_params.z, 0.15));
+        float px_rad = clamp((world_rad * proj_scale * 0.5) / max(z0, 0.60), 4.0, 44.0);
+        vec2 inv_ren = 1.0 / vec2(ren_sz);
+
+        const int SLICES = 3;
+        const int STEPS = 4;
+        float vis_sum = 0.0;
+        float falloff_mul = -2.0 / max(world_rad * world_rad, 0.05);
+
+        for (int s = 0; s < SLICES; ++s) {
+            float phi = (float(s) + noise) * (PI / float(SLICES));
+            vec2 omega = vec2(cos(phi), sin(phi));
+            vec3 dir_v = vec3(omega.x, -omega.y, 0.0);
+            vec3 ortho_dir = dir_v - dot(dir_v, V) * V;
+            vec3 axis_v = normalize(cross(ortho_dir, V));
+            vec3 proj_n = N - axis_v * dot(N, axis_v);
+            float proj_n_len = length(proj_n);
+            if (proj_n_len < 1e-4) {
+                vis_sum += 1.0;
+                continue;
+            }
+            float sgn_n = (dot(ortho_dir, proj_n) >= 0.0) ? 1.0 : -1.0;
+            float cos_n = clamp(dot(proj_n, V) / proj_n_len, -1.0, 1.0);
+            float n_ang = sgn_n * fast_acos(cos_n);
+
+            float h1 = -1.0;
+            float h2 = -1.0;
+
+            for (int side = 0; side < 2; ++side) {
+                float side_s = (side == 0) ? 1.0 : -1.0;
+                float best_cos = -1.0;
+                for (int st = 0; st < STEPS; ++st) {
+                    float t = (float(st) + 0.25 + 0.5 * fract(noise2 + float(s) * 0.37 + float(side) * 0.5)) / float(STEPS);
+                    float r_px = max(1.5, t * t * px_rad);
+                    vec2 suv = uv + omega * (side_s * r_px) * inv_ren;
+                    if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998) continue;
+                    ivec2 sc = clamp(ivec2(floor(suv * vec2(ren_sz))), ivec2(0), ren_max);
+                    float sd = texelFetch(u_depth_tex, sc, 0).r;
+                    if (sd >= 0.9996) continue;
+                    vec3 ps = view_pos_from_uv(suv, sd);
+                    vec3 delta = ps - p0;
+                    float d2 = dot(delta, delta);
+                    if (d2 < 1e-5) continue;
+                    float inv_d = inversesqrt(d2);
+                    float cos_h = dot(delta * inv_d, V);
+
+                    // Soft distance falloff + thin-occluder thickness rejection prevents silhouette halos
+                    float falloff = clamp(d2 * falloff_mul + 1.0, 0.0, 1.0);
+                    float fg_gap = p0.z - ps.z;
+                    float thin_guard = (fg_gap > world_rad * 0.72) ? smoothstep(world_rad * 1.45, world_rad * 0.72, fg_gap) : 1.0;
+                    float w = falloff * thin_guard;
+                    cos_h = mix(-1.0, cos_h, w);
+                    best_cos = max(best_cos, cos_h);
+                }
+                if (side == 0) h1 = best_cos; else h2 = best_cos;
+            }
+
+            float th1 = -fast_acos(clamp(h2, -1.0, 1.0));
+            float th2 =  fast_acos(clamp(h1, -1.0, 1.0));
+            th1 = n_ang + max(th1 - n_ang, -HALF_PI);
+            th2 = n_ang + min(th2 - n_ang,  HALF_PI);
+            vis_sum += clamp(proj_n_len * gtao_integrate_arc(th1, th2, n_ang), 0.0, 1.0);
+        }
+
+        float raw_vis = clamp(vis_sum / float(SLICES), 0.0, 1.0);
+        float occ = clamp((1.0 - raw_vis) * ubo.ao_params.y * 0.92 * dist_fade, 0.0, 0.76);
+        ao_vis = 1.0 - occ;
+    }
+
+    // 2. High-precision 16-step Screen-Space Contact Shadows (SSCS) toward live sun
+    float cshad_vis = 1.0;
+    float c_str = ubo.ao_params.w;
+    if (c_str > 0.01 && z0 > 0.22 && z0 < 48.0) {
+        vec3 sdir_raw = ubo.sun_view_frame.xyz;
+        float sl2 = dot(sdir_raw, sdir_raw);
+        if (sl2 > 1e-6) {
+            vec3 ldir = sdir_raw * inversesqrt(sl2);
+            float ndl = dot(N, ldir);
+            if (ndl > 0.02) {
+                const int CS_STEPS = 16;
+                float ray_len = mix(0.24, 1.35, clamp(z0 / 34.0, 0.0, 1.0));
+                float step_len = ray_len / float(CS_STEPS);
+                vec3 p_start = p0 + N * (0.016 + 0.0032 * z0);
+                vec3 cur = p_start + ldir * (step_len * (0.20 + 0.80 * noise2));
+
+                float near_z = max(ubo.proj_params.x, 0.05);
+                float far_z = max(ubo.proj_params.y, 100.0);
+                float max_occ = 0.0;
+
+                for (int i = 0; i < CS_STEPS; ++i) {
+                    if (cur.z <= near_z || cur.z >= far_z || max_occ >= 0.96) break;
+                    vec2 suv = project_view_to_uv(cur);
+                    if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998) break;
+                    ivec2 sc = clamp(ivec2(floor(suv * vec2(ren_sz))), ivec2(0), ren_max);
+                    float sd = texelFetch(u_depth_tex, sc, 0).r;
+                    if (sd < 0.9996) {
+                        float sz = linearize_depth(sd);
+                        float diff = cur.z - sz;
+                        float thick_min = 0.014 + 0.0012 * cur.z;
+                        float thick_max = 0.24 + 0.014 * cur.z;
+                        if (diff > thick_min && diff < thick_max) {
+                            float tw = smoothstep(thick_min, thick_min * 2.5, diff)
+                                     * (1.0 - smoothstep(thick_max * 0.55, thick_max, diff));
+                            float step_t = 1.0 - (float(i) / float(CS_STEPS)) * 0.42;
+                            max_occ = max(max_occ, tw * step_t);
+                        }
+                    }
+                    cur += ldir * step_len;
+                }
+
+                float ndl_w = smoothstep(0.02, 0.18, ndl);
+                float dfade = smoothstep(48.0, 26.0, z0) * smoothstep(0.22, 0.65, z0);
+                cshad_vis = 1.0 - clamp(max_occ * c_str * ndl_w * dfade * 0.62, 0.0, 0.68);
+            }
+        }
+    }
+
+    imageStore(u_gtao_out, coord, vec4(ao_vis, cshad_vis, 0.0, 0.0));
+}

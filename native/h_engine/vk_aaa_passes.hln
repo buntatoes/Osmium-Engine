@@ -1,0 +1,2043 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# AAA Vulkan Compute Rendering Subsystems in @[nogc] H:
+# - Dynamic HDRI IBL cubemap synthesis, mipmap chain, GGX prefilter, irradiance & split-sum BRDF LUT
+# - Hierarchical Min-Z (Hi-Z) 6-mip depth pyramid
+# - Half-resolution GTAO + 16-step Screen-Space Contact Shadows + separable bilateral denoiser
+# - Half-resolution roughness-aware stochastic GGX Hi-Z SSR + temporal/spatial denoiser
+# - Full-resolution Pre-AA HDR bilateral composite
+# - 16x16 TileMax -> 3x3 NeighborMax -> depth-aware scatter-as-gather velocity motion blur
+# - 5-level dual-filter Jimenez pyramid bloom with Karis anti-firefly downsampling
+# - 64-bin center-weighted log-luminance auto-exposure eye adaptation
+# - Per-entity previous-transform cache for exact per-object motion vectors
+
+import "math_3d"
+import "vk_context"
+
+const vk_success: I32 = 0
+const vk_stype_pipeline_shader_stage_create_info: U32 = 18
+const vk_stype_compute_pipeline_create_info: U32 = 29
+const vk_stype_pipeline_layout_create_info: U32 = 30
+const vk_stype_sampler_create_info: U32 = 31
+const vk_stype_descriptor_set_layout_create_info: U32 = 32
+const vk_stype_descriptor_pool_create_info: U32 = 33
+const vk_stype_descriptor_set_allocate_info: U32 = 34
+const vk_stype_write_descriptor_set: U32 = 35
+const vk_stype_framebuffer_create_info: U32 = 37
+const vk_format_r8g8b8a8_unorm: U32 = 37
+const vk_format_r16_sfloat: U32 = 76
+const vk_format_r16g16_sfloat: U32 = 83
+const vk_format_r16g16b16a16_sfloat: U32 = 97
+const vk_format_r32_sfloat: U32 = 100
+const vk_image_view_type_2d: U32 = 1
+const vk_image_view_type_2d_array: U32 = 5
+const vk_image_layout_undefined: U32 = 0
+const vk_image_layout_general: U32 = 1
+const vk_image_layout_depth_stencil_read_only_optimal: U32 = 4
+const vk_image_layout_shader_read_only_optimal: U32 = 5
+const vk_image_usage_transfer_src_bit: U32 = 1
+const vk_image_usage_sampled_bit: U32 = 4
+const vk_image_usage_storage_bit: U32 = 8
+const vk_image_usage_color_attachment_bit: U32 = 16
+const vk_image_aspect_color_bit: U32 = 1
+const vk_image_aspect_depth_bit: U32 = 2
+const vk_buffer_usage_uniform_buffer_bit: U32 = 16
+const vk_buffer_usage_storage_buffer_bit: U32 = 32
+const vk_memory_property_host_visible_bit: U32 = 2
+const vk_memory_property_host_coherent_bit: U32 = 4
+const vk_descriptor_type_combined_image_sampler: U32 = 1
+const vk_descriptor_type_storage_image: U32 = 3
+const vk_descriptor_type_uniform_buffer: U32 = 6
+const vk_descriptor_type_storage_buffer: U32 = 7
+const vk_shader_stage_compute_bit: U32 = 32
+const vk_filter_nearest: U32 = 0
+const vk_filter_linear: U32 = 1
+const vk_sampler_mipmap_mode_nearest: U32 = 0
+const vk_sampler_mipmap_mode_linear: U32 = 1
+const vk_sampler_address_mode_clamp_to_edge: U32 = 2
+const vk_border_color_int_opaque_black: U32 = 3
+const vk_pipeline_stage_top_of_pipe_bit: U32 = 1
+const vk_pipeline_stage_fragment_shader_bit: U32 = 128
+const vk_pipeline_stage_late_fragment_tests_bit: U32 = 512
+const vk_pipeline_stage_color_attachment_output_bit: U32 = 1024
+const vk_pipeline_stage_compute_shader_bit: U32 = 2048
+const vk_pipeline_stage_transfer_bit: U32 = 4096
+const vk_access_shader_read_bit: U32 = 32
+const vk_access_shader_write_bit: U32 = 64
+const vk_access_color_attachment_read_bit: U32 = 128
+const vk_access_color_attachment_write_bit: U32 = 256
+const vk_access_depth_stencil_attachment_write_bit: U32 = 1024
+const vk_access_transfer_read_bit: U32 = 2048
+
+const vkaaa_ibl_env_size: U32 = 256
+const vkaaa_ibl_prefilter_size: U32 = 128
+const vkaaa_ibl_irrad_size: U32 = 32
+const vkaaa_ibl_mips: U32 = 6
+const vkaaa_brdf_size: U32 = 256
+const vkaaa_hiz_max_mips: U32 = 6
+const vkaaa_bloom_mips: U32 = 5
+const vkaaa_auto_exp_bytes: U64 = 272
+const vkaaa_xform_cap: U32 = 16384
+const vkaaa_xform_mask: U32 = 16383
+const vkaaa_pbr_pair_cap: U32 = 128
+
+@[repr(C)]
+struct VkAaaIblGenUbo
+  sun_dir_int: StaticArray[F32, 4]
+  sun_col_amb: StaticArray[F32, 4]
+  amb_col_fog_start: StaticArray[F32, 4]
+  fog_col_density: StaticArray[F32, 4]
+  sky_zenith_exp: StaticArray[F32, 4]
+  sky_horizon_cnt: StaticArray[F32, 4]
+  weather_params: StaticArray[F32, 4]
+  skybox_params: StaticArray[F32, 4]
+end
+static_assert(sizeof[VkAaaIblGenUbo]() == 128, "VkAaaIblGenUbo must be 128 bytes")
+
+@[repr(C)]
+struct VkAaaPrefilterPush
+  roughness: F32
+  env_resolution: F32
+  sample_count: U32
+  pad0: U32
+end
+static_assert(sizeof[VkAaaPrefilterPush]() == 16, "VkAaaPrefilterPush must be 16 bytes")
+
+@[repr(C)]
+struct VkAaaHiZPush
+  src_w: U32
+  src_h: U32
+  dst_w: U32
+  dst_h: U32
+  mode: U32
+  pad0: U32
+  pad1: U32
+  pad2: U32
+end
+static_assert(sizeof[VkAaaHiZPush]() == 32, "VkAaaHiZPush must be 32 bytes")
+
+@[repr(C)]
+struct VkAaaGtaoUbo
+  view_mat: StaticArray[F32, 16]
+  inv_proj: StaticArray[F32, 16]
+  dims: StaticArray[F32, 4]
+  proj_params: StaticArray[F32, 4]
+  ao_params: StaticArray[F32, 4]
+  sun_view_frame: StaticArray[F32, 4]
+end
+static_assert(sizeof[VkAaaGtaoUbo]() == 192, "VkAaaGtaoUbo must be 192 bytes")
+
+@[repr(C)]
+struct VkAaaGtaoDenoisePush
+  half_w: U32
+  half_h: U32
+  ren_w: U32
+  ren_h: U32
+  axis_x: I32
+  axis_y: I32
+  near_z: F32
+  far_z: F32
+end
+static_assert(sizeof[VkAaaGtaoDenoisePush]() == 32, "VkAaaGtaoDenoisePush must be 32 bytes")
+
+@[repr(C)]
+struct VkAaaSsrUbo
+  view_proj: StaticArray[F32, 16]
+  inv_view_proj: StaticArray[F32, 16]
+  dims: StaticArray[F32, 4]
+  scene_dims: StaticArray[F32, 4]
+  ssr_params: StaticArray[F32, 4]
+end
+static_assert(sizeof[VkAaaSsrUbo]() == 176, "VkAaaSsrUbo must be 176 bytes")
+
+@[repr(C)]
+struct VkAaaSsrDenoisePush
+  half_w: U32
+  half_h: U32
+  ren_w: U32
+  ren_h: U32
+  near_z: F32
+  far_z: F32
+  reset_history: U32
+  pad0: U32
+end
+static_assert(sizeof[VkAaaSsrDenoisePush]() == 32, "VkAaaSsrDenoisePush must be 32 bytes")
+
+@[repr(C)]
+struct VkAaaCompUbo
+  inv_view_proj: StaticArray[F32, 16]
+  dims: StaticArray[F32, 4]
+  proj_flags: StaticArray[F32, 4]
+  env_params: StaticArray[F32, 4]
+end
+static_assert(sizeof[VkAaaCompUbo]() == 112, "VkAaaCompUbo must be 112 bytes")
+
+@[repr(C)]
+struct VkAaaMbTilePush
+  src_w: U32
+  src_h: U32
+  dst_w: U32
+  dst_h: U32
+  max_blur_px: F32
+  shutter_scale: F32
+  mode: U32
+  pad0: U32
+end
+static_assert(sizeof[VkAaaMbTilePush]() == 32, "VkAaaMbTilePush must be 32 bytes")
+
+@[repr(C)]
+struct VkAaaMbBlurPush
+  out_w: U32
+  out_h: U32
+  depth_ren_w: U32
+  depth_ren_h: U32
+  max_blur_px: F32
+  shutter_scale: F32
+  near_z: F32
+  far_z: F32
+  strength: F32
+  frame_index: U32
+  pad0: U32
+  pad1: U32
+end
+static_assert(sizeof[VkAaaMbBlurPush]() == 48, "VkAaaMbBlurPush must be 48 bytes")
+
+@[repr(C)]
+struct VkAaaBloomPyrPush
+  dst_w: U32
+  dst_h: U32
+  src_uv_scale_x: F32
+  src_uv_scale_y: F32
+  threshold: F32
+  soft_knee: F32
+  filter_radius: F32
+  mode: U32
+end
+static_assert(sizeof[VkAaaBloomPyrPush]() == 32, "VkAaaBloomPyrPush must be 32 bytes")
+
+@[repr(C)]
+struct VkAaaAutoExpPush
+  img_w: U32
+  img_h: U32
+  dt_sec: F32
+  min_mult: F32
+  max_mult: F32
+  key_value: F32
+  mode: U32
+  reset_snap: U32
+end
+static_assert(sizeof[VkAaaAutoExpPush]() == 32, "VkAaaAutoExpPush must be 32 bytes")
+
+@[repr(C)]
+struct VkAaaPrevXformEntry
+  key: U64
+  frame_seen: U64
+  world_pos: OsmiumVec3d
+  rot: OsmiumQuat
+  scale: OsmiumVec3
+  pad0: U32
+end
+
+@[repr(C)]
+struct VkAaaPbrPair
+  albedo_tex: U32
+  normal_tex: U32
+  mr_tex: U32
+  pad0: U32
+end
+
+@[repr(C)]
+struct VkAaaState
+  ready: U8
+  ibl_ready: U8
+  ibl_baked: U8
+  ssr_has_history: U8
+  targets_ext_ready: U8
+  targets_ren_ready: U8
+  auto_exp_primed: U8
+  pad0: U8
+
+  ext_w: U32
+  ext_h: U32
+  ren_w: U32
+  ren_h: U32
+  half_w: U32
+  half_h: U32
+  hiz_mips: U32
+  mb_tile_w: U32
+  mb_tile_h: U32
+  ssr_ping: U32
+  frame_counter: U32
+  ibl_cached_sky_tid: U32
+  ibl_cached_tex_gen: U64
+  ibl_last_hash: U64
+
+  # Descriptor pool & samplers
+  desc_pool: U64
+  cube_sampler: U64
+  lin_sampler: U64
+  nea_sampler: U64
+
+  # Descriptor set layouts
+  dsl_0s_1i: U64
+  dsl_1s_1i: U64
+  dsl_1s_1i_1u: U64
+  dsl_2s_1i_1u: U64
+  dsl_3s_1i: U64
+  dsl_5s_1i_1u: U64
+  dsl_5s_1i: U64
+  dsl_7s_1i_1u: U64
+  dsl_4s_1i: U64
+  dsl_2s_1i: U64
+  dsl_1s_1b: U64
+
+  # Pipeline layouts
+  pl_brdf: U64
+  pl_ibl_env: U64
+  pl_ibl_mipgen: U64
+  pl_ibl_prefilter: U64
+  pl_ibl_irrad: U64
+  pl_hiz: U64
+  pl_gtao: U64
+  pl_gtao_denoise: U64
+  pl_ssr_trace: U64
+  pl_ssr_denoise: U64
+  pl_hdr_comp: U64
+  pl_mb_tile: U64
+  pl_mb_blur: U64
+  pl_bloom_pyr: U64
+  pl_auto_exp: U64
+
+  # Compute pipelines
+  pipe_brdf: U64
+  pipe_ibl_env: U64
+  pipe_ibl_mipgen: U64
+  pipe_ibl_prefilter: U64
+  pipe_ibl_irrad: U64
+  pipe_hiz: U64
+  pipe_gtao: U64
+  pipe_gtao_denoise: U64
+  pipe_ssr_trace: U64
+  pipe_ssr_denoise: U64
+  pipe_hdr_comp: U64
+  pipe_mb_tile: U64
+  pipe_mb_blur: U64
+  pipe_bloom_pyr: U64
+  pipe_auto_exp: U64
+
+  # Descriptor sets
+  set_brdf: U64
+  set_ibl_env: U64
+  set_ibl_mipgen: StaticArray[U64, 5]
+  set_ibl_prefilter: StaticArray[U64, 6]
+  set_ibl_irrad: U64
+  set_hiz: StaticArray[U64, 6]
+  set_gtao: StaticArray[U64, 2]
+  set_gtao_denoise: StaticArray[U64, 2]
+  set_ssr_trace: StaticArray[U64, 2]
+  set_ssr_denoise: StaticArray[U64, 2]
+  set_hdr_comp: StaticArray[U64, 4]
+  set_mb_tile: StaticArray[U64, 2]
+  set_mb_blur: StaticArray[U64, 2]
+  set_bloom_down: StaticArray[U64, 6]
+  set_bloom_up: StaticArray[U64, 4]
+  set_auto_exp: StaticArray[U64, 2]
+
+  # HDRI IBL cubemaps & BRDF LUT
+  brdf_lut_img: U64
+  brdf_lut_mem: U64
+  brdf_lut_view: U64
+  ibl_env_img: U64
+  ibl_env_mem: U64
+  ibl_env_cube_view: U64
+  ibl_env_mip_views: StaticArray[U64, 6]
+  ibl_prefilter_img: U64
+  ibl_prefilter_mem: U64
+  ibl_prefilter_cube_view: U64
+  ibl_prefilter_mip_views: StaticArray[U64, 6]
+  ibl_irrad_img: U64
+  ibl_irrad_mem: U64
+  ibl_irrad_cube_view: U64
+  ibl_irrad_arr_view: U64
+
+  # Buffers
+  ibl_ubo_buf: U64
+  ibl_ubo_mem: U64
+  ibl_ubo_mapped: Ptr[Void]?
+  auto_exp_buf: U64
+  auto_exp_mem: U64
+  auto_exp_mapped: Ptr[Void]?
+  gtao_ubo_buf: StaticArray[U64, 2]
+  gtao_ubo_mem: StaticArray[U64, 2]
+  gtao_ubo_mapped: StaticArray[Ptr[Void]?, 2]
+  ssr_ubo_buf: StaticArray[U64, 2]
+  ssr_ubo_mem: StaticArray[U64, 2]
+  ssr_ubo_mapped: StaticArray[Ptr[Void]?, 2]
+  comp_ubo_buf: StaticArray[U64, 2]
+  comp_ubo_mem: StaticArray[U64, 2]
+  comp_ubo_mapped: StaticArray[Ptr[Void]?, 2]
+
+  # Ext-resolution MRT & post-processing images
+  gbuf_mat_img: U64
+  gbuf_mat_mem: U64
+  gbuf_mat_view: U64
+  gbuf_albedo_img: U64
+  gbuf_albedo_mem: U64
+  gbuf_albedo_view: U64
+  velocity_img: U64
+  velocity_mem: U64
+  velocity_view: U64
+  aaa_hdr_img: U64
+  aaa_hdr_mem: U64
+  aaa_hdr_view: U64
+  hdr_post_fb: U64
+  verglas_lock_img: U64
+  verglas_lock_mem: U64
+  verglas_lock_view: U64
+  mb_tile_img: U64
+  mb_tile_mem: U64
+  mb_tile_view: U64
+  mb_neigh_img: U64
+  mb_neigh_mem: U64
+  mb_neigh_view: U64
+  mb_out_img: U64
+  mb_out_mem: U64
+  mb_out_view: U64
+  bloom_down_img: StaticArray[U64, 5]
+  bloom_down_mem: StaticArray[U64, 5]
+  bloom_down_view: StaticArray[U64, 5]
+  bloom_up_img: StaticArray[U64, 4]
+  bloom_up_mem: StaticArray[U64, 4]
+  bloom_up_view: StaticArray[U64, 4]
+  bloom_w: StaticArray[U32, 5]
+  bloom_h: StaticArray[U32, 5]
+
+  # Render-resolution Hi-Z & half-res GTAO/SSR images
+  hiz_img: U64
+  hiz_mem: U64
+  hiz_full_view: U64
+  hiz_mip_views: StaticArray[U64, 6]
+  hiz_w: StaticArray[U32, 6]
+  hiz_h: StaticArray[U32, 6]
+  gtao_a_img: U64
+  gtao_a_mem: U64
+  gtao_a_view: U64
+  gtao_b_img: U64
+  gtao_b_mem: U64
+  gtao_b_view: U64
+  ssr_raw_img: U64
+  ssr_raw_mem: U64
+  ssr_raw_view: U64
+  ssr_hist_img: StaticArray[U64, 2]
+  ssr_hist_mem: StaticArray[U64, 2]
+  ssr_hist_view: StaticArray[U64, 2]
+
+  # Per-object previous transform cache & instancer PBR texture auto-pairing table
+  prev_xforms: Ptr[VkAaaPrevXformEntry]?
+  pbr_pairs: StaticArray[VkAaaPbrPair, 128]
+  pbr_pair_count: U32
+  pbr_pair_pad: U32
+end
+
+@[nogc]
+def vkaaa_make_pl(
+  ctx: Ptr[OsmiumVkContext],
+  dsl: U64,
+  push_bytes: U32,
+  out_pl: Ptr[U64]
+) -> Bool
+  out_pl[0] = 0
+  if dsl == 0 return false end
+  dsl_v: U64 = dsl
+  pcr = VkPushConstantRange { stage_flags: vk_shader_stage_compute_bit, offset: 0, size: push_bytes }
+  pcr_cnt: U32 = 0
+  pcr_ptr: Ptr[VkPushConstantRange]? = nil
+  if push_bytes > 0
+    pcr_cnt = 1
+    pcr_ptr = &pcr
+  end
+  ci = VkPipelineLayoutCreateInfo {
+    s_type: vk_stype_pipeline_layout_create_info, pad0: 0, p_next: nil, flags: 0,
+    set_layout_count: 1, p_set_layouts: &dsl_v,
+    push_constant_range_count: pcr_cnt, pad1: 0, p_push_constant_ranges: pcr_ptr
+  }
+  vkctx_create_device_obj(ctx, ctx.pfn_create_pipeline_layout, bitcast[Ptr[Void]](&ci), out_pl) == vk_success
+end
+
+@[nogc]
+def vkaaa_make_comp_pipe(
+  ctx: Ptr[OsmiumVkContext],
+  spv_name: Ptr[U8],
+  pl: U64,
+  out_pipe: Ptr[U64]
+) -> Bool
+  out_pipe[0] = 0
+  if pl == 0 return false end
+  cs = vkctx_create_shader_module(ctx, spv_name)
+  if cs == 0 return false end
+  stage = VkPipelineShaderStageCreateInfo {
+    s_type: vk_stype_pipeline_shader_stage_create_info, pad0: 0, p_next: nil, flags: 0,
+    stage: vk_shader_stage_compute_bit, module: cs, p_name: "main", p_specialization_info: nil
+  }
+  ci = VkComputePipelineCreateInfo {
+    s_type: vk_stype_compute_pipeline_create_info, pad0: 0, p_next: nil, flags: 0, pad1: 0,
+    stage: stage, layout: pl, base_pipeline_handle: 0, base_pipeline_index: -1, pad2: 0
+  }
+  ok = vkctx_create_compute_pipeline(ctx, &ci, out_pipe) == vk_success
+  vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_shader_module, cs)
+  ok
+end
+
+@[nogc]
+def vkaaa_alloc_set(ctx: Ptr[OsmiumVkContext], pool: U64, dsl: U64, out_set: Ptr[U64]) -> Bool
+  out_set[0] = 0
+  if pool == 0 or dsl == 0 return false end
+  dsl_v: U64 = dsl
+  ai = VkDescriptorSetAllocateInfo {
+    s_type: vk_stype_descriptor_set_allocate_info, pad0: 0, p_next: nil,
+    descriptor_pool: pool, descriptor_set_count: 1, pad1: 0, p_set_layouts: &dsl_v
+  }
+  vkctx_alloc_desc_sets(ctx, &ai, out_set) == vk_success
+end
+
+@[nogc]
+def vkaaa_write_img(
+  ctx: Ptr[OsmiumVkContext],
+  dset: U64,
+  binding: U32,
+  desc_type: U32,
+  sampler: U64,
+  view: U64,
+  layout: U32
+) -> Void
+  if dset == 0 or view == 0 return end
+  ii = VkDescriptorImageInfo { sampler: sampler, image_view: view, image_layout: layout, pad0: 0 }
+  w = VkWriteDescriptorSet {
+    s_type: vk_stype_write_descriptor_set, pad0: 0, p_next: nil,
+    dst_set: dset, dst_binding: binding, dst_array_element: 0,
+    descriptor_count: 1, descriptor_type: desc_type,
+    p_image_info: &ii, p_buffer_info: nil, p_texel_buffer_view: nil
+  }
+  vkctx_update_desc_sets(ctx, 1, &w)
+end
+
+@[nogc]
+def vkaaa_write_buf(
+  ctx: Ptr[OsmiumVkContext],
+  dset: U64,
+  binding: U32,
+  desc_type: U32,
+  buf: U64,
+  range_bytes: U64
+) -> Void
+  if dset == 0 or buf == 0 return end
+  bi = VkDescriptorBufferInfo { buffer: buf, offset: 0, range: range_bytes }
+  w = VkWriteDescriptorSet {
+    s_type: vk_stype_write_descriptor_set, pad0: 0, p_next: nil,
+    dst_set: dset, dst_binding: binding, dst_array_element: 0,
+    descriptor_count: 1, descriptor_type: desc_type,
+    p_image_info: nil, p_buffer_info: &bi, p_texel_buffer_view: nil
+  }
+  vkctx_update_desc_sets(ctx, 1, &w)
+end
+
+# ── Per-Object Previous Transform Table (Exact Per-Object Velocity) ────────────
+@[nogc]
+def vkaaa_xform_lookup_and_update(
+  a: Ptr[VkAaaState],
+  ent_id: U32,
+  cur_frame: U64,
+  reset_all: Bool,
+  world_pos: OsmiumVec3d,
+  rot: OsmiumQuat,
+  scale: OsmiumVec3,
+  out_prev_pos: Ptr[OsmiumVec3d],
+  out_prev_rot: Ptr[OsmiumQuat],
+  out_prev_scale: Ptr[OsmiumVec3]
+) -> Bool
+  out_prev_pos[0] = world_pos
+  out_prev_rot[0] = rot
+  out_prev_scale[0] = scale
+  tbl_opt = a.prev_xforms
+  if tbl_opt == nil or ent_id == 0 return false end
+  tbl: Ptr[VkAaaPrevXformEntry] = tbl_opt
+  key: U64 = ent_id.to_u64
+  h: U32 = ((ent_id * 2654435761) >> 18) & vkaaa_xform_mask
+  found = false
+  step: U32 = 0
+  slot: U32 = h
+  while step < 32
+    idx = ((h + step) & vkaaa_xform_mask).to_usize
+    e = &tbl[idx]
+    if e.key == key
+      if !reset_all and cur_frame > 0 and e.frame_seen == (cur_frame - 1)
+        out_prev_pos[0] = e.world_pos
+        out_prev_rot[0] = e.rot
+        out_prev_scale[0] = e.scale
+        found = true
+      end
+      e.frame_seen = cur_frame
+      e.world_pos = world_pos
+      e.rot = rot
+      e.scale = scale
+      return found
+    end
+    if e.key == 0 or (cur_frame > 4 and e.frame_seen + 4 < cur_frame)
+      slot = (h + step) & vkaaa_xform_mask
+      break
+    end
+    step = step + 1
+  end
+  e_new = &tbl[slot.to_usize]
+  e_new.key = key
+  e_new.frame_seen = cur_frame
+  e_new.world_pos = world_pos
+  e_new.rot = rot
+  e_new.scale = scale
+  false
+end
+
+# ── Instancer PBR Material Auto-Pairing (albedo_tex -> normal_tex, mr_tex) ─────
+@[nogc]
+def vkaaa_register_pbr_pair(a: Ptr[VkAaaState], alb: U32, nrm: U32, mr: U32) -> Void
+  if alb == 0 or (nrm == 0 and mr == 0) return end
+  i: U32 = 0
+  while i < a.pbr_pair_count
+    if a.pbr_pairs[i.to_usize].albedo_tex == alb
+      if nrm != 0 a.pbr_pairs[i.to_usize].normal_tex = nrm end
+      if mr != 0 a.pbr_pairs[i.to_usize].mr_tex = mr end
+      return
+    end
+    i = i + 1
+  end
+  if a.pbr_pair_count < vkaaa_pbr_pair_cap
+    a.pbr_pairs[a.pbr_pair_count.to_usize] = VkAaaPbrPair { albedo_tex: alb, normal_tex: nrm, mr_tex: mr, pad0: 0 }
+    a.pbr_pair_count = a.pbr_pair_count + 1
+  end
+end
+
+@[nogc]
+def vkaaa_lookup_pbr_pair(a: Ptr[VkAaaState], alb: U32, out_nrm: Ptr[U32], out_mr: Ptr[U32]) -> Void
+  out_nrm[0] = 0
+  out_mr[0] = 0
+  if alb == 0 return end
+  i: U32 = 0
+  while i < a.pbr_pair_count
+    if a.pbr_pairs[i.to_usize].albedo_tex == alb
+      out_nrm[0] = a.pbr_pairs[i.to_usize].normal_tex
+      out_mr[0] = a.pbr_pairs[i.to_usize].mr_tex
+      return
+    end
+    i = i + 1
+  end
+end
+
+# ── Destruction Helpers ────────────────────────────────────────────────────────
+@[nogc]
+def vkaaa_destroy_ren_targets(ctx: Ptr[OsmiumVkContext], a: Ptr[VkAaaState]) -> Void
+  if ctx.device != 0
+    m: U32 = 0
+    while m < vkaaa_hiz_max_mips
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.hiz_mip_views[m.to_usize])
+      a.hiz_mip_views[m.to_usize] = 0
+      m = m + 1
+    end
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.hiz_full_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.hiz_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.hiz_mem)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.gtao_a_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.gtao_a_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.gtao_a_mem)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.gtao_b_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.gtao_b_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.gtao_b_mem)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.ssr_raw_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.ssr_raw_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.ssr_raw_mem)
+    i: U32 = 0
+    while i < 2
+      iu = i.to_usize
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.ssr_hist_view[iu])
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.ssr_hist_img[iu])
+      vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.ssr_hist_mem[iu])
+      a.ssr_hist_view[iu] = 0
+      a.ssr_hist_img[iu] = 0
+      a.ssr_hist_mem[iu] = 0
+      i = i + 1
+    end
+  end
+  a.hiz_full_view = 0
+  a.hiz_img = 0
+  a.hiz_mem = 0
+  a.gtao_a_view = 0
+  a.gtao_a_img = 0
+  a.gtao_a_mem = 0
+  a.gtao_b_view = 0
+  a.gtao_b_img = 0
+  a.gtao_b_mem = 0
+  a.ssr_raw_view = 0
+  a.ssr_raw_img = 0
+  a.ssr_raw_mem = 0
+  a.ren_w = 0
+  a.ren_h = 0
+  a.half_w = 0
+  a.half_h = 0
+  a.targets_ren_ready = 0
+  a.ssr_has_history = 0
+end
+
+@[nogc]
+def vkaaa_destroy_ext_targets(ctx: Ptr[OsmiumVkContext], a: Ptr[VkAaaState]) -> Void
+  vkaaa_destroy_ren_targets(ctx, a)
+  if ctx.device != 0
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_framebuffer, a.hdr_post_fb)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.gbuf_mat_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.gbuf_mat_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.gbuf_mat_mem)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.gbuf_albedo_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.gbuf_albedo_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.gbuf_albedo_mem)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.velocity_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.velocity_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.velocity_mem)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.aaa_hdr_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.aaa_hdr_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.aaa_hdr_mem)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.verglas_lock_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.verglas_lock_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.verglas_lock_mem)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.mb_tile_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.mb_tile_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.mb_tile_mem)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.mb_neigh_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.mb_neigh_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.mb_neigh_mem)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.mb_out_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.mb_out_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.mb_out_mem)
+    k: U32 = 0
+    while k < vkaaa_bloom_mips
+      ku = k.to_usize
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.bloom_down_view[ku])
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.bloom_down_img[ku])
+      vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.bloom_down_mem[ku])
+      a.bloom_down_view[ku] = 0
+      a.bloom_down_img[ku] = 0
+      a.bloom_down_mem[ku] = 0
+      if k < 4
+        vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.bloom_up_view[ku])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.bloom_up_img[ku])
+        vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.bloom_up_mem[ku])
+        a.bloom_up_view[ku] = 0
+        a.bloom_up_img[ku] = 0
+        a.bloom_up_mem[ku] = 0
+      end
+      k = k + 1
+    end
+  end
+  a.hdr_post_fb = 0
+  a.gbuf_mat_view = 0
+  a.gbuf_mat_img = 0
+  a.gbuf_mat_mem = 0
+  a.gbuf_albedo_view = 0
+  a.gbuf_albedo_img = 0
+  a.gbuf_albedo_mem = 0
+  a.velocity_view = 0
+  a.velocity_img = 0
+  a.velocity_mem = 0
+  a.aaa_hdr_view = 0
+  a.aaa_hdr_img = 0
+  a.aaa_hdr_mem = 0
+  a.verglas_lock_view = 0
+  a.verglas_lock_img = 0
+  a.verglas_lock_mem = 0
+  a.mb_tile_view = 0
+  a.mb_tile_img = 0
+  a.mb_tile_mem = 0
+  a.mb_neigh_view = 0
+  a.mb_neigh_img = 0
+  a.mb_neigh_mem = 0
+  a.mb_out_view = 0
+  a.mb_out_img = 0
+  a.mb_out_mem = 0
+  a.ext_w = 0
+  a.ext_h = 0
+  a.targets_ext_ready = 0
+end
+
+@[nogc]
+def vkaaa_shutdown(ctx: Ptr[OsmiumVkContext], a_opt: Ptr[VkAaaState]?) -> Void
+  if a_opt == nil return end
+  a: Ptr[VkAaaState] = a_opt
+  vkaaa_destroy_ext_targets(ctx, a)
+  if ctx.device != 0
+    m: U32 = 0
+    while m < vkaaa_ibl_mips
+      mu = m.to_usize
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.ibl_env_mip_views[mu])
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.ibl_prefilter_mip_views[mu])
+      m = m + 1
+    end
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.brdf_lut_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.brdf_lut_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.brdf_lut_mem)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.ibl_env_cube_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.ibl_env_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.ibl_env_mem)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.ibl_prefilter_cube_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.ibl_prefilter_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.ibl_prefilter_mem)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.ibl_irrad_arr_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image_view, a.ibl_irrad_cube_view)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_image, a.ibl_irrad_img)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.ibl_irrad_mem)
+
+    if a.ibl_ubo_mapped != nil and a.ibl_ubo_mem != 0 vkctx_unmap_memory(ctx, a.ibl_ubo_mem) end
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, a.ibl_ubo_buf)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.ibl_ubo_mem)
+    if a.auto_exp_mapped != nil and a.auto_exp_mem != 0 vkctx_unmap_memory(ctx, a.auto_exp_mem) end
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, a.auto_exp_buf)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.auto_exp_mem)
+    fi: U32 = 0
+    while fi < 2
+      fu = fi.to_usize
+      if a.gtao_ubo_mapped[fu] != nil and a.gtao_ubo_mem[fu] != 0 vkctx_unmap_memory(ctx, a.gtao_ubo_mem[fu]) end
+      if a.ssr_ubo_mapped[fu] != nil and a.ssr_ubo_mem[fu] != 0 vkctx_unmap_memory(ctx, a.ssr_ubo_mem[fu]) end
+      if a.comp_ubo_mapped[fu] != nil and a.comp_ubo_mem[fu] != 0 vkctx_unmap_memory(ctx, a.comp_ubo_mem[fu]) end
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, a.gtao_ubo_buf[fu])
+      vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.gtao_ubo_mem[fu])
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, a.ssr_ubo_buf[fu])
+      vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.ssr_ubo_mem[fu])
+      vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_buffer, a.comp_ubo_buf[fu])
+      vkctx_destroy_device_obj(ctx, ctx.pfn_free_memory, a.comp_ubo_mem[fu])
+      fi = fi + 1
+    end
+
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_brdf)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_ibl_env)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_ibl_mipgen)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_ibl_prefilter)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_ibl_irrad)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_hiz)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_gtao)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_gtao_denoise)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_ssr_trace)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_ssr_denoise)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_hdr_comp)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_mb_tile)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_mb_blur)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_bloom_pyr)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline, a.pipe_auto_exp)
+
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_brdf)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_ibl_env)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_ibl_mipgen)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_ibl_prefilter)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_ibl_irrad)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_hiz)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_gtao)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_gtao_denoise)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_ssr_trace)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_ssr_denoise)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_hdr_comp)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_mb_tile)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_mb_blur)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_bloom_pyr)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_pipeline_layout, a.pl_auto_exp)
+
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, a.dsl_0s_1i)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, a.dsl_1s_1i)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, a.dsl_1s_1i_1u)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, a.dsl_2s_1i_1u)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, a.dsl_3s_1i)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, a.dsl_5s_1i_1u)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, a.dsl_5s_1i)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, a.dsl_7s_1i_1u)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, a.dsl_4s_1i)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, a.dsl_2s_1i)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_set_layout, a.dsl_1s_1b)
+
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_sampler, a.cube_sampler)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_sampler, a.lin_sampler)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_sampler, a.nea_sampler)
+    vkctx_destroy_device_obj(ctx, ctx.pfn_destroy_desc_pool, a.desc_pool)
+  end
+  if a.prev_xforms != nil
+    vkctx_free(bitcast[Ptr[U8]?](a.prev_xforms))
+    a.prev_xforms = nil
+  end
+  vkctx_free(bitcast[Ptr[U8]?](a))
+end
+
+# ── Initialization (Pipelines, Cubemaps, BRDF LUT Bake, Auto-Exposure SSBO) ───
+@[nogc]
+def vkaaa_create_and_init(ctx: Ptr[OsmiumVkContext]) -> Ptr[VkAaaState]?
+  if ctx.device == 0 or ctx.pfn_create_compute_pipelines == nil or ctx.pfn_cmd_dispatch == nil
+    return nil
+  end
+  raw = vkctx_calloc(1, sizeof[VkAaaState]())
+  if raw == nil return nil end
+  a = bitcast[Ptr[VkAaaState]](raw)
+
+  xmem = vkctx_calloc(vkaaa_xform_cap.to_usize, sizeof[VkAaaPrevXformEntry]())
+  if xmem == nil
+    vkaaa_shutdown(ctx, a)
+    return nil
+  end
+  a.prev_xforms = bitcast[Ptr[VkAaaPrevXformEntry]?](xmem)
+
+  # Descriptor pool
+  ps: StaticArray[VkDescriptorPoolSize, 4] = [
+    VkDescriptorPoolSize { desc_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 256 },
+    VkDescriptorPoolSize { desc_type: vk_descriptor_type_storage_image, descriptor_count: 128 },
+    VkDescriptorPoolSize { desc_type: vk_descriptor_type_uniform_buffer, descriptor_count: 32 },
+    VkDescriptorPoolSize { desc_type: vk_descriptor_type_storage_buffer, descriptor_count: 16 }
+  ]
+  dpci = VkDescriptorPoolCreateInfo {
+    s_type: vk_stype_descriptor_pool_create_info, pad0: 0, p_next: nil, flags: 0,
+    max_sets: 96, pool_size_count: 4, pad1: 0, p_pool_sizes: &ps[0]
+  }
+  if vkctx_create_device_obj(ctx, ctx.pfn_create_desc_pool, bitcast[Ptr[Void]](&dpci), &a.desc_pool) != vk_success
+    vkaaa_shutdown(ctx, a)
+    return nil
+  end
+
+  # Samplers (trilinear cubemap, bilinear clamp, nearest clamp across 6 Hi-Z mips)
+  c_sci = VkSamplerCreateInfo {
+    s_type: vk_stype_sampler_create_info, pad0: 0, p_next: nil, flags: 0,
+    mag_filter: vk_filter_linear, min_filter: vk_filter_linear, mipmap_mode: vk_sampler_mipmap_mode_linear,
+    address_mode_u: vk_sampler_address_mode_clamp_to_edge, address_mode_v: vk_sampler_address_mode_clamp_to_edge, address_mode_w: vk_sampler_address_mode_clamp_to_edge,
+    mip_lod_bias: 0.0, anisotropy_enable: 0, max_anisotropy: 1.0,
+    compare_enable: 0, compare_op: 0, min_lod: 0.0, max_lod: 5.0,
+    border_color: vk_border_color_int_opaque_black, unnormalized_coordinates: 0
+  }
+  l_sci = VkSamplerCreateInfo {
+    s_type: vk_stype_sampler_create_info, pad0: 0, p_next: nil, flags: 0,
+    mag_filter: vk_filter_linear, min_filter: vk_filter_linear, mipmap_mode: vk_sampler_mipmap_mode_nearest,
+    address_mode_u: vk_sampler_address_mode_clamp_to_edge, address_mode_v: vk_sampler_address_mode_clamp_to_edge, address_mode_w: vk_sampler_address_mode_clamp_to_edge,
+    mip_lod_bias: 0.0, anisotropy_enable: 0, max_anisotropy: 1.0,
+    compare_enable: 0, compare_op: 0, min_lod: 0.0, max_lod: 0.0,
+    border_color: vk_border_color_int_opaque_black, unnormalized_coordinates: 0
+  }
+  n_sci = VkSamplerCreateInfo {
+    s_type: vk_stype_sampler_create_info, pad0: 0, p_next: nil, flags: 0,
+    mag_filter: vk_filter_nearest, min_filter: vk_filter_nearest, mipmap_mode: vk_sampler_mipmap_mode_nearest,
+    address_mode_u: vk_sampler_address_mode_clamp_to_edge, address_mode_v: vk_sampler_address_mode_clamp_to_edge, address_mode_w: vk_sampler_address_mode_clamp_to_edge,
+    mip_lod_bias: 0.0, anisotropy_enable: 0, max_anisotropy: 1.0,
+    compare_enable: 0, compare_op: 0, min_lod: 0.0, max_lod: 5.0,
+    border_color: vk_border_color_int_opaque_black, unnormalized_coordinates: 0
+  }
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_sampler, bitcast[Ptr[Void]](&c_sci), &a.cube_sampler)
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_sampler, bitcast[Ptr[Void]](&l_sci), &a.lin_sampler)
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_sampler, bitcast[Ptr[Void]](&n_sci), &a.nea_sampler)
+
+  # Descriptor Set Layouts
+  cs_st = vk_shader_stage_compute_bit
+  b0: StaticArray[VkDescriptorSetLayoutBinding, 1] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vk_descriptor_type_storage_image, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil }
+  ]
+  dci0 = VkDescriptorSetLayoutCreateInfo { s_type: vk_stype_descriptor_set_layout_create_info, pad0: 0, p_next: nil, flags: 0, binding_count: 1, p_bindings: &b0[0] }
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&dci0), &a.dsl_0s_1i)
+
+  b1: StaticArray[VkDescriptorSetLayoutBinding, 2] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vk_descriptor_type_storage_image, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil }
+  ]
+  dci1 = VkDescriptorSetLayoutCreateInfo { s_type: vk_stype_descriptor_set_layout_create_info, pad0: 0, p_next: nil, flags: 0, binding_count: 2, p_bindings: &b1[0] }
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&dci1), &a.dsl_1s_1i)
+
+  b2: StaticArray[VkDescriptorSetLayoutBinding, 3] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vk_descriptor_type_storage_image, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vk_descriptor_type_uniform_buffer, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil }
+  ]
+  dci2 = VkDescriptorSetLayoutCreateInfo { s_type: vk_stype_descriptor_set_layout_create_info, pad0: 0, p_next: nil, flags: 0, binding_count: 3, p_bindings: &b2[0] }
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&dci2), &a.dsl_1s_1i_1u)
+
+  b3: StaticArray[VkDescriptorSetLayoutBinding, 4] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vk_descriptor_type_storage_image, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vk_descriptor_type_uniform_buffer, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil }
+  ]
+  dci3 = VkDescriptorSetLayoutCreateInfo { s_type: vk_stype_descriptor_set_layout_create_info, pad0: 0, p_next: nil, flags: 0, binding_count: 4, p_bindings: &b3[0] }
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&dci3), &a.dsl_2s_1i_1u)
+
+  b4: StaticArray[VkDescriptorSetLayoutBinding, 4] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vk_descriptor_type_storage_image, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil }
+  ]
+  dci4 = VkDescriptorSetLayoutCreateInfo { s_type: vk_stype_descriptor_set_layout_create_info, pad0: 0, p_next: nil, flags: 0, binding_count: 4, p_bindings: &b4[0] }
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&dci4), &a.dsl_3s_1i)
+
+  b5: StaticArray[VkDescriptorSetLayoutBinding, 7] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 5, descriptor_type: vk_descriptor_type_storage_image, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 6, descriptor_type: vk_descriptor_type_uniform_buffer, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil }
+  ]
+  dci5 = VkDescriptorSetLayoutCreateInfo { s_type: vk_stype_descriptor_set_layout_create_info, pad0: 0, p_next: nil, flags: 0, binding_count: 7, p_bindings: &b5[0] }
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&dci5), &a.dsl_5s_1i_1u)
+
+  b6: StaticArray[VkDescriptorSetLayoutBinding, 6] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 5, descriptor_type: vk_descriptor_type_storage_image, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil }
+  ]
+  dci6 = VkDescriptorSetLayoutCreateInfo { s_type: vk_stype_descriptor_set_layout_create_info, pad0: 0, p_next: nil, flags: 0, binding_count: 6, p_bindings: &b6[0] }
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&dci6), &a.dsl_5s_1i)
+
+  b7: StaticArray[VkDescriptorSetLayoutBinding, 9] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 5, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 6, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 7, descriptor_type: vk_descriptor_type_storage_image, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 8, descriptor_type: vk_descriptor_type_uniform_buffer, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil }
+  ]
+  dci7 = VkDescriptorSetLayoutCreateInfo { s_type: vk_stype_descriptor_set_layout_create_info, pad0: 0, p_next: nil, flags: 0, binding_count: 9, p_bindings: &b7[0] }
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&dci7), &a.dsl_7s_1i_1u)
+
+  b8: StaticArray[VkDescriptorSetLayoutBinding, 5] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: vk_descriptor_type_storage_image, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil }
+  ]
+  dci8 = VkDescriptorSetLayoutCreateInfo { s_type: vk_stype_descriptor_set_layout_create_info, pad0: 0, p_next: nil, flags: 0, binding_count: 5, p_bindings: &b8[0] }
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&dci8), &a.dsl_4s_1i)
+
+  b9: StaticArray[VkDescriptorSetLayoutBinding, 3] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: vk_descriptor_type_storage_image, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil }
+  ]
+  dci9 = VkDescriptorSetLayoutCreateInfo { s_type: vk_stype_descriptor_set_layout_create_info, pad0: 0, p_next: nil, flags: 0, binding_count: 3, p_bindings: &b9[0] }
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&dci9), &a.dsl_2s_1i)
+
+  b10: StaticArray[VkDescriptorSetLayoutBinding, 2] = [
+    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: vk_descriptor_type_combined_image_sampler, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil },
+    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: vk_descriptor_type_storage_buffer, descriptor_count: 1, stage_flags: cs_st, p_immutable_samplers: nil }
+  ]
+  dci10 = VkDescriptorSetLayoutCreateInfo { s_type: vk_stype_descriptor_set_layout_create_info, pad0: 0, p_next: nil, flags: 0, binding_count: 2, p_bindings: &b10[0] }
+  _ = vkctx_create_device_obj(ctx, ctx.pfn_create_desc_set_layout, bitcast[Ptr[Void]](&dci10), &a.dsl_1s_1b)
+
+  # Pipeline layouts
+  _ = vkaaa_make_pl(ctx, a.dsl_0s_1i, 0, &a.pl_brdf)
+  _ = vkaaa_make_pl(ctx, a.dsl_1s_1i_1u, 0, &a.pl_ibl_env)
+  _ = vkaaa_make_pl(ctx, a.dsl_1s_1i, 0, &a.pl_ibl_mipgen)
+  _ = vkaaa_make_pl(ctx, a.dsl_1s_1i, 16, &a.pl_ibl_prefilter)
+  _ = vkaaa_make_pl(ctx, a.dsl_1s_1i, 0, &a.pl_ibl_irrad)
+  _ = vkaaa_make_pl(ctx, a.dsl_1s_1i, 32, &a.pl_hiz)
+  _ = vkaaa_make_pl(ctx, a.dsl_2s_1i_1u, 0, &a.pl_gtao)
+  _ = vkaaa_make_pl(ctx, a.dsl_3s_1i, 32, &a.pl_gtao_denoise)
+  _ = vkaaa_make_pl(ctx, a.dsl_5s_1i_1u, 0, &a.pl_ssr_trace)
+  _ = vkaaa_make_pl(ctx, a.dsl_5s_1i, 32, &a.pl_ssr_denoise)
+  _ = vkaaa_make_pl(ctx, a.dsl_7s_1i_1u, 0, &a.pl_hdr_comp)
+  _ = vkaaa_make_pl(ctx, a.dsl_1s_1i, 32, &a.pl_mb_tile)
+  _ = vkaaa_make_pl(ctx, a.dsl_4s_1i, 48, &a.pl_mb_blur)
+  _ = vkaaa_make_pl(ctx, a.dsl_2s_1i, 32, &a.pl_bloom_pyr)
+  _ = vkaaa_make_pl(ctx, a.dsl_1s_1b, 32, &a.pl_auto_exp)
+
+  # Compute pipelines
+  ok = true
+  ok = ok and vkaaa_make_comp_pipe(ctx, "ibl_brdf_lut.comp.spv", a.pl_brdf, &a.pipe_brdf)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "ibl_env_cubemap.comp.spv", a.pl_ibl_env, &a.pipe_ibl_env)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "ibl_env_mipgen.comp.spv", a.pl_ibl_mipgen, &a.pipe_ibl_mipgen)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "ibl_prefilter.comp.spv", a.pl_ibl_prefilter, &a.pipe_ibl_prefilter)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "ibl_irradiance.comp.spv", a.pl_ibl_irrad, &a.pipe_ibl_irrad)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "hiz_build.comp.spv", a.pl_hiz, &a.pipe_hiz)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "gtao_contact.comp.spv", a.pl_gtao, &a.pipe_gtao)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "gtao_denoise.comp.spv", a.pl_gtao_denoise, &a.pipe_gtao_denoise)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "ssr_trace.comp.spv", a.pl_ssr_trace, &a.pipe_ssr_trace)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "ssr_denoise.comp.spv", a.pl_ssr_denoise, &a.pipe_ssr_denoise)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "hdr_composite.comp.spv", a.pl_hdr_comp, &a.pipe_hdr_comp)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "motion_blur_tile.comp.spv", a.pl_mb_tile, &a.pipe_mb_tile)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "motion_blur.comp.spv", a.pl_mb_blur, &a.pipe_mb_blur)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "bloom_pyramid.comp.spv", a.pl_bloom_pyr, &a.pipe_bloom_pyr)
+  ok = ok and vkaaa_make_comp_pipe(ctx, "auto_exposure.comp.spv", a.pl_auto_exp, &a.pipe_auto_exp)
+  if !ok
+    _ = vkctx_printf("[osmium][warn] AAA compute pipeline load failed\n".cstr)
+    vkaaa_shutdown(ctx, a)
+    return nil
+  end
+
+  # Allocate descriptor sets
+  _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_0s_1i, &a.set_brdf)
+  _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_1s_1i_1u, &a.set_ibl_env)
+  _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_1s_1i, &a.set_ibl_irrad)
+  i_s: U32 = 0
+  while i_s < 5
+    _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_1s_1i, &a.set_ibl_mipgen[i_s.to_usize])
+    i_s = i_s + 1
+  end
+  i_s = 0
+  while i_s < 6
+    _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_1s_1i, &a.set_ibl_prefilter[i_s.to_usize])
+    _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_1s_1i, &a.set_hiz[i_s.to_usize])
+    _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_2s_1i, &a.set_bloom_down[i_s.to_usize])
+    i_s = i_s + 1
+  end
+  i_s = 0
+  while i_s < 4
+    _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_7s_1i_1u, &a.set_hdr_comp[i_s.to_usize])
+    _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_2s_1i, &a.set_bloom_up[i_s.to_usize])
+    i_s = i_s + 1
+  end
+  i_s = 0
+  while i_s < 2
+    _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_2s_1i_1u, &a.set_gtao[i_s.to_usize])
+    _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_3s_1i, &a.set_gtao_denoise[i_s.to_usize])
+    _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_5s_1i_1u, &a.set_ssr_trace[i_s.to_usize])
+    _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_5s_1i, &a.set_ssr_denoise[i_s.to_usize])
+    _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_1s_1i, &a.set_mb_tile[i_s.to_usize])
+    _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_4s_1i, &a.set_mb_blur[i_s.to_usize])
+    _ = vkaaa_alloc_set(ctx, a.desc_pool, a.dsl_1s_1b, &a.set_auto_exp[i_s.to_usize])
+    i_s = i_s + 1
+  end
+
+  # Create UBOs & Auto-Exposure SSBO
+  mem_hvc = vk_memory_property_host_visible_bit | vk_memory_property_host_coherent_bit
+  if !vkctx_create_buffer(ctx, 128, vk_buffer_usage_uniform_buffer_bit, mem_hvc, &a.ibl_ubo_buf, &a.ibl_ubo_mem)
+    vkaaa_shutdown(ctx, a)
+    return nil
+  end
+  _ = vkctx_map_memory(ctx, a.ibl_ubo_mem, 0, 128, &a.ibl_ubo_mapped)
+
+  if !vkctx_create_buffer(ctx, vkaaa_auto_exp_bytes, vk_buffer_usage_storage_buffer_bit, mem_hvc, &a.auto_exp_buf, &a.auto_exp_mem)
+    vkaaa_shutdown(ctx, a)
+    return nil
+  end
+  _ = vkctx_map_memory(ctx, a.auto_exp_mem, 0, vkaaa_auto_exp_bytes, &a.auto_exp_mapped)
+  ae_m_opt = a.auto_exp_mapped
+  if ae_m_opt != nil
+    _ = vkctx_memset(ae_m_opt, 0, vkaaa_auto_exp_bytes.to_usize)
+    ae_f = bitcast[Ptr[F32]](ae_m_opt)
+    ae_f[0] = 1.0
+    ae_f[1] = 0.18
+    ae_f[2] = 1.0
+    ae_f[3] = 0.0
+  end
+
+  fi: U32 = 0
+  while fi < 2
+    fu = fi.to_usize
+    if !vkctx_create_buffer(ctx, 192, vk_buffer_usage_uniform_buffer_bit, mem_hvc, &a.gtao_ubo_buf[fu], &a.gtao_ubo_mem[fu]) vkaaa_shutdown(ctx, a); return nil end
+    _ = vkctx_map_memory(ctx, a.gtao_ubo_mem[fu], 0, 192, &a.gtao_ubo_mapped[fu])
+    if !vkctx_create_buffer(ctx, 176, vk_buffer_usage_uniform_buffer_bit, mem_hvc, &a.ssr_ubo_buf[fu], &a.ssr_ubo_mem[fu]) vkaaa_shutdown(ctx, a); return nil end
+    _ = vkctx_map_memory(ctx, a.ssr_ubo_mem[fu], 0, 176, &a.ssr_ubo_mapped[fu])
+    if !vkctx_create_buffer(ctx, 112, vk_buffer_usage_uniform_buffer_bit, mem_hvc, &a.comp_ubo_buf[fu], &a.comp_ubo_mem[fu]) vkaaa_shutdown(ctx, a); return nil end
+    _ = vkctx_map_memory(ctx, a.comp_ubo_mem[fu], 0, 112, &a.comp_ubo_mapped[fu])
+    fi = fi + 1
+  end
+
+  # Create HDRI IBL cubemaps & 256x256 GGX BRDF LUT
+  usage_rw = vk_image_usage_storage_bit | vk_image_usage_sampled_bit
+  if !vkctx_create_image_2d(ctx, vkaaa_brdf_size, vkaaa_brdf_size, vk_format_r16g16_sfloat, usage_rw, vk_image_aspect_color_bit, 1, 1, &a.brdf_lut_img, &a.brdf_lut_mem, &a.brdf_lut_view)
+    vkaaa_shutdown(ctx, a)
+    return nil
+  end
+  if !vkctx_create_cubemap(ctx, vkaaa_ibl_env_size, vk_format_r16g16b16a16_sfloat, usage_rw, vkaaa_ibl_mips, &a.ibl_env_img, &a.ibl_env_mem, &a.ibl_env_cube_view)
+    vkaaa_shutdown(ctx, a)
+    return nil
+  end
+  if !vkctx_create_cubemap(ctx, vkaaa_ibl_prefilter_size, vk_format_r16g16b16a16_sfloat, usage_rw, vkaaa_ibl_mips, &a.ibl_prefilter_img, &a.ibl_prefilter_mem, &a.ibl_prefilter_cube_view)
+    vkaaa_shutdown(ctx, a)
+    return nil
+  end
+  if !vkctx_create_cubemap(ctx, vkaaa_ibl_irrad_size, vk_format_r16g16b16a16_sfloat, usage_rw, 1, &a.ibl_irrad_img, &a.ibl_irrad_mem, &a.ibl_irrad_cube_view)
+    vkaaa_shutdown(ctx, a)
+    return nil
+  end
+  m: U32 = 0
+  while m < vkaaa_ibl_mips
+    mu = m.to_usize
+    _ = vkctx_create_image_view_sub(ctx, a.ibl_env_img, vk_image_view_type_2d_array, vk_format_r16g16b16a16_sfloat, vk_image_aspect_color_bit, m, 1, 0, 6, &a.ibl_env_mip_views[mu])
+    _ = vkctx_create_image_view_sub(ctx, a.ibl_prefilter_img, vk_image_view_type_2d_array, vk_format_r16g16b16a16_sfloat, vk_image_aspect_color_bit, m, 1, 0, 6, &a.ibl_prefilter_mip_views[mu])
+    m = m + 1
+  end
+  _ = vkctx_create_image_view_sub(ctx, a.ibl_irrad_img, vk_image_view_type_2d_array, vk_format_r16g16b16a16_sfloat, vk_image_aspect_color_bit, 0, 1, 0, 6, &a.ibl_irrad_arr_view)
+
+  # Wire static IBL descriptor sets
+  vkaaa_write_img(ctx, a.set_brdf, 0, vk_descriptor_type_storage_image, 0, a.brdf_lut_view, vk_image_layout_general)
+  vkaaa_write_img(ctx, a.set_ibl_env, 1, vk_descriptor_type_storage_image, 0, a.ibl_env_mip_views[0], vk_image_layout_general)
+  vkaaa_write_buf(ctx, a.set_ibl_env, 2, vk_descriptor_type_uniform_buffer, a.ibl_ubo_buf, 128)
+  # Bind default white texture 0 to set_ibl_env binding 0 initially
+  texs0_opt = ctx.textures
+  if texs0_opt != nil and ctx.texture_count > 0
+    t0: Ptr[VkCtxTextureGpu] = texs0_opt
+    if t0[0].view != 0
+      vkaaa_write_img(ctx, a.set_ibl_env, 0, vk_descriptor_type_combined_image_sampler, ctx.linear_sampler, t0[0].view, vk_image_layout_shader_read_only_optimal)
+    end
+  end
+  mi: U32 = 0
+  while mi < 5
+    mu = mi.to_usize
+    vkaaa_write_img(ctx, a.set_ibl_mipgen[mu], 0, vk_descriptor_type_combined_image_sampler, a.lin_sampler, a.ibl_env_mip_views[mu], vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_ibl_mipgen[mu], 1, vk_descriptor_type_storage_image, 0, a.ibl_env_mip_views[mu + 1], vk_image_layout_general)
+    mi = mi + 1
+  end
+  pi: U32 = 0
+  while pi < 6
+    pu = pi.to_usize
+    vkaaa_write_img(ctx, a.set_ibl_prefilter[pu], 0, vk_descriptor_type_combined_image_sampler, a.cube_sampler, a.ibl_env_cube_view, vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_ibl_prefilter[pu], 1, vk_descriptor_type_storage_image, 0, a.ibl_prefilter_mip_views[pu], vk_image_layout_general)
+    pi = pi + 1
+  end
+  vkaaa_write_img(ctx, a.set_ibl_irrad, 0, vk_descriptor_type_combined_image_sampler, a.cube_sampler, a.ibl_env_cube_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_ibl_irrad, 1, vk_descriptor_type_storage_image, 0, a.ibl_irrad_arr_view, vk_image_layout_general)
+
+  # Bake BRDF LUT once + initialize cubemaps to SHADER_READ_ONLY_OPTIMAL
+  cmd = vkctx_begin_one_shot(ctx)
+  if cmd != 0
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.brdf_lut_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, vk_pipeline_stage_compute_shader_bit, 0, vk_access_shader_write_bit, vk_image_layout_undefined, vk_image_layout_general)
+    vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_brdf)
+    bset: U64 = a.set_brdf
+    vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_brdf, 0, 1, &bset)
+    vkctx_cmd_dispatch(ctx, cmd, (vkaaa_brdf_size + 7) / 8, (vkaaa_brdf_size + 7) / 8, 1)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.brdf_lut_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_fragment_shader_bit | vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.ibl_env_img, vk_image_aspect_color_bit, 0, vkaaa_ibl_mips, 0, 6, vk_pipeline_stage_top_of_pipe_bit, vk_pipeline_stage_compute_shader_bit, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.ibl_prefilter_img, vk_image_aspect_color_bit, 0, vkaaa_ibl_mips, 0, 6, vk_pipeline_stage_top_of_pipe_bit, vk_pipeline_stage_fragment_shader_bit | vk_pipeline_stage_compute_shader_bit, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.ibl_irrad_img, vk_image_aspect_color_bit, 0, 1, 0, 6, vk_pipeline_stage_top_of_pipe_bit, vk_pipeline_stage_fragment_shader_bit | vk_pipeline_stage_compute_shader_bit, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_end_one_shot(ctx, cmd)
+  end
+
+  a.ready = 1
+  a.ibl_ready = 1
+  _ = vkctx_printf("[osmium] AAA render pipeline initialized (HDRI IBL + GTAO + Hi-Z SSR + MotionBlur + 5-Mip Bloom + AutoExposure)\n".cstr)
+  bitcast[Ptr[VkAaaState]?](a)
+end
+
+# ── Dynamic HDRI IBL Re-Bake (only runs when ToD / weather / skybox changes) ──
+@[nogc]
+def vkaaa_hash_f32_q(h: U64, v: F32, scale: F32) -> U64
+  q: I64 = (v * scale).to_i64
+  (h ^ q.to_u64) * 1099511628211
+end
+
+@[nogc]
+def vkaaa_maybe_bake_ibl(
+  ctx: Ptr[OsmiumVkContext],
+  a: Ptr[VkAaaState],
+  cmd: U64,
+  ubo: Ptr[VkAaaIblGenUbo],
+  sky_tid: U32
+) -> Bool
+  if a.ibl_ready == 0 return false end
+
+  # Quantized hash triggers smooth re-bake whenever sun/sky/weather/skybox meaningfully changes
+  h: U64 = 14695981039346656037
+  h = (h ^ sky_tid.to_u64) * 1099511628211
+  h = (h ^ ctx.texture_generation) * 1099511628211
+  h = vkaaa_hash_f32_q(h, ubo.sun_dir_int[0], 60.0)
+  h = vkaaa_hash_f32_q(h, ubo.sun_dir_int[1], 60.0)
+  h = vkaaa_hash_f32_q(h, ubo.sun_dir_int[2], 60.0)
+  h = vkaaa_hash_f32_q(h, ubo.sun_dir_int[3], 25.0)
+  h = vkaaa_hash_f32_q(h, ubo.sun_col_amb[0], 40.0)
+  h = vkaaa_hash_f32_q(h, ubo.sun_col_amb[1], 40.0)
+  h = vkaaa_hash_f32_q(h, ubo.sun_col_amb[2], 40.0)
+  h = vkaaa_hash_f32_q(h, ubo.sky_zenith_exp[0], 40.0)
+  h = vkaaa_hash_f32_q(h, ubo.sky_zenith_exp[1], 40.0)
+  h = vkaaa_hash_f32_q(h, ubo.sky_zenith_exp[2], 40.0)
+  h = vkaaa_hash_f32_q(h, ubo.sky_horizon_cnt[0], 40.0)
+  h = vkaaa_hash_f32_q(h, ubo.sky_horizon_cnt[1], 40.0)
+  h = vkaaa_hash_f32_q(h, ubo.sky_horizon_cnt[2], 40.0)
+  h = vkaaa_hash_f32_q(h, ubo.fog_col_density[0], 40.0)
+  h = vkaaa_hash_f32_q(h, ubo.fog_col_density[1], 40.0)
+  h = vkaaa_hash_f32_q(h, ubo.fog_col_density[2], 40.0)
+  h = vkaaa_hash_f32_q(h, ubo.weather_params[0], 30.0)
+  h = vkaaa_hash_f32_q(h, ubo.skybox_params[0], 10.0)
+  h = vkaaa_hash_f32_q(h, ubo.skybox_params[1], 20.0)
+  h = vkaaa_hash_f32_q(h, ubo.skybox_params[2], 30.0)
+  h = vkaaa_hash_f32_q(h, ubo.skybox_params[3], 20.0)
+
+  if a.ibl_baked != 0 and a.ibl_last_hash == h
+    return false
+  end
+
+  if a.ibl_cached_sky_tid != sky_tid or a.ibl_cached_tex_gen != ctx.texture_generation
+    texs_opt = ctx.textures
+    if texs_opt != nil and ctx.texture_count > 0
+      texs: Ptr[VkCtxTextureGpu] = texs_opt
+      tid = sky_tid
+      if tid >= ctx.texture_count or texs[tid.to_usize].view == 0 tid = 0 end
+      if texs[tid.to_usize].view != 0
+        vkaaa_write_img(ctx, a.set_ibl_env, 0, vk_descriptor_type_combined_image_sampler, vkctx_get_sampler_for_texture(ctx, tid, 0), texs[tid.to_usize].view, vk_image_layout_shader_read_only_optimal)
+        a.ibl_cached_sky_tid = sky_tid
+        a.ibl_cached_tex_gen = ctx.texture_generation
+      end
+    end
+  end
+
+  m_opt = a.ibl_ubo_mapped
+  if m_opt != nil
+    _ = vkctx_memcpy(bitcast[Ptr[U8]](m_opt), bitcast[Ptr[U8]](ubo), 128)
+  end
+
+  # 1. Synthesize 256x256x6 linear HDR environment cubemap (mip 0)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, a.ibl_env_img, vk_image_aspect_color_bit, 0, 1, 0, 6, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+  vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_ibl_env)
+  es: U64 = a.set_ibl_env
+  vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_ibl_env, 0, 1, &es)
+  vkctx_cmd_dispatch(ctx, cmd, (vkaaa_ibl_env_size + 7) / 8, (vkaaa_ibl_env_size + 7) / 8, 6)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, a.ibl_env_img, vk_image_aspect_color_bit, 0, 1, 0, 6, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+
+  # 2. Generate environment cubemap mip chain (mips 1..5)
+  vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_ibl_mipgen)
+  mip_sz: U32 = vkaaa_ibl_env_size / 2
+  m: U32 = 1
+  while m < vkaaa_ibl_mips
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.ibl_env_img, vk_image_aspect_color_bit, m, 1, 0, 6, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+    ms: U64 = a.set_ibl_mipgen[(m - 1).to_usize]
+    vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_ibl_mipgen, 0, 1, &ms)
+    vkctx_cmd_dispatch(ctx, cmd, (mip_sz + 7) / 8, (mip_sz + 7) / 8, 6)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.ibl_env_img, vk_image_aspect_color_bit, m, 1, 0, 6, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+    mip_sz = mip_sz / 2
+    if mip_sz < 1 mip_sz = 1 end
+    m = m + 1
+  end
+
+  # 3. Prefilter 6-mip GGX specular cubemap (128..4)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, a.ibl_prefilter_img, vk_image_aspect_color_bit, 0, vkaaa_ibl_mips, 0, 6, vk_pipeline_stage_fragment_shader_bit | vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+  vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_ibl_prefilter)
+  p_sz: U32 = vkaaa_ibl_prefilter_size
+  pm: U32 = 0
+  while pm < vkaaa_ibl_mips
+    rough: F32 = pm.to_f32 / 5.0
+    scnt: U32 = 32
+    if pm >= 2 scnt = 48 end
+    if pm >= 4 scnt = 64 end
+    pc = VkAaaPrefilterPush { roughness: rough, env_resolution: vkaaa_ibl_env_size.to_f32, sample_count: scnt, pad0: 0 }
+    ps_h: U64 = a.set_ibl_prefilter[pm.to_usize]
+    vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_ibl_prefilter, 0, 1, &ps_h)
+    vkctx_cmd_push_constants(ctx, cmd, a.pl_ibl_prefilter, vk_shader_stage_compute_bit, 0, 16, bitcast[Ptr[Void]](&pc))
+    vkctx_cmd_dispatch(ctx, cmd, (p_sz + 7) / 8, (p_sz + 7) / 8, 6)
+    p_sz = p_sz / 2
+    if p_sz < 1 p_sz = 1 end
+    pm = pm + 1
+  end
+  vkctx_cmd_image_barrier_sub(ctx, cmd, a.ibl_prefilter_img, vk_image_aspect_color_bit, 0, vkaaa_ibl_mips, 0, 6, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_fragment_shader_bit | vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+
+  # 4. Convolve 32x32x6 cosine-weighted diffuse irradiance cubemap
+  vkctx_cmd_image_barrier_sub(ctx, cmd, a.ibl_irrad_img, vk_image_aspect_color_bit, 0, 1, 0, 6, vk_pipeline_stage_fragment_shader_bit | vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+  vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_ibl_irrad)
+  is_h: U64 = a.set_ibl_irrad
+  vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_ibl_irrad, 0, 1, &is_h)
+  vkctx_cmd_dispatch(ctx, cmd, (vkaaa_ibl_irrad_size + 7) / 8, (vkaaa_ibl_irrad_size + 7) / 8, 6)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, a.ibl_irrad_img, vk_image_aspect_color_bit, 0, 1, 0, 6, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_fragment_shader_bit | vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+
+  a.ibl_last_hash = h
+  a.ibl_baked = 1
+  true
+end
+
+# ── Rebuild Full-Extent MRT / Post Targets ─────────────────────────────────────
+@[nogc]
+def vkaaa_rebuild_ext_targets(
+  ctx: Ptr[OsmiumVkContext],
+  a: Ptr[VkAaaState],
+  decal_pass: U64,
+  ext_w_in: U32,
+  ext_h_in: U32
+) -> Bool
+  w = ext_w_in
+  h = ext_h_in
+  if w < 1 w = 1 end
+  if h < 1 h = 1 end
+  if a.targets_ext_ready != 0 and a.ext_w == w and a.ext_h == h
+    return true
+  end
+
+  vkctx_device_wait_idle(ctx)
+  vkaaa_destroy_ext_targets(ctx, a)
+
+  usage_mrt = vk_image_usage_color_attachment_bit | vk_image_usage_sampled_bit
+  usage_rw = vk_image_usage_storage_bit | vk_image_usage_sampled_bit
+  usage_aaa_hdr = vk_image_usage_storage_bit | vk_image_usage_sampled_bit | vk_image_usage_color_attachment_bit | vk_image_usage_transfer_src_bit
+
+  if !vkctx_create_image_2d(ctx, w, h, vk_format_r16g16b16a16_sfloat, usage_mrt, vk_image_aspect_color_bit, 1, 1, &a.gbuf_mat_img, &a.gbuf_mat_mem, &a.gbuf_mat_view) vkaaa_destroy_ext_targets(ctx, a); return false end
+  if !vkctx_create_image_2d(ctx, w, h, vk_format_r8g8b8a8_unorm, usage_mrt, vk_image_aspect_color_bit, 1, 1, &a.gbuf_albedo_img, &a.gbuf_albedo_mem, &a.gbuf_albedo_view) vkaaa_destroy_ext_targets(ctx, a); return false end
+  if !vkctx_create_image_2d(ctx, w, h, vk_format_r16g16_sfloat, usage_mrt, vk_image_aspect_color_bit, 1, 1, &a.velocity_img, &a.velocity_mem, &a.velocity_view) vkaaa_destroy_ext_targets(ctx, a); return false end
+  if !vkctx_create_image_2d(ctx, w, h, vk_format_r16g16b16a16_sfloat, usage_aaa_hdr, vk_image_aspect_color_bit, 1, 1, &a.aaa_hdr_img, &a.aaa_hdr_mem, &a.aaa_hdr_view) vkaaa_destroy_ext_targets(ctx, a); return false end
+  if !vkctx_create_image_2d(ctx, w, h, vk_format_r16_sfloat, usage_rw, vk_image_aspect_color_bit, 1, 1, &a.verglas_lock_img, &a.verglas_lock_mem, &a.verglas_lock_view) vkaaa_destroy_ext_targets(ctx, a); return false end
+
+  tw = (w + 15) / 16
+  th = (h + 15) / 16
+  if tw < 1 tw = 1 end
+  if th < 1 th = 1 end
+  a.mb_tile_w = tw
+  a.mb_tile_h = th
+  if !vkctx_create_image_2d(ctx, tw, th, vk_format_r16g16_sfloat, usage_rw, vk_image_aspect_color_bit, 1, 1, &a.mb_tile_img, &a.mb_tile_mem, &a.mb_tile_view) vkaaa_destroy_ext_targets(ctx, a); return false end
+  if !vkctx_create_image_2d(ctx, tw, th, vk_format_r16g16_sfloat, usage_rw, vk_image_aspect_color_bit, 1, 1, &a.mb_neigh_img, &a.mb_neigh_mem, &a.mb_neigh_view) vkaaa_destroy_ext_targets(ctx, a); return false end
+  if !vkctx_create_image_2d(ctx, w, h, vk_format_r16g16b16a16_sfloat, usage_rw, vk_image_aspect_color_bit, 1, 1, &a.mb_out_img, &a.mb_out_mem, &a.mb_out_view) vkaaa_destroy_ext_targets(ctx, a); return false end
+
+  bw = (w + 1) / 2
+  bh = (h + 1) / 2
+  k: U32 = 0
+  while k < vkaaa_bloom_mips
+    if bw < 1 bw = 1 end
+    if bh < 1 bh = 1 end
+    ku = k.to_usize
+    a.bloom_w[ku] = bw
+    a.bloom_h[ku] = bh
+    if !vkctx_create_image_2d(ctx, bw, bh, vk_format_r16g16b16a16_sfloat, usage_rw, vk_image_aspect_color_bit, 1, 1, &a.bloom_down_img[ku], &a.bloom_down_mem[ku], &a.bloom_down_view[ku]) vkaaa_destroy_ext_targets(ctx, a); return false end
+    if k < 4
+      if !vkctx_create_image_2d(ctx, bw, bh, vk_format_r16g16b16a16_sfloat, usage_rw, vk_image_aspect_color_bit, 1, 1, &a.bloom_up_img[ku], &a.bloom_up_mem[ku], &a.bloom_up_view[ku]) vkaaa_destroy_ext_targets(ctx, a); return false end
+    end
+    bw = (bw + 1) / 2
+    bh = (bh + 1) / 2
+    k = k + 1
+  end
+
+  if decal_pass != 0 and a.aaa_hdr_view != 0
+    av: U64 = a.aaa_hdr_view
+    fbi = VkFramebufferCreateInfo {
+      s_type: vk_stype_framebuffer_create_info, pad0: 0, p_next: nil, flags: 0, pad1: 0,
+      render_pass: decal_pass, attachment_count: 1, pad2: 0, p_attachments: &av,
+      width: w, height: h, layers: 1, pad3: 0
+    }
+    if vkctx_create_device_obj(ctx, ctx.pfn_create_framebuffer, bitcast[Ptr[Void]](&fbi), &a.hdr_post_fb) != vk_success
+      vkaaa_destroy_ext_targets(ctx, a)
+      return false
+    end
+  end
+
+  # Transition all new ext images to SHADER_READ_ONLY_OPTIMAL
+  cmd = vkctx_begin_one_shot(ctx)
+  if cmd != 0
+    st = vk_pipeline_stage_compute_shader_bit | vk_pipeline_stage_fragment_shader_bit
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.gbuf_mat_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, st, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.gbuf_albedo_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, st, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.velocity_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, st, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.aaa_hdr_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, st, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.verglas_lock_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, st, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.mb_tile_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, st, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.mb_neigh_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, st, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.mb_out_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, st, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    bk: U32 = 0
+    while bk < vkaaa_bloom_mips
+      bku = bk.to_usize
+      vkctx_cmd_image_barrier_sub(ctx, cmd, a.bloom_down_img[bku], vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, st, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+      if bk < 4
+        vkctx_cmd_image_barrier_sub(ctx, cmd, a.bloom_up_img[bku], vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, st, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+      end
+      bk = bk + 1
+    end
+    vkctx_end_one_shot(ctx, cmd)
+  end
+
+  # Wire Bloom pyramid & Auto-Exposure & MotionBlur Tile sets that depend on ext targets
+  # set_bloom_down[0] = mb_out -> down[0]; [1] = aaa_hdr -> down[0]; [2..5] = down[k-1] -> down[k]
+  vkaaa_write_img(ctx, a.set_bloom_down[0], 0, vk_descriptor_type_combined_image_sampler, a.lin_sampler, a.mb_out_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_bloom_down[0], 1, vk_descriptor_type_combined_image_sampler, a.lin_sampler, a.mb_out_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_bloom_down[0], 2, vk_descriptor_type_storage_image, 0, a.bloom_down_view[0], vk_image_layout_general)
+
+  vkaaa_write_img(ctx, a.set_bloom_down[1], 0, vk_descriptor_type_combined_image_sampler, a.lin_sampler, a.aaa_hdr_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_bloom_down[1], 1, vk_descriptor_type_combined_image_sampler, a.lin_sampler, a.aaa_hdr_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_bloom_down[1], 2, vk_descriptor_type_storage_image, 0, a.bloom_down_view[0], vk_image_layout_general)
+
+  bd: U32 = 1
+  while bd < vkaaa_bloom_mips
+    bdu = bd.to_usize
+    vkaaa_write_img(ctx, a.set_bloom_down[bdu + 1], 0, vk_descriptor_type_combined_image_sampler, a.lin_sampler, a.bloom_down_view[bdu - 1], vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_bloom_down[bdu + 1], 1, vk_descriptor_type_combined_image_sampler, a.lin_sampler, a.bloom_down_view[bdu - 1], vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_bloom_down[bdu + 1], 2, vk_descriptor_type_storage_image, 0, a.bloom_down_view[bdu], vk_image_layout_general)
+    bd = bd + 1
+  end
+
+  # Upsample pyramid:
+  # up[3] = down[3] + down[4]
+  # up[2] = down[2] + up[3]
+  # up[1] = down[1] + up[2]
+  # up[0] = down[0] + up[1]
+  vkaaa_write_img(ctx, a.set_bloom_up[3], 0, vk_descriptor_type_combined_image_sampler, a.lin_sampler, a.bloom_down_view[3], vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_bloom_up[3], 1, vk_descriptor_type_combined_image_sampler, a.lin_sampler, a.bloom_down_view[4], vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_bloom_up[3], 2, vk_descriptor_type_storage_image, 0, a.bloom_up_view[3], vk_image_layout_general)
+
+  bu: U32 = 0
+  while bu < 3
+    buu = bu.to_usize
+    vkaaa_write_img(ctx, a.set_bloom_up[buu], 0, vk_descriptor_type_combined_image_sampler, a.lin_sampler, a.bloom_down_view[buu], vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_bloom_up[buu], 1, vk_descriptor_type_combined_image_sampler, a.lin_sampler, a.bloom_up_view[buu + 1], vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_bloom_up[buu], 2, vk_descriptor_type_storage_image, 0, a.bloom_up_view[buu], vk_image_layout_general)
+    bu = bu + 1
+  end
+
+  # Auto-exposure sets: [0] = mb_out, [1] = aaa_hdr
+  vkaaa_write_img(ctx, a.set_auto_exp[0], 0, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.mb_out_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_buf(ctx, a.set_auto_exp[0], 1, vk_descriptor_type_storage_buffer, a.auto_exp_buf, vkaaa_auto_exp_bytes)
+  vkaaa_write_img(ctx, a.set_auto_exp[1], 0, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.aaa_hdr_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_buf(ctx, a.set_auto_exp[1], 1, vk_descriptor_type_storage_buffer, a.auto_exp_buf, vkaaa_auto_exp_bytes)
+
+  # Motion blur NeighborMax set [1] (mb_tile -> mb_neigh)
+  vkaaa_write_img(ctx, a.set_mb_tile[1], 0, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.mb_tile_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_mb_tile[1], 1, vk_descriptor_type_storage_image, 0, a.mb_neigh_view, vk_image_layout_general)
+
+  a.ext_w = w
+  a.ext_h = h
+  a.targets_ext_ready = 1
+  true
+end
+
+# ── Update Motion Blur Descriptor Sets when Verglas targets rebuild ────────────
+@[nogc]
+def vkaaa_update_mb_sets(
+  ctx: Ptr[OsmiumVkContext],
+  a: Ptr[VkAaaState],
+  vel_src_view: U64,
+  verglas_out_view: U64,
+  depth_view: U64
+) -> Void
+  if a.targets_ext_ready == 0 or vel_src_view == 0 or depth_view == 0 return end
+  vkaaa_write_img(ctx, a.set_mb_tile[0], 0, vk_descriptor_type_combined_image_sampler, a.nea_sampler, vel_src_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_mb_tile[0], 1, vk_descriptor_type_storage_image, 0, a.mb_tile_view, vk_image_layout_general)
+
+  # set_mb_blur[0]: aaa_hdr -> mb_out
+  vkaaa_write_img(ctx, a.set_mb_blur[0], 0, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.aaa_hdr_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_mb_blur[0], 1, vk_descriptor_type_combined_image_sampler, a.nea_sampler, vel_src_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_mb_blur[0], 2, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.mb_neigh_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_mb_blur[0], 3, vk_descriptor_type_combined_image_sampler, a.nea_sampler, depth_view, vk_image_layout_depth_stencil_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_mb_blur[0], 4, vk_descriptor_type_storage_image, 0, a.mb_out_view, vk_image_layout_general)
+
+  # set_mb_blur[1]: verglas_out -> mb_out
+  if verglas_out_view != 0
+    vkaaa_write_img(ctx, a.set_mb_blur[1], 0, vk_descriptor_type_combined_image_sampler, a.nea_sampler, verglas_out_view, vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_mb_blur[1], 1, vk_descriptor_type_combined_image_sampler, a.nea_sampler, vel_src_view, vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_mb_blur[1], 2, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.mb_neigh_view, vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_mb_blur[1], 3, vk_descriptor_type_combined_image_sampler, a.nea_sampler, depth_view, vk_image_layout_depth_stencil_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_mb_blur[1], 4, vk_descriptor_type_storage_image, 0, a.mb_out_view, vk_image_layout_general)
+  end
+end
+
+# ── Rebuild Render-Res Hi-Z & Half-Res GTAO / SSR Targets ─────────────────────
+@[nogc]
+def vkaaa_rebuild_ren_targets(
+  ctx: Ptr[OsmiumVkContext],
+  a: Ptr[VkAaaState],
+  ren_w_in: U32,
+  ren_h_in: U32,
+  depth_view: U64
+) -> Bool
+  if a.targets_ext_ready == 0 or ctx.rt_scene.view == 0 or depth_view == 0 return false end
+  rw = ren_w_in
+  rh = ren_h_in
+  if rw < 1 rw = 1 end
+  if rh < 1 rh = 1 end
+  if a.targets_ren_ready != 0 and a.ren_w == rw and a.ren_h == rh
+    return true
+  end
+
+  vkctx_device_wait_idle(ctx)
+  vkaaa_destroy_ren_targets(ctx, a)
+
+  hw = (rw + 1) / 2
+  hh = (rh + 1) / 2
+  if hw < 1 hw = 1 end
+  if hh < 1 hh = 1 end
+  hmips = vkctx_compute_mip_levels(rw, rh, 1)
+  if hmips > vkaaa_hiz_max_mips hmips = vkaaa_hiz_max_mips end
+  if hmips < 1 hmips = 1 end
+  a.hiz_mips = hmips
+
+  usage_rw = vk_image_usage_storage_bit | vk_image_usage_sampled_bit
+  if !vkctx_create_image_2d(ctx, rw, rh, vk_format_r32_sfloat, usage_rw, vk_image_aspect_color_bit, 1, hmips, &a.hiz_img, &a.hiz_mem, &a.hiz_full_view)
+    vkaaa_destroy_ren_targets(ctx, a)
+    return false
+  end
+  mw = rw
+  mh = rh
+  m: U32 = 0
+  while m < hmips
+    mu = m.to_usize
+    a.hiz_w[mu] = mw
+    a.hiz_h[mu] = mh
+    if !vkctx_create_image_view_sub(ctx, a.hiz_img, vk_image_view_type_2d, vk_format_r32_sfloat, vk_image_aspect_color_bit, m, 1, 0, 1, &a.hiz_mip_views[mu])
+      vkaaa_destroy_ren_targets(ctx, a)
+      return false
+    end
+    mw = (mw + 1) / 2
+    mh = (mh + 1) / 2
+    if mw < 1 mw = 1 end
+    if mh < 1 mh = 1 end
+    m = m + 1
+  end
+
+  if !vkctx_create_image_2d(ctx, hw, hh, vk_format_r16g16_sfloat, usage_rw, vk_image_aspect_color_bit, 1, 1, &a.gtao_a_img, &a.gtao_a_mem, &a.gtao_a_view) vkaaa_destroy_ren_targets(ctx, a); return false end
+  if !vkctx_create_image_2d(ctx, hw, hh, vk_format_r16g16_sfloat, usage_rw, vk_image_aspect_color_bit, 1, 1, &a.gtao_b_img, &a.gtao_b_mem, &a.gtao_b_view) vkaaa_destroy_ren_targets(ctx, a); return false end
+  if !vkctx_create_image_2d(ctx, hw, hh, vk_format_r16g16b16a16_sfloat, usage_rw, vk_image_aspect_color_bit, 1, 1, &a.ssr_raw_img, &a.ssr_raw_mem, &a.ssr_raw_view) vkaaa_destroy_ren_targets(ctx, a); return false end
+  hi: U32 = 0
+  while hi < 2
+    hu = hi.to_usize
+    if !vkctx_create_image_2d(ctx, hw, hh, vk_format_r16g16b16a16_sfloat, usage_rw, vk_image_aspect_color_bit, 1, 1, &a.ssr_hist_img[hu], &a.ssr_hist_mem[hu], &a.ssr_hist_view[hu]) vkaaa_destroy_ren_targets(ctx, a); return false end
+    hi = hi + 1
+  end
+
+  # Transition all ren/half images to SHADER_READ_ONLY_OPTIMAL
+  cmd = vkctx_begin_one_shot(ctx)
+  if cmd != 0
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.hiz_img, vk_image_aspect_color_bit, 0, hmips, 0, 1, vk_pipeline_stage_top_of_pipe_bit, vk_pipeline_stage_compute_shader_bit, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.gtao_a_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, vk_pipeline_stage_compute_shader_bit, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.gtao_b_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, vk_pipeline_stage_compute_shader_bit, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.ssr_raw_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, vk_pipeline_stage_compute_shader_bit, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.ssr_hist_img[0], vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, vk_pipeline_stage_compute_shader_bit, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.ssr_hist_img[1], vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_top_of_pipe_bit, vk_pipeline_stage_compute_shader_bit, 0, vk_access_shader_read_bit, vk_image_layout_undefined, vk_image_layout_shader_read_only_optimal)
+    vkctx_end_one_shot(ctx, cmd)
+  end
+
+  # Wire Hi-Z descriptor sets
+  vkaaa_write_img(ctx, a.set_hiz[0], 0, vk_descriptor_type_combined_image_sampler, a.nea_sampler, depth_view, vk_image_layout_depth_stencil_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_hiz[0], 1, vk_descriptor_type_storage_image, 0, a.hiz_mip_views[0], vk_image_layout_general)
+  hm: U32 = 1
+  while hm < hmips
+    hmu = hm.to_usize
+    vkaaa_write_img(ctx, a.set_hiz[hmu], 0, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.hiz_mip_views[hmu - 1], vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_hiz[hmu], 1, vk_descriptor_type_storage_image, 0, a.hiz_mip_views[hmu], vk_image_layout_general)
+    hm = hm + 1
+  end
+
+  # Wire GTAO + Contact Shadows sets (per frame-in-flight) & Denoise sets
+  fi: U32 = 0
+  while fi < 2
+    fu = fi.to_usize
+    vkaaa_write_img(ctx, a.set_gtao[fu], 0, vk_descriptor_type_combined_image_sampler, a.nea_sampler, depth_view, vk_image_layout_depth_stencil_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_gtao[fu], 1, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.gbuf_mat_view, vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_gtao[fu], 2, vk_descriptor_type_storage_image, 0, a.gtao_a_view, vk_image_layout_general)
+    vkaaa_write_buf(ctx, a.set_gtao[fu], 3, vk_descriptor_type_uniform_buffer, a.gtao_ubo_buf[fu], 192)
+
+    vkaaa_write_img(ctx, a.set_ssr_trace[fu], 0, vk_descriptor_type_combined_image_sampler, a.lin_sampler, ctx.rt_scene.view, vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_ssr_trace[fu], 1, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.gbuf_mat_view, vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_ssr_trace[fu], 2, vk_descriptor_type_combined_image_sampler, a.nea_sampler, depth_view, vk_image_layout_depth_stencil_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_ssr_trace[fu], 3, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.hiz_full_view, vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_ssr_trace[fu], 4, vk_descriptor_type_combined_image_sampler, a.cube_sampler, a.ibl_prefilter_cube_view, vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_ssr_trace[fu], 5, vk_descriptor_type_storage_image, 0, a.ssr_raw_view, vk_image_layout_general)
+    vkaaa_write_buf(ctx, a.set_ssr_trace[fu], 6, vk_descriptor_type_uniform_buffer, a.ssr_ubo_buf[fu], 176)
+
+    # Composite sets: fu*2 + dst_ssr
+    ds: U32 = 0
+    while ds < 2
+      cs_idx = (fi * 2 + ds).to_usize
+      vkaaa_write_img(ctx, a.set_hdr_comp[cs_idx], 0, vk_descriptor_type_combined_image_sampler, a.nea_sampler, ctx.rt_scene.view, vk_image_layout_shader_read_only_optimal)
+      vkaaa_write_img(ctx, a.set_hdr_comp[cs_idx], 1, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.gbuf_mat_view, vk_image_layout_shader_read_only_optimal)
+      vkaaa_write_img(ctx, a.set_hdr_comp[cs_idx], 2, vk_descriptor_type_combined_image_sampler, a.nea_sampler, depth_view, vk_image_layout_depth_stencil_read_only_optimal)
+      vkaaa_write_img(ctx, a.set_hdr_comp[cs_idx], 3, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.gtao_a_view, vk_image_layout_shader_read_only_optimal)
+      vkaaa_write_img(ctx, a.set_hdr_comp[cs_idx], 4, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.ssr_hist_view[ds.to_usize], vk_image_layout_shader_read_only_optimal)
+      vkaaa_write_img(ctx, a.set_hdr_comp[cs_idx], 5, vk_descriptor_type_combined_image_sampler, a.cube_sampler, a.ibl_prefilter_cube_view, vk_image_layout_shader_read_only_optimal)
+      vkaaa_write_img(ctx, a.set_hdr_comp[cs_idx], 6, vk_descriptor_type_combined_image_sampler, a.lin_sampler, a.brdf_lut_view, vk_image_layout_shader_read_only_optimal)
+      vkaaa_write_img(ctx, a.set_hdr_comp[cs_idx], 7, vk_descriptor_type_storage_image, 0, a.aaa_hdr_view, vk_image_layout_general)
+      vkaaa_write_buf(ctx, a.set_hdr_comp[cs_idx], 8, vk_descriptor_type_uniform_buffer, a.comp_ubo_buf[fu], 112)
+      ds = ds + 1
+    end
+    fi = fi + 1
+  end
+
+  # GTAO denoise [0] = a->b (horiz), [1] = b->a (vert)
+  vkaaa_write_img(ctx, a.set_gtao_denoise[0], 0, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.gtao_a_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_gtao_denoise[0], 1, vk_descriptor_type_combined_image_sampler, a.nea_sampler, depth_view, vk_image_layout_depth_stencil_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_gtao_denoise[0], 2, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.gbuf_mat_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_gtao_denoise[0], 3, vk_descriptor_type_storage_image, 0, a.gtao_b_view, vk_image_layout_general)
+
+  vkaaa_write_img(ctx, a.set_gtao_denoise[1], 0, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.gtao_b_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_gtao_denoise[1], 1, vk_descriptor_type_combined_image_sampler, a.nea_sampler, depth_view, vk_image_layout_depth_stencil_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_gtao_denoise[1], 2, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.gbuf_mat_view, vk_image_layout_shader_read_only_optimal)
+  vkaaa_write_img(ctx, a.set_gtao_denoise[1], 3, vk_descriptor_type_storage_image, 0, a.gtao_a_view, vk_image_layout_general)
+
+  # SSR denoise [dst]: reads ssr_raw + ssr_hist[1-dst], writes ssr_hist[dst]
+  dst: U32 = 0
+  while dst < 2
+    du = dst.to_usize
+    su = (1 - dst).to_usize
+    vkaaa_write_img(ctx, a.set_ssr_denoise[du], 0, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.ssr_raw_view, vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_ssr_denoise[du], 1, vk_descriptor_type_combined_image_sampler, a.lin_sampler, a.ssr_hist_view[su], vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_ssr_denoise[du], 2, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.gbuf_mat_view, vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_ssr_denoise[du], 3, vk_descriptor_type_combined_image_sampler, a.nea_sampler, depth_view, vk_image_layout_depth_stencil_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_ssr_denoise[du], 4, vk_descriptor_type_combined_image_sampler, a.nea_sampler, a.velocity_view, vk_image_layout_shader_read_only_optimal)
+    vkaaa_write_img(ctx, a.set_ssr_denoise[du], 5, vk_descriptor_type_storage_image, 0, a.ssr_hist_view[du], vk_image_layout_general)
+    dst = dst + 1
+  end
+
+  a.ren_w = rw
+  a.ren_h = rh
+  a.half_w = hw
+  a.half_h = hh
+  a.targets_ren_ready = 1
+  a.ssr_has_history = 0
+  true
+end
+
+# ── Standalone 6-Mip Hi-Z Min-Z Depth Pyramid Builder (<0.12 ms) ─────────────
+@[nogc]
+def vkaaa_build_hiz(
+  ctx: Ptr[OsmiumVkContext],
+  a: Ptr[VkAaaState],
+  cmd: U64,
+  depth_img: U64,
+  io_dc: Ptr[U32]
+) -> Bool
+  if a.targets_ext_ready == 0 or a.targets_ren_ready == 0 or a.pipe_hiz == 0 or a.hiz_img == 0 or a.hiz_mips == 0
+    return false
+  end
+  vkctx_cmd_image_barrier_sub(ctx, cmd, depth_img, vk_image_aspect_depth_bit, 0, 1, 0, 1, vk_pipeline_stage_late_fragment_tests_bit, vk_pipeline_stage_compute_shader_bit, vk_access_depth_stencil_attachment_write_bit, vk_access_shader_read_bit, vk_image_layout_depth_stencil_read_only_optimal, vk_image_layout_depth_stencil_read_only_optimal)
+  vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_hiz)
+  m: U32 = 0
+  while m < a.hiz_mips
+    mu = m.to_usize
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.hiz_img, vk_image_aspect_color_bit, m, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+    sw = a.ren_w
+    sh = a.ren_h
+    mode: U32 = 0
+    if m > 0
+      sw = a.hiz_w[mu - 1]
+      sh = a.hiz_h[mu - 1]
+      mode = 1
+    end
+    dw = a.hiz_w[mu]
+    dh = a.hiz_h[mu]
+    hpc = VkAaaHiZPush { src_w: sw, src_h: sh, dst_w: dw, dst_h: dh, mode: mode, pad0: 0, pad1: 0, pad2: 0 }
+    hs: U64 = a.set_hiz[mu]
+    vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_hiz, 0, 1, &hs)
+    vkctx_cmd_push_constants(ctx, cmd, a.pl_hiz, vk_shader_stage_compute_bit, 0, 32, bitcast[Ptr[Void]](&hpc))
+    vkctx_cmd_dispatch(ctx, cmd, (dw + 7) / 8, (dh + 7) / 8, 1)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.hiz_img, vk_image_aspect_color_bit, m, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+    io_dc[0] = io_dc[0] + 1
+    m = m + 1
+  end
+  true
+end
+
+# ── Execute Pre-AA Lighting Passes (Hi-Z, GTAO+Contact, Hi-Z SSR, Composite) ──
+@[nogc]
+def vkaaa_run_pre_aa_passes(
+  ctx: Ptr[OsmiumVkContext],
+  a: Ptr[VkAaaState],
+  cmd: U64,
+  fu: Usize,
+  depth_img: U64,
+  view_mat: Ptr[OsmiumMat4],
+  proj_mat: Ptr[OsmiumMat4],
+  vp_mat: Ptr[OsmiumMat4],
+  inv_vp_mat: Ptr[OsmiumMat4],
+  near_z: F32,
+  far_z: F32,
+  tan_half_fov: F32,
+  aspect: F32,
+  sun_view_x: F32,
+  sun_view_y: F32,
+  sun_view_z: F32,
+  ao_radius: F32,
+  ao_strength: F32,
+  ao_enabled: Bool,
+  contact_strength: F32,
+  ssr_strength: F32,
+  rain_wetness: F32,
+  ibl_gain: F32,
+  reset_hist: Bool,
+  io_dc: Ptr[U32]
+) -> Void
+  if a.targets_ext_ready == 0 or a.targets_ren_ready == 0 return end
+
+  # Ensure HDR scene, G-Buffer MRT, velocity, and depth writes are visible to compute
+  vkctx_cmd_image_barrier_sub(ctx, cmd, ctx.rt_scene.image, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_color_attachment_output_bit, vk_pipeline_stage_compute_shader_bit, vk_access_color_attachment_write_bit, vk_access_shader_read_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_shader_read_only_optimal)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, a.gbuf_mat_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_color_attachment_output_bit, vk_pipeline_stage_compute_shader_bit, vk_access_color_attachment_write_bit, vk_access_shader_read_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_shader_read_only_optimal)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, a.velocity_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_color_attachment_output_bit, vk_pipeline_stage_compute_shader_bit, vk_access_color_attachment_write_bit, vk_access_shader_read_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_shader_read_only_optimal)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, depth_img, vk_image_aspect_depth_bit, 0, 1, 0, 1, vk_pipeline_stage_late_fragment_tests_bit, vk_pipeline_stage_compute_shader_bit, vk_access_depth_stencil_attachment_write_bit, vk_access_shader_read_bit, vk_image_layout_depth_stencil_read_only_optimal, vk_image_layout_depth_stencil_read_only_optimal)
+
+  do_ssr = ssr_strength > 0.01
+  do_gtao = ao_enabled or contact_strength > 0.01
+
+  # 1. Build 6-mip Hi-Z Min-Z depth pyramid (only needed when SSR is enabled)
+  if do_ssr
+    vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_hiz)
+    m: U32 = 0
+    while m < a.hiz_mips
+      mu = m.to_usize
+      vkctx_cmd_image_barrier_sub(ctx, cmd, a.hiz_img, vk_image_aspect_color_bit, m, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+      sw = a.ren_w
+      sh = a.ren_h
+      mode: U32 = 0
+      if m > 0
+        sw = a.hiz_w[mu - 1]
+        sh = a.hiz_h[mu - 1]
+        mode = 1
+      end
+      dw = a.hiz_w[mu]
+      dh = a.hiz_h[mu]
+      hpc = VkAaaHiZPush { src_w: sw, src_h: sh, dst_w: dw, dst_h: dh, mode: mode, pad0: 0, pad1: 0, pad2: 0 }
+      hs: U64 = a.set_hiz[mu]
+      vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_hiz, 0, 1, &hs)
+      vkctx_cmd_push_constants(ctx, cmd, a.pl_hiz, vk_shader_stage_compute_bit, 0, 32, bitcast[Ptr[Void]](&hpc))
+      vkctx_cmd_dispatch(ctx, cmd, (dw + 7) / 8, (dh + 7) / 8, 1)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, a.hiz_img, vk_image_aspect_color_bit, m, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+      io_dc[0] = io_dc[0] + 1
+      m = m + 1
+    end
+  end
+
+  hgx: U32 = (a.half_w + 7) / 8
+  hgy: U32 = (a.half_h + 7) / 8
+
+  # 2. Half-res GTAO + 16-Step Contact Shadows + Separable Bilateral Denoise
+  # Also write clean (1.0, 1.0) into gtao_a_img when SSR runs without GTAO/Contact (selective RT hybrid mode)
+  if do_gtao or do_ssr
+    ao_en_f: F32 = 0.0
+    if ao_enabled ao_en_f = 1.0 end
+    cs_en_v: F32 = 0.0
+    if contact_strength > 0.01 cs_en_v = contact_strength end
+    g_ubo = VkAaaGtaoUbo {
+      view_mat: view_mat.m,
+      inv_proj: proj_mat.m,
+      dims: [a.half_w.to_f32, a.half_h.to_f32, a.ren_w.to_f32, a.ren_h.to_f32],
+      proj_params: [near_z, far_z, tan_half_fov, aspect],
+      ao_params: [ao_radius, ao_strength, ao_en_f, cs_en_v],
+      sun_view_frame: [sun_view_x, sun_view_y, sun_view_z, a.frame_counter.to_f32]
+    }
+    gm_opt = a.gtao_ubo_mapped[fu]
+    if gm_opt != nil _ = vkctx_memcpy(bitcast[Ptr[U8]](gm_opt), bitcast[Ptr[U8]](&g_ubo), 192) end
+
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.gtao_a_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+    vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_gtao)
+    gs: U64 = a.set_gtao[fu]
+    vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_gtao, 0, 1, &gs)
+    vkctx_cmd_dispatch(ctx, cmd, hgx, hgy, 1)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.gtao_a_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+    io_dc[0] = io_dc[0] + 1
+
+    if do_gtao
+      # Horizontal bilateral denoise (a -> b)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, a.gtao_b_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+      vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_gtao_denoise)
+      gd0: U64 = a.set_gtao_denoise[0]
+      vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_gtao_denoise, 0, 1, &gd0)
+      dp_h = VkAaaGtaoDenoisePush { half_w: a.half_w, half_h: a.half_h, ren_w: a.ren_w, ren_h: a.ren_h, axis_x: 1, axis_y: 0, near_z: near_z, far_z: far_z }
+      vkctx_cmd_push_constants(ctx, cmd, a.pl_gtao_denoise, vk_shader_stage_compute_bit, 0, 32, bitcast[Ptr[Void]](&dp_h))
+      vkctx_cmd_dispatch(ctx, cmd, hgx, hgy, 1)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, a.gtao_b_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+
+      # Vertical bilateral denoise (b -> a)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, a.gtao_a_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+      gd1: U64 = a.set_gtao_denoise[1]
+      vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_gtao_denoise, 0, 1, &gd1)
+      dp_v = VkAaaGtaoDenoisePush { half_w: a.half_w, half_h: a.half_h, ren_w: a.ren_w, ren_h: a.ren_h, axis_x: 0, axis_y: 1, near_z: near_z, far_z: far_z }
+      vkctx_cmd_push_constants(ctx, cmd, a.pl_gtao_denoise, vk_shader_stage_compute_bit, 0, 32, bitcast[Ptr[Void]](&dp_v))
+      vkctx_cmd_dispatch(ctx, cmd, hgx, hgy, 1)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, a.gtao_a_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+      io_dc[0] = io_dc[0] + 2
+    end
+  end
+
+  # 3. Half-res Roughness-Aware Stochastic GGX Hi-Z SSR + Temporal/Spatial Denoise
+  ssr_dst: U32 = 1 - (a.ssr_ping & 1)
+  if do_ssr
+    s_ubo = VkAaaSsrUbo {
+      view_proj: vp_mat.m,
+      inv_view_proj: inv_vp_mat.m,
+      dims: [a.half_w.to_f32, a.half_h.to_f32, a.ren_w.to_f32, a.ren_h.to_f32],
+      scene_dims: [a.ext_w.to_f32, a.ext_h.to_f32, near_z, far_z],
+      ssr_params: [ssr_strength, 0.52, rain_wetness, a.frame_counter.to_f32]
+    }
+    sm_opt = a.ssr_ubo_mapped[fu]
+    if sm_opt != nil _ = vkctx_memcpy(bitcast[Ptr[U8]](sm_opt), bitcast[Ptr[U8]](&s_ubo), 176) end
+
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.ssr_raw_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+    vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_ssr_trace)
+    st_s: U64 = a.set_ssr_trace[fu]
+    vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_ssr_trace, 0, 1, &st_s)
+    vkctx_cmd_dispatch(ctx, cmd, hgx, hgy, 1)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.ssr_raw_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.ssr_hist_img[ssr_dst.to_usize], vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+    vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_ssr_denoise)
+    sd_s: U64 = a.set_ssr_denoise[ssr_dst.to_usize]
+    vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_ssr_denoise, 0, 1, &sd_s)
+    rst_u: U32 = 0
+    if reset_hist or a.ssr_has_history == 0 rst_u = 1 end
+    sdp = VkAaaSsrDenoisePush { half_w: a.half_w, half_h: a.half_h, ren_w: a.ren_w, ren_h: a.ren_h, near_z: near_z, far_z: far_z, reset_history: rst_u, pad0: 0 }
+    vkctx_cmd_push_constants(ctx, cmd, a.pl_ssr_denoise, vk_shader_stage_compute_bit, 0, 32, bitcast[Ptr[Void]](&sdp))
+    vkctx_cmd_dispatch(ctx, cmd, hgx, hgy, 1)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.ssr_hist_img[ssr_dst.to_usize], vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+
+    a.ssr_ping = ssr_dst
+    a.ssr_has_history = 1
+    io_dc[0] = io_dc[0] + 2
+  end
+
+  # 4. Full render-res Pre-AA HDR bilateral composite -> aaa_hdr_img
+  ao_f: F32 = 0.0
+  if ao_enabled ao_f = 1.0 end
+  cs_f: F32 = 0.0
+  if contact_strength > 0.01 cs_f = 1.0 end
+  ssr_f: F32 = 0.0
+  if do_ssr ssr_f = 1.0 end
+  c_ubo = VkAaaCompUbo {
+    inv_view_proj: inv_vp_mat.m,
+    dims: [a.ren_w.to_f32, a.ren_h.to_f32, a.half_w.to_f32, a.half_h.to_f32],
+    proj_flags: [near_z, far_z, ao_f, ssr_f],
+    env_params: [ibl_gain, cs_f, rain_wetness, 0.0]
+  }
+  cm_opt = a.comp_ubo_mapped[fu]
+  if cm_opt != nil _ = vkctx_memcpy(bitcast[Ptr[U8]](cm_opt), bitcast[Ptr[U8]](&c_ubo), 112) end
+
+  vkctx_cmd_image_barrier_sub(ctx, cmd, a.aaa_hdr_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_fragment_shader_bit | vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+  vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_hdr_comp)
+  cs_h: U64 = a.set_hdr_comp[fu * 2 + (a.ssr_ping & 1).to_usize]
+  vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_hdr_comp, 0, 1, &cs_h)
+  vkctx_cmd_dispatch(ctx, cmd, (a.ren_w + 7) / 8, (a.ren_h + 7) / 8, 1)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, a.aaa_hdr_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_color_attachment_output_bit | vk_pipeline_stage_fragment_shader_bit | vk_pipeline_stage_compute_shader_bit | vk_pipeline_stage_transfer_bit, vk_access_shader_write_bit, vk_access_color_attachment_read_bit | vk_access_color_attachment_write_bit | vk_access_shader_read_bit | vk_access_transfer_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+  io_dc[0] = io_dc[0] + 1
+end
+
+# ── Execute Post-AA Pipeline (Motion Blur, 5-Mip Pyramid Bloom, Auto-Exposure) ─
+@[nogc]
+def vkaaa_run_post_aa_passes(
+  ctx: Ptr[OsmiumVkContext],
+  a: Ptr[VkAaaState],
+  cmd: U64,
+  use_verglas_out: Bool,
+  use_fsr_easu: Bool,
+  mb_strength: F32,
+  ren_w: U32,
+  ren_h: U32,
+  near_z: F32,
+  far_z: F32,
+  dt_sec: F32,
+  reset_snap: Bool,
+  io_dc: Ptr[U32]
+) -> Void
+  if a.targets_ext_ready == 0 return end
+  ew = a.ext_w
+  eh = a.ext_h
+
+  # 1. Velocity-Based Motion Blur (skipped when sub-native tonemap fallback upscaling is active or on camera cuts)
+  if !use_fsr_easu
+    eff_mb: F32 = mb_strength
+    if reset_snap eff_mb = 0.0 end
+    if eff_mb > 0.01
+      # TileMax (16x16)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, a.mb_tile_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+      vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_mb_tile)
+      mt0: U64 = a.set_mb_tile[0]
+      vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_mb_tile, 0, 1, &mt0)
+      tp0 = VkAaaMbTilePush { src_w: ew, src_h: eh, dst_w: a.mb_tile_w, dst_h: a.mb_tile_h, max_blur_px: 18.0, shutter_scale: 0.38, mode: 0, pad0: 0 }
+      vkctx_cmd_push_constants(ctx, cmd, a.pl_mb_tile, vk_shader_stage_compute_bit, 0, 32, bitcast[Ptr[Void]](&tp0))
+      vkctx_cmd_dispatch(ctx, cmd, (a.mb_tile_w + 7) / 8, (a.mb_tile_h + 7) / 8, 1)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, a.mb_tile_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+
+      # NeighborMax (3x3)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, a.mb_neigh_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+      mt1: U64 = a.set_mb_tile[1]
+      vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_mb_tile, 0, 1, &mt1)
+      tp1 = VkAaaMbTilePush { src_w: a.mb_tile_w, src_h: a.mb_tile_h, dst_w: a.mb_tile_w, dst_h: a.mb_tile_h, max_blur_px: 18.0, shutter_scale: 0.38, mode: 1, pad0: 0 }
+      vkctx_cmd_push_constants(ctx, cmd, a.pl_mb_tile, vk_shader_stage_compute_bit, 0, 32, bitcast[Ptr[Void]](&tp1))
+      vkctx_cmd_dispatch(ctx, cmd, (a.mb_tile_w + 7) / 8, (a.mb_tile_h + 7) / 8, 1)
+      vkctx_cmd_image_barrier_sub(ctx, cmd, a.mb_neigh_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+      io_dc[0] = io_dc[0] + 2
+    end
+
+    # Scatter-as-gather velocity blur (1-tap zero-cost passthrough on static tiles or strength==0)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.mb_out_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_fragment_shader_bit | vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+    vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_mb_blur)
+    mb_s: U64 = a.set_mb_blur[0]
+    if use_verglas_out mb_s = a.set_mb_blur[1] end
+    vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_mb_blur, 0, 1, &mb_s)
+    mbp = VkAaaMbBlurPush {
+      out_w: ew, out_h: eh, depth_ren_w: ren_w, depth_ren_h: ren_h,
+      max_blur_px: 18.0, shutter_scale: 0.38, near_z: near_z, far_z: far_z,
+      strength: eff_mb, frame_index: a.frame_counter, pad0: 0, pad1: 0
+    }
+    vkctx_cmd_push_constants(ctx, cmd, a.pl_mb_blur, vk_shader_stage_compute_bit, 0, 48, bitcast[Ptr[Void]](&mbp))
+    vkctx_cmd_dispatch(ctx, cmd, (ew + 7) / 8, (eh + 7) / 8, 1)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.mb_out_img, vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_fragment_shader_bit | vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+    io_dc[0] = io_dc[0] + 1
+  end
+
+  # 2. 5-Level Dual-Filter Jimenez Pyramid Bloom (Karis anti-firefly down + 9-tap tent up)
+  vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_bloom_pyr)
+  b_uv_x: F32 = 1.0
+  b_uv_y: F32 = 1.0
+  b_set0: U64 = a.set_bloom_down[0]
+  if use_fsr_easu
+    b_uv_x = ren_w.to_f32 / ew.to_f32
+    b_uv_y = ren_h.to_f32 / eh.to_f32
+    b_set0 = a.set_bloom_down[1]
+  end
+
+  # Extract + Karis downsample -> bloom_down[0]
+  vkctx_cmd_image_barrier_sub(ctx, cmd, a.bloom_down_img[0], vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+  vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_bloom_pyr, 0, 1, &b_set0)
+  bp0 = VkAaaBloomPyrPush { dst_w: a.bloom_w[0], dst_h: a.bloom_h[0], src_uv_scale_x: b_uv_x, src_uv_scale_y: b_uv_y, threshold: 1.18, soft_knee: 0.38, filter_radius: 1.0, mode: 0 }
+  vkctx_cmd_push_constants(ctx, cmd, a.pl_bloom_pyr, vk_shader_stage_compute_bit, 0, 32, bitcast[Ptr[Void]](&bp0))
+  vkctx_cmd_dispatch(ctx, cmd, (a.bloom_w[0] + 7) / 8, (a.bloom_h[0] + 7) / 8, 1)
+  vkctx_cmd_image_barrier_sub(ctx, cmd, a.bloom_down_img[0], vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+  io_dc[0] = io_dc[0] + 1
+
+  # Downsample chain 1..4
+  bd: U32 = 1
+  while bd < vkaaa_bloom_mips
+    bdu = bd.to_usize
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.bloom_down_img[bdu], vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+    bds: U64 = a.set_bloom_down[bdu + 1]
+    vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_bloom_pyr, 0, 1, &bds)
+    bpd = VkAaaBloomPyrPush { dst_w: a.bloom_w[bdu], dst_h: a.bloom_h[bdu], src_uv_scale_x: 1.0, src_uv_scale_y: 1.0, threshold: 0.0, soft_knee: 0.0, filter_radius: 1.0, mode: 1 }
+    vkctx_cmd_push_constants(ctx, cmd, a.pl_bloom_pyr, vk_shader_stage_compute_bit, 0, 32, bitcast[Ptr[Void]](&bpd))
+    vkctx_cmd_dispatch(ctx, cmd, (a.bloom_w[bdu] + 7) / 8, (a.bloom_h[bdu] + 7) / 8, 1)
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.bloom_down_img[bdu], vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+    io_dc[0] = io_dc[0] + 1
+    bd = bd + 1
+  end
+
+  # Progressive 9-tap tent upsample chain: 3 -> 2 -> 1 -> 0
+  bu_i: I32 = 3
+  while bu_i >= 0
+    buu = bu_i.to_usize
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.bloom_up_img[buu], vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_fragment_shader_bit | vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_read_bit, vk_access_shader_write_bit, vk_image_layout_shader_read_only_optimal, vk_image_layout_general)
+    bus: U64 = a.set_bloom_up[buu]
+    vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_bloom_pyr, 0, 1, &bus)
+    bpu = VkAaaBloomPyrPush { dst_w: a.bloom_w[buu], dst_h: a.bloom_h[buu], src_uv_scale_x: 1.0, src_uv_scale_y: 1.0, threshold: 0.0, soft_knee: 0.62, filter_radius: 1.15, mode: 2 }
+    vkctx_cmd_push_constants(ctx, cmd, a.pl_bloom_pyr, vk_shader_stage_compute_bit, 0, 32, bitcast[Ptr[Void]](&bpu))
+    vkctx_cmd_dispatch(ctx, cmd, (a.bloom_w[buu] + 7) / 8, (a.bloom_h[buu] + 7) / 8, 1)
+    dst_st = vk_pipeline_stage_compute_shader_bit
+    if bu_i == 0 dst_st = vk_pipeline_stage_fragment_shader_bit end
+    vkctx_cmd_image_barrier_sub(ctx, cmd, a.bloom_up_img[buu], vk_image_aspect_color_bit, 0, 1, 0, 1, vk_pipeline_stage_compute_shader_bit, dst_st, vk_access_shader_write_bit, vk_access_shader_read_bit, vk_image_layout_general, vk_image_layout_shader_read_only_optimal)
+    io_dc[0] = io_dc[0] + 1
+    bu_i = bu_i - 1
+  end
+
+  # 3. GPU 64-Bin Log-Luminance Auto-Exposure Eye Adaptation
+  vkctx_cmd_bind_compute_pipeline(ctx, cmd, a.pipe_auto_exp)
+  ae_s: U64 = a.set_auto_exp[0]
+  ae_w: U32 = ew
+  ae_h: U32 = eh
+  if use_fsr_easu
+    ae_s = a.set_auto_exp[1]
+    ae_w = ren_w
+    ae_h = ren_h
+  end
+  vkctx_cmd_bind_compute_desc_sets(ctx, cmd, a.pl_auto_exp, 0, 1, &ae_s)
+  snap_u: U32 = 0
+  if reset_snap or a.auto_exp_primed == 0 snap_u = 1 end
+  aep0 = VkAaaAutoExpPush { img_w: ae_w, img_h: ae_h, dt_sec: dt_sec, min_mult: 0.80, max_mult: 1.32, key_value: 0.18, mode: 0, reset_snap: snap_u }
+  vkctx_cmd_push_constants(ctx, cmd, a.pl_auto_exp, vk_shader_stage_compute_bit, 0, 32, bitcast[Ptr[Void]](&aep0))
+  # Mode 0 samples strided 2x2 pixels per thread
+  vkctx_cmd_dispatch(ctx, cmd, (((ae_w + 1) / 2) + 7) / 8, (((ae_h + 1) / 2) + 7) / 8, 1)
+  vkctx_cmd_memory_barrier(ctx, cmd, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_compute_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit | vk_access_shader_write_bit)
+
+  aep1 = VkAaaAutoExpPush { img_w: ae_w, img_h: ae_h, dt_sec: dt_sec, min_mult: 0.80, max_mult: 1.32, key_value: 0.18, mode: 1, reset_snap: snap_u }
+  vkctx_cmd_push_constants(ctx, cmd, a.pl_auto_exp, vk_shader_stage_compute_bit, 0, 32, bitcast[Ptr[Void]](&aep1))
+  vkctx_cmd_dispatch(ctx, cmd, 1, 1, 1)
+  vkctx_cmd_memory_barrier(ctx, cmd, vk_pipeline_stage_compute_shader_bit, vk_pipeline_stage_fragment_shader_bit, vk_access_shader_write_bit, vk_access_shader_read_bit)
+  a.auto_exp_primed = 1
+  a.frame_counter = a.frame_counter + 1
+  io_dc[0] = io_dc[0] + 2
+end

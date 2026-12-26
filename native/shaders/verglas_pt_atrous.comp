@@ -1,0 +1,158 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
+//
+// Verglas Fast-RT - 3x3 Edge-Avoiding A-Trous Wavelet Denoiser
+//
+// Classic 3x3 B-spline Edge-Avoiding A-Trous Wavelet filter (Holschneider et al. 1989,
+// Dammertz et al. HPG 2010) with [0.25, 0.5, 0.25] weights (9 taps/pass; 18-27 taps
+// across 2-3 passes vs 100 taps in 4x 5x5). Weighted strictly by geometric depth,
+// surface normal, and roughness similarity with zero temporal variance moment feedback.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_in_diff;
+layout(set = 0, binding = 1) uniform sampler2D u_in_spec;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_mat;
+layout(set = 0, binding = 3) uniform sampler2D u_depth_tex;
+layout(set = 0, binding = 4) uniform sampler2D u_meta_tex;
+
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D u_out_diff;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D u_out_spec;
+
+// Matches VerglasPtAtrousPush byte-for-byte (48 bytes).
+layout(push_constant) uniform PtAtrousPush {
+    uvec2 pt_size;
+    uvec2 ren_size;
+    int step_size;
+    int iter_index;
+    float near_z;
+    float far_z;
+    float phi_depth;
+    float phi_normal;
+    float phi_rough;
+    uint rt_flags;
+} pc;
+
+const float K1D[3] = float[3](0.25, 0.5, 0.25);
+
+vec3 safe_norm3(vec3 v, vec3 fb) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-10) ? (v * inversesqrt(l2)) : fb;
+}
+
+vec3 oct_decode(vec2 e) {
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * s;
+    }
+    return safe_norm3(v, vec3(0.0, 1.0, 0.0));
+}
+
+float lin_z(float d) {
+    float n = max(pc.near_z, 0.05);
+    float f = max(pc.far_z, 100.0);
+    return (n * f) / max(f - clamp(d, 0.0, 1.0) * (f - n), 1e-4);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 pt_sz = max(ivec2(pc.pt_size), ivec2(1));
+    if (coord.x >= pt_sz.x || coord.y >= pt_sz.y) return;
+
+    ivec2 ren_sz = max(ivec2(pc.ren_size), ivec2(1));
+    ivec2 ren_max = ren_sz - ivec2(1);
+    ivec2 pt_max = pt_sz - ivec2(1);
+    vec2 inv_pt = 1.0 / vec2(pt_sz);
+
+    ivec2 rc0 = clamp(ivec2(floor(((vec2(coord) + 0.5) * inv_pt) * vec2(ren_sz))), ivec2(0), ren_max);
+    float d0 = texelFetch(u_depth_tex, rc0, 0).r;
+    vec4 gm0 = texelFetch(u_gbuf_mat, rc0, 0);
+    vec4 diff0 = texelFetch(u_in_diff, coord, 0);
+    vec4 spec0 = texelFetch(u_in_spec, coord, 0);
+
+    if (d0 >= 0.999995 || gm0.a < 0.005) {
+        imageStore(u_out_diff, coord, diff0);
+        imageStore(u_out_spec, coord, spec0);
+        return;
+    }
+
+    float z0 = lin_z(d0);
+    vec3 n0 = oct_decode(gm0.rg);
+    float r0 = clamp(gm0.b, 0.04, 1.0);
+    float hist_cnt = max(texelFetch(u_meta_tex, coord, 0).r, 1.0);
+
+    if (pc.iter_index >= 2 && hist_cnt >= 22.0 && r0 < 0.25) {
+        imageStore(u_out_diff, coord, diff0);
+        imageStore(u_out_spec, coord, spec0);
+        return;
+    }
+
+    int st = max(pc.step_size, 1);
+    float z_sig = max(pc.phi_depth * max(z0, 0.25) * (0.65 + 0.35 * float(st)), 0.04);
+    float n_pow = max(pc.phi_normal, 16.0);
+    float r_sig = max(pc.phi_rough, 0.06);
+
+    uint rt_mask = pc.rt_flags & 7u;
+    if (rt_mask == 0u) rt_mask = 7u;
+    bool filter_diff = (rt_mask & 5u) != 0u;
+
+    float spec_spread = smoothstep(0.06, 0.42, r0);
+    bool filter_spec = ((rt_mask & 2u) != 0u) && (spec_spread > 0.04) && (pc.iter_index < 2 || r0 > 0.26);
+    if (!filter_diff && !filter_spec) {
+        imageStore(u_out_diff, coord, diff0);
+        imageStore(u_out_spec, coord, spec0);
+        return;
+    }
+
+    float w0 = K1D[1] * K1D[1];
+    vec4 d_sum = diff0 * w0;
+    float dw_sum = w0;
+    vec4 s_sum = spec0 * w0;
+    float sw_sum = w0;
+
+    for (int ky = -1; ky <= 1; ++ky) {
+        for (int kx = -1; kx <= 1; ++kx) {
+            if (kx == 0 && ky == 0) continue;
+            ivec2 q = coord + ivec2(kx, ky) * st;
+            if (q.x < 0 || q.y < 0 || q.x > pt_max.x || q.y > pt_max.y) continue;
+
+            ivec2 rcq = clamp(ivec2(floor(((vec2(q) + 0.5) * inv_pt) * vec2(ren_sz))), ivec2(0), ren_max);
+            float dq = texelFetch(u_depth_tex, rcq, 0).r;
+            if (dq >= 0.999995) continue;
+            vec4 gmq = texelFetch(u_gbuf_mat, rcq, 0);
+            if (gmq.a < 0.005) continue;
+
+            float zq = lin_z(dq);
+            float dz = abs(zq - z0);
+            float wz = exp(-dz / z_sig);
+            if (wz < 1e-4) continue;
+
+            vec3 nq = oct_decode(gmq.rg);
+            float ndn = max(dot(n0, nq), 0.0);
+            float wn = pow(ndn, n_pow);
+            if (wn < 1e-4) continue;
+
+            float wk = K1D[kx + 1] * K1D[ky + 1];
+            float wd = wk * wz * wn;
+            if (filter_diff) {
+                d_sum += texelFetch(u_in_diff, q, 0) * wd;
+                dw_sum += wd;
+            }
+
+            if (filter_spec) {
+                float rq = clamp(gmq.b, 0.04, 1.0);
+                float wr = exp(-abs(rq - r0) / r_sig);
+                float ws = wd * wr * spec_spread;
+                s_sum += texelFetch(u_in_spec, q, 0) * ws;
+                sw_sum += ws;
+            }
+        }
+    }
+
+    vec4 out_d = (filter_diff && dw_sum > 1e-5) ? (d_sum / dw_sum) : diff0;
+    vec4 out_s = (filter_spec && sw_sum > 1e-5) ? (s_sum / sw_sum) : spec0;
+    imageStore(u_out_diff, coord, out_d);
+    imageStore(u_out_spec, coord, out_s);
+}

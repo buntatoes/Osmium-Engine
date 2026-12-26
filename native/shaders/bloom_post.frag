@@ -50,45 +50,83 @@ void main() {
         vec2 lo0 = 0.5 * texel0;
         vec2 hi0 = max(lo0, src_scale - 0.5 * texel0);
         vec2 uv0 = v_uv * src_scale;
-        vec3 c0 = sanitize_hdr3(texture(u_tex0, clamp(uv0, lo0, hi0)).rgb);
-        vec3 c1 = sanitize_hdr3(texture(u_tex0, clamp(uv0 + vec2(-texel0.x, -texel0.y), lo0, hi0)).rgb);
-        vec3 c2 = sanitize_hdr3(texture(u_tex0, clamp(uv0 + vec2( texel0.x, -texel0.y), lo0, hi0)).rgb);
-        vec3 c3 = sanitize_hdr3(texture(u_tex0, clamp(uv0 + vec2(-texel0.x,  texel0.y), lo0, hi0)).rgb);
-        vec3 c4 = sanitize_hdr3(texture(u_tex0, clamp(uv0 + vec2( texel0.x,  texel0.y), lo0, hi0)).rgb);
+        vec3 c0 = sanitize_hdr3(textureLod(u_tex0, clamp(uv0, lo0, hi0), 0.0).rgb);
+        vec3 c1 = sanitize_hdr3(textureLod(u_tex0, clamp(uv0 + vec2(-1.25 * texel0.x, -1.25 * texel0.y), lo0, hi0), 0.0).rgb);
+        vec3 c2 = sanitize_hdr3(textureLod(u_tex0, clamp(uv0 + vec2( 1.25 * texel0.x, -1.25 * texel0.y), lo0, hi0), 0.0).rgb);
+        vec3 c3 = sanitize_hdr3(textureLod(u_tex0, clamp(uv0 + vec2(-1.25 * texel0.x,  1.25 * texel0.y), lo0, hi0), 0.0).rgb);
+        vec3 c4 = sanitize_hdr3(textureLod(u_tex0, clamp(uv0 + vec2( 1.25 * texel0.x,  1.25 * texel0.y), lo0, hi0), 0.0).rgb);
 
-        // Karis partial-luminance weighting prevents sub-pixel specular fireflies from shimmering
-        float kw0 = 0.36 / (1.0 + dot(c0, vec3(0.2126, 0.7152, 0.0722)) * 0.25);
-        float kw1 = 0.16 / (1.0 + dot(c1, vec3(0.2126, 0.7152, 0.0722)) * 0.25);
-        float kw2 = 0.16 / (1.0 + dot(c2, vec3(0.2126, 0.7152, 0.0722)) * 0.25);
-        float kw3 = 0.16 / (1.0 + dot(c3, vec3(0.2126, 0.7152, 0.0722)) * 0.25);
-        float kw4 = 0.16 / (1.0 + dot(c4, vec3(0.2126, 0.7152, 0.0722)) * 0.25);
-        vec3 c = (c0 * kw0 + c1 * kw1 + c2 * kw2 + c3 * kw3 + c4 * kw4) / max(kw0 + kw1 + kw2 + kw3 + kw4, 1e-4);
+        // 5-tap bilinear partial-luminance weighting suppresses sub-pixel specular fireflies
+        // while relaxing compression on coherent ultra-HDR emitters (photon ring, accretion plasma, sparks)
+        const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
+        float l0 = dot(c0, luma_w);
+        float l1 = dot(c1, luma_w);
+        float l2 = dot(c2, luma_w);
+        float l3 = dot(c3, luma_w);
+        float l4 = dot(c4, luma_w);
+        float avg_l = (l0 + l1 + l2 + l3 + l4) * 0.2;
+        float coherent_hi = smoothstep(2.4, 7.0, avg_l);
+        float karis_k = mix(0.25, 0.16, coherent_hi);
+        float kw0 = 0.28 / (1.0 + l0 * karis_k);
+        float kw1 = 0.18 / (1.0 + l1 * karis_k);
+        float kw2 = 0.18 / (1.0 + l2 * karis_k);
+        float kw3 = 0.18 / (1.0 + l3 * karis_k);
+        float kw4 = 0.18 / (1.0 + l4 * karis_k);
+        float kw_sum = max(kw0 + kw1 + kw2 + kw3 + kw4, 1e-4);
+        vec3 c = (c0 * kw0 + c1 * kw1 + c2 * kw2 + c3 * kw3 + c4 * kw4) / kw_sum;
 
-        // Selective HDR threshold with tighter knee so pale overcast sky & concrete stay haze-free
-        float lum = max(c.r, max(c.g, c.b));
+        // Perceptual soft-knee threshold keeps overcast sky and concrete haze-free while blooming lamps, sights, and plasma
+        float lum_max = max(c.r, max(c.g, c.b));
+        float lum_rel = dot(c, luma_w);
+        float lum = mix(lum_rel, lum_max, 0.74);
         float th = u_post.params0.y;
-        float knee = clamp(th * 0.22, 0.08, 0.30);
+        float knee = clamp(th * 0.12, 0.05, 0.18);
         float rq = clamp(lum - th + knee, 0.0, 2.0 * knee);
         float w = max((rq * rq) / (4.0 * knee + 1e-5), lum - th);
-        // Gentle filmic red-orange halation bias strictly on high-intensity HDR emitters/glints
-        float hal_w = smoothstep(th * 1.45, th * 3.20, lum);
-        vec3 hal_tint = mix(vec3(1.0), vec3(1.12, 0.94, 0.88), hal_w * 0.55);
-        vec3 bright = c * hal_tint * (w / max(lum, 1e-4));
-        out_color = vec4(max(bright, vec3(0.0)), 1.0);
+        // Chromatic halation: warm copper-amber for fiery emitters, electric cyan-sapphire edge for Hawking plasma
+        float hal_w = smoothstep(th * 1.55, th * 3.60, lum);
+        float is_cool = smoothstep(-0.05, 0.35, c.b - c.r);
+        vec3 hal_warm = vec3(1.16, 0.90, 0.78);
+        vec3 hal_cool = vec3(0.86, 1.02, 1.24);
+        vec3 hal_tint = mix(vec3(1.0), mix(hal_warm, hal_cool, is_cool), hal_w * 0.38);
+        // Keep mid-bright daylight sky/concrete restrained while letting plasma cores keep rich chromatic glow
+        float emitter_lift = mix(0.82, 1.06, smoothstep(th * 1.15, th * 2.40, lum))
+                           + smoothstep(th * 3.0, th * 9.0, lum) * 0.12;
+        vec3 bright = c * hal_tint * ((w * emitter_lift) / max(lum, 1e-4));
+        // Preserve vibrant saturation on intense plasma cores so orange/amber/cyan glow instead of bleaching white
+        float blum = dot(bright, luma_w);
+        float sat_boost = 1.0 + smoothstep(th * 1.85, th * 6.5, lum) * 0.30;
+        bright = max(vec3(blum) + (bright - vec3(blum)) * sat_boost, vec3(0.0));
+        out_color = vec4(min(bright, vec3(22.0)), 1.0);
     } else if (mode == 1) {
-        const float weights[8] = float[8](
-            0.18088, 0.16323, 0.11996, 0.07181,
-            0.03500, 0.01389, 0.00449, 0.00118
-        );
+        // Bilinear-paired separable Gaussian (7 taps equivalent to 15-tap kernel)
+        const float offs[3] = float[3](1.4236, 3.3277, 5.2443);
+        const float ws[3]   = float[3](0.28386, 0.10706, 0.01842);
         vec2 step_uv = u_post.params1.xy * 1.45;
         vec2 texel0 = 1.0 / vec2(max(textureSize(u_tex0, 0), ivec2(1)));
         vec2 lo0 = 0.5 * texel0;
         vec2 hi0 = vec2(1.0) - lo0;
-        vec3 result = sanitize_hdr3(texture(u_tex0, clamp(v_uv, lo0, hi0)).rgb) * weights[0];
-        for (int i = 1; i < 8; ++i) {
-            vec2 off = step_uv * float(i);
-            result += sanitize_hdr3(texture(u_tex0, clamp(v_uv + off, lo0, hi0)).rgb) * weights[i];
-            result += sanitize_hdr3(texture(u_tex0, clamp(v_uv - off, lo0, hi0)).rgb) * weights[i];
+        vec3 result = sanitize_hdr3(textureLod(u_tex0, clamp(v_uv, lo0, hi0), 0.0).rgb) * 0.18132;
+        for (int i = 0; i < 3; ++i) {
+            vec2 off = step_uv * offs[i];
+            result += sanitize_hdr3(textureLod(u_tex0, clamp(v_uv + off, lo0, hi0), 0.0).rgb) * ws[i];
+            result += sanitize_hdr3(textureLod(u_tex0, clamp(v_uv - off, lo0, hi0), 0.0).rgb) * ws[i];
+        }
+        // Subtle horizontal anamorphic streak strictly on ultra-HDR emitters; never washes out daylight or blasts
+        if (abs(u_post.params1.x) > abs(u_post.params1.y)) {
+            vec2 a_step = u_post.params1.xy;
+            vec3 ap1 = sanitize_hdr3(textureLod(u_tex0, clamp(v_uv + a_step * 9.0, lo0, hi0), 0.0).rgb);
+            vec3 am1 = sanitize_hdr3(textureLod(u_tex0, clamp(v_uv - a_step * 9.0, lo0, hi0), 0.0).rgb);
+            vec3 ap2 = sanitize_hdr3(textureLod(u_tex0, clamp(v_uv + a_step * 16.5, lo0, hi0), 0.0).rgb);
+            vec3 am2 = sanitize_hdr3(textureLod(u_tex0, clamp(v_uv - a_step * 16.5, lo0, hi0), 0.0).rgb);
+            float e1 = max(max(ap1.r, max(ap1.g, ap1.b)), max(am1.r, max(am1.g, am1.b)));
+            float e2 = max(max(ap2.r, max(ap2.g, ap2.b)), max(am2.r, max(am2.g, am2.b)));
+            float g1 = smoothstep(1.30, 4.00, e1);
+            float g2 = smoothstep(1.75, 5.20, e2);
+            vec3 streak = (ap1 + am1) * (0.028 * g1) + (ap2 + am2) * (0.015 * g2);
+            float is_cool_s = smoothstep(-0.05, 0.35, (ap1.b + am1.b) - (ap1.r + am1.r));
+            vec3 s_tint = mix(vec3(1.10, 0.96, 0.84), vec3(0.88, 1.02, 1.20), is_cool_s);
+            result += streak * s_tint;
         }
         out_color = vec4(max(result, vec3(0.0)), 1.0);
     } else {
@@ -117,8 +155,8 @@ void main() {
             sample_uv = (floor(uv * vres) + 0.5) / vres;
         }
 
-        vec3 scene = texture(u_tex0, sample_uv).rgb;
-        vec3 bloom = texture(u_tex1, sample_uv).rgb * u_post.params0.z;
+        vec3 scene = textureLod(u_tex0, sample_uv, 0.0).rgb;
+        vec3 bloom = textureLod(u_tex1, sample_uv, 0.0).rgb * u_post.params0.z;
         vec3 combined = scene + bloom;
         vec3 mapped = combined / (vec3(1.0) + max(combined - vec3(1.0), vec3(0.0)) * 0.6);
         mapped = clamp(mapped, 0.0, 1.0);

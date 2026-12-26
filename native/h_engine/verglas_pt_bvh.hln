@@ -1,0 +1,1264 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+# Verglas Path Tracing - Clean-Room Freestanding 2-Level SAH BVH Builder & ABI
+#
+# Textbook, patent-free acceleration structures and Monte Carlo helpers designed
+# for real-time Vulkan compute path tracing and direct upstreaming into Verglas:
+# - 8-bin Surface Area Heuristic (SAH) BLAS & TLAS builders (Kay & Kajiya 1986,
+#   Goldsmith & Salmon 1987, Wald 2007) with iterative zero-recursion subdivision
+# - Compact 32-byte cache-aligned BVH nodes (adjacent left/right children)
+# - Precomputed 64-byte Moller-Trumbore triangles (Moller & Trumbore 1997)
+# - 160-byte camera-relative TLAS instances with texture-averaged PBR material
+# - R2 Weyl quasirandom low-discrepancy helper (Weyl 1916 / Roberts 2018)
+# - Exact CPU reference tracer for deterministic unit testing
+
+extern "C" def vpt_malloc(sz: Usize) -> Ptr[U8]? = "malloc"
+extern "C" def vpt_calloc(n: Usize, sz: Usize) -> Ptr[U8]? = "calloc"
+extern "C" def vpt_realloc(p: Ptr[U8]?, sz: Usize) -> Ptr[U8]? = "realloc"
+extern "C" def vpt_free(p: Ptr[U8]?) -> Void = "free"
+extern "C" def vpt_memset(dst: Ptr[Void], v: I32, n: Usize) -> Ptr[Void] = "memset"
+extern "C" def vpt_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+extern "C" def vpt_sqrtf(x: F32) -> F32 = "sqrtf"
+extern "C" def vpt_fabsf(x: F32) -> F32 = "fabsf"
+extern "C" def vpt_floorf(x: F32) -> F32 = "floorf"
+
+const vpt_sah_bins: U32 = 8
+const vpt_leaf_max_tris: U32 = 4
+const vpt_leaf_max_insts: U32 = 2
+const vpt_big_f32: F32 = 1000000000000000000000000000000.0
+const vpt_inst_flag_double_sided: U32 = 1
+const vpt_inst_flag_cast_shadow: U32 = 2
+const vpt_inst_flag_emissive: U32 = 4
+
+const vpt_rt_shadows_bit: U32 = 1
+const vpt_rt_reflections_bit: U32 = 2
+const vpt_rt_gi_bit: U32 = 4
+const vpt_rt_all_bits: U32 = 7
+
+const vpt_probe_grid_x: U32 = 32
+const vpt_probe_grid_y: U32 = 10
+const vpt_probe_grid_z: U32 = 32
+const vpt_probe_cascades: U32 = 2
+const vpt_probe_per_cascade: U32 = 10240
+const vpt_probe_total_count: U32 = 20480
+const vpt_probe_spacing_c0: F32 = 2.25
+const vpt_probe_spacing_c1: F32 = 6.75
+
+@[nogc] def vpt_flag_double_sided() -> U32 vpt_inst_flag_double_sided end
+@[nogc] def vpt_flag_cast_shadow() -> U32 vpt_inst_flag_cast_shadow end
+@[nogc] def vpt_flag_emissive() -> U32 vpt_inst_flag_emissive end
+
+@[nogc] def vpt_rt_flag_shadows() -> U32 vpt_rt_shadows_bit end
+@[nogc] def vpt_rt_flag_reflections() -> U32 vpt_rt_reflections_bit end
+@[nogc] def vpt_rt_flag_gi() -> U32 vpt_rt_gi_bit end
+@[nogc] def vpt_rt_flag_all() -> U32 vpt_rt_all_bits end
+
+@[nogc] def vpt_probe_gx() -> U32 vpt_probe_grid_x end
+@[nogc] def vpt_probe_gy() -> U32 vpt_probe_grid_y end
+@[nogc] def vpt_probe_gz() -> U32 vpt_probe_grid_z end
+@[nogc] def vpt_probe_cascade_count() -> U32 vpt_probe_cascades end
+@[nogc] def vpt_probe_count() -> U32 vpt_probe_total_count end
+@[nogc] def vpt_probe_c0_spacing() -> F32 vpt_probe_spacing_c0 end
+@[nogc] def vpt_probe_c1_spacing() -> F32 vpt_probe_spacing_c1 end
+
+struct VerglasRenderSettingsDecoded
+  scale_qual: U32
+  aa_backend: U32
+  gfx_preset: U32
+  rt_quality: U32
+  rt_flags: U32
+  rcas_sharpness_pct: U32
+  drs_enabled: U8
+  drs_fps_code: U32
+  drs_target_fps: U32
+  rt_flags_explicit: U8
+end
+
+@[nogc]
+def vpt_scale_divisor_for_qual(qual: U32) -> F32
+  if qual == 1 return 1.3 end
+  if qual == 2 return 1.5 end
+  if qual == 3 return 1.7 end
+  if qual == 4 return 2.0 end
+  if qual == 6 return 3.0 end
+  1.0
+end
+
+@[nogc]
+def vpt_scale_ratio_for_qual(qual: U32) -> F32
+  if qual == 1 return 1.0 / 1.3 end
+  if qual == 2 return 1.0 / 1.5 end
+  if qual == 3 return 1.0 / 1.7 end
+  if qual == 4 return 0.5 end
+  if qual == 6 return 1.0 / 3.0 end
+  1.0
+end
+
+@[nogc]
+def vpt_drs_target_fps_for_code(code: U32) -> U32
+  if code == 1 return 30 end
+  if code == 2 return 45 end
+  if code == 3 return 60 end
+  if code == 4 return 90 end
+  if code == 5 return 120 end
+  if code == 6 return 144 end
+  60
+end
+
+@[nogc]
+def vpt_pack_render_settings(
+  scale_qual: U32,
+  aa_backend: U32,
+  rcas_pct: U32,
+  drs_enabled: Bool,
+  drs_fps_code: U32,
+  gfx_preset: U32,
+  rt_quality: U32,
+  rt_flags: U32,
+  rt_explicit: Bool
+) -> U32
+  sq = scale_qual & 7
+  if sq == 7 sq = 5 end
+  ab = aa_backend & 7
+  rp = rcas_pct
+  if rp > 100 rp = 100 end
+  drs_b: U32 = 0
+  if drs_enabled drs_b = 1 end
+  dfps = drs_fps_code & 7
+  gp = gfx_preset & 7
+  rtq = rt_quality & 7
+  if rtq > 4 rtq = 4 end
+  rtf = rt_flags & 7
+  rte: U32 = 0
+  if rt_explicit rte = 1 end
+  sq | (drs_b << 3) | (dfps << 4) | (1 << 7) | (rp << 8) | (ab << 16) | (rte << 19) | (gp << 20) | (rtq << 24) | (rtf << 27)
+end
+
+@[nogc]
+def vpt_decode_render_settings(reserved: U32) -> VerglasRenderSettingsDecoded
+  raw_q = reserved & 7
+  if raw_q == 7 raw_q = 5 end
+
+  drs_en: U8 = 0
+  if ((reserved >> 3) & 1) != 0 drs_en = 1 end
+  fps_code = (reserved >> 4) & 7
+  target_fps = vpt_drs_target_fps_for_code(fps_code)
+
+  sharp_explicit = ((reserved >> 7) & 1) != 0
+  rcas_pct: U32 = 75
+  if sharp_explicit or (reserved & 0x7) != 0 or ((reserved >> 8) & 0xFF) != 0
+    rcas_pct = (reserved >> 8) & 0xFF
+    if rcas_pct > 100 rcas_pct = 100 end
+  end
+
+  aa_b = (reserved >> 16) & 7
+  rt_exp: U8 = 0
+  if ((reserved >> 19) & 1) != 0 rt_exp = 1 end
+
+  gp = (reserved >> 20) & 7
+  if gp > 4 gp = 4 end
+
+  raw_rt_q = (reserved >> 24) & 7
+  if raw_rt_q > 4 raw_rt_q = 4 end
+
+  eff_rt_q: U32 = 0
+  eff_rt_f: U32 = 0
+  if rt_exp != 0
+    raw_rt_f = (reserved >> 27) & 7
+    if raw_rt_f != 0
+      eff_rt_f = raw_rt_f
+      if raw_rt_q > 0
+        eff_rt_q = raw_rt_q
+      else
+        eff_rt_q = 2
+      end
+    end
+  else
+    if raw_rt_q > 0
+      eff_rt_q = raw_rt_q
+      eff_rt_f = vpt_rt_all_bits
+    end
+  end
+
+  VerglasRenderSettingsDecoded {
+    scale_qual: raw_q,
+    aa_backend: aa_b,
+    gfx_preset: gp,
+    rt_quality: eff_rt_q,
+    rt_flags: eff_rt_f,
+    rcas_sharpness_pct: rcas_pct,
+    drs_enabled: drs_en,
+    drs_fps_code: fps_code,
+    drs_target_fps: target_fps,
+    rt_flags_explicit: rt_exp
+  }
+end
+
+# ── GPU ABI Structs (byte-for-byte matched with GLSL std430 / std140 / push) ──
+
+@[repr(C)]
+struct VerglasPtTri
+  v0: StaticArray[F32, 4]       # xyz = vertex 0, w = pad
+  e1: StaticArray[F32, 4]       # xyz = v1 - v0, w = pad
+  e2: StaticArray[F32, 4]       # xyz = v2 - v0, w = pad
+  nrm_area: StaticArray[F32, 4] # xyz = unit geometric normal, w = area
+end
+static_assert(sizeof[VerglasPtTri]() == 64, "VerglasPtTri must be 64 bytes")
+
+@[repr(C)]
+struct VerglasPtBvhNode
+  bmin_x: F32
+  bmin_y: F32
+  bmin_z: F32
+  left_first: U32 # prim_count == 0 -> left child (right = left + 1); else first primitive
+  bmax_x: F32
+  bmax_y: F32
+  bmax_z: F32
+  prim_count: U32 # 0 = internal, >0 = leaf
+end
+static_assert(sizeof[VerglasPtBvhNode]() == 32, "VerglasPtBvhNode must be 32 bytes")
+
+@[repr(C)]
+struct VerglasPtInstance
+  # World (camera-relative) to object-local 3x4 affine rows
+  inv_r0: StaticArray[F32, 4]
+  inv_r1: StaticArray[F32, 4]
+  inv_r2: StaticArray[F32, 4]
+  # Object-local to world normal 3x3 rows; w packs u32 metadata via floatBitsToUint:
+  # nrm_r0.w = blas_root_node, nrm_r1.w = blas_tri_base, nrm_r2.w = flags
+  nrm_r0: StaticArray[F32, 4]
+  nrm_r1: StaticArray[F32, 4]
+  nrm_r2: StaticArray[F32, 4]
+  albedo_rough: StaticArray[F32, 4]   # rgb = linear texture-avg albedo, a = roughness
+  emissive_metal: StaticArray[F32, 4] # rgb = linear emissive radiance, a = metallic
+  aabb_min_id: StaticArray[F32, 4]    # xyz = world AABB min, w = bitcast_f32(entity_tag)
+  aabb_max_pad: StaticArray[F32, 4]   # xyz = world AABB max, w = 0
+end
+static_assert(sizeof[VerglasPtInstance]() == 160, "VerglasPtInstance must be 160 bytes")
+
+@[repr(C)]
+struct VerglasPtSceneUbo
+  inv_view_proj: StaticArray[F32, 16]
+  view_proj: StaticArray[F32, 16]
+  cam_world_time: StaticArray[F32, 4] # xyz = cam world pos, w = time_sec
+  sun_dir_int: StaticArray[F32, 4]    # xyz = sun dir (to sun), w = sun intensity
+  sun_col_ang: StaticArray[F32, 4]    # rgb = linear sun color, w = sun disk angular radius (rad)
+  amb_col_fog: StaticArray[F32, 4]    # rgb = linear ambient color, w = fog density
+  fog_col_wet: StaticArray[F32, 4]    # rgb = linear fog color, w = rain wetness
+  sky_zen_ambw: StaticArray[F32, 4]   # rgb = sky zenith, w = ambient intensity
+  sky_hor_fogs: StaticArray[F32, 4]   # rgb = sky horizon, w = fog start
+  dims: StaticArray[U32, 4]           # x = pt_w, y = pt_h, z = ren_w, w = ren_h
+  counts: StaticArray[U32, 4]         # x = tlas_nodes, y = tlas_insts, z = point_lights, w = frame_idx
+  pt_cfg: StaticArray[F32, 4]         # x = spp, y = max_bounces, z = near_z, w = far_z
+  pt_flags: StaticArray[U32, 4]       # x = pt_mode (1..4), y = has_ibl, z = reset_hist, w = max_hist_frames
+end
+static_assert(sizeof[VerglasPtSceneUbo]() == 304, "VerglasPtSceneUbo must be 304 bytes")
+
+@[repr(C)]
+struct VerglasPtProbe
+  sh_r: StaticArray[F32, 4] # L1 SH coefficients (Y00, Y1,-1, Y1,0, Y1,+1) for Red
+  sh_g: StaticArray[F32, 4] # L1 SH coefficients for Green
+  sh_b: StaticArray[F32, 4] # L1 SH coefficients for Blue
+  meta: StaticArray[F32, 4] # x = valid_weight, y = mean_hit_dist, z = sample_age, w = backface_ratio
+end
+static_assert(sizeof[VerglasPtProbe]() == 64, "VerglasPtProbe must be 64 bytes")
+
+@[repr(C)]
+struct VerglasPtProbeUbo
+  c0_origin: StaticArray[I32, 4]
+  c1_origin: StaticArray[I32, 4]
+  c0_prev_origin: StaticArray[I32, 4]
+  c1_prev_origin: StaticArray[I32, 4]
+  grid_dims: StaticArray[U32, 4]  # x=32, y=10, z=32, w=2
+  spacings: StaticArray[F32, 4]   # x=2.25, y=6.75, z=0, w=0
+  slice_cfg: StaticArray[U32, 4]  # x=slice_idx(0..7), y=rays_per_probe, z=reset_all, w=frame_idx
+  hyst_cfg: StaticArray[F32, 4]   # x=hysteresis, y=normal_bias, z=view_bias, w=0
+end
+static_assert(sizeof[VerglasPtProbeUbo]() == 128, "VerglasPtProbeUbo must be 128 bytes")
+
+@[repr(C)]
+struct VerglasPtInstanceMeta
+  albedo_rough: StaticArray[F32, 4]
+  emissive_metal: StaticArray[F32, 4]
+  tri_base: U32
+  flags: U32
+  entity_tag: U32
+  pad0: U32
+end
+static_assert(sizeof[VerglasPtInstanceMeta]() == 48, "VerglasPtInstanceMeta must be 48 bytes")
+
+@[repr(C)]
+struct VerglasPtTemporalPush
+  pt_w: U32
+  pt_h: U32
+  ren_w: U32
+  ren_h: U32
+  near_z: F32
+  far_z: F32
+  max_hist_frames: F32
+  reset_history: U32
+  frame_index: U32
+  pt_mode: U32
+  rt_flags: U32
+  checkerboard: U32
+end
+static_assert(sizeof[VerglasPtTemporalPush]() == 48, "VerglasPtTemporalPush must be 48 bytes")
+
+@[repr(C)]
+struct VerglasPtAtrousPush
+  pt_w: U32
+  pt_h: U32
+  ren_w: U32
+  ren_h: U32
+  step_size: I32
+  iter_index: I32
+  near_z: F32
+  far_z: F32
+  phi_depth: F32
+  phi_normal: F32
+  phi_rough: F32
+  rt_flags: U32
+end
+static_assert(sizeof[VerglasPtAtrousPush]() == 48, "VerglasPtAtrousPush must be 48 bytes")
+
+@[repr(C)]
+struct VerglasPtComposePush
+  ren_w: U32
+  ren_h: U32
+  pt_w: U32
+  pt_h: U32
+  near_z: F32
+  far_z: F32
+  ibl_gain: F32
+  pt_mode: U32
+  rain_wetness: F32
+  dusk_fac: F32
+  night_fac: F32
+  has_ibl: U32
+end
+static_assert(sizeof[VerglasPtComposePush]() == 48, "VerglasPtComposePush must be 48 bytes")
+
+struct VerglasPtQualityParams
+  mode: U32
+  spp: U32
+  max_bounces: U32
+  full_res: U8
+  checkerboard: U8
+  atrous_iters: U32
+  max_hist_frames: F32
+  sun_ang_rad: F32
+end
+
+@[nogc]
+def vpt_quality_params(pt_mode: U32) -> VerglasPtQualityParams
+  if pt_mode == 1
+    return VerglasPtQualityParams {
+      mode: 1, spp: 1, max_bounces: 1, full_res: 0, checkerboard: 1, atrous_iters: 2, max_hist_frames: 20.0, sun_ang_rad: 0.028
+    }
+  elsif pt_mode == 2
+    return VerglasPtQualityParams {
+      mode: 2, spp: 1, max_bounces: 1, full_res: 0, checkerboard: 0, atrous_iters: 3, max_hist_frames: 24.0, sun_ang_rad: 0.028
+    }
+  elsif pt_mode == 3
+    return VerglasPtQualityParams {
+      mode: 3, spp: 1, max_bounces: 1, full_res: 1, checkerboard: 1, atrous_iters: 3, max_hist_frames: 28.0, sun_ang_rad: 0.026
+    }
+  elsif pt_mode >= 4
+    return VerglasPtQualityParams {
+      mode: 4, spp: 1, max_bounces: 1, full_res: 1, checkerboard: 0, atrous_iters: 3, max_hist_frames: 32.0, sun_ang_rad: 0.026
+    }
+  end
+  VerglasPtQualityParams {
+    mode: 0, spp: 0, max_bounces: 0, full_res: 0, checkerboard: 0, atrous_iters: 0, max_hist_frames: 1.0, sun_ang_rad: 0.026
+  }
+end
+
+# ── Helper Math (@[nogc]) ─────────────────────────────────────────────────────
+
+@[nogc] priv def vpt_minf(a: F32, b: F32) -> F32 if a < b return a end; b end
+@[nogc] priv def vpt_maxf(a: F32, b: F32) -> F32 if a > b return a end; b end
+
+@[nogc]
+def vpt_u32_to_f32_bits(u: U32) -> F32
+  bitcast[F32](u)
+end
+
+@[nogc]
+def vpt_f32_to_u32_bits(f: F32) -> U32
+  bitcast[U32](f)
+end
+
+# R2 Weyl quasirandom sequence (plastic constant g = 1.32471795724474602596)
+@[nogc]
+def vpt_r2_sample(index: U32, out_x: Ptr[F32], out_y: Ptr[F32]) -> Void
+  a1: F64 = 0.7548776662466927
+  a2: F64 = 0.5698402909980532
+  n: F64 = (index + 1).to_f64
+  x = 0.5 + a1 * n
+  y = 0.5 + a2 * n
+  x = x - vpt_floorf(x.to_f32).to_f64
+  y = y - vpt_floorf(y.to_f32).to_f64
+  if x < 0.0 x = x + 1.0 end
+  if y < 0.0 y = y + 1.0 end
+  out_x.* = x.to_f32
+  out_y.* = y.to_f32
+end
+
+@[nogc]
+priv def vpt_aabb_area(mx: F32, my: F32, mz: F32, xx: F32, xy: F32, xz: F32) -> F32
+  dx = xx - mx
+  dy = xy - my
+  dz = xz - mz
+  if dx < 0.0 or dy < 0.0 or dz < 0.0 return 0.0 end
+  2.0 * (dx * dy + dy * dz + dz * dx)
+end
+
+@[repr(C)]
+struct VptPrimInfo
+  bmin_x: F32
+  bmin_y: F32
+  bmin_z: F32
+  cx: F32
+  bmax_x: F32
+  bmax_y: F32
+  bmax_z: F32
+  cy: F32
+  cz: F32
+  orig_idx: U32
+end
+
+struct VptSahBin
+  bmin_x: F32
+  bmin_y: F32
+  bmin_z: F32
+  bmax_x: F32
+  bmax_y: F32
+  bmax_z: F32
+  count: U32
+end
+
+struct VptBuildJob
+  node_idx: U32
+  first: U32
+  count: U32
+end
+
+# ── Generic Iterative 8-Bin SAH BVH Builder over VptPrimInfo[] ───────────────
+# Writes nodes into out_nodes[0..out_node_count), reorders prims[0..prim_count) in-place.
+# Caller must allocate out_nodes with capacity >= max(2 * prim_count, 2).
+@[nogc]
+priv def vpt_build_bvh_core(
+  prims: Ptr[VptPrimInfo],
+  prim_count: U32,
+  leaf_max: U32,
+  out_nodes: Ptr[VerglasPtBvhNode],
+  max_nodes: U32
+) -> U32
+  if prim_count == 0 or max_nodes == 0 return 0 end
+
+  # Compute root AABB
+  rmin_x: F32 = vpt_big_f32; rmin_y: F32 = vpt_big_f32; rmin_z: F32 = vpt_big_f32
+  rmax_x: F32 = -vpt_big_f32; rmax_y: F32 = -vpt_big_f32; rmax_z: F32 = -vpt_big_f32
+  i: U32 = 0
+  while i < prim_count
+    p = &prims[i.to_usize]
+    rmin_x = vpt_minf(rmin_x, p.bmin_x); rmin_y = vpt_minf(rmin_y, p.bmin_y); rmin_z = vpt_minf(rmin_z, p.bmin_z)
+    rmax_x = vpt_maxf(rmax_x, p.bmax_x); rmax_y = vpt_maxf(rmax_y, p.bmax_y); rmax_z = vpt_maxf(rmax_z, p.bmax_z)
+    i = i + 1
+  end
+
+  out_nodes[0] = VerglasPtBvhNode {
+    bmin_x: rmin_x, bmin_y: rmin_y, bmin_z: rmin_z, left_first: 0,
+    bmax_x: rmax_x, bmax_y: rmax_y, bmax_z: rmax_z, prim_count: prim_count
+  }
+  node_count: U32 = 1
+
+  stack = StaticArray[VptBuildJob, 128].zero()
+  sp: U32 = 1
+  stack[0] = VptBuildJob { node_idx: 0, first: 0, count: prim_count }
+
+  bins = StaticArray[VptSahBin, 8].zero()
+  left_area = StaticArray[F32, 7].zero()
+  left_cnt = StaticArray[U32, 7].zero()
+  right_area = StaticArray[F32, 7].zero()
+  right_cnt = StaticArray[U32, 7].zero()
+
+  while sp > 0
+    sp = sp - 1
+    job = stack[sp.to_usize]
+    n_idx = job.node_idx
+    first = job.first
+    cnt = job.count
+    if cnt > leaf_max and node_count + 2 <= max_nodes and sp + 2 < 128
+
+    # Centroid bounds
+    cmin_x: F32 = vpt_big_f32; cmin_y: F32 = vpt_big_f32; cmin_z: F32 = vpt_big_f32
+    cmax_x: F32 = -vpt_big_f32; cmax_y: F32 = -vpt_big_f32; cmax_z: F32 = -vpt_big_f32
+    k: U32 = first
+    end_k = first + cnt
+    while k < end_k
+      p = &prims[k.to_usize]
+      cmin_x = vpt_minf(cmin_x, p.cx); cmin_y = vpt_minf(cmin_y, p.cy); cmin_z = vpt_minf(cmin_z, p.cz)
+      cmax_x = vpt_maxf(cmax_x, p.cx); cmax_y = vpt_maxf(cmax_y, p.cy); cmax_z = vpt_maxf(cmax_z, p.cz)
+      k = k + 1
+    end
+
+    parent_area = vpt_aabb_area(
+      out_nodes[n_idx.to_usize].bmin_x, out_nodes[n_idx.to_usize].bmin_y, out_nodes[n_idx.to_usize].bmin_z,
+      out_nodes[n_idx.to_usize].bmax_x, out_nodes[n_idx.to_usize].bmax_y, out_nodes[n_idx.to_usize].bmax_z
+    )
+    best_cost: F32 = cnt.to_f32 * parent_area
+    best_axis: I32 = -1
+    best_pos: F32 = 0.0
+
+    axis: U32 = 0
+    while axis < 3
+      amin: F32 = cmin_x
+      amax: F32 = cmax_x
+      if axis == 1
+        amin = cmin_y; amax = cmax_y
+      elsif axis == 2
+        amin = cmin_z; amax = cmax_z
+      end
+      extent = amax - amin
+      if extent > 0.00001
+        b: U32 = 0
+        while b < vpt_sah_bins
+          bins[b.to_usize] = VptSahBin {
+            bmin_x: vpt_big_f32, bmin_y: vpt_big_f32, bmin_z: vpt_big_f32,
+            bmax_x: -vpt_big_f32, bmax_y: -vpt_big_f32, bmax_z: -vpt_big_f32,
+            count: 0
+          }
+          b = b + 1
+        end
+
+        inv_ext = vpt_sah_bins.to_f32 / extent
+        k = first
+        while k < end_k
+          p = &prims[k.to_usize]
+          cv: F32 = p.cx
+          if axis == 1 cv = p.cy elsif axis == 2 cv = p.cz end
+          bi_f = (cv - amin) * inv_ext
+          bi: U32 = 0
+          if bi_f > 0.0
+            bi = bi_f.to_u32
+            if bi >= vpt_sah_bins bi = vpt_sah_bins - 1 end
+          end
+          bn = &bins[bi.to_usize]
+          bn.count = bn.count + 1
+          bn.bmin_x = vpt_minf(bn.bmin_x, p.bmin_x); bn.bmin_y = vpt_minf(bn.bmin_y, p.bmin_y); bn.bmin_z = vpt_minf(bn.bmin_z, p.bmin_z)
+          bn.bmax_x = vpt_maxf(bn.bmax_x, p.bmax_x); bn.bmax_y = vpt_maxf(bn.bmax_y, p.bmax_y); bn.bmax_z = vpt_maxf(bn.bmax_z, p.bmax_z)
+          k = k + 1
+        end
+
+        # Prefix sweep (left) and suffix sweep (right)
+        lmx: F32 = vpt_big_f32; lmy: F32 = vpt_big_f32; lmz: F32 = vpt_big_f32
+        lxx: F32 = -vpt_big_f32; lxy: F32 = -vpt_big_f32; lxz: F32 = -vpt_big_f32
+        lsum: U32 = 0
+        rmx: F32 = vpt_big_f32; rmy: F32 = vpt_big_f32; rmz: F32 = vpt_big_f32
+        rxx: F32 = -vpt_big_f32; rxy: F32 = -vpt_big_f32; rxz: F32 = -vpt_big_f32
+        rsum: U32 = 0
+
+        s: U32 = 0
+        while s < 7
+          lb = &bins[s.to_usize]
+          lsum = lsum + lb.count
+          if lb.count > 0
+            lmx = vpt_minf(lmx, lb.bmin_x); lmy = vpt_minf(lmy, lb.bmin_y); lmz = vpt_minf(lmz, lb.bmin_z)
+            lxx = vpt_maxf(lxx, lb.bmax_x); lxy = vpt_maxf(lxy, lb.bmax_y); lxz = vpt_maxf(lxz, lb.bmax_z)
+          end
+          left_cnt[s.to_usize] = lsum
+          left_area[s.to_usize] = vpt_aabb_area(lmx, lmy, lmz, lxx, lxy, lxz)
+
+          rb = &bins[(7 - s).to_usize]
+          rsum = rsum + rb.count
+          if rb.count > 0
+            rmx = vpt_minf(rmx, rb.bmin_x); rmy = vpt_minf(rmy, rb.bmin_y); rmz = vpt_minf(rmz, rb.bmin_z)
+            rxx = vpt_maxf(rxx, rb.bmax_x); rxy = vpt_maxf(rxy, rb.bmax_y); rxz = vpt_maxf(rxz, rb.bmax_z)
+          end
+          right_cnt[(6 - s).to_usize] = rsum
+          right_area[(6 - s).to_usize] = vpt_aabb_area(rmx, rmy, rmz, rxx, rxy, rxz)
+          s = s + 1
+        end
+
+        bin_w = extent / vpt_sah_bins.to_f32
+        s = 0
+        while s < 7
+          lc = left_cnt[s.to_usize]
+          rc = right_cnt[s.to_usize]
+          if lc > 0 and rc > 0
+            cost = lc.to_f32 * left_area[s.to_usize] + rc.to_f32 * right_area[s.to_usize]
+            if cost < best_cost
+              best_cost = cost
+              best_axis = axis.to_i32
+              best_pos = amin + (s + 1).to_f32 * bin_w
+            end
+          end
+          s = s + 1
+        end
+      end
+      axis = axis + 1
+    end
+
+    # Partition primitives in-place
+    mid: U32 = first
+    if best_axis >= 0
+      lo: U32 = first
+      hi: I64 = end_k.to_i64 - 1
+      while lo.to_i64 <= hi
+        p = &prims[lo.to_usize]
+        cv: F32 = p.cx
+        if best_axis == 1 cv = p.cy elsif best_axis == 2 cv = p.cz end
+        if cv < best_pos
+          lo = lo + 1
+        else
+          tmp = prims[lo.to_usize]
+          prims[lo.to_usize] = prims[hi.to_usize]
+          prims[hi.to_usize] = tmp
+          hi = hi - 1
+        end
+      end
+      mid = lo
+    end
+
+    # Fallback midpoint split if SAH chose leaf or produced empty side while count > leaf_max * 2
+    do_split = true
+    if mid <= first or mid >= end_k
+      if cnt <= leaf_max * 2
+        do_split = false
+      else
+        mid = first + (cnt / 2)
+      end
+    end
+
+    if do_split
+      left_cnt_f = mid - first
+      right_cnt_f = end_k - mid
+
+      # Compute exact child AABBs
+      lmn_x: F32 = vpt_big_f32; lmn_y: F32 = vpt_big_f32; lmn_z: F32 = vpt_big_f32
+      lmx_x: F32 = -vpt_big_f32; lmx_y: F32 = -vpt_big_f32; lmx_z: F32 = -vpt_big_f32
+      k = first
+      while k < mid
+        p = &prims[k.to_usize]
+        lmn_x = vpt_minf(lmn_x, p.bmin_x); lmn_y = vpt_minf(lmn_y, p.bmin_y); lmn_z = vpt_minf(lmn_z, p.bmin_z)
+        lmx_x = vpt_maxf(lmx_x, p.bmax_x); lmx_y = vpt_maxf(lmx_y, p.bmax_y); lmx_z = vpt_maxf(lmx_z, p.bmax_z)
+        k = k + 1
+      end
+
+      rmn_x: F32 = vpt_big_f32; rmn_y: F32 = vpt_big_f32; rmn_z: F32 = vpt_big_f32
+      rmx_x: F32 = -vpt_big_f32; rmx_y: F32 = -vpt_big_f32; rmx_z: F32 = -vpt_big_f32
+      k = mid
+      while k < end_k
+        p = &prims[k.to_usize]
+        rmn_x = vpt_minf(rmn_x, p.bmin_x); rmn_y = vpt_minf(rmn_y, p.bmin_y); rmn_z = vpt_minf(rmn_z, p.bmin_z)
+        rmx_x = vpt_maxf(rmx_x, p.bmax_x); rmx_y = vpt_maxf(rmx_y, p.bmax_y); rmx_z = vpt_maxf(rmx_z, p.bmax_z)
+        k = k + 1
+      end
+
+      left_idx = node_count
+      right_idx = node_count + 1
+      node_count = node_count + 2
+
+      out_nodes[n_idx.to_usize].left_first = left_idx
+      out_nodes[n_idx.to_usize].prim_count = 0
+
+      out_nodes[left_idx.to_usize] = VerglasPtBvhNode {
+        bmin_x: lmn_x, bmin_y: lmn_y, bmin_z: lmn_z, left_first: first,
+        bmax_x: lmx_x, bmax_y: lmx_y, bmax_z: lmx_z, prim_count: left_cnt_f
+      }
+      out_nodes[right_idx.to_usize] = VerglasPtBvhNode {
+        bmin_x: rmn_x, bmin_y: rmn_y, bmin_z: rmn_z, left_first: mid,
+        bmax_x: rmx_x, bmax_y: rmx_y, bmax_z: rmx_z, prim_count: right_cnt_f
+      }
+
+      # Push larger child first so smaller child is processed first (bounds stack depth to O(log N))
+      if left_cnt_f >= right_cnt_f
+        stack[sp.to_usize] = VptBuildJob { node_idx: left_idx, first: first, count: left_cnt_f }
+        stack[(sp + 1).to_usize] = VptBuildJob { node_idx: right_idx, first: mid, count: right_cnt_f }
+      else
+        stack[sp.to_usize] = VptBuildJob { node_idx: right_idx, first: mid, count: right_cnt_f }
+        stack[(sp + 1).to_usize] = VptBuildJob { node_idx: left_idx, first: first, count: left_cnt_f }
+      end
+      sp = sp + 2
+    end
+    end
+  end
+
+  node_count
+end
+
+# ── BLAS Builder (per-mesh triangle BVH) ─────────────────────────────────────
+# Reads 3D positions from interleaved vertex buffer `verts_bytes` at byte stride `vert_stride`
+# (offset 0 = float3 position), builds a compact SAH BVH, and writes triangles in BVH leaf
+# order to `out_tris` and nodes to `out_nodes`.
+# Returns number of nodes written (0 on error or empty mesh).
+@[nogc]
+def vpt_build_blas(
+  verts_bytes: Ptr[U8]?,
+  vert_count: U32,
+  vert_stride: Usize,
+  indices: Ptr[U32]?,
+  index_count: U32,
+  out_nodes: Ptr[VerglasPtBvhNode]?,
+  max_nodes: U32,
+  out_tris: Ptr[VerglasPtTri]?,
+  max_tris: U32,
+  out_tri_count: Ptr[U32]?
+) -> U32
+  if out_tri_count != nil out_tri_count.* = 0 end
+  if verts_bytes == nil or indices == nil or out_nodes == nil or out_tris == nil return 0 end
+  if vert_count < 3 or index_count < 3 or vert_stride < 12 return 0 end
+
+  vb: Ptr[U8] = verts_bytes
+  idx: Ptr[U32] = indices
+  nodes_p: Ptr[VerglasPtBvhNode] = out_nodes
+  tris_p: Ptr[VerglasPtTri] = out_tris
+
+  raw_tri_cnt = index_count / 3
+  if raw_tri_cnt > max_tris raw_tri_cnt = max_tris end
+  if raw_tri_cnt == 0 return 0 end
+
+  prims_mem = vpt_malloc(raw_tri_cnt.to_usize * sizeof[VptPrimInfo]())
+  raw_mem = vpt_malloc(raw_tri_cnt.to_usize * sizeof[VerglasPtTri]())
+  if prims_mem == nil or raw_mem == nil
+    if prims_mem != nil vpt_free(prims_mem) end
+    if raw_mem != nil vpt_free(raw_mem) end
+    return 0
+  end
+  prims = bitcast[Ptr[VptPrimInfo]](prims_mem)
+  raw_tris = bitcast[Ptr[VerglasPtTri]](raw_mem)
+
+  valid_cnt: U32 = 0
+  t: U32 = 0
+  while t < raw_tri_cnt
+    i0 = idx[(t * 3).to_usize]
+    i1 = idx[(t * 3 + 1).to_usize]
+    i2 = idx[(t * 3 + 2).to_usize]
+    if i0 < vert_count and i1 < vert_count and i2 < vert_count
+      p0 = bitcast[Ptr[F32]](&vb[i0.to_usize * vert_stride])
+      p1 = bitcast[Ptr[F32]](&vb[i1.to_usize * vert_stride])
+      p2 = bitcast[Ptr[F32]](&vb[i2.to_usize * vert_stride])
+      x0 = p0[0]; y0 = p0[1]; z0 = p0[2]
+      x1 = p1[0]; y1 = p1[1]; z1 = p1[2]
+      x2 = p2[0]; y2 = p2[1]; z2 = p2[2]
+      e1x = x1 - x0; e1y = y1 - y0; e1z = z1 - z0
+      e2x = x2 - x0; e2y = y2 - y0; e2z = z2 - z0
+      nx = e1y * e2z - e1z * e2y
+      ny = e1z * e2x - e1x * e2z
+      nz = e1x * e2y - e1y * e2x
+      nlen = vpt_sqrtf(nx * nx + ny * ny + nz * nz)
+      if nlen > 0.0000001
+        inv_l = 1.0 / nlen
+        raw_tris[valid_cnt.to_usize] = VerglasPtTri {
+          v0: [x0, y0, z0, 0.0],
+          e1: [e1x, e1y, e1z, 0.0],
+          e2: [e2x, e2y, e2z, 0.0],
+          nrm_area: [nx * inv_l, ny * inv_l, nz * inv_l, 0.5 * nlen]
+        }
+        bmin_x = vpt_minf(x0, vpt_minf(x1, x2))
+        bmin_y = vpt_minf(y0, vpt_minf(y1, y2))
+        bmin_z = vpt_minf(z0, vpt_minf(z1, z2))
+        bmax_x = vpt_maxf(x0, vpt_maxf(x1, x2))
+        bmax_y = vpt_maxf(y0, vpt_maxf(y1, y2))
+        bmax_z = vpt_maxf(z0, vpt_maxf(z1, z2))
+        prims[valid_cnt.to_usize] = VptPrimInfo {
+          bmin_x: bmin_x, bmin_y: bmin_y, bmin_z: bmin_z,
+          cx: (x0 + x1 + x2) * (1.0 / 3.0),
+          bmax_x: bmax_x, bmax_y: bmax_y, bmax_z: bmax_z,
+          cy: (y0 + y1 + y2) * (1.0 / 3.0),
+          cz: (z0 + z1 + z2) * (1.0 / 3.0),
+          orig_idx: valid_cnt
+        }
+        valid_cnt = valid_cnt + 1
+      end
+    end
+    t = t + 1
+  end
+
+  if valid_cnt == 0
+    vpt_free(prims_mem)
+    vpt_free(raw_mem)
+    return 0
+  end
+
+  nc = vpt_build_bvh_core(prims, valid_cnt, vpt_leaf_max_tris, nodes_p, max_nodes)
+
+  # Reorder triangles into contiguous leaf order so GPU traversal needs zero indirection buffer
+  k: U32 = 0
+  while k < valid_cnt
+    oi = prims[k.to_usize].orig_idx
+    tris_p[k.to_usize] = raw_tris[oi.to_usize]
+    k = k + 1
+  end
+
+  vpt_free(prims_mem)
+  vpt_free(raw_mem)
+  if out_tri_count != nil out_tri_count.* = valid_cnt end
+  nc
+end
+
+# ── TLAS Builder (dynamic per-frame world instance BVH) ──────────────────────
+# Builds a compact SAH BVH over `in_insts[0..inst_count)`, writing reordered instances
+# into `out_insts[0..inst_count)` and BVH nodes into `out_nodes[0..ret)`.
+# Caller may pass a reusable scratch buffer `scratch_prims` of size >= inst_count * sizeof(VptPrimInfo).
+@[nogc]
+def vpt_build_tlas(
+  in_insts: Ptr[VerglasPtInstance]?,
+  inst_count: U32,
+  out_nodes: Ptr[VerglasPtBvhNode]?,
+  max_nodes: U32,
+  out_insts: Ptr[VerglasPtInstance]?,
+  scratch_prims: Ptr[VptPrimInfo]?
+) -> U32
+  if in_insts == nil or out_nodes == nil or out_insts == nil or inst_count == 0 or max_nodes == 0
+    return 0
+  end
+  src: Ptr[VerglasPtInstance] = in_insts
+  dst: Ptr[VerglasPtInstance] = out_insts
+  nodes_p: Ptr[VerglasPtBvhNode] = out_nodes
+
+  owned_mem: Ptr[U8]? = nil
+  prims_opt = scratch_prims
+  if prims_opt == nil
+    owned_mem = vpt_malloc(inst_count.to_usize * sizeof[VptPrimInfo]())
+    if owned_mem == nil return 0 end
+    prims_opt = bitcast[Ptr[VptPrimInfo]?](owned_mem)
+  end
+  if prims_opt == nil
+    if owned_mem != nil vpt_free(owned_mem) end
+    return 0
+  end
+  prims: Ptr[VptPrimInfo] = prims_opt
+
+  i: U32 = 0
+  while i < inst_count
+    ins = &src[i.to_usize]
+    mnx = ins.aabb_min_id[0]; mny = ins.aabb_min_id[1]; mnz = ins.aabb_min_id[2]
+    mxx = ins.aabb_max_pad[0]; mxy = ins.aabb_max_pad[1]; mxz = ins.aabb_max_pad[2]
+    prims[i.to_usize] = VptPrimInfo {
+      bmin_x: mnx, bmin_y: mny, bmin_z: mnz,
+      cx: 0.5 * (mnx + mxx),
+      bmax_x: mxx, bmax_y: mxy, bmax_z: mxz,
+      cy: 0.5 * (mny + mxy),
+      cz: 0.5 * (mnz + mxz),
+      orig_idx: i
+    }
+    i = i + 1
+  end
+
+  nc = vpt_build_bvh_core(prims, inst_count, vpt_leaf_max_insts, nodes_p, max_nodes)
+
+  i = 0
+  while i < inst_count
+    oi = prims[i.to_usize].orig_idx
+    dst[i.to_usize] = src[oi.to_usize]
+    i = i + 1
+  end
+
+  if owned_mem != nil vpt_free(owned_mem) end
+  nc
+end
+
+# ── Helper: Invert 3x4 Affine Transform & Compute World AABB ─────────────────
+# Given column-major 4x4 `model_m` and local bounds `[lmin, lmax]`, fills
+# `inv_r0..2`, `nrm_r0..2` (.xyz only), and world AABB `[aabb_min_id.xyz, aabb_max_pad.xyz]`.
+@[nogc]
+def vpt_fill_instance_xform(
+  model_m: Ptr[F32],
+  lmin_x: F32, lmin_y: F32, lmin_z: F32,
+  lmax_x: F32, lmax_y: F32, lmax_z: F32,
+  dst: Ptr[VerglasPtInstance]
+) -> Bool
+  # Column-major upper 3x3: col0=(m0,m1,m2), col1=(m4,m5,m6), col2=(m8,m9,m10), trans=(m12,m13,m14)
+  a00 = model_m[0]; a01 = model_m[4]; a02 = model_m[8];  tx = model_m[12]
+  a10 = model_m[1]; a11 = model_m[5]; a12 = model_m[9];  ty = model_m[13]
+  a20 = model_m[2]; a21 = model_m[6]; a22 = model_m[10]; tz = model_m[14]
+
+  c00 = a11 * a22 - a12 * a21
+  c01 = a12 * a20 - a10 * a22
+  c02 = a10 * a21 - a11 * a20
+  det = a00 * c00 + a01 * c01 + a02 * c02
+  if vpt_fabsf(det) < 0.0000000001 return false end
+  inv_det = 1.0 / det
+
+  # Inverse 3x3 rows (M^-1)
+  i00 = c00 * inv_det
+  i01 = (a02 * a21 - a01 * a22) * inv_det
+  i02 = (a01 * a12 - a02 * a11) * inv_det
+
+  i10 = c01 * inv_det
+  i11 = (a00 * a22 - a02 * a20) * inv_det
+  i12 = (a02 * a10 - a00 * a12) * inv_det
+
+  i20 = c02 * inv_det
+  i21 = (a01 * a20 - a00 * a21) * inv_det
+  i22 = (a00 * a11 - a01 * a10) * inv_det
+
+  itx = -(i00 * tx + i01 * ty + i02 * tz)
+  ity = -(i10 * tx + i11 * ty + i12 * tz)
+  itz = -(i20 * tx + i21 * ty + i22 * tz)
+
+  dst.inv_r0 = [i00, i01, i02, itx]
+  dst.inv_r1 = [i10, i11, i12, ity]
+  dst.inv_r2 = [i20, i21, i22, itz]
+
+  # Normal matrix = transpose(M^-1) -> row r is column r of M^-1
+  dst.nrm_r0[0] = i00; dst.nrm_r0[1] = i10; dst.nrm_r0[2] = i20
+  dst.nrm_r1[0] = i01; dst.nrm_r1[1] = i11; dst.nrm_r1[2] = i21
+  dst.nrm_r2[0] = i02; dst.nrm_r2[1] = i12; dst.nrm_r2[2] = i22
+
+  # Exact Arvo (1990) transformed AABB
+  cx = 0.5 * (lmin_x + lmax_x); cy = 0.5 * (lmin_y + lmax_y); cz = 0.5 * (lmin_z + lmax_z)
+  ex = 0.5 * (lmax_x - lmin_x); ey = 0.5 * (lmax_y - lmin_y); ez = 0.5 * (lmax_z - lmin_z)
+  wcx = a00 * cx + a01 * cy + a02 * cz + tx
+  wcy = a10 * cx + a11 * cy + a12 * cz + ty
+  wcz = a20 * cx + a21 * cy + a22 * cz + tz
+  wex = vpt_fabsf(a00) * ex + vpt_fabsf(a01) * ey + vpt_fabsf(a02) * ez + 0.002
+  wey = vpt_fabsf(a10) * ex + vpt_fabsf(a11) * ey + vpt_fabsf(a12) * ez + 0.002
+  wez = vpt_fabsf(a20) * ex + vpt_fabsf(a21) * ey + vpt_fabsf(a22) * ez + 0.002
+
+  dst.aabb_min_id[0] = wcx - wex
+  dst.aabb_min_id[1] = wcy - wey
+  dst.aabb_min_id[2] = wcz - wez
+  dst.aabb_max_pad[0] = wcx + wex
+  dst.aabb_max_pad[1] = wcy + wey
+  dst.aabb_max_pad[2] = wcz + wez
+  true
+end
+
+# ── CPU Reference Ray-BVH Tracer (mirrors verglas_pt_trace.comp for tests) ───
+
+struct VerglasPtHitCpu
+  hit: U8
+  inst_idx: U32
+  tri_idx: U32
+  t: F32
+  nx: F32
+  ny: F32
+  nz: F32
+end
+
+@[nogc]
+priv def vpt_ray_aabb_cpu(
+  ox: F32, oy: F32, oz: F32,
+  idx: F32, idy: F32, idz: F32,
+  n: Ptr[VerglasPtBvhNode],
+  tmin: F32, tmax: F32
+) -> F32
+  t0x = (n.bmin_x - ox) * idx; t1x = (n.bmax_x - ox) * idx
+  t0y = (n.bmin_y - oy) * idy; t1y = (n.bmax_y - oy) * idy
+  t0z = (n.bmin_z - oz) * idz; t1z = (n.bmax_z - oz) * idz
+  tn = vpt_maxf(tmin, vpt_maxf(vpt_minf(t0x, t1x), vpt_maxf(vpt_minf(t0y, t1y), vpt_minf(t0z, t1z))))
+  tf = vpt_minf(tmax, vpt_minf(vpt_maxf(t0x, t1x), vpt_minf(vpt_maxf(t0y, t1y), vpt_maxf(t0z, t1z))))
+  if tf >= tn return tn end
+  vpt_big_f32
+end
+
+@[nogc]
+priv def vpt_safe_inv(v: F32) -> F32
+  if vpt_fabsf(v) < 0.00000001
+    if v < 0.0 return -100000000.0 end
+    return 100000000.0
+  end
+  1.0 / v
+end
+
+@[nogc]
+def vpt_trace_tlas_cpu(
+  ox: F32, oy: F32, oz: F32,
+  dx: F32, dy: F32, dz: F32,
+  tmin: F32, tmax_in: F32,
+  tlas_nodes: Ptr[VerglasPtBvhNode]?,
+  tlas_node_cnt: U32,
+  tlas_insts: Ptr[VerglasPtInstance]?,
+  blas_nodes: Ptr[VerglasPtBvhNode]?,
+  blas_tris: Ptr[VerglasPtTri]?,
+  any_hit: Bool
+) -> VerglasPtHitCpu
+  res = VerglasPtHitCpu { hit: 0, inst_idx: 0, tri_idx: 0, t: tmax_in, nx: 0.0, ny: 1.0, nz: 0.0 }
+  if tlas_nodes == nil or tlas_insts == nil or blas_nodes == nil or blas_tris == nil or tlas_node_cnt == 0
+    return res
+  end
+  tnodes: Ptr[VerglasPtBvhNode] = tlas_nodes
+  insts: Ptr[VerglasPtInstance] = tlas_insts
+  bnodes: Ptr[VerglasPtBvhNode] = blas_nodes
+  btris: Ptr[VerglasPtTri] = blas_tris
+
+  idx = vpt_safe_inv(dx); idy = vpt_safe_inv(dy); idz = vpt_safe_inv(dz)
+  if vpt_ray_aabb_cpu(ox, oy, oz, idx, idy, idz, &tnodes[0], tmin, res.t) >= vpt_big_f32 * 0.5
+    return res
+  end
+
+  tstack = StaticArray[U32, 32].zero()
+  bstack = StaticArray[U32, 32].zero()
+  tsp: U32 = 1
+  tstack[0] = 0
+
+  while tsp > 0
+    tsp = tsp - 1
+    ni = tstack[tsp.to_usize]
+    nd = &tnodes[ni.to_usize]
+    if nd.prim_count > 0
+      ii: U32 = 0
+      while ii < nd.prim_count
+        inst_id = nd.left_first + ii
+        ins = &insts[inst_id.to_usize]
+        broot = vpt_f32_to_u32_bits(ins.nrm_r0[3])
+        btri_base = vpt_f32_to_u32_bits(ins.nrm_r1[3])
+        iflags = vpt_f32_to_u32_bits(ins.nrm_r2[3])
+        if !(any_hit and (iflags & vpt_inst_flag_cast_shadow) == 0)
+        # Transform ray into object space
+        lox = ins.inv_r0[0] * ox + ins.inv_r0[1] * oy + ins.inv_r0[2] * oz + ins.inv_r0[3]
+        loy = ins.inv_r1[0] * ox + ins.inv_r1[1] * oy + ins.inv_r1[2] * oz + ins.inv_r1[3]
+        loz = ins.inv_r2[0] * ox + ins.inv_r2[1] * oy + ins.inv_r2[2] * oz + ins.inv_r2[3]
+        ldx = ins.inv_r0[0] * dx + ins.inv_r0[1] * dy + ins.inv_r0[2] * dz
+        ldy = ins.inv_r1[0] * dx + ins.inv_r1[1] * dy + ins.inv_r1[2] * dz
+        ldz = ins.inv_r2[0] * dx + ins.inv_r2[1] * dy + ins.inv_r2[2] * dz
+        lidx = vpt_safe_inv(ldx); lidy = vpt_safe_inv(ldy); lidz = vpt_safe_inv(ldz)
+
+        if vpt_ray_aabb_cpu(lox, loy, loz, lidx, lidy, lidz, &bnodes[broot.to_usize], tmin, res.t) < vpt_big_f32 * 0.5
+          bsp: U32 = 1
+          bstack[0] = broot
+          while bsp > 0
+            bsp = bsp - 1
+            bni = bstack[bsp.to_usize]
+            bnd = &bnodes[bni.to_usize]
+            if bnd.prim_count > 0
+              ti: U32 = 0
+              while ti < bnd.prim_count
+                tri_id = btri_base + bnd.left_first + ti
+                tr = &btris[tri_id.to_usize]
+                px = ldy * tr.e2[2] - ldz * tr.e2[1]
+                py = ldz * tr.e2[0] - ldx * tr.e2[2]
+                pz = ldx * tr.e2[1] - ldy * tr.e2[0]
+                det = tr.e1[0] * px + tr.e1[1] * py + tr.e1[2] * pz
+                if vpt_fabsf(det) > 0.0000001
+                  inv_d = 1.0 / det
+                  tx = lox - tr.v0[0]; ty = loy - tr.v0[1]; tz = loz - tr.v0[2]
+                  u = (tx * px + ty * py + tz * pz) * inv_d
+                  if u >= 0.0 and u <= 1.0
+                    qx = ty * tr.e1[2] - tz * tr.e1[1]
+                    qy = tz * tr.e1[0] - tx * tr.e1[2]
+                    qz = tx * tr.e1[1] - ty * tr.e1[0]
+                    v = (ldx * qx + ldy * qy + ldz * qz) * inv_d
+                    if v >= 0.0 and u + v <= 1.0
+                      th = (tr.e2[0] * qx + tr.e2[1] * qy + tr.e2[2] * qz) * inv_d
+                      if th > tmin and th < res.t
+                        res.hit = 1
+                        res.t = th
+                        res.inst_idx = inst_id
+                        res.tri_idx = tri_id
+                        wnx = ins.nrm_r0[0] * tr.nrm_area[0] + ins.nrm_r0[1] * tr.nrm_area[1] + ins.nrm_r0[2] * tr.nrm_area[2]
+                        wny = ins.nrm_r1[0] * tr.nrm_area[0] + ins.nrm_r1[1] * tr.nrm_area[1] + ins.nrm_r1[2] * tr.nrm_area[2]
+                        wnz = ins.nrm_r2[0] * tr.nrm_area[0] + ins.nrm_r2[1] * tr.nrm_area[1] + ins.nrm_r2[2] * tr.nrm_area[2]
+                        wl = vpt_sqrtf(wnx * wnx + wny * wny + wnz * wnz)
+                        if wl > 0.000001
+                          inv_wl = 1.0 / wl
+                          wnx = wnx * inv_wl; wny = wny * inv_wl; wnz = wnz * inv_wl
+                        end
+                        if (wnx * dx + wny * dy + wnz * dz) > 0.0
+                          wnx = -wnx; wny = -wny; wnz = -wnz
+                        end
+                        res.nx = wnx; res.ny = wny; res.nz = wnz
+                        if any_hit return res end
+                      end
+                    end
+                  end
+                end
+                ti = ti + 1
+              end
+            else
+              lc = broot + bnd.left_first
+              rc = lc + 1
+              tl = vpt_ray_aabb_cpu(lox, loy, loz, lidx, lidy, lidz, &bnodes[lc.to_usize], tmin, res.t)
+              tr_t = vpt_ray_aabb_cpu(lox, loy, loz, lidx, lidy, lidz, &bnodes[rc.to_usize], tmin, res.t)
+              hit_l = tl < vpt_big_f32 * 0.5
+              hit_r = tr_t < vpt_big_f32 * 0.5
+              if hit_l and hit_r
+                if tl < tr_t
+                  if bsp < 32 bstack[bsp.to_usize] = rc; bsp = bsp + 1 end
+                  if bsp < 32 bstack[bsp.to_usize] = lc; bsp = bsp + 1 end
+                else
+                  if bsp < 32 bstack[bsp.to_usize] = lc; bsp = bsp + 1 end
+                  if bsp < 32 bstack[bsp.to_usize] = rc; bsp = bsp + 1 end
+                end
+              elsif hit_l
+                if bsp < 32 bstack[bsp.to_usize] = lc; bsp = bsp + 1 end
+              elsif hit_r
+                if bsp < 32 bstack[bsp.to_usize] = rc; bsp = bsp + 1 end
+              end
+            end
+          end
+        end
+        end
+        ii = ii + 1
+      end
+    else
+      lc = nd.left_first
+      rc = lc + 1
+      tl = vpt_ray_aabb_cpu(ox, oy, oz, idx, idy, idz, &tnodes[lc.to_usize], tmin, res.t)
+      tr_t = vpt_ray_aabb_cpu(ox, oy, oz, idx, idy, idz, &tnodes[rc.to_usize], tmin, res.t)
+      hit_l = tl < vpt_big_f32 * 0.5
+      hit_r = tr_t < vpt_big_f32 * 0.5
+      if hit_l and hit_r
+        if tl < tr_t
+          if tsp < 32 tstack[tsp.to_usize] = rc; tsp = tsp + 1 end
+          if tsp < 32 tstack[tsp.to_usize] = lc; tsp = tsp + 1 end
+        else
+          if tsp < 32 tstack[tsp.to_usize] = lc; tsp = tsp + 1 end
+          if tsp < 32 tstack[tsp.to_usize] = rc; tsp = tsp + 1 end
+        end
+      elsif hit_l
+        if tsp < 32 tstack[tsp.to_usize] = lc; tsp = tsp + 1 end
+      elsif hit_r
+        if tsp < 32 tstack[tsp.to_usize] = rc; tsp = tsp + 1 end
+      end
+    end
+  end
+  res
+end
+
+# ── Cascaded World-Space L1 SH Irradiance Probe Helpers ───────────────────────
+
+@[nogc]
+def vpt_probe_toroidal_idx(cascade: U32, gx: I32, gy: I32, gz: I32) -> U32
+  tx: U32 = ((gx % 32) + 32).to_u32 & 31
+  ty: U32 = (((gy % 10) + 10) % 10).to_u32
+  tz: U32 = ((gz % 32) + 32).to_u32 & 31
+  cascade * vpt_probe_per_cascade + (ty * 32 + tz) * 32 + tx
+end
+
+@[nogc]
+def vpt_probe_snap_origin(cam_x: F32, cam_y: F32, cam_z: F32, spacing: F32, out_origin: Ptr[I32]) -> Void
+  inv_s: F32 = 1.0 / spacing
+  out_origin[0] = vpt_floorf(cam_x * inv_s).to_i32 - 16
+  out_origin[1] = vpt_floorf(cam_y * inv_s).to_i32 - 4
+  out_origin[2] = vpt_floorf(cam_z * inv_s).to_i32 - 16
+  out_origin[3] = 0
+end
+
+# Computes snapped cascade origins and returns count of newly entered boundary probes across both cascades
+@[nogc]
+def vpt_update_probe_cascades(
+  cam_x: F32,
+  cam_y: F32,
+  cam_z: F32,
+  io_c0_origin: Ptr[I32],
+  io_c1_origin: Ptr[I32],
+  out_c0_prev: Ptr[I32],
+  out_c1_prev: Ptr[I32],
+  reset_all: Bool
+) -> U32
+  new_c0 = StaticArray[I32, 4].zero()
+  new_c1 = StaticArray[I32, 4].zero()
+  vpt_probe_snap_origin(cam_x, cam_y, cam_z, vpt_probe_spacing_c0, &new_c0[0])
+  vpt_probe_snap_origin(cam_x, cam_y, cam_z, vpt_probe_spacing_c1, &new_c1[0])
+
+  if reset_all
+    i: Usize = 0
+    while i < 4
+      io_c0_origin[i] = new_c0[i]
+      io_c1_origin[i] = new_c1[i]
+      out_c0_prev[i] = new_c0[i]
+      out_c1_prev[i] = new_c1[i]
+      i = i + 1
+    end
+    return vpt_probe_total_count
+  end
+
+  i: Usize = 0
+  while i < 4
+    out_c0_prev[i] = io_c0_origin[i]
+    out_c1_prev[i] = io_c1_origin[i]
+    io_c0_origin[i] = new_c0[i]
+    io_c1_origin[i] = new_c1[i]
+    i = i + 1
+  end
+
+  # Count how many probes in C0 and C1 wrapped onto newly entered cells
+  inval: U32 = 0
+  c: U32 = 0
+  while c < 2
+    dx: I32 = 0; dy: I32 = 0; dz: I32 = 0
+    if c == 0
+      dx = io_c0_origin[0] - out_c0_prev[0]
+      dy = io_c0_origin[1] - out_c0_prev[1]
+      dz = io_c0_origin[2] - out_c0_prev[2]
+    else
+      dx = io_c1_origin[0] - out_c1_prev[0]
+      dy = io_c1_origin[1] - out_c1_prev[1]
+      dz = io_c1_origin[2] - out_c1_prev[2]
+    end
+    if dx < 0 dx = -dx end
+    if dy < 0 dy = -dy end
+    if dz < 0 dz = -dz end
+    if dx >= 32 or dy >= 10 or dz >= 32
+      inval = inval + vpt_probe_per_cascade
+    else
+      kept = (32 - dx).to_u32 * (10 - dy).to_u32 * (32 - dz).to_u32
+      inval = inval + (vpt_probe_per_cascade - kept)
+    end
+    c = c + 1
+  end
+  inval
+end
+
+# Accumulate a single directional radiance sample L(dx, dy, dz) into L1 SH probe (weight = 4*pi / sample_count)
+@[nogc]
+def vpt_sh_accum_dir(
+  probe: Ptr[VerglasPtProbe],
+  dx: F32,
+  dy: F32,
+  dz: F32,
+  rad_r: F32,
+  rad_g: F32,
+  rad_b: F32,
+  solid_angle_w: F32
+) -> Void
+  y0: F32 = 0.28209479 * solid_angle_w
+  y1: F32 = 0.48860251 * dy * solid_angle_w
+  y2: F32 = 0.48860251 * dz * solid_angle_w
+  y3: F32 = 0.48860251 * dx * solid_angle_w
+
+  probe.sh_r[0] = probe.sh_r[0] + rad_r * y0
+  probe.sh_r[1] = probe.sh_r[1] + rad_r * y1
+  probe.sh_r[2] = probe.sh_r[2] + rad_r * y2
+  probe.sh_r[3] = probe.sh_r[3] + rad_r * y3
+
+  probe.sh_g[0] = probe.sh_g[0] + rad_g * y0
+  probe.sh_g[1] = probe.sh_g[1] + rad_g * y1
+  probe.sh_g[2] = probe.sh_g[2] + rad_g * y2
+  probe.sh_g[3] = probe.sh_g[3] + rad_g * y3
+
+  probe.sh_b[0] = probe.sh_b[0] + rad_b * y0
+  probe.sh_b[1] = probe.sh_b[1] + rad_b * y1
+  probe.sh_b[2] = probe.sh_b[2] + rad_b * y2
+  probe.sh_b[3] = probe.sh_b[3] + rad_b * y3
+end
+
+# Evaluate demodulated cosine-lobe diffuse irradiance E(N) / pi from L1 SH probe (Ramamoorthi & Hanrahan 2001)
+@[nogc]
+def vpt_sh_eval_irradiance(
+  probe: Ptr[VerglasPtProbe],
+  nx: F32,
+  ny: F32,
+  nz: F32,
+  out_rgb: Ptr[F32]
+) -> Void
+  b0: F32 = 0.28209479
+  b1: F32 = 0.32573501 * ny
+  b2: F32 = 0.32573501 * nz
+  b3: F32 = 0.32573501 * nx
+
+  r = probe.sh_r[0] * b0 + probe.sh_r[1] * b1 + probe.sh_r[2] * b2 + probe.sh_r[3] * b3
+  g = probe.sh_g[0] * b0 + probe.sh_g[1] * b1 + probe.sh_g[2] * b2 + probe.sh_g[3] * b3
+  b = probe.sh_b[0] * b0 + probe.sh_b[1] * b1 + probe.sh_b[2] * b2 + probe.sh_b[3] * b3
+
+  if r < 0.0 r = 0.0 end
+  if g < 0.0 g = 0.0 end
+  if b < 0.0 b = 0.0 end
+  out_rgb[0] = r
+  out_rgb[1] = g
+  out_rgb[2] = b
+end

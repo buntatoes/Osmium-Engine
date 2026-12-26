@@ -1,0 +1,393 @@
+#version 460
+#extension GL_EXT_ray_query : require
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 buntatoes
+//
+// Verglas Fast-RT - Cascaded World-Space L1 SH Irradiance Probe Updater (VK_KHR_ray_query)
+//
+// Textbook uniform toroidal 3D Spherical Harmonics Irradiance Volume (Greger 1998,
+// Ramamoorthi & Hanrahan 2001, Sloan 2002, Kaplanyan 2009). Updates 1/8th of probes
+// per frame (plus any freshly wrapped toroidal boundary slices immediately) using
+// 16 Fibonacci-sphere rays, feeding previous-frame L1 SH radiance at hit points for
+// smooth infinite diffuse bounces.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct PtTri {
+    vec4 v0;
+    vec4 e1;
+    vec4 e2;
+    vec4 nrm_area;
+};
+
+struct PtInstanceMeta {
+    vec4 albedo_rough;
+    vec4 emissive_metal;
+    uint tri_base;
+    uint flags;
+    uint entity_tag;
+    uint pad0;
+};
+
+struct GpuPointLight3D {
+    vec4 pos_rad;
+    vec4 col_int;
+    vec4 dir_spot;
+    vec4 params;
+};
+
+struct PtProbe {
+    vec4 sh_r;
+    vec4 sh_g;
+    vec4 sh_b;
+    vec4 meta; // x = valid_weight, y = mean_hit_dist, z = sample_age, w = backface_ratio
+};
+
+layout(set = 0, binding = 0) uniform samplerCube u_ibl_env;
+
+layout(set = 0, binding = 1, std140) uniform PtSceneUbo {
+    mat4 inv_view_proj;
+    mat4 view_proj;
+    vec4 cam_world_time;
+    vec4 sun_dir_int;
+    vec4 sun_col_ang;
+    vec4 amb_col_fog;
+    vec4 fog_col_wet;
+    vec4 sky_zen_ambw;
+    vec4 sky_hor_fogs;
+    uvec4 dims;
+    uvec4 counts;
+    vec4 pt_cfg;
+    uvec4 pt_flags;
+} ubo;
+
+layout(set = 0, binding = 2, std140) uniform PtProbeUbo {
+    ivec4 c0_origin;
+    ivec4 c1_origin;
+    ivec4 c0_prev_origin;
+    ivec4 c1_prev_origin;
+    uvec4 grid_dims; // 32, 10, 32, 2
+    vec4 spacings;   // 2.25, 6.75, 0, 0
+    uvec4 slice_cfg; // slice_idx(0..7), rays_per_probe, reset_all, frame_idx
+    vec4 hyst_cfg;   // hysteresis, normal_bias, view_bias, 0
+} pubo;
+
+layout(set = 0, binding = 3) uniform accelerationStructureEXT u_tlas;
+
+layout(set = 0, binding = 4, std430) readonly buffer InstMetaSSBO {
+    PtInstanceMeta inst_meta[];
+};
+
+layout(set = 0, binding = 5, std430) readonly buffer BlasTrisSSBO {
+    PtTri blas_tris[];
+};
+
+layout(set = 0, binding = 6, std430) readonly buffer PointLightsSSBO {
+    GpuPointLight3D lights[];
+};
+
+layout(set = 0, binding = 7, std430) readonly buffer InProbesSSBO {
+    PtProbe in_probes[];
+};
+
+layout(set = 0, binding = 8, std430) writeonly buffer OutProbesSSBO {
+    PtProbe out_probes[];
+};
+
+const float PI = 3.14159265359;
+const float INV_PI = 0.31830988618;
+const float GOLDEN_ANGLE = 2.399963229728653;
+const uint INST_FLAG_DOUBLE_SIDED = 1u;
+
+vec3 safe_norm3(vec3 v, vec3 fb) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-10) ? (v * inversesqrt(l2)) : fb;
+}
+
+vec3 sanitize_hdr(vec3 c) {
+    vec3 s = vec3(
+        (isnan(c.x) || isinf(c.x)) ? 0.0 : c.x,
+        (isnan(c.y) || isinf(c.y)) ? 0.0 : c.y,
+        (isnan(c.z) || isinf(c.z)) ? 0.0 : c.z
+    );
+    return clamp(s, vec3(0.0), vec3(32.0));
+}
+
+uint pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+vec3 sample_sky_hdr(vec3 d, float mip) {
+    if (ubo.pt_flags.y != 0u) {
+        return sanitize_hdr(textureLod(u_ibl_env, d, mip).rgb);
+    }
+    float t = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+    return mix(ubo.sky_hor_fogs.rgb * 0.45, ubo.sky_zen_ambw.rgb, t);
+}
+
+vec3 sample_sky_diffuse(vec3 d, float mip, float amb_env_w) {
+    vec3 sky_env = sample_sky_hdr(d, mip);
+    float up_w = smoothstep(-0.25, 0.55, d.y);
+    vec3 scatter = ubo.amb_col_fog.rgb * (0.64 + 0.36 * up_w);
+    return (sky_env * 0.96 + scatter) * amb_env_w;
+}
+
+uint toroidal_probe_idx(uint cascade, ivec3 g) {
+    uint tx = uint(g.x) & 31u;
+    int ym = g.y % 10;
+    uint ty = uint((ym < 0) ? (ym + 10) : ym);
+    uint tz = uint(g.z) & 31u;
+    return cascade * 10240u + (ty * 32u + tz) * 32u + tx;
+}
+
+vec3 eval_sh_irradiance(PtProbe pr, vec3 n) {
+    vec4 b = vec4(0.28209479, 0.32573501 * n.y, 0.32573501 * n.z, 0.32573501 * n.x);
+    return max(vec3(dot(pr.sh_r, b), dot(pr.sh_g, b), dot(pr.sh_b, b)), vec3(0.0));
+}
+
+bool sample_prev_cascade(uint cascade, vec3 wp, vec3 n, out vec3 out_irr, out float out_edge) {
+    float sp = (cascade == 0u) ? pubo.spacings.x : pubo.spacings.y;
+    ivec3 orig = (cascade == 0u) ? pubo.c0_prev_origin.xyz : pubo.c1_prev_origin.xyz;
+    vec3 gc = (wp / sp) - vec3(0.5) - vec3(orig);
+    if (gc.x < 0.0 || gc.y < 0.0 || gc.z < 0.0 || gc.x > 31.0 || gc.y > 9.0 || gc.z > 31.0) {
+        out_irr = vec3(0.0);
+        out_edge = 0.0;
+        return false;
+    }
+
+    vec3 dmin = min(gc, vec3(31.0, 9.0, 31.0) - gc);
+    out_edge = clamp(min(dmin.x, min(dmin.y, dmin.z)) * 0.5, 0.0, 1.0);
+
+    ivec3 b0 = clamp(ivec3(floor(gc)), ivec3(0), ivec3(30, 8, 30));
+    vec3 f = clamp(gc - vec3(b0), vec3(0.0), vec3(1.0));
+
+    vec3 irr_sum = vec3(0.0);
+    float w_sum = 0.0;
+    for (int dz = 0; dz <= 1; ++dz) {
+        float wz = (dz == 0) ? (1.0 - f.z) : f.z;
+        for (int dy = 0; dy <= 1; ++dy) {
+            float wy = (dy == 0) ? (1.0 - f.y) : f.y;
+            for (int dx = 0; dx <= 1; ++dx) {
+                float wx = (dx == 0) ? (1.0 - f.x) : f.x;
+                ivec3 g = orig + b0 + ivec3(dx, dy, dz);
+                PtProbe pr = in_probes[toroidal_probe_idx(cascade, g)];
+                if (pr.meta.z <= 0.01) continue;
+                vec3 p_wp = (vec3(g) + vec3(0.5)) * sp;
+                float front_w = smoothstep(-0.15, 0.35, dot(safe_norm3(p_wp - wp, n), n));
+                float w = wx * wy * wz * (0.05 + 0.95 * front_w) * max(pr.meta.x, 0.02);
+                irr_sum += eval_sh_irradiance(pr, n) * w;
+                w_sum += w;
+            }
+        }
+    }
+    if (w_sum <= 1e-4) {
+        out_irr = vec3(0.0);
+        out_edge = 0.0;
+        return false;
+    }
+    out_irr = irr_sum / w_sum;
+    return true;
+}
+
+vec3 lookup_prev_probe_gi(vec3 hit_rel, vec3 hit_n, float amb_env_w) {
+    if (pubo.slice_cfg.z != 0u) {
+        return sample_sky_diffuse(hit_n, 4.0, amb_env_w) * 0.45;
+    }
+    vec3 wp = ubo.cam_world_time.xyz + hit_rel + hit_n * pubo.hyst_cfg.y;
+    vec3 i0, i1;
+    float e0 = 0.0, e1 = 0.0;
+    bool ok0 = sample_prev_cascade(0u, wp, hit_n, i0, e0);
+    if (ok0 && e0 >= 0.99) return i0;
+    bool ok1 = sample_prev_cascade(1u, wp, hit_n, i1, e1);
+    vec3 sky_fb = sample_sky_diffuse(hit_n, 4.0, amb_env_w) * 0.45;
+    if (ok0 && ok1) return mix(i1, i0, e0);
+    if (ok0) return mix(sky_fb, i0, e0);
+    if (ok1) return mix(sky_fb, i1, e1);
+    return sky_fb;
+}
+
+bool rq_any_hit_shadow(vec3 ro, vec3 rd, float tmin, float tmax) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, u_tlas,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        0x02u, ro, tmin, rd, tmax
+    );
+    while (rayQueryProceedEXT(rq)) {}
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+vec3 shade_probe_hit(vec3 hp, vec3 hn, vec3 halb, float hmet, float amb_env_w) {
+    vec3 diff_brdf = halb * (1.0 - hmet) * INV_PI;
+    vec3 rad = vec3(0.0);
+
+    // Direct Sun NEE with hardware ray-query shadow test
+    vec3 sun_L = safe_norm3(ubo.sun_dir_int.xyz, vec3(0.0, 1.0, 0.0));
+    float sun_int = ubo.sun_dir_int.w;
+    float ndl = dot(hn, sun_L);
+    if (ndl > 0.005 && sun_int > 0.005) {
+        if (!rq_any_hit_shadow(hp + hn * 0.05, sun_L, 0.02, 260.0)) {
+            rad += diff_brdf * (ubo.sun_col_ang.rgb * sun_int) * ndl;
+        }
+    }
+
+    // Nearby point/spot lights (unshadowed analytical falloff for probe radiance stability)
+    uint lcnt = min(ubo.counts.z, 32u);
+    for (uint li = 0u; li < lcnt; ++li) {
+        vec4 pr = lights[li].pos_rad;
+        vec3 to_l = pr.xyz - hp;
+        float r_l = max(pr.w, 0.1);
+        float d2 = dot(to_l, to_l);
+        if (d2 >= r_l * r_l) continue;
+        GpuPointLight3D lgt = lights[li];
+        if (lgt.params.y < 0.5 || lgt.col_int.w <= 0.001) continue;
+        float inv_d = inversesqrt(max(d2, 1e-6));
+        float dist = d2 * inv_d;
+        vec3 L = to_l * inv_d;
+        float lndl = dot(hn, L);
+        if (lndl <= 0.005) continue;
+        float dr = dist / r_l;
+        float dr2 = dr * dr;
+        float win = clamp(1.0 - dr2 * dr2, 0.0, 1.0);
+        float att = (win * win) / (1.0 + 0.18 * dist + 0.11 * d2);
+        if (lgt.dir_spot.w < 1.2) {
+            float cd = dot(-L, safe_norm3(lgt.dir_spot.xyz, vec3(0.0, -1.0, 0.0)));
+            if (cd <= lgt.dir_spot.w) continue;
+            float inner_eff = min(max(lgt.params.x, lgt.dir_spot.w + 0.075), 0.999);
+            float st = clamp((cd - lgt.dir_spot.w) / max(inner_eff - lgt.dir_spot.w, 0.01), 0.0, 1.0);
+            att *= st * st * (3.0 - 2.0 * st);
+        }
+        rad += diff_brdf * (lgt.col_int.rgb * lgt.col_int.w * att) * lndl * 0.72;
+    }
+
+    // Infinite-bounce recursive closure from previous-frame L1 SH Probe Volume
+    vec3 prev_gi = lookup_prev_probe_gi(hp, hn, amb_env_w);
+    rad += halb * (1.0 - hmet * 0.65) * prev_gi * 0.88;
+    return sanitize_hdr(rad);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= 20480u) return;
+
+    uint cascade = (gid >= 10240u) ? 1u : 0u;
+    uint local_id = gid - cascade * 10240u;
+    uint ly = local_id / 1024u;
+    uint rem = local_id - ly * 1024u;
+    uint lz = rem / 32u;
+    uint lx = rem & 31u;
+
+    ivec3 orig = (cascade == 0u) ? pubo.c0_origin.xyz : pubo.c1_origin.xyz;
+    ivec3 prev_orig = (cascade == 0u) ? pubo.c0_prev_origin.xyz : pubo.c1_prev_origin.xyz;
+    ivec3 g = orig + ivec3(int(lx), int(ly), int(lz));
+    uint slot = toroidal_probe_idx(cascade, g);
+
+    bool reset_all = pubo.slice_cfg.z != 0u;
+    bool wrapped = reset_all
+        || (g.x < prev_orig.x || g.x >= prev_orig.x + 32
+         || g.y < prev_orig.y || g.y >= prev_orig.y + 10
+         || g.z < prev_orig.z || g.z >= prev_orig.z + 32);
+    bool my_slice = ((gid & 7u) == (pubo.slice_cfg.x & 7u));
+
+    if (!wrapped && !my_slice) {
+        out_probes[slot] = in_probes[slot];
+        return;
+    }
+
+    float sp = (cascade == 0u) ? pubo.spacings.x : pubo.spacings.y;
+    vec3 p_world = (vec3(g) + vec3(0.5)) * sp;
+    vec3 p_rel = p_world - ubo.cam_world_time.xyz;
+
+    uint base_rays = clamp(pubo.slice_cfg.y, 8u, 24u);
+    uint ray_cnt = reset_all ? min(base_rays, 8u) : base_rays;
+    float amb_env_w = max(ubo.sky_zen_ambw.w, 0.22);
+    float max_ray_d = (cascade == 0u) ? 90.0 : 180.0;
+
+    // Random per-probe spherical rotation so Fibonacci directions decorrelate cleanly across frames
+    uint h = pcg_hash(gid * 1664525u + pubo.slice_cfg.w * 1013904223u + 37u);
+    float phi_off = float(h & 0xFFFFu) * (2.0 * PI / 65536.0);
+    float z_jit = float((h >> 16u) & 0xFFFFu) * (1.0 / 65536.0);
+
+    vec4 sh_r = vec4(0.0);
+    vec4 sh_g = vec4(0.0);
+    vec4 sh_b = vec4(0.0);
+    float dist_sum = 0.0;
+    float back_hits = 0.0;
+    float sw = (4.0 * PI) / float(ray_cnt);
+
+    for (uint ri = 0u; ri < ray_cnt; ++ri) {
+        float u = (float(ri) + z_jit) / float(ray_cnt);
+        float z = 1.0 - 2.0 * u;
+        float r_xy = sqrt(max(1.0 - z * z, 0.0));
+        float phi = GOLDEN_ANGLE * float(ri) + phi_off;
+        vec3 rd = vec3(r_xy * cos(phi), z, r_xy * sin(phi));
+
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0x01u, p_rel, 0.02, rd, max_ray_d);
+        while (rayQueryProceedEXT(rq)) {}
+
+        vec3 rad = vec3(0.0);
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            rad = sample_sky_diffuse(rd, 2.5, amb_env_w);
+            dist_sum += max_ray_d;
+        } else {
+            float th = rayQueryGetIntersectionTEXT(rq, true);
+            uint cid = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+            uint pid = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+            mat4x3 w2o = rayQueryGetIntersectionWorldToObjectEXT(rq, true);
+            PtInstanceMeta meta = inst_meta[cid];
+            uint tid = meta.tri_base + pid;
+            vec3 ln = blas_tris[tid].nrm_area.xyz;
+            vec3 wn_raw = safe_norm3(ln * mat3(w2o), vec3(0.0, 1.0, 0.0));
+            bool is_back = (dot(wn_raw, rd) > 0.0) && ((meta.flags & INST_FLAG_DOUBLE_SIDED) == 0u);
+            if (is_back) {
+                back_hits += 1.0;
+                dist_sum += th;
+                // Backface inside solid wall contributes zero radiance so enclosed probes stay dark
+                rad = vec3(0.0);
+            } else {
+                vec3 hn = (dot(wn_raw, rd) > 0.0) ? -wn_raw : wn_raw;
+                vec3 hp = p_rel + rd * th;
+                vec3 halb = clamp(meta.albedo_rough.rgb, vec3(0.04), vec3(0.94));
+                float hmet = clamp(meta.emissive_metal.a, 0.0, 1.0);
+                rad = max(meta.emissive_metal.rgb, vec3(0.0)) + shade_probe_hit(hp, hn, halb, hmet, amb_env_w);
+                dist_sum += th;
+            }
+        }
+
+        // Clamp single-ray probe fireflies to keep SH smooth
+        float rl = dot(rad, vec3(0.2126, 0.7152, 0.0722));
+        if (rl > 12.0) rad *= (12.0 / rl);
+
+        vec4 yb = vec4(0.28209479, 0.48860251 * rd.y, 0.48860251 * rd.z, 0.48860251 * rd.x) * sw;
+        sh_r += yb * rad.r;
+        sh_g += yb * rad.g;
+        sh_b += yb * rad.b;
+    }
+
+    float back_ratio = back_hits / float(ray_cnt);
+    float valid_w = (back_ratio > 0.30) ? 0.0 : clamp(1.0 - back_ratio * 2.5, 0.05, 1.0);
+    float mean_dist = dist_sum / float(ray_cnt);
+
+    PtProbe prev = in_probes[slot];
+    if (wrapped || prev.meta.z <= 0.01) {
+        out_probes[slot].sh_r = sh_r;
+        out_probes[slot].sh_g = sh_g;
+        out_probes[slot].sh_b = sh_b;
+        out_probes[slot].meta = vec4(valid_w, mean_dist, 1.0, back_ratio);
+    } else {
+        float age = min(prev.meta.z + 1.0, 64.0);
+        float alpha = max(1.0 / age, 1.0 - clamp(pubo.hyst_cfg.x, 0.70, 0.98));
+        out_probes[slot].sh_r = mix(prev.sh_r, sh_r, alpha);
+        out_probes[slot].sh_g = mix(prev.sh_g, sh_g, alpha);
+        out_probes[slot].sh_b = mix(prev.sh_b, sh_b, alpha);
+        out_probes[slot].meta = vec4(
+            mix(prev.meta.x, valid_w, alpha),
+            mix(prev.meta.y, mean_dist, alpha),
+            age,
+            mix(prev.meta.w, back_ratio, alpha)
+        );
+    }
+}

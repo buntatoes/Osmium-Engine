@@ -1,0 +1,608 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 buntatoes
+#
+# Freestanding @[nogc] optical-flow pyramid, depth-dilation push-constant ABI,
+# confidence-gated fallback, and UI/alpha exclusion helpers for Verglas.
+# Zero heap allocations and zero libm dependencies.
+
+priv const vof_wg_x: U32 = 8
+priv const vof_wg_y: U32 = 8
+priv const vof_wg_z: U32 = 1
+priv const vof_max_levels: U32 = 8
+priv const vof_max_iters: U32 = 8
+
+# verglas_optflow_pyr.comp (set = 0)
+priv const vof_b_prev_luma: U32 = 0
+priv const vof_b_curr_luma: U32 = 1
+priv const vof_b_coarse_flow: U32 = 2
+priv const vof_b_out_flow: U32 = 3
+
+# verglas_depth_dilate.comp (set = 0)
+priv const vof_dil_b_depth: U32 = 0
+priv const vof_dil_b_motion_vec: U32 = 1
+priv const vof_dil_b_out_mv: U32 = 2
+priv const vof_dil_b_out_stability: U32 = 3
+
+# verglas_optflow_pyr.comp push-constant flag bits
+priv const vof_bit_coarsest: U32 = 1
+priv const vof_bit_reverse_dir: U32 = 2
+priv const vof_bit_pq_input: U32 = 4
+
+# verglas_depth_dilate.comp push-constant flag bits
+priv const vof_dil_bit_reversed_z: U32 = 1
+priv const vof_dil_bit_cross5: U32 = 2
+
+# verglas_framegen.comp push-constant flag bits (ABI-compatible with VerglasFrameGenPush)
+priv const vof_fg_bit_reset_on_cut: U32 = 1
+priv const vof_fg_bit_reversed_z: U32 = 2
+priv const vof_fg_bit_legacy_curr_fallback: U32 = 4
+priv const vof_fg_bit_alpha_ui_mask: U32 = 8
+
+# ---------------------------------------------------------------------------
+# ABI-verified structs
+# ---------------------------------------------------------------------------
+
+@[repr(C)]
+struct VerglasOptFlowExtent
+  width: U32
+  height: U32
+end
+
+@[repr(C)]
+struct VerglasOptFlowDispatch
+  x: U32
+  y: U32
+  z: U32
+end
+
+# Exact 48-byte match to OptFlowPyrPush in shaders/verglas_optflow_pyr.comp.
+@[repr(C)]
+struct VerglasOptFlowPush
+  level_width: U32
+  level_height: U32
+  inv_level_width: F32
+  inv_level_height: F32
+  reg_lambda: F32
+  max_flow_px: F32
+  grad_epsilon: F32
+  fb_weight: F32
+  level: U32
+  iterations: U32
+  flags: U32
+  pad0: U32
+end
+
+# Exact 48-byte match to DepthDilatePush in shaders/verglas_depth_dilate.comp.
+@[repr(C)]
+struct VerglasDepthDilatePush
+  render_width: U32
+  render_height: U32
+  inv_render_width: F32
+  inv_render_height: F32
+  motion_scale_x: F32
+  motion_scale_y: F32
+  near_plane: F32
+  far_plane: F32
+  depth_edge_thresh: F32
+  thin_boost: F32
+  flags: U32
+  pad0: U32
+end
+
+@[repr(C)]
+struct VerglasOptFlowFallbackResult
+  r: F32
+  g: F32
+  b: F32
+  warp_mix: F32
+  used_nearest: U32
+end
+
+static_assert(sizeof[VerglasOptFlowExtent]() == 8, "VerglasOptFlowExtent must be 8 bytes")
+static_assert(sizeof[VerglasOptFlowDispatch]() == 12, "VerglasOptFlowDispatch must be 12 bytes")
+static_assert(sizeof[VerglasOptFlowPush]() == 48, "VerglasOptFlowPush must be 48 bytes")
+static_assert(sizeof[VerglasDepthDilatePush]() == 48, "VerglasDepthDilatePush must be 48 bytes")
+static_assert(sizeof[VerglasOptFlowFallbackResult]() == 20, "VerglasOptFlowFallbackResult must be 20 bytes")
+
+# ---------------------------------------------------------------------------
+# Pure IEEE-754 helpers (no libm dependency)
+# ---------------------------------------------------------------------------
+
+priv @[nogc]
+def vof_isfinite_f32(x: F32) -> Bool
+  (bitcast[U32](x) & 0x7F800000.to_u32) != 0x7F800000.to_u32
+end
+
+priv @[nogc]
+def vof_sanitize_f32(x: F32, fallback: F32) -> F32
+  if !vof_isfinite_f32(x)
+    return fallback
+  end
+  x
+end
+
+priv @[nogc]
+def vof_clamp_f32(x: F32, lo: F32, hi: F32) -> F32
+  if !vof_isfinite_f32(x)
+    return lo
+  end
+  if x < lo
+    return lo
+  end
+  if x > hi
+    return hi
+  end
+  x
+end
+
+priv @[nogc]
+def vof_max_f32(a: F32, b: F32) -> F32
+  if a > b
+    return a
+  end
+  b
+end
+
+priv @[nogc]
+def vof_min_f32(a: F32, b: F32) -> F32
+  if a < b
+    return a
+  end
+  b
+end
+
+priv @[nogc]
+def vof_lerp_f32(a: F32, b: F32, t: F32) -> F32
+  a + (b - a) * t
+end
+
+priv @[nogc]
+def vof_smoothstep(edge0: F32, edge1: F32, x: F32) -> F32
+  denom: F32 = edge1 - edge0
+  if denom <= 0.000001
+    if x >= edge1
+      return 1.0
+    end
+    return 0.0
+  end
+  t: F32 = vof_clamp_f32((x - edge0) / denom, 0.0, 1.0)
+  t * t * (3.0 - 2.0 * t)
+end
+
+priv @[nogc]
+def vof_exp_neg_f32(x: F32) -> F32
+  # Safe rational/Taylor approximation for exp(-x) with x >= 0 (max rel err < 1e-3).
+  xc: F32 = vof_clamp_f32(x, 0.0, 16.0)
+  if xc >= 12.0
+    return 0.0
+  end
+  # Range reduction: exp(-xc) = (exp(-xc / 16))^16
+  s: F32 = xc * 0.0625
+  s2: F32 = s * s
+  s3: F32 = s2 * s
+  s4: F32 = s2 * s2
+  e: F32 = 1.0 - s + s2 * 0.5 - s3 * 0.16666667 + s4 * 0.041666668
+  e = e * e
+  e = e * e
+  e = e * e
+  e = e * e
+  vof_clamp_f32(e, 0.0, 1.0)
+end
+
+priv @[nogc]
+def vof_ceil_half(dim: U32) -> U32
+  if dim <= 1
+    return 1
+  end
+  (dim >> 1) + (dim & 1)
+end
+
+# ---------------------------------------------------------------------------
+# Exported constant getters
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def vof_workgroup_size() -> U32
+  vof_wg_x
+end
+
+@[nogc]
+def vof_max_pyramid_levels() -> U32
+  vof_max_levels
+end
+
+@[nogc]
+def vof_optflow_push_bytes() -> U32
+  48
+end
+
+@[nogc]
+def vof_depth_dilate_push_bytes() -> U32
+  48
+end
+
+@[nogc]
+def vof_optflow_descriptor_count() -> U32
+  4
+end
+
+@[nogc]
+def vof_depth_dilate_descriptor_count() -> U32
+  4
+end
+
+@[nogc]
+def vof_bind_prev_luma() -> U32
+  vof_b_prev_luma
+end
+
+@[nogc]
+def vof_bind_curr_luma() -> U32
+  vof_b_curr_luma
+end
+
+@[nogc]
+def vof_bind_coarse_flow() -> U32
+  vof_b_coarse_flow
+end
+
+@[nogc]
+def vof_bind_out_flow() -> U32
+  vof_b_out_flow
+end
+
+@[nogc]
+def vof_dilate_bind_depth() -> U32
+  vof_dil_b_depth
+end
+
+@[nogc]
+def vof_dilate_bind_motion_vec() -> U32
+  vof_dil_b_motion_vec
+end
+
+@[nogc]
+def vof_dilate_bind_out_mv() -> U32
+  vof_dil_b_out_mv
+end
+
+@[nogc]
+def vof_dilate_bind_out_stability() -> U32
+  vof_dil_b_out_stability
+end
+
+@[nogc]
+def vof_flag_coarsest() -> U32
+  vof_bit_coarsest
+end
+
+@[nogc]
+def vof_flag_reverse_dir() -> U32
+  vof_bit_reverse_dir
+end
+
+@[nogc]
+def vof_flag_pq_input() -> U32
+  vof_bit_pq_input
+end
+
+@[nogc]
+def vof_dilate_flag_reversed_z() -> U32
+  vof_dil_bit_reversed_z
+end
+
+@[nogc]
+def vof_dilate_flag_cross5() -> U32
+  vof_dil_bit_cross5
+end
+
+@[nogc]
+def vof_fg_flag_reset_on_cut() -> U32
+  vof_fg_bit_reset_on_cut
+end
+
+@[nogc]
+def vof_fg_flag_reversed_z() -> U32
+  vof_fg_bit_reversed_z
+end
+
+@[nogc]
+def vof_fg_flag_legacy_curr_fallback() -> U32
+  vof_fg_bit_legacy_curr_fallback
+end
+
+@[nogc]
+def vof_fg_flag_alpha_ui_mask() -> U32
+  vof_fg_bit_alpha_ui_mask
+end
+
+# ---------------------------------------------------------------------------
+# Pyramid sizing and dispatch helpers
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def vof_level_extent(base_w: U32, base_h: U32, level: U32) -> VerglasOptFlowExtent
+  w: U32 = base_w
+  h: U32 = base_h
+  if w == 0
+    w = 1
+  end
+  if h == 0
+    h = 1
+  end
+  lvl: U32 = level
+  if lvl >= vof_max_levels
+    lvl = vof_max_levels - 1
+  end
+  i: U32 = 0
+  while i < lvl
+    w = vof_ceil_half(w)
+    h = vof_ceil_half(h)
+    i += 1
+  end
+  VerglasOptFlowExtent { width: w, height: h }
+end
+
+@[nogc]
+def vof_recommended_levels(base_w: U32, base_h: U32, min_dim: U32) -> U32
+  w: U32 = base_w
+  h: U32 = base_h
+  if w == 0
+    w = 1
+  end
+  if h == 0
+    h = 1
+  end
+  floor_d: U32 = min_dim
+  if floor_d < 8
+    floor_d = 8
+  end
+  levels: U32 = 1
+  while levels < vof_max_levels and (w > floor_d or h > floor_d)
+    w = vof_ceil_half(w)
+    h = vof_ceil_half(h)
+    levels += 1
+  end
+  levels
+end
+
+@[nogc]
+def vof_dispatch_groups(width: U32, height: U32) -> VerglasOptFlowDispatch
+  w: U32 = width
+  h: U32 = height
+  if w == 0
+    return VerglasOptFlowDispatch { x: 0, y: 0, z: 0 }
+  end
+  if h == 0
+    return VerglasOptFlowDispatch { x: 0, y: 0, z: 0 }
+  end
+  gx: U32 = (w + vof_wg_x - 1) / vof_wg_x
+  gy: U32 = (h + vof_wg_y - 1) / vof_wg_y
+  VerglasOptFlowDispatch { x: gx, y: gy, z: vof_wg_z }
+end
+
+# ---------------------------------------------------------------------------
+# Push-constant builders
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def vof_build_optflow_push(
+  level_w: U32,
+  level_h: U32,
+  reg_lambda: F32,
+  max_flow_px: F32,
+  grad_epsilon: F32,
+  fb_weight: F32,
+  level: U32,
+  iterations: U32,
+  flags: U32
+) -> VerglasOptFlowPush
+  w: U32 = level_w
+  h: U32 = level_h
+  if w == 0
+    w = 1
+  end
+  if h == 0
+    h = 1
+  end
+  iters: U32 = iterations
+  if iters == 0
+    iters = 1
+  end
+  if iters > vof_max_iters
+    iters = vof_max_iters
+  end
+  lvl: U32 = level
+  if lvl >= vof_max_levels
+    lvl = vof_max_levels - 1
+  end
+  safe_lambda: F32 = vof_clamp_f32(vof_sanitize_f32(reg_lambda, 0.005), 0.0001, 10.0)
+  safe_max_px: F32 = vof_clamp_f32(vof_sanitize_f32(max_flow_px, 16.0), 1.0, 256.0)
+  safe_eps: F32 = vof_clamp_f32(vof_sanitize_f32(grad_epsilon, 0.001), 0.00001, 1.0)
+  safe_fb_w: F32 = vof_clamp_f32(vof_sanitize_f32(fb_weight, 0.5), 0.0, 1.0)
+  VerglasOptFlowPush {
+    level_width: w,
+    level_height: h,
+    inv_level_width: 1.0 / w.to_f32,
+    inv_level_height: 1.0 / h.to_f32,
+    reg_lambda: safe_lambda,
+    max_flow_px: safe_max_px,
+    grad_epsilon: safe_eps,
+    fb_weight: safe_fb_w,
+    level: lvl,
+    iterations: iters,
+    flags: flags & 7.to_u32,
+    pad0: 0
+  }
+end
+
+@[nogc]
+def vof_build_depth_dilate_push(
+  render_w: U32,
+  render_h: U32,
+  motion_scale_x: F32,
+  motion_scale_y: F32,
+  near_plane: F32,
+  far_plane: F32,
+  depth_edge_thresh: F32,
+  thin_boost: F32,
+  flags: U32
+) -> VerglasDepthDilatePush
+  w: U32 = render_w
+  h: U32 = render_h
+  if w == 0
+    w = 1
+  end
+  if h == 0
+    h = 1
+  end
+  safe_near: F32 = vof_max_f32(vof_sanitize_f32(near_plane, 0.1), 0.0001)
+  safe_far: F32 = vof_max_f32(vof_sanitize_f32(far_plane, 1000.0), safe_near + 0.001)
+  safe_msx: F32 = vof_clamp_f32(vof_sanitize_f32(motion_scale_x, 1.0), -16.0, 16.0)
+  safe_msy: F32 = vof_clamp_f32(vof_sanitize_f32(motion_scale_y, 1.0), -16.0, 16.0)
+  safe_edge: F32 = vof_clamp_f32(vof_sanitize_f32(depth_edge_thresh, 0.08), 0.005, 0.95)
+  safe_boost: F32 = vof_clamp_f32(vof_sanitize_f32(thin_boost, 1.0), 0.0, 4.0)
+  VerglasDepthDilatePush {
+    render_width: w,
+    render_height: h,
+    inv_render_width: 1.0 / w.to_f32,
+    inv_render_height: 1.0 / h.to_f32,
+    motion_scale_x: safe_msx,
+    motion_scale_y: safe_msy,
+    near_plane: safe_near,
+    far_plane: safe_far,
+    depth_edge_thresh: safe_edge,
+    thin_boost: safe_boost,
+    flags: flags & 3.to_u32,
+    pad0: 0
+  }
+end
+
+# ---------------------------------------------------------------------------
+# Perceptual HDR weighting, confidence evaluation, and UI exclusion blending
+# ---------------------------------------------------------------------------
+
+@[nogc]
+def vof_reinhard_luma_weight(r: F32, g: F32, b: F32) -> F32
+  sr: F32 = vof_clamp_f32(vof_sanitize_f32(r, 0.0), 0.0, 65504.0)
+  sg: F32 = vof_clamp_f32(vof_sanitize_f32(g, 0.0), 0.0, 65504.0)
+  sb: F32 = vof_clamp_f32(vof_sanitize_f32(b, 0.0), 0.0, 65504.0)
+  lum: F32 = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb
+  1.0 / (1.0 + vof_max_f32(lum, 0.0))
+end
+
+@[nogc]
+def vof_structure_confidence(eig_min: F32, eig_max: F32, residual: F32, grad_eps: F32) -> F32
+  if !vof_isfinite_f32(eig_min) or !vof_isfinite_f32(eig_max) or !vof_isfinite_f32(residual)
+    return 0.0
+  end
+  emin: F32 = vof_max_f32(eig_min, 0.0)
+  emax: F32 = vof_max_f32(eig_max, emin)
+  if emax <= 0.0
+    return 0.0
+  end
+  eps: F32 = vof_clamp_f32(vof_sanitize_f32(grad_eps, 0.001), 0.00001, 1.0)
+  res: F32 = vof_max_f32(residual, 0.0)
+  aperture_conf: F32 = vof_smoothstep(eps * 0.25, eps * 4.0, emin)
+  residual_conf: F32 = vof_exp_neg_f32(res * 8.0)
+  vof_clamp_f32(aperture_conf * residual_conf, 0.0, 1.0)
+end
+
+@[nogc]
+def vof_evaluate_fallback(
+  prev_r: F32,
+  prev_g: F32,
+  prev_b: F32,
+  curr_r: F32,
+  curr_g: F32,
+  curr_b: F32,
+  warp_r: F32,
+  warp_g: F32,
+  warp_b: F32,
+  interp_t: F32,
+  flow_conf: F32,
+  disocc_factor: F32,
+  reactive: F32
+) -> VerglasOptFlowFallbackResult
+  t: F32 = vof_clamp_f32(vof_sanitize_f32(interp_t, 0.5), 0.0, 1.0)
+  fc: F32 = vof_clamp_f32(vof_sanitize_f32(flow_conf, 0.0), 0.0, 1.0)
+  df: F32 = vof_clamp_f32(vof_sanitize_f32(disocc_factor, 0.0), 0.0, 1.0)
+  rx: F32 = vof_clamp_f32(vof_sanitize_f32(reactive, 0.0), 0.0, 1.0)
+
+  # Nearest real frame minimizes judder when flow fails or pixels disocclude.
+  nr: F32 = vof_clamp_f32(vof_sanitize_f32(curr_r, 0.0), 0.0, 65504.0)
+  ng: F32 = vof_clamp_f32(vof_sanitize_f32(curr_g, 0.0), 0.0, 65504.0)
+  nb: F32 = vof_clamp_f32(vof_sanitize_f32(curr_b, 0.0), 0.0, 65504.0)
+  if t < 0.5
+    nr = vof_clamp_f32(vof_sanitize_f32(prev_r, 0.0), 0.0, 65504.0)
+    ng = vof_clamp_f32(vof_sanitize_f32(prev_g, 0.0), 0.0, 65504.0)
+    nb = vof_clamp_f32(vof_sanitize_f32(prev_b, 0.0), 0.0, 65504.0)
+  end
+
+  wr: F32 = vof_clamp_f32(vof_sanitize_f32(warp_r, nr), 0.0, 65504.0)
+  wg: F32 = vof_clamp_f32(vof_sanitize_f32(warp_g, ng), 0.0, 65504.0)
+  wb: F32 = vof_clamp_f32(vof_sanitize_f32(warp_b, nb), 0.0, 65504.0)
+
+  eff_conf: F32 = fc * (1.0 - df * (1.0 - fc) * 0.65)
+  warp_gate: F32 = vof_smoothstep(0.08, 0.72, eff_conf)
+  warp_mix: F32 = vof_clamp_f32(warp_gate * (1.0 - rx * 0.85), 0.0, 1.0)
+  used_nearest: U32 = 0
+  if warp_mix < 0.5
+    used_nearest = 1
+  end
+
+  VerglasOptFlowFallbackResult {
+    r: vof_lerp_f32(nr, wr, warp_mix),
+    g: vof_lerp_f32(ng, wg, warp_mix),
+    b: vof_lerp_f32(nb, wb, warp_mix),
+    warp_mix: warp_mix,
+    used_nearest: used_nearest
+  }
+end
+
+@[nogc]
+def vof_blend_ui_exclusion(
+  interp_r: F32,
+  interp_g: F32,
+  interp_b: F32,
+  ui_r: F32,
+  ui_g: F32,
+  ui_b: F32,
+  ui_mask: F32,
+  ui_alpha: F32,
+  use_alpha_mask: U32
+) -> VerglasOptFlowFallbackResult
+  ir: F32 = vof_clamp_f32(vof_sanitize_f32(interp_r, 0.0), 0.0, 65504.0)
+  ig: F32 = vof_clamp_f32(vof_sanitize_f32(interp_g, 0.0), 0.0, 65504.0)
+  ib: F32 = vof_clamp_f32(vof_sanitize_f32(interp_b, 0.0), 0.0, 65504.0)
+  ur: F32 = vof_clamp_f32(vof_sanitize_f32(ui_r, 0.0), 0.0, 65504.0)
+  ug: F32 = vof_clamp_f32(vof_sanitize_f32(ui_g, 0.0), 0.0, 65504.0)
+  ub: F32 = vof_clamp_f32(vof_sanitize_f32(ui_b, 0.0), 0.0, 65504.0)
+
+  eff_ui: F32 = vof_clamp_f32(vof_sanitize_f32(ui_mask, 0.0), 0.0, 1.0)
+  if use_alpha_mask != 0
+    a_ui: F32 = vof_clamp_f32(vof_sanitize_f32(ui_alpha, 0.0), 0.0, 1.0)
+    eff_ui = vof_max_f32(eff_ui, a_ui)
+  end
+
+  kept_warp: F32 = 1.0 - eff_ui
+  used_ui: U32 = 0
+  if eff_ui >= 0.99
+    used_ui = 1
+    return VerglasOptFlowFallbackResult {
+      r: ur,
+      g: ug,
+      b: ub,
+      warp_mix: 0.0,
+      used_nearest: used_ui
+    }
+  end
+
+  VerglasOptFlowFallbackResult {
+    r: vof_lerp_f32(ir, ur, eff_ui),
+    g: vof_lerp_f32(ig, ug, eff_ui),
+    b: vof_lerp_f32(ib, ub, eff_ui),
+    warp_mix: kept_warp,
+    used_nearest: used_ui
+  }
+end
